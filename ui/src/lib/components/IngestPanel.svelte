@@ -306,8 +306,7 @@
               tokens.
             </p>
             <div class="row">
-              <button class="btn primary sm" disabled={busy} onclick={() => act('confirm')}
-                >Continue</button
+              <button class="btn sm" disabled={busy} onclick={() => act('confirm')}>Continue</button
               >
             </div>
           {/if}
@@ -429,7 +428,7 @@
                   onclick={() => applyMapping(true)}>Dry run</button
                 >
                 <button
-                  class="btn primary sm"
+                  class="btn sm"
                   disabled={busy || !tableFile}
                   onclick={() => applyMapping(false)}
                   >{r.outcome === 'mapping-drafts'
@@ -474,10 +473,10 @@
             {#each r.notes ?? [] as n (n)}<p class="msg">{n}</p>{/each}
             <div class="row">
               {#if r.branch && r.outcome !== 'merged'}
-                <a class="btn primary sm" href={reviewHref(base, ds, r.branch)}>Review proposals</a>
+                <a class="btn sm" href={reviewHref(base, ds, r.branch)}>Review proposals</a>
               {/if}
               {#if task.status === 'awaiting-approval'}
-                <button class="btn primary sm" disabled={busy} onclick={() => act('approve')}
+                <button class="btn sm" disabled={busy} onclick={() => act('approve')}
                   >Approve and write to main</button
                 >
               {/if}

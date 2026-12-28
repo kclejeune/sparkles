@@ -18,6 +18,8 @@
     session,
     onretryFollow,
     onstartSession,
+    onundo,
+    onredo,
   }: {
     name: string;
     branch: string | null;
@@ -27,6 +29,8 @@
     session: EditSession;
     onretryFollow: () => void;
     onstartSession: () => void;
+    onundo?: () => void;
+    onredo?: () => void;
   } = $props();
 </script>
 
@@ -36,14 +40,14 @@
     <button
       class="btn ghost"
       disabled={!session.done.length || readonly}
-      onclick={() => session.undoLast()}
+      onclick={() => (onundo ? onundo() : session.undoLast())}
       title={session.done.at(-1) ? `Undo: ${session.done.at(-1)?.label}` : 'Nothing to undo'}
       >Undo{session.done.length ? ` (${session.done.length})` : ''}</button
     >
     <button
       class="btn ghost"
       disabled={!session.undone.length || readonly}
-      onclick={() => session.redoLast()}
+      onclick={() => (onredo ? onredo() : session.redoLast())}
       title={session.undone.at(-1) ? `Redo: ${session.undone.at(-1)?.label}` : 'Nothing to redo'}
       >Redo</button
     >

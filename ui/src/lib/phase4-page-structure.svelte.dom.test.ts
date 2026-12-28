@@ -87,6 +87,8 @@ function jsonResponse(body: unknown, status = 200, headers: Record<string, strin
   });
 }
 
+let mockTasks: Array<Record<string, unknown>> = [];
+
 function installMockFetch() {
   const stats = {
     quads: 1200,
@@ -136,7 +138,10 @@ function installMockFetch() {
 
   const branchesBody = {
     datasetId: 'ds-id-1',
-    branches: [{ name: 'main', id: 'br-main-1', head: 7, modified: '2026-01-01T00:00:00Z' }],
+    branches: [
+      { name: 'main', id: 'br-main-1', head: 7, modified: '2026-01-01T00:00:00Z' },
+      { name: 'dev', id: 'br-dev-1', head: 5, modified: '2026-01-01T00:00:00Z' },
+    ],
   };
 
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -186,27 +191,28 @@ function installMockFetch() {
       return jsonResponse(ontologyHead, 200, { ETag: '"4"' });
     }
     if (method === 'HEAD') {
-      return new Response(null, { status: 200, headers: { ETag: '"3"', 'Sparkles-Commit': '3' } });
+      const commit = path.includes('/thes') ? '3' : '7';
+      return new Response(null, {
+        status: 200,
+        headers: { ETag: `"${commit}"`, 'Sparkles-Commit': commit },
+      });
     }
     if (path.includes('/sparql')) {
       const bodyStr = typeof init?.body === 'string' ? init.body : '';
-      // Shapes graph query returns empty or one NodeShape
-      if (
-        u.searchParams.get('query')?.includes('sh:NodeShape') ||
-        bodyStr.includes('sh:NodeShape')
-      ) {
+      const queryText = u.searchParams.get('query') ?? bodyStr;
+      // Shapes graph query reads stored default graph (`urn:x-arq:DefaultGraph`)
+      if (queryText.includes('urn:x-arq:DefaultGraph') || queryText.includes('sh:NodeShape')) {
         return jsonResponse({
-          head: { vars: ['s', 'p', 'o'] },
-          results: {
-            bindings: [
-              {
-                s: { type: 'uri', value: 'http://example.org/shapes#PersonShape' },
-                p: { type: 'uri', value: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' },
-                o: { type: 'uri', value: 'http://www.w3.org/ns/shacl#NodeShape' },
-              },
+          queryType: 'SELECT',
+          vars: ['s', 'p', 'o'],
+          rows: [
+            [
+              { type: 'uri', value: 'http://example.org/shapes#PersonShape' },
+              { type: 'uri', value: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' },
+              { type: 'uri', value: 'http://www.w3.org/ns/shacl#NodeShape' },
             ],
-          },
-          meta: { datasetId: 'br-main-1', commit: 7 },
+          ],
+          meta: { datasetId: 'br-main-1', commit: 7, totalRows: 1, sentRows: 1 },
         });
       }
       // SKOS ConceptScheme query
@@ -246,7 +252,7 @@ function installMockFetch() {
       return jsonResponse({ commits: [] });
     }
     if (path.includes('/snapshots')) return jsonResponse({ snapshots: [] });
-    if (path.includes('/tasks')) return jsonResponse({ tasks: [] });
+    if (path.includes('/tasks')) return jsonResponse({ tasks: mockTasks });
     if (path.includes('/backups')) return jsonResponse({ backups: [] });
     if (path.includes('/repositories')) return jsonResponse({ repositories: [] });
     if (path.includes('/reasoning'))
@@ -270,6 +276,8 @@ function installMockFetch() {
 beforeEach(() => {
   document.body.innerHTML = '';
   localStorage.clear();
+  sessionStorage.clear();
+  mockTasks = [];
   gotoMock.mockClear();
   installMockFetch();
   app.datasets = [
@@ -362,16 +370,122 @@ describe('P1-3: Dataset Overview shadcn-svelte Tabs, URL persistence, and primar
     expect(host.querySelector('#ds-panel-ops')?.textContent).toContain('Tasks');
   });
 
-  it('deep-links #validate to Schema & Validation and #upload to Data & Branches', async () => {
-    navState.url = new URL('http://localhost/ui/datasets/foaf#validate');
+  it('deep-links anchors with priority over ?tab=, preserves URL state, and resolves ?task=/#tasks to ops', async () => {
+    const scrollSpy = vi.fn();
+    const origScroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollSpy;
+    try {
+      // Recognized anchors win over ?tab=
+      navState.url = new URL('http://localhost/ui/datasets/foaf?tab=overview#validate');
+      navState.params = { name: 'foaf' };
+      const host = mountComp(DatasetPageHost);
+      await settle(60);
+      expect(host.querySelector('#ds-tab-schema')?.getAttribute('aria-selected')).toBe('true');
+
+      navState.url = new URL('http://localhost/ui/datasets/foaf?tab=settings#upload');
+      await settle(40);
+      expect(host.querySelector('#ds-tab-data')?.getAttribute('aria-selected')).toBe('true');
+
+      // Switching branches from #upload preserves the hash and Data tab
+      const branchSelect = host.querySelector<HTMLSelectElement>('select.select.mono')!;
+      branchSelect.value = 'dev';
+      branchSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      await settle(40);
+      expect(navState.url.searchParams.get('branch')).toBe('dev');
+      expect(navState.url.hash).toBe('#upload');
+      expect(host.querySelector('#ds-tab-data')?.getAttribute('aria-selected')).toBe('true');
+
+      // #history scrolls into view once mounted and switching from ?commit=7#history to Overview clears commit
+      scrollSpy.mockClear();
+      navState.url = new URL('http://localhost/ui/datasets/foaf?commit=7#history');
+      await settle(60);
+      expect(host.querySelector('#ds-tab-data')?.getAttribute('aria-selected')).toBe('true');
+      expect(scrollSpy).toHaveBeenCalled();
+
+      host.querySelector<HTMLButtonElement>('#ds-tab-overview')!.click();
+      await settle(40);
+      expect(navState.url.searchParams.get('commit')).toBeNull();
+      expect(navState.url.hash).toBe('');
+      expect(host.querySelector('#ds-tab-overview')?.getAttribute('aria-selected')).toBe('true');
+
+      // Historical `at` is preserved across statistics tabs and cleared on non-stats tabs
+      navState.url = new URL('http://localhost/ui/datasets/foaf?at=commit:7');
+      await settle(60);
+      host.querySelector<HTMLButtonElement>('#ds-tab-data')!.click();
+      await settle(40);
+      expect(navState.url.searchParams.get('at')).toBe('commit:7');
+      expect(navState.url.searchParams.get('tab')).toBe('data');
+      host.querySelector<HTMLButtonElement>('#ds-tab-settings')!.click();
+      await settle(40);
+      expect(navState.url.searchParams.get('at')).toBeNull();
+
+      // ?task=... and #tasks resolve to Governance & Operations (ops)
+      navState.url = new URL('http://localhost/ui/datasets/foaf?task=job-42');
+      await settle(40);
+      expect(host.querySelector('#ds-tab-ops')?.getAttribute('aria-selected')).toBe('true');
+
+      navState.url = new URL('http://localhost/ui/datasets/foaf?tab=overview#tasks');
+      await settle(40);
+      expect(host.querySelector('#ds-tab-ops')?.getAttribute('aria-selected')).toBe('true');
+    } finally {
+      HTMLElement.prototype.scrollIntoView = origScroll;
+    }
+  });
+
+  it('keeps at most one primary button on Data tab even when branch/snapshot create forms open', async () => {
+    navState.url = new URL('http://localhost/ui/datasets/foaf?tab=data');
     navState.params = { name: 'foaf' };
     const host = mountComp(DatasetPageHost);
     await settle(60);
-    expect(host.querySelector('#ds-tab-schema')?.getAttribute('aria-selected')).toBe('true');
 
-    navState.url = new URL('http://localhost/ui/datasets/foaf#upload');
-    await settle(40);
-    expect(host.querySelector('#ds-tab-data')?.getAttribute('aria-selected')).toBe('true');
+    const panel = host.querySelector('#ds-panel-data')!;
+    const newBranchBtn = [...panel.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('New branch'),
+    );
+    const newSnapshotBtn = [...panel.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('New snapshot'),
+    );
+    newBranchBtn?.click();
+    newSnapshotBtn?.click();
+    await settle(30);
+
+    expect(panel.querySelectorAll('.btn.primary').length).toBeLessThanOrEqual(1);
+  });
+
+  it('delivers page-scoped task completion banners on Overview without opening the ops tab', async () => {
+    const { taskFeed } = await import('./tasks.svelte');
+    mockTasks = [
+      {
+        id: 'clone-1',
+        kind: 'clone',
+        dataset: 'foaf',
+        target: 'foaf-copy',
+        state: 'running',
+        startedAt: '2026-01-01T00:00:00Z',
+      },
+    ];
+    navState.url = new URL('http://localhost/ui/datasets/foaf');
+    navState.params = { name: 'foaf' };
+    const host = mountComp(DatasetPageHost);
+    await settle(60);
+    expect(host.querySelector('#ds-tab-overview')?.getAttribute('aria-selected')).toBe('true');
+
+    mockTasks = [
+      {
+        id: 'clone-1',
+        kind: 'clone',
+        dataset: 'foaf',
+        target: 'foaf-copy',
+        state: 'done',
+        startedAt: '2026-01-01T00:00:00Z',
+        finishedAt: '2026-01-01T00:00:05Z',
+        message: 'Done',
+      },
+    ];
+    await taskFeed.refresh();
+    await settle(60);
+
+    expect(host.querySelector('.cloned')?.textContent).toContain('Cloned into /foaf-copy');
   });
 });
 
@@ -386,6 +500,9 @@ describe('P1-6: OntoFrame header, non-broken IRI, co-editing visibility, and Del
 
     expect(shouldShowCoeditStatus(null)).toBe(false);
     expect(shouldShowCoeditStatus('Live co-editing unavailable for this ontology.')).toBe(false);
+    expect(shouldShowCoeditStatus('Live co-editing stopped because presence is unavailable.')).toBe(
+      true,
+    );
     expect(shouldShowCoeditStatus('Live co-editing stopped: read access denied.')).toBe(true);
     expect(shouldShowCoeditStatus('Live co-editing connected')).toBe(true);
   });
@@ -488,6 +605,44 @@ describe('P1-6: OntoFrame header, non-broken IRI, co-editing visibility, and Del
     expect(statusEl).toBeTruthy();
     expect(statusEl.textContent).toContain('read access denied');
   });
+
+  it('shows the complete untruncated IRI inside the tooltip and keeps presence-unavailable failures visible', async () => {
+    const veryLongIri =
+      'http://example.org/ontologies/2026/department/humanities/subdivision/classical-languages/VeryLongUnprefixedEntityIdentifierExceedingNinetySixCharacters';
+    expect(veryLongIri.length).toBeGreaterThan(96);
+
+    const host = mountComp(OntoFrame, {
+      kind: 'Class',
+      iri: veryLongIri,
+      items: [],
+      name: () => 'Long Entity',
+      prefixes: {},
+      options: () => [],
+      annotationProperties: [],
+      source: 'uni|default|1',
+      commit: 1,
+      names: () => [],
+      parse: async () => ({ ok: false, problem: { error: 'n/a', candidates: [] } }),
+      onedit: () => true,
+      onopen: () => {},
+      showHeader: true,
+      coeditStatus: 'Live co-editing stopped because presence is unavailable.',
+    });
+    await settle();
+
+    // Presence-unavailable failure is NOT suppressed
+    const statusEl = host.querySelector<HTMLElement>('[data-coedit-status]')!;
+    expect(statusEl).toBeTruthy();
+    expect(statusEl.textContent).toContain('presence is unavailable');
+
+    // Inline row is middle-truncated, while tooltip displays full untruncated IRI
+    const iriBtn = host.querySelector<HTMLButtonElement>('[data-testid="onto-frame-iri"]')!;
+    expect(iriBtn.textContent?.trim()).toContain('…');
+    iriBtn.focus();
+    await settle(200);
+    const tooltip = document.querySelector<HTMLElement>('[data-slot="tooltip-content"]');
+    expect(tooltip?.textContent?.trim()).toBe(veryLongIri);
+  });
 });
 
 describe('P1-7: Ontology 4 primary views + Tools menu + mobile bottom Sheet authoring', () => {
@@ -541,16 +696,68 @@ describe('P1-7: Ontology 4 primary views + Tools menu + mobile bottom Sheet auth
     await settle();
     expect(document.querySelector('[data-testid="onto-mobile-sheet"]')).toBeNull();
   });
+
+  it('resolves ?tab=dl as an alias for DL query and preserves mobile search context', async () => {
+    app.current = 'uni';
+    navState.url = new URL('http://localhost/ui/workbench/ontology?ds=uni&tab=dl&at=commit:2');
+    navState.params = {};
+
+    const host = mountComp(OntologyPage);
+    await settle(60);
+
+    expect(host.querySelector('[data-testid="onto-tools-trigger"]')?.textContent).toContain(
+      'DL query',
+    );
+
+    const sheetTrigger = host.querySelector<HTMLButtonElement>(
+      '[data-testid="onto-mobile-sheet-trigger"]',
+    )!;
+    sheetTrigger.click();
+    await settle();
+
+    const sheet = document.querySelector<HTMLElement>('[data-testid="onto-mobile-sheet"]')!;
+    expect(sheet.textContent).toContain('Searching commit:2. Editor frames show the branch head.');
+  });
+
+  it('closes the mobile Sheet before opening the native undo preview dialog', async () => {
+    app.current = 'uni';
+    sessionStorage.setItem(
+      'sparkles.onto.undo.uni|',
+      JSON.stringify({ done: [{ commit: 4, label: 'Edit class' }], undone: [] }),
+    );
+    navState.url = new URL('http://localhost/ui/workbench/ontology?ds=uni');
+    navState.params = {};
+
+    const host = mountComp(OntologyPage);
+    await settle(60);
+
+    host.querySelector<HTMLButtonElement>('[data-testid="onto-mobile-sheet-trigger"]')!.click();
+    await settle();
+
+    const sheet = document.querySelector<HTMLElement>('[data-testid="onto-mobile-sheet"]')!;
+    const undoBtn = [...sheet.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.startsWith('Undo'),
+    )!;
+    expect(undoBtn).toBeTruthy();
+    expect(undoBtn.disabled).toBe(false);
+    undoBtn.click();
+    await settle(60);
+
+    expect(document.querySelector('[data-testid="onto-mobile-sheet"]')).toBeNull();
+    expect(host.querySelector('dialog[open]')).toBeTruthy();
+  });
 });
 
 describe('P1-7: Shapes mobile bottom Sheet authoring drawer', () => {
-  it('hides bulky desktop control bars on phone and opens/closes bottom Sheet authoring drawer', async () => {
+  it('hides bulky desktop control bars on phone, loads shapes cleanly, and opens/closes bottom Sheet authoring controls', async () => {
     app.current = 'foaf';
     navState.url = new URL('http://localhost/ui/workbench/shapes?ds=foaf');
     navState.params = {};
 
     const host = mountComp(ShapesPage);
     await settle(60);
+
+    expect(host.querySelector('.error-box')).toBeNull();
 
     const sourceControls = host.querySelector<HTMLElement>('.source-controls')!;
     expect(sourceControls.className).toContain('tw:hidden');
@@ -568,10 +775,42 @@ describe('P1-7: Shapes mobile bottom Sheet authoring drawer', () => {
     expect(sheet.dataset.side).toBe('bottom');
     expect(sheet.textContent).toContain('Author & validate');
     expect(sheet.textContent).toContain('Shapes graph');
+    expect(sheet.textContent).toContain('Authoring');
+    expect(sheet.textContent).toContain('New node shape');
+    expect(sheet.textContent).toContain('Undo commit');
+    expect(sheet.textContent).toContain('Sample validation');
 
     pressKey(document.activeElement ?? sheet, 'Escape');
     await settle();
     expect(document.querySelector('[data-testid="shapes-mobile-sheet"]')).toBeNull();
+  });
+
+  it('closes the mobile Sheet before opening the native commit undo preview dialog', async () => {
+    app.current = 'foaf';
+    sessionStorage.setItem(
+      JSON.stringify(['foaf', null]),
+      JSON.stringify({ done: [{ commit: 7, label: 'Edit SHACL shapes' }], undone: [] }),
+    );
+    navState.url = new URL('http://localhost/ui/workbench/shapes?ds=foaf');
+    navState.params = {};
+
+    const host = mountComp(ShapesPage);
+    await settle(60);
+
+    host.querySelector<HTMLButtonElement>('[data-testid="shapes-mobile-sheet-trigger"]')!.click();
+    await settle();
+
+    const sheet = document.querySelector<HTMLElement>('[data-testid="shapes-mobile-sheet"]')!;
+    const undoCommitBtn = [...sheet.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.textContent?.trim() === 'Undo commit',
+    )!;
+    expect(undoCommitBtn).toBeTruthy();
+    expect(undoCommitBtn.disabled).toBe(false);
+    undoCommitBtn.click();
+    await settle(60);
+
+    expect(document.querySelector('[data-testid="shapes-mobile-sheet"]')).toBeNull();
+    expect(host.querySelector('dialog[open]')).toBeTruthy();
   });
 });
 

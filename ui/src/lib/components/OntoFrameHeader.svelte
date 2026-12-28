@@ -15,15 +15,17 @@
     return `${iri.slice(0, keepHead)}…${iri.slice(-keepTail)}`;
   }
 
+  const BENIGN_COEDIT_UNAVAILABLE = /^live co-editing unavailable for this ontology\.?$/i;
+
   /**
-   * Show co-editing status only when live co-editing is available or has failed,
-   * never for routine "unavailable" states (P1-6).
+   * Show co-editing status when live co-editing is active or has failed;
+   * hide only the routine baseline "Live co-editing unavailable for this ontology." state (P1-6).
    */
   export function shouldShowCoeditStatus(status: string | null | undefined): boolean {
     if (!status) return false;
     const trimmed = status.trim();
     if (!trimmed) return false;
-    if (/\bunavailable\b/i.test(trimmed)) return false;
+    if (BENIGN_COEDIT_UNAVAILABLE.test(trimmed)) return false;
     return true;
   }
 </script>
@@ -68,7 +70,6 @@
 
   const prefixed = $derived(displayIri(iri, prefixes));
   const shownIri = $derived(prefixed !== iri ? prefixed : middleTruncateIri(iri));
-  const tooltipIri = $derived(middleTruncateIri(iri, 96));
   const showStatus = $derived(shouldShowCoeditStatus(coeditStatus));
   const statusFailed = $derived(
     showStatus &&
@@ -155,13 +156,13 @@
           </DropdownMenu.Trigger>
           <DropdownMenu.Content align="end" data-testid="onto-more-menu">
             {#if browseHref}
-              <DropdownMenu.Item
-                onSelect={() => {
-                  window.location.assign(browseHref);
-                }}
-              >
-                <Icon name="book" size={13} />
-                Open page in Browse
+              <DropdownMenu.Item class="tw:no-underline">
+                {#snippet child({ props })}
+                  <a {...props} href={browseHref}>
+                    <Icon name="book" size={13} />
+                    Open page in Browse
+                  </a>
+                {/snippet}
               </DropdownMenu.Item>
             {/if}
             <DropdownMenu.Item onSelect={() => void handleCopy()}>
@@ -205,7 +206,7 @@
           {/snippet}
         </Tooltip.Trigger>
         <Tooltip.Content side="bottom" align="start" class="mono tw:max-w-md tw:break-all">
-          {tooltipIri}
+          {iri}
         </Tooltip.Content>
       </Tooltip.Root>
     </Tooltip.Provider>

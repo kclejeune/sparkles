@@ -23,17 +23,17 @@ const VIEWS: Record<string, View> = {
   'the ontology DL Query tab': {
     url: '/ui/workbench/ontology?ds=uni&tab=dlquery',
     shows: (p) => p.getByRole('textbox', { name: 'Class expression' }),
-    leave: (p) => tab(p, 'Ontology views', 'Tree').click(),
+    leave: (p) => tab(p, 'Ontology views', 'Entities').click(),
   },
   'the ontology header tab': {
     url: '/ui/workbench/ontology?ds=uni&tab=header',
-    shows: (p) => p.getByRole('heading', { name: 'Ontology header' }),
-    leave: (p) => tab(p, 'Ontology views', 'Tree').click(),
+    shows: (p) => p.getByRole('heading', { name: 'Ontology axioms & header' }),
+    leave: (p) => tab(p, 'Ontology views', 'Entities').click(),
   },
   'the ontology history tab': {
     url: '/ui/workbench/ontology?ds=uni&tab=history',
     shows: (p) => p.getByRole('list', { name: 'Changes' }),
-    leave: (p) => tab(p, 'Ontology views', 'Tree').click(),
+    leave: (p) => tab(p, 'Ontology views', 'Entities').click(),
   },
   'the object property tree with a usage view': {
     url: `/ui/workbench/ontology?ds=uni&kind=ObjectProperty&iri=${encodeURIComponent(UNI + 'headOf')}&view=usage`,
@@ -101,7 +101,8 @@ test('a term page opens in the Workbench at the same IRI, and back to its page',
   await expect(tree.locator('[aria-selected="true"]')).toContainText('Professor', {
     timeout: 30_000,
   });
-  await page.getByRole('link', { name: 'Open page' }).click();
+  await page.getByRole('button', { name: 'More entity actions' }).click();
+  await page.getByRole('menuitem', { name: 'Open page in Browse' }).click();
   await expect(page).toHaveURL(/\/ui\/browse\?ds=uni&iri=.*Professor/);
   await expect(page.getByRole('heading', { level: 1 })).toContainText(/Professor/);
 });
@@ -114,7 +115,10 @@ test('Open page keeps the session branch the editor works on', async ({ page, re
     await page.goto(
       `/ui/workbench/ontology?ds=uni&branch=dr-link&iri=${encodeURIComponent(UNI + 'Professor')}`,
     );
-    const open = page.getByRole('link', { name: 'Open page' });
+    const more = page.getByRole('button', { name: 'More entity actions' });
+    await expect(more).toBeVisible({ timeout: 30_000 });
+    await more.click();
+    const open = page.getByRole('menuitem', { name: 'Open page in Browse' });
     await expect(open).toBeVisible({ timeout: 30_000 });
     await expect(open).toHaveAttribute('href', /[?&]branch=dr-link(&|$)/);
     await open.click();
@@ -215,7 +219,8 @@ test.describe('a reader', () => {
     await expect(page.getByRole('button', { name: 'New', exact: true })).toHaveCount(0);
     await expect(page.getByRole('button', { name: /Rename/ })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Start session' })).toHaveCount(0);
-    await tab(page, 'Ontology views', 'DL Query').click();
+    await page.getByRole('button', { name: /^Tools/ }).click();
+    await page.getByRole('menuitem', { name: 'DL query' }).click();
     await expect(page.getByRole('textbox', { name: 'Class expression' })).toBeVisible();
   });
 });

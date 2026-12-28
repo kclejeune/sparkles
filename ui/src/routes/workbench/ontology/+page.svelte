@@ -12,7 +12,7 @@
   import { shortLabel } from '$lib/graph';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { onMount, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import * as api from '$lib/api';
   import { preferredLabel } from '$lib/rendering';
@@ -178,6 +178,12 @@
   ]);
 
   let mobileSheetOpen = $state(false);
+  async function mobileUndoRedo(redo = false) {
+    mobileSheetOpen = false;
+    await tick();
+    if (redo) session.redoLast();
+    else session.undoLast();
+  }
 
   // --- the URL's state ---------------------------------------------------------------
   const q = $derived(page.url.searchParams);
@@ -196,6 +202,7 @@
   const tab = $derived<Tab>(
     ((raw) => {
       if (raw === 'header') return 'axioms';
+      if (raw === 'dl') return 'dlquery';
       return raw && KNOWN_TABS.has(raw) ? (raw as Tab) : 'tree';
     })(q.get('tab')),
   );
@@ -1481,6 +1488,9 @@
     },
     staleText: 'Another commit landed since the editor read the ontology.',
   });
+  $effect(() => {
+    if (session.previewOpen && mobileSheetOpen) mobileSheetOpen = false;
+  });
   /**
    * A comment, resolve or reopen committed `seq`: an ordinary commit of the branch, which
    * moves the head the next edit names, so the views read it again. Undo leaves it alone.
@@ -2077,6 +2087,8 @@
                     mobileSheetOpen = false;
                     void startSession();
                   }}
+                  onundo={() => void mobileUndoRedo(false)}
+                  onredo={() => void mobileUndoRedo(true)}
                 />
               </div>
               <WorkbenchContextBar
@@ -2107,6 +2119,10 @@
                       onchange={(e) => nav({ inferences: e.currentTarget.checked ? 'true' : null })}
                     />Search inferences</label
                   >
+                  {#if searchStatus}<small role="status">{searchStatus}</small>{/if}
+                  {#if searchAt}<small
+                      >Searching {searchAt}. Editor frames show the branch head.</small
+                    >{/if}
                 {/snippet}
               </WorkbenchContextBar>
               <div

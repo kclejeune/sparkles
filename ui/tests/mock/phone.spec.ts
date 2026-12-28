@@ -116,21 +116,25 @@ test('the dataset list and a dataset with its panels and dialogs', async ({ page
 
   // (the mock validates SHACL only; tests/e2e/phone.spec.ts has the ShEx tab)
   await visit(page, '/ui/datasets/foaf');
-  for (const dialog of [
-    'Clone',
-    /^Delete$/,
-    /^Restore…$/,
-    'Back up now',
-    /^(Configure|Enable)…$/,
-    'New index…',
-    /^Edit…$/,
-  ]) {
+  for (const dialog of ['Clone', /^Delete$/]) {
+    await open(page, dialog);
+    await page.keyboard.press('Escape');
+    await expect(page.locator('dialog[open]')).toHaveCount(0);
+  }
+  await visit(page, '/ui/datasets/foaf?tab=ops');
+  for (const dialog of [/^Restore…$/, 'Back up now']) {
+    await open(page, dialog);
+    await page.keyboard.press('Escape');
+    await expect(page.locator('dialog[open]')).toHaveCount(0);
+  }
+  await visit(page, '/ui/datasets/foaf?tab=views');
+  for (const dialog of [/^(Configure|Enable)…$/, 'New index…', /^Edit…$/]) {
     await open(page, dialog);
     await page.keyboard.press('Escape');
     await expect(page.locator('dialog[open]')).toHaveCount(0);
   }
   // the spatial index panel
-  await visit(page, '/ui/datasets/places');
+  await visit(page, '/ui/datasets/places?tab=views');
 });
 
 test('a branch: the selector, the Branches panel and its dialogs', async ({ page, request }) => {
@@ -138,7 +142,7 @@ test('a branch: the selector, the Branches panel and its dialogs', async ({ page
   await request.post('/api/v1/datasets/foaf/branches', {
     data: { name: 'phone-check', note: 'a long note' },
   });
-  await visit(page, '/ui/datasets/foaf?branch=phone-check');
+  await visit(page, '/ui/datasets/foaf?branch=phone-check&tab=data');
   await expect(page.getByRole('combobox', { name: 'Branch' })).toHaveValue('phone-check');
   await open(page, 'New branch');
   for (const dialog of ['Merge phone-check', 'Delete branch phone-check']) {
@@ -207,15 +211,16 @@ test('the ontology editor: the trees, a frame, the header and the new-class dial
   await expectNoSidewaysScroll(page, 'the new-class dialog');
   await expectSheet(page, 'the new-class dialog');
   await page.keyboard.press('Escape');
-  await page.getByRole('tab', { name: 'Header' }).click();
-  await expect(page.getByRole('heading', { name: 'Ontology header' })).toBeVisible();
+  await page.getByRole('tab', { name: 'Axioms' }).click();
+  await expect(page.getByRole('heading', { name: 'Ontology axioms & header' })).toBeVisible();
   await expectNoSidewaysScroll(page, 'the header');
 });
 
 test("the thesaurus editor's dialogs dock as a sheet", async ({ page }) => {
   await page.goto('/ui/workbench/thesaurus?ds=thes');
   await expect(page.getByRole('tree').first()).toBeVisible({ timeout: 30_000 });
-  await page.getByRole('button', { name: 'Concept', exact: true }).click();
+  await page.getByTestId('thesaurus-new-trigger').click();
+  await page.getByRole('menuitem', { name: 'Concept', exact: true }).click();
   await expect(page.getByRole('dialog', { name: 'New concept' })).toBeVisible();
   await expectNoSidewaysScroll(page, 'the new-concept dialog');
   await expectSheet(page, 'the new-concept dialog');

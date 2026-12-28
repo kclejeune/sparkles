@@ -148,7 +148,7 @@
         </span>
         {#if canAdmin}
           {#if availability.canEnableDirectly}
-            <button class="btn primary sm" disabled={busy} onclick={confirmEnable}
+            <button class="btn sm" disabled={busy} onclick={confirmEnable}
               >Turn on server ingestion</button
             >
           {:else if availability.blockingField}

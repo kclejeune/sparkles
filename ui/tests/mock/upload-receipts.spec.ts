@@ -53,7 +53,7 @@ async function dropFiles(page: Page, entries: { name: string; contents: string }
 }
 
 test('same-size files with the same name get independent queue decisions', async ({ page }) => {
-  await page.goto('/ui/datasets/scratch');
+  await page.goto('/ui/datasets/scratch#upload');
   const upload = panel(page);
   await dropFiles(page, [
     { name: 'same.ttl', contents: turtle },
@@ -94,7 +94,7 @@ test('a late drop cannot join the submitted batch or its receipt', async ({ page
     await release.promise;
     await route.continue();
   });
-  await page.goto('/ui/datasets/scratch');
+  await page.goto('/ui/datasets/scratch#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('submitted.ttl'));
   const sent = page.waitForRequest((r) => r.url().includes('/scratch/upload?'));
@@ -128,7 +128,7 @@ test('a committed upload without a predecessor stays unknown', async ({ page }) 
       json: { dataset: 'scratch', datasetId, committed: true, commit: { seq: 104, parent: null } },
     }),
   );
-  await page.goto('/ui/datasets/scratch');
+  await page.goto('/ui/datasets/scratch#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('first.ttl'));
   await submit(upload).click();
@@ -144,7 +144,7 @@ test('an in-flight batch stays with its original branch and receipt', async ({ p
     await release.promise;
     await route.fulfill(receipt);
   });
-  await page.goto('/ui/datasets/foaf');
+  await page.goto('/ui/datasets/foaf#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('main.ttl'));
   await branchPicker(page).selectOption('dev');
@@ -199,7 +199,7 @@ test('an interrupted upload preserves its unknown outcome and offers branch hist
   await page.route('**/foaf@dev/upload?**', async (route) =>
     route.fulfill(await devReceipt(page, 104)),
   );
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('accepted.ttl'));
   await submit(upload).click();
@@ -248,7 +248,7 @@ test('a receipt can be recovered after leaving the dataset while its request is 
     await release.promise;
     await route.fulfill(receipt);
   });
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('audit.ttl'));
   const sent = page.waitForRequest('**/foaf@dev/upload?**');
@@ -262,7 +262,7 @@ test('a receipt can be recovered after leaving the dataset while its request is 
     await response;
     await expect(page.getByText('Uploaded 1 file to foaf · dev')).toBeVisible();
     await page.goBack();
-    await expect(page).toHaveURL(/\/ui\/datasets\/foaf\?branch=dev$/);
+    await expect(page).toHaveURL(/\/ui\/datasets\/foaf\?branch=dev#upload$/);
     await expect(upload.getByRole('status')).toContainText('commit 104');
     await expect(upload.getByRole('link', { name: 'Show on graph' })).toHaveAttribute(
       'href',
@@ -277,7 +277,7 @@ test('interrupted outcome still guards retries after leaving and returning to th
   page,
 }) => {
   await page.route('**/foaf@dev/upload?**', (route) => route.abort('failed'));
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('audit.ttl'));
   await submit(upload).click();
@@ -286,13 +286,13 @@ test('interrupted outcome still guards retries after leaving and returning to th
   await page.locator('header').getByRole('button', { name: 'Query', exact: true }).click();
   await expect(page).toHaveURL(/\/ui\/query(?:\?|$)/);
   await page.goBack();
-  await expect(page).toHaveURL(/\/ui\/datasets\/foaf\?branch=dev$/);
+  await expect(page).toHaveURL(/\/ui\/datasets\/foaf\?branch=dev#upload$/);
   await chooser(upload).setInputFiles(file('audit.ttl'));
   await expect(submit(upload)).toBeDisabled();
 });
 
 test('the duplicate decision keeps keyboard focus inside the upload panel', async ({ page }) => {
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('audit.ttl'));
   await chooser(upload).setInputFiles(file('audit.ttl'));
@@ -310,7 +310,7 @@ test('the duplicate decision keeps keyboard focus inside the upload panel', asyn
 
 test('the retry acknowledgement keeps keyboard focus inside the upload panel', async ({ page }) => {
   await page.route('**/foaf@dev/upload?**', (route) => route.abort('failed'));
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('audit.ttl'));
   await submit(upload).click();
@@ -365,7 +365,7 @@ test('legacy uploads retain byte progress and switch to waiting on completion', 
     await release.promise;
     await route.fulfill({ json: { count: 1 } });
   });
-  await page.goto('/ui/datasets/scratch');
+  await page.goto('/ui/datasets/scratch#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('audit.ttl'));
   try {
@@ -386,7 +386,7 @@ test('legacy uploads retain byte progress and switch to waiting on completion', 
 });
 
 test('switching datasets keeps their drafts independent', async ({ page }) => {
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('foaf-draft.ttl'));
 
@@ -394,11 +394,13 @@ test('switching datasets keeps their drafts independent', async ({ page }) => {
     await page.locator('header .ds-button').click();
     await page.getByRole('option', { name: new RegExp(`^${name} `) }).click();
     await expect(page).toHaveURL(new RegExp(`/ui/datasets/${name}(?:\\?|$)`));
+    await page.getByRole('tab', { name: 'Data & Branches' }).click();
   }
   await switchDataset('scratch');
   await expect(upload.getByText('Dataset scratch · Branch main · Head')).toBeVisible();
   await expect(upload.getByText('foaf-draft.ttl')).toHaveCount(0);
   await chooser(upload).setInputFiles(file('scratch-draft.ttl'));
+  await page.goBack();
   await page.goBack();
   await expect(upload.getByText('Dataset foaf · Branch dev · Head')).toBeVisible();
   await expect(upload.getByText('foaf-draft.ttl')).toBeVisible();
@@ -448,7 +450,7 @@ test('a replacement authentication session discards drafts and ignores a late up
     await route.fulfill(await devReceipt(page, 105));
   });
 
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('first-session.csv'));
   await upload.getByRole('textbox', { name: /Base IRI/ }).fill('urn:private:');
@@ -483,6 +485,7 @@ test('a replacement authentication session discards drafts and ignores a late up
     await page.locator('header .ds-button').click();
     await page.getByRole('link', { name: 'Manage datasets' }).click();
     await page.getByRole('link', { name: 'foaf', exact: true }).click();
+    await page.getByRole('tab', { name: 'Data & Branches' }).click();
     await branchPicker(page).selectOption('dev');
     await expect(upload.getByText('Dataset foaf · Branch dev · Head')).toBeVisible();
     await expect(upload.getByText('first-session.csv')).toHaveCount(0);
@@ -506,7 +509,7 @@ test('a receipt for a different branch identity cannot clear the batch', async (
       },
     }),
   );
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   await expect(branchPicker(page)).toHaveValue('dev');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('wrong-receipt.ttl'));
@@ -542,7 +545,7 @@ for (const change of ['same', 'branch', 'dataset'] as const) {
       return route.fulfill(await devReceipt(page, 110));
     });
 
-    await page.goto('/ui/datasets/foaf?branch=dev');
+    await page.goto('/ui/datasets/foaf?branch=dev#upload');
     await expect(branchPicker(page)).toHaveValue('dev');
     const upload = panel(page);
     await chooser(upload).setInputFiles(file('receipt.ttl'));
@@ -557,9 +560,7 @@ for (const change of ['same', 'branch', 'dataset'] as const) {
       const pending = page.waitForRequest('**/api/v1/datasets/foaf/branches');
       await page.goBack();
       await pending;
-      await expect(
-        page.getByRole('heading', { name: 'Top predicates', exact: true }),
-      ).toBeVisible();
+      await expect(page.getByRole('heading', { name: 'Graphs', exact: true })).toBeVisible();
       await expect(upload.getByRole('link', { name: 'Show on graph' })).toHaveCount(0, {
         timeout: 1200,
       });
@@ -595,7 +596,7 @@ test('an obsolete branch-list response cannot discard the current upload draft',
     if (request >= 3) branch.id = replacementId;
     await route.fulfill({ response, json: data });
   });
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   await expect(branchPicker(page)).toHaveValue('dev');
   const oldRequest = page.waitForRequest('**/api/v1/datasets/foaf/branches');
   await page.getByRole('button', { name: 'Reload branches' }).click();
@@ -653,7 +654,7 @@ test('signing out dismisses a completed upload toast from that session', async (
   await page.route('**/foaf@dev/upload?**', async (route) =>
     route.fulfill(await devReceipt(page, 111)),
   );
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('private.ttl'));
   await submit(upload).click();
@@ -675,7 +676,7 @@ test('missing branch metadata cannot reactivate a previously identified batch', 
     if (!includeId) delete data.branches.find((row: { name: string }) => row.name === 'dev').id;
     await route.fulfill({ response, json: data });
   });
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('identified.ttl'));
   await expect(submit(upload)).toBeEnabled();
@@ -707,7 +708,7 @@ async function legacyMain(page: Page) {
 test('a legacy name-only main upload is explicitly unreviewed', async ({ page }) => {
   await legacyMain(page);
   await page.route('**/scratch/upload?**', (route) => route.fulfill({ json: { count: 1 } }));
-  await page.goto('/ui/datasets/scratch');
+  await page.goto('/ui/datasets/scratch#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('legacy.ttl'));
   await page.locator('header').getByRole('button', { name: 'Query', exact: true }).click();
@@ -751,7 +752,7 @@ for (const [via, identity] of [
       posts++;
       return route.fulfill(await devReceipt(page, 112));
     });
-    await page.goto('/ui/datasets/foaf?branch=dev');
+    await page.goto('/ui/datasets/foaf?branch=dev#upload');
     const upload = panel(page);
     const graph = upload.getByRole('link', { name: 'Show on graph' });
     await chooser(upload).setInputFiles(file('committed.ttl'));
@@ -770,10 +771,10 @@ for (const [via, identity] of [
     returning = true;
     try {
       if (via === 'Back') await page.goBack();
-      else if (via === 'Overview') await page.getByRole('tab', { name: 'Overview' }).click();
+      else if (via === 'Overview') await page.getByRole('tab', { name: 'Data & Branches' }).click();
       else await branchPicker(page).selectOption('dev');
-      await expect(page).toHaveURL(/\/datasets\/foaf\?branch=dev$/);
-      await expect(page.getByRole('heading', { name: 'Top predicates' })).toBeVisible();
+      await expect(page).toHaveURL(/\/datasets\/foaf\?branch=dev(?:&tab=data|#upload)$/);
+      await expect(page.getByRole('heading', { name: 'Graphs' })).toBeVisible();
       await expect(graph).toHaveCount(0);
       await expect(submit(upload)).toHaveCount(0);
       await expect(upload).toContainText('Checking the upload destination');
@@ -810,7 +811,7 @@ test('an owned upload can be stopped while its destination check is pending or f
     await finishCheck.promise;
     await route.fulfill({ status: 503, json: { error: 'Temporarily unavailable' } });
   });
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('in-flight.ttl'));
   try {
@@ -847,7 +848,7 @@ test('an owned upload can be stopped while its destination check is pending or f
 test('a restored document verifies the upload again after pagehide cleared its drafts', async ({
   page,
 }) => {
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('before-exit.ttl'));
   await expect(submit(upload)).toBeEnabled();
@@ -881,7 +882,7 @@ test('Back can stop the owned transfer while both statistics and identity are pe
     await finishUpload.promise;
     await route.abort();
   });
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   const stop = upload.getByRole('button', { name: /^Stop / });
   await chooser(upload).setInputFiles(file('still-running.ttl'));
@@ -933,7 +934,7 @@ test('a transient branch refresh keeps navigation but withholds upload actions',
   await page.route('**/foaf@dev/upload?**', async (route) =>
     route.fulfill(await devReceipt(page, 112)),
   );
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   const graph = upload.getByRole('link', { name: 'Show on graph' });
   await chooser(upload).setInputFiles(file('committed.ttl'));
@@ -950,7 +951,7 @@ test('a transient branch refresh keeps navigation but withholds upload actions',
   await Promise.all([failed(), page.getByRole('tab', { name: 'Settings' }).click()]);
   await Promise.all([failed(), branchPicker(page).selectOption('main')]);
   await Promise.all([failed(), branchPicker(page).selectOption('dev')]);
-  await page.getByRole('tab', { name: 'Overview' }).click();
+  await page.getByRole('tab', { name: 'Data & Branches' }).click();
   const retry = upload.getByRole('button', { name: 'Retry destination check' });
   await expect(retry).toBeVisible();
   await expect(branchPicker(page)).toBeEnabled();
@@ -966,7 +967,7 @@ test('a transient branch refresh keeps navigation but withholds upload actions',
 test('reviewed uploads send the displayed serving UUID and head exactly once', async ({ page }) => {
   const list = await (await page.request.get('/api/v1/datasets/foaf/branches')).json();
   const dev = list.branches.find((b: { name: string }) => b.name === 'dev');
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('reviewed.ttl'));
   const posts: string[] = [];
@@ -1015,7 +1016,7 @@ test('loss of capability or identity never downgrades a reviewed main draft', as
   page.on('request', (request) => {
     if (request.url().includes('/scratch/upload?')) posts.push(request.method());
   });
-  await page.goto('/ui/datasets/scratch');
+  await page.goto('/ui/datasets/scratch#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('identified.ttl'));
   await expect(submit(upload)).toBeEnabled();
@@ -1045,7 +1046,7 @@ test('a stale list is refused by the mock writer and the same queue requires fre
   await page.route('**/api/v1/datasets/foaf/branches', (route) => route.fulfill({ json: list }), {
     times: 1,
   });
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('stale.ttl', '<urn:never-added> <urn:p> "x" .'));
   await expect(upload).toContainText(`Head ${head - 1}`);
@@ -1071,7 +1072,7 @@ test('a missing named branch keeps the batch through an unsupported check and a 
     posts++;
     return route.fulfill({ status: 404, json: { error: 'Unavailable', code: 'no-such-branch' } });
   });
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('original.ttl'));
   await submit(upload).click();
@@ -1114,7 +1115,7 @@ test('a changed head requires review before submitting and inherited no-ops need
 }) => {
   const receipt = await devReceipt(page, 114);
   const head = receipt.json.commit.parent + 1;
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('draft.ttl'));
   await page.route('**/api/v1/datasets/foaf/branches', async (route) => {
@@ -1158,7 +1159,7 @@ test('a late ambiguous reply stays with its original UUID across replacement', a
       headers: { ...receipt.headers, 'Sparkles-Branch-Id': replacementId },
     });
   });
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('before.ttl'));
   const sent = page.waitForRequest('**/foaf@dev/upload?**');
@@ -1198,7 +1199,7 @@ test('duplicate branch rows and ambiguous refusals cannot authorize another POST
     posts++;
     return route.fulfill({ status: 412, json: { error: 'Gateway response' } });
   });
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('uncertain.ttl'));
   await page.route(
@@ -1225,7 +1226,7 @@ test('duplicate branch rows and ambiguous refusals cannot authorize another POST
 
 for (const status of [307, 308]) {
   test(`a reviewed upload refuses HTTP ${status} without replaying the form`, async ({ page }) => {
-    await page.goto('/ui/datasets/foaf?branch=dev');
+    await page.goto('/ui/datasets/foaf?branch=dev#upload');
     const upload = panel(page);
     await chooser(upload).setInputFiles(file('once.ttl'));
     const posts: string[] = [];
@@ -1254,7 +1255,7 @@ test('a dry-run header cannot clear a reviewed upload', async ({ page }) => {
       json: { ...receipt.json, committed: false, commit: { seq: head } },
     }),
   );
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('dry.ttl'));
   await submit(upload).click();
@@ -1272,7 +1273,7 @@ for (const [label, status, json] of [
   test(`a legacy count stays unknown with ${label}`, async ({ page }) => {
     await legacyMain(page);
     await page.route('**/scratch/upload?**', (route) => route.fulfill({ status, json }));
-    await page.goto('/ui/datasets/scratch');
+    await page.goto('/ui/datasets/scratch#upload');
     const upload = panel(page);
     await chooser(upload).setInputFiles(file('legacy.ttl'));
     await submit(upload).click();
@@ -1296,7 +1297,7 @@ for (const [label, fields, headers] of [
       posts++;
       return route.fulfill({ headers, json: { count: 1, ...fields } });
     });
-    await page.goto('/ui/datasets/scratch');
+    await page.goto('/ui/datasets/scratch#upload');
     const upload = panel(page);
     await chooser(upload).setInputFiles(file('legacy.csv', 'name\nAlice'));
     await upload.getByLabel('Mapping or template file').setInputFiles(file('map.json', '{}'));
@@ -1339,7 +1340,7 @@ test('a reviewed 401 refreshes the current caller once without retrying the uplo
     posts++;
     return route.fulfill({ status: 401, json: { error: 'Upload declined' } });
   });
-  await page.goto('/ui/datasets/foaf?branch=dev');
+  await page.goto('/ui/datasets/foaf?branch=dev#upload');
   const upload = panel(page);
   await chooser(upload).setInputFiles(file('retain.ttl'));
   const initial = reads;
@@ -1365,7 +1366,7 @@ for (const status of [200, 422]) {
         },
       }),
     );
-    await page.goto('/ui/datasets/foaf?branch=dev');
+    await page.goto('/ui/datasets/foaf?branch=dev#upload');
     const upload = panel(page);
     await chooser(upload).setInputFiles([file('first.ttl'), file('second.ttl')]);
     const graph = upload.getByRole('textbox', { name: /Target graph/ });

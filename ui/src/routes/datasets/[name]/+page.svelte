@@ -3,7 +3,7 @@
   import TableSample from '$components/TableSample.svelte';
   import { headUrl } from '$lib/skos';
   function importTarget(el: HTMLElement) {
-    if (location.hash === '#upload') {
+    if (page.url.hash === '#upload' || location.hash === '#upload') {
       el.scrollIntoView();
       el.focus({ preventScroll: true });
     }
@@ -51,6 +51,7 @@
   import { useCommands, useProvider } from '$lib/launcher.svelte';
   import { branchProvider } from '$lib/palette.svelte';
   import { cloneDetail, cloneResultText, originSummary } from '$lib/clone';
+  import { followTasks, taskFeed } from '$lib/tasks.svelte';
   import {
     batchProblem,
     patchProblem,
@@ -120,8 +121,12 @@
     | 'sources'
     | 'communities'
     | 'settings';
+  const STATS_TABS = new Set<Tab>(['overview', 'data', 'schema', 'views', 'ops']);
   const tab = $derived<Tab>(
-    ((t, hash, commitParam) => {
+    ((t, hash, commitParam, taskParam) => {
+      if (hash === '#upload' || hash === '#history') return 'data';
+      if (hash === '#validate') return 'schema';
+      if (hash === '#tasks') return 'ops';
       if (
         t === 'overview' ||
         t === 'data' ||
@@ -134,15 +139,17 @@
         return t;
       // a caller without the catalog gets no hint that the tab exists
       if (t === 'sources' && sourceCatalog.visible) return 'sources';
-      if (hash === '#upload' || hash === '#history' || /^\d{1,15}$/.test(commitParam ?? ''))
-        return 'data';
-      if (hash === '#validate') return 'schema';
+      if (taskParam) return 'ops';
+      if (/^\d{1,15}$/.test(commitParam ?? '')) return 'data';
       return 'overview';
-    })(page.url.searchParams.get('tab'), page.url.hash, page.url.searchParams.get('commit')),
+    })(
+      page.url.searchParams.get('tab'),
+      page.url.hash,
+      page.url.searchParams.get('commit'),
+      page.url.searchParams.get('task'),
+    ),
   );
-  const isStatsTab = $derived(
-    tab === 'overview' || tab === 'data' || tab === 'schema' || tab === 'views' || tab === 'ops',
-  );
+  const isStatsTab = $derived(STATS_TABS.has(tab));
 
   // Every dataset can offer branches; older servers may answer 404 or 501.
   let branchList = $state<api.Branch[] | null>(null);
@@ -231,19 +238,33 @@
   });
 
   /** The page's URL with these query parameters changed (null removes one). */
-  function withParams(changes: Record<string, string | null>) {
+  function withParams(changes: Record<string, string | null>, hash = '') {
     const p = new URLSearchParams(page.url.search);
     for (const [k, v] of Object.entries(changes)) {
       if (v == null) p.delete(k);
       else p.set(k, v);
     }
     const qs = p.toString();
-    return `${resolve('/datasets/[name]', { name })}${qs ? `?${qs}` : ''}`;
+    return `${resolve('/datasets/[name]', { name })}${qs ? `?${qs}` : ''}${hash}`;
   }
 
   /** Show another branch. The choice lives in the URL, so a link opens the same branch. */
   function selectBranch(b: string) {
-    goto(withParams({ branch: b === MAIN ? null : b, at: null, task: null }), { reset: false });
+    const hash = page.url.hash;
+    const keepTab = !hash && tab !== 'overview' ? tab : page.url.searchParams.get('tab');
+    goto(
+      withParams(
+        {
+          branch: b === MAIN ? null : b,
+          tab: keepTab && keepTab !== 'overview' ? keepTab : null,
+          at: null,
+          commit: null,
+          task: null,
+        },
+        hash,
+      ),
+      { reset: false },
+    );
   }
 
   // the open items of the memory review inbox, for a caller who may review them
@@ -266,10 +287,18 @@
     { id: 'settings', label: 'Settings', icon: 'sliders' },
   ]);
   function setTab(t: Tab) {
-    goto(withParams({ tab: t === 'overview' ? null : t, at: null, task: null }), {
-      // a tab is a step that Back returns to (ROADMAP item 633)
-      reset: false,
-    });
+    goto(
+      withParams({
+        tab: t === 'overview' ? null : t,
+        ...(STATS_TABS.has(t) ? {} : { at: null }),
+        commit: null,
+        task: null,
+      }),
+      {
+        // a tab is a step that Back returns to (ROADMAP item 633)
+        reset: false,
+      },
+    );
   }
   // the command palette (ROADMAP item 631): the tabs and the branches
   useCommands(() =>
@@ -352,7 +381,16 @@
     if (!validAt(value)) return;
     const at = normalizeAt(value) ?? '';
     if (at === revision) void loadStats();
-    else void goto(withParams({ at: at || null, task: null }), { reset: false });
+    else
+      void goto(
+        withParams({
+          at: at || null,
+          tab: tab === 'overview' ? null : tab,
+          commit: null,
+          task: null,
+        }),
+        { reset: false },
+      );
   }
 
   // Only a new target or revision resets the page. Reloading the prefixes must
@@ -367,6 +405,41 @@
       void app.loadPrefixes(ds);
       void loadStats();
     });
+  });
+
+  function handleTaskDone(t: api.Task) {
+    if (t.state === 'failed') toasts.push('error', `${t.kind} failed`, t.message);
+    else if (t.state === 'cancelled') toasts.push('info', `${t.kind} cancelled`, t.message);
+    else if (t.kind === 'clone' && t.target) {
+      const d = cloneDetail(t);
+      clonedHow = d ? cloneResultText(d) : null;
+      toasts.push(
+        'success',
+        `Cloned into /${t.target}`,
+        [t.message, clonedHow].filter(Boolean).join('; '),
+      );
+      cloned = t.target;
+    } else if (t.kind === 'text-rebuild')
+      toasts.push('success', 'Full-text index built', t.message);
+    else if (t.kind === 'geo-index') toasts.push('success', 'Spatial index built', t.message);
+    else if (t.kind === 'vector-index') toasts.push('success', 'Vector index built', t.message);
+    else toasts.push('success', `${t.kind} finished`, t.message);
+    refreshAll();
+  }
+
+  // Keep task-completion notifications and immediate refreshes active across all tabs
+  // (e.g. Clone/Compact from Overview or index rebuilds from Views).
+  let lastTaskKick = untrack(() => taskKick);
+  $effect(() => {
+    if (taskKick === lastTaskKick) return;
+    lastTaskKick = taskKick;
+    void taskFeed.refresh();
+  });
+
+  $effect(() => {
+    const ds = target;
+    if (!ds) return;
+    return untrack(() => followTasks(handleTaskDone, (t) => t.dataset === ds));
   });
 
   function refreshAll() {
@@ -553,12 +626,20 @@
     }
   }
 
-  // `#validate` (the schema browser's "Open in shapes editor") scrolls to the Validate panel
-  // once it is on the page
+  // `#validate`, `#history`, and `#tasks` scroll to their panels once statistics mount them
   let validateSection = $state<HTMLElement>();
   $effect(() => {
     if (validateSection && page.url.hash === '#validate')
       validateSection.scrollIntoView({ block: 'start' });
+  });
+  let historySection = $state<HTMLElement>();
+  $effect(() => {
+    if (historySection && page.url.hash === '#history')
+      historySection.scrollIntoView({ block: 'start' });
+  });
+  let tasksSection = $state<HTMLElement>();
+  $effect(() => {
+    if (tasksSection && page.url.hash === '#tasks') tasksSection.scrollIntoView({ block: 'start' });
   });
 
   // the Validate panel's language, per dataset (ShEx only where the server offers it)
@@ -1532,7 +1613,7 @@ ex:PersonShape a sh:NodeShape ;
                 {/if}
 
                 <!-- commit history -->
-                <div id="history">
+                <div id="history" bind:this={historySection}>
                   <PanelBoundary title="History">
                     <HistoryPanel
                       {name}
@@ -1813,7 +1894,7 @@ ex:PersonShape a sh:NodeShape ;
                                 <a
                                   class="btn sm"
                                   bind:this={reviewHistory}
-                                  href={withParams({ tab: 'data' }) + '#history'}
+                                  href={withParams({ tab: null }) + '#history'}
                                   onclick={() => refreshKick++}>Review branch history</a
                                 >
                                 {#if !draft.retryAcknowledged}
@@ -2340,36 +2421,10 @@ ex:PersonShape a sh:NodeShape ;
 
               <div class="col">
                 <PanelBoundary title="Tasks">
-                  <section class="panel">
+                  <section class="panel" bind:this={tasksSection}>
                     <div class="panel-head"><h2>Tasks</h2></div>
                     <div class="panel-body">
-                      <TaskList
-                        dataset={target}
-                        refreshKey={taskKick}
-                        ondone={(t) => {
-                          if (t.state === 'failed')
-                            toasts.push('error', `${t.kind} failed`, t.message);
-                          else if (t.state === 'cancelled')
-                            toasts.push('info', `${t.kind} cancelled`, t.message);
-                          else if (t.kind === 'clone' && t.target) {
-                            const d = cloneDetail(t);
-                            clonedHow = d ? cloneResultText(d) : null;
-                            toasts.push(
-                              'success',
-                              `Cloned into /${t.target}`,
-                              [t.message, clonedHow].filter(Boolean).join('; '),
-                            );
-                            cloned = t.target;
-                          } else if (t.kind === 'text-rebuild')
-                            toasts.push('success', 'Full-text index built', t.message);
-                          else if (t.kind === 'geo-index')
-                            toasts.push('success', 'Spatial index built', t.message);
-                          else if (t.kind === 'vector-index')
-                            toasts.push('success', 'Vector index built', t.message);
-                          else toasts.push('success', `${t.kind} finished`, t.message);
-                          refreshAll();
-                        }}
-                      />
+                      <TaskList dataset={target} refreshKey={taskKick} />
                     </div>
                   </section>
                 </PanelBoundary>

@@ -218,7 +218,7 @@
           <span class="faint">Note</span>
           <input class="input sm" maxlength="1024" bind:value={form.note} />
         </label>
-        <button class="btn sm primary" disabled={busy || !nameOk || !atOk || !expiresOk}>
+        <button class="btn sm" disabled={busy || !nameOk || !atOk || !expiresOk}>
           {#if busy}<span class="spinner"></span>{/if} Create
         </button>
       </form>

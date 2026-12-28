@@ -5,7 +5,7 @@
   import { findingText } from '$lib/validation-queue';
   import { beforeNavigate, goto } from '$app/navigation';
   import { page } from '$app/state';
-  import { onMount, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { app } from '$lib/app.svelte';
   import { callerSessionKey } from '$lib/auth';
@@ -391,6 +391,14 @@
     } catch (e) {
       error = api.errorMessage(e);
     }
+  }
+  $effect(() => {
+    if (session.previewOpen && mobileSheetOpen) mobileSheetOpen = false;
+  });
+  async function mobileRevert(redo = false) {
+    mobileSheetOpen = false;
+    await tick();
+    revert(redo);
   }
   function revert(redo = false) {
     if (!source || !canSubmit || source.draft.dirty || access.restricted) return;
@@ -817,7 +825,7 @@
                         source.draft.dirty ||
                         !session.done.length ||
                         access.restricted}
-                      onclick={() => revert()}>Undo commit</button
+                      onclick={() => void mobileRevert()}>Undo commit</button
                     >
                     <button
                       class="btn ghost sm"
@@ -825,7 +833,7 @@
                         source.draft.dirty ||
                         !session.undone.length ||
                         access.restricted}
-                      onclick={() => revert(true)}>Redo commit</button
+                      onclick={() => void mobileRevert(true)}>Redo commit</button
                     >
                     <button
                       class="btn sm"

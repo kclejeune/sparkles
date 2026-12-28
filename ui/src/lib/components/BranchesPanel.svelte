@@ -346,7 +346,7 @@
         <label class="check">
           <input type="checkbox" bind:checked={form.protected} /> Protected
         </label>
-        <button class="btn sm primary" disabled={busy || !holds || !nameOk || taken || !atOk}>
+        <button class="btn sm" disabled={busy || !holds || !nameOk || taken || !atOk}>
           {#if busy}<span class="spinner"></span>{/if} Create
         </button>
         {#if formName && (!nameOk || taken)}
