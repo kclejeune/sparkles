@@ -282,6 +282,12 @@ def test_unverified_refusal_cannot_authorize_replay(wire, call, headers, body):
     assert len(wire.calls) == 1
 
 
+def test_explain_selects_branch_on_native_route(wire, call):
+    wire.replies = [(200, {}, {"plan": {"op": "ask"}})]
+    assert call("explain", "ASK {}") == {"op": "ask"}
+    assert wire.calls[0][0] == "/prefix/api/v1/datasets/demo/sparql/plan?branch=work"
+
+
 @pytest.mark.parametrize("method", ["update", "upload"])
 def test_explicit_refusal_replays_identical_bytes_once(wire, call, method):
     body = UPLOAD if method == "upload" else BODY
@@ -291,7 +297,7 @@ def test_explicit_refusal_replays_identical_bytes_once(wire, call, method):
     first, second = wire.calls
     assert first[2] == second[2]
     expected = (
-        "/prefix/api/v1/datasets/demo@work/upload?receipt=true"
+        "/prefix/api/v1/datasets/demo/upload?receipt=true&branch=work"
         if method == "upload"
         else "/prefix/demo@work/update?receipt=true"
     )
@@ -490,7 +496,7 @@ def test_upload_preview_is_explicit_and_verifies_response(wire, call, marker, ki
         with pytest.raises(HttpError):
             call("preview_upload", b"data")
     [(path, sent, payload)] = wire.calls
-    assert path == "/prefix/api/v1/datasets/demo@work/upload?dryRun=true"
+    assert path == "/prefix/api/v1/datasets/demo/upload?dryRun=true&branch=work"
     assert sent["Sparkles-Dry-Run"] == "true" and b"data" in payload
 
 

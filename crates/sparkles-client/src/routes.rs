@@ -917,9 +917,11 @@ const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b'~');
 
 impl Op {
-    /// The path with its parameters filled in, each percent-encoded as one segment.
+    /// Fill each path segment and select the branch in the query on native routes.
+    /// The protocol routes accept the entire dataset@branch as their first segment.
     pub fn fill(&self, params: &[(&str, &str)]) -> Result<String, String> {
         let mut out = String::with_capacity(self.path.len() + 16);
+        let mut branch = None;
         let mut rest = self.path;
         while let Some(start) = rest.find('{') {
             out.push_str(&rest[..start]);
@@ -928,11 +930,25 @@ impl Op {
                 .map(|e| start + e)
                 .ok_or_else(|| format!("{}: unclosed parameter", self.id))?;
             let name = &rest[start + 1..end];
-            let value = params
+            let mut value = params
                 .iter()
                 .find(|(k, _)| *k == name)
                 .map(|(_, v)| *v)
                 .ok_or_else(|| format!("{}: no value for path parameter {name}", self.id))?;
+            if name == "ds"
+                && self.path.starts_with("/api/v1/")
+                && let Some((dataset, selected)) = value.split_once('@')
+            {
+                if dataset.is_empty() || selected.is_empty() || selected.contains('@') {
+                    return Err(format!("{}: invalid dataset@branch", self.id));
+                }
+                // Dataset deletion removes the owner regardless of the selected branch.
+                if self.id == DELETE_DATASET.id {
+                    return Err("dataset deletion requires an unqualified dataset name".into());
+                }
+                value = dataset;
+                branch = Some(selected);
+            }
             if matches!(value, "." | "..") {
                 return Err(format!(
                     "{}: dot-only path parameter {name} cannot be represented without URL normalization",
@@ -943,6 +959,10 @@ impl Op {
             rest = &rest[end + 1..];
         }
         out.push_str(rest);
+        if let Some(branch) = branch {
+            out.push_str("?branch=");
+            out.extend(percent_encoding::utf8_percent_encode(branch, SEGMENT));
+        }
         Ok(out)
     }
 }
@@ -958,6 +978,23 @@ mod tests {
         let text =
             std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("reading {}: {e}", p.display()));
         serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn native_branch_selection_is_separate_from_path_segments() {
+        let params = &[("ds", "my ds@topic/a+b"), ("name", "a@b")];
+        assert_eq!(
+            GET_SNAPSHOT.fill(params).unwrap(),
+            "/api/v1/datasets/my%20ds/snapshots/a%40b?branch=topic%2Fa%2Bb"
+        );
+        assert_eq!(
+            UPDATE.fill(params).unwrap(),
+            "/my%20ds%40topic%2Fa%2Bb/update"
+        );
+        assert!(DELETE_DATASET.fill(params).is_err());
+        for invalid in ["@review", "ds@", "ds@a@b", "..@topic"] {
+            assert!(UPLOAD.fill(&[("ds", invalid)]).is_err());
+        }
     }
 
     #[test]

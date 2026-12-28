@@ -377,15 +377,14 @@ class _Client:
         target = self._target
         if operation in self._setting_kinds:
             path = path.replace("{kind}", self._setting_kinds[operation])
-        if self._branch != "main" and (
-            operation in self._setting_kinds
-            or operation in ("listBranches", "getDatasetStats", "getSchema")
-        ):
-            if operation != "listBranches":
+        if self._branch != "main" and path.startswith("/api/v1/datasets/{ds}/"):
+            target = quote(self._dataset, safe="")
+            if operation in ("upload", "explainPost"):
+                params = {**params, "branch": self._branch}
+            elif operation != "listBranches":
                 raise UnsupportedError(
                     "this administration route requires the owning dataset"
                 )
-            target = quote(self._dataset, safe="")
         path = self._url.path.rstrip("/") + path.replace("{ds}", target)
         if params:
             path += "?" + urlencode(params)

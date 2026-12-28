@@ -2,6 +2,7 @@ use axum::Router;
 use axum::extract::Request;
 use axum::routing::get;
 use serde_json::json;
+use sparkles_client::admin_types::BranchCreate;
 use sparkles_client::ontology::{
     AllClasses, ClassifyRequest, DiffRequest, JustifyRequest, JustifyTarget, Mode, ModuleRequest,
     SearchRequest, Source,
@@ -14,9 +15,9 @@ async fn search_keeps_the_base_prefix_and_repeated_graphs() {
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = Client::new(format!("http://{}/prefix", server.local_addr().unwrap())).unwrap();
     let app = Router::new().fallback(get(|request: Request| async move {
-        assert_eq!(request.uri().path(), "/prefix/api/v1/datasets/my%20ds%40review/ontology/search");
+        assert_eq!(request.uri().path(), "/prefix/api/v1/datasets/my%20ds/ontology/search");
         assert_eq!(request.uri().query().unwrap(),
-            "graph=default&graph=urn%3Ag&imports=false&mode=strict&q=A+%26+B&lang=fr%2Cen&fuzzy=false");
+            "branch=review&graph=default&graph=urn%3Ag&imports=false&mode=strict&q=A+%26+B&lang=fr%2Cen&fuzzy=false");
         axum::Json(json!({"dataset":"my ds","commit":2,"graphs":["default","urn:g"],
             "query":"A & B","results":[],"limit":10,"offset":0,"more":false,"next":null,"index":"built"}))
     }));
@@ -78,9 +79,13 @@ async fn live_ontology_reads_leave_the_head_unchanged() -> sparkles_client::Resu
     let url = std::env::var("SPARKLES_CLIENT_TEST_URL").unwrap();
     let client = Client::new(&url)?;
     let name = format!("ontology-{}", uuid::Uuid::new_v4());
-    let ds = client
+    let main = client
         .create_dataset(&name, DatasetType::Persistent)
         .await?;
+    let main_head = main.commits(&Default::default()).await?.head;
+    main.create_branch(&BranchCreate::new("review")).await?;
+    let branch = format!("{name}@review");
+    let ds = client.dataset(&branch);
     let start = ds
         .update(
             r#"
@@ -115,40 +120,48 @@ async fn live_ontology_reads_leave_the_head_unchanged() -> sparkles_client::Resu
     justify.profile = Some("owl-rl".into());
     let module = ModuleRequest::new([iri]);
     let api = client.ontology();
-    let page = api.search(&name, &search).await?;
+    let page = api.search(&branch, &search).await?;
     assert_eq!(page.results[0].iri, iri);
-    let taxonomy = api.classify(&name, &classify).await?;
+    let taxonomy = api.classify(&branch, &classify).await?;
     assert!(taxonomy.unsatisfiable.iter().any(|c| c == iri));
-    let changes = api.diff(&name, &diff).await?;
+    let changes = api.diff(&branch, &diff).await?;
     assert_eq!((changes.from, changes.to), (start, head));
+    assert_eq!(changes.from_branch, "review");
+    assert_eq!(changes.to_branch, "review");
     assert!(
         changes
             .added
             .iter()
             .any(|axiom| axiom.r#type == "SubClassOf")
     );
-    let support = api.justify(&name, &justify).await?;
+    let support = api.justify(&branch, &justify).await?;
     assert!(support.results[0].holds);
     assert_eq!(support.results[0].justifications[0].facts.len(), 3);
-    let extracted = api.module(&name, &module).await?;
+    let extracted = api.module(&branch, &module).await?;
     assert!(extracted.signature.iter().any(|item| item == iri));
 
     #[cfg(feature = "blocking")]
     {
-        let name = name.clone();
         tokio::task::spawn_blocking(move || -> sparkles_client::Result<()> {
             let client = sparkles_client::blocking::Client::new(url)?;
             let api = client.ontology();
-            assert_eq!(api.search(&name, &search)?.results[0].iri, iri);
-            assert_eq!(api.classify(&name, &classify)?.commit, i128::from(head));
-            assert_eq!(api.diff(&name, &diff)?.added_count, changes.added_count);
-            assert!(api.justify(&name, &justify)?.results[0].holds);
-            assert_eq!(api.module(&name, &module)?.signature, extracted.signature);
+            assert_eq!(api.search(&branch, &search)?.results[0].iri, iri);
+            assert_eq!(api.classify(&branch, &classify)?.commit, i128::from(head));
+            assert_eq!(api.diff(&branch, &diff)?.added_count, changes.added_count);
+            assert!(api.justify(&branch, &justify)?.results[0].holds);
+            assert_eq!(api.module(&branch, &module)?.signature, extracted.signature);
             Ok(())
         })
         .await
         .unwrap()?;
     }
     assert_eq!(ds.commits(&Default::default()).await?.head, head);
+    assert_eq!(main.commits(&Default::default()).await?.head, main_head);
+    assert!(
+        api.search(&name, &SearchRequest::new("CatDog"))
+            .await?
+            .results
+            .is_empty()
+    );
     client.delete_dataset(&name).await
 }

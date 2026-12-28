@@ -307,10 +307,19 @@ async fn typed_bytes_and_borrowed_terms_can_be_reopened_after_spilling() {
 
 #[tokio::test]
 async fn non_main_writes_require_branch_evidence_without_replaying() {
-    for input in [
-        Load::Rdf(RdfBody::bytes("data", RdfFormat::Turtle)),
-        Load::Multipart(vec![UploadPart::bytes("a.ttl", "data")]),
-        Load::Patch(PatchBody::bytes("TA .", PatchFormat::Text)),
+    for (input, expected) in [
+        (
+            Load::Rdf(RdfBody::bytes("data", RdfFormat::Turtle)),
+            "/ds%40review/data?receipt=true&default=",
+        ),
+        (
+            Load::Multipart(vec![UploadPart::bytes("a.ttl", "data")]),
+            "/api/v1/datasets/ds/upload?branch=review&receipt=true",
+        ),
+        (
+            Load::Patch(PatchBody::bytes("TA .", PatchFormat::Text)),
+            "/api/v1/datasets/ds/patch?branch=review&receipt=true",
+        ),
     ] {
         let (ds, log) = mock(200, RECEIPT).await;
         let review = ds.client().dataset("ds@review");
@@ -319,7 +328,9 @@ async fn non_main_writes_require_branch_evidence_without_replaying() {
             .await
             .unwrap_err();
         assert!(matches!(error, Error::UnknownReceipt { .. }));
-        assert_eq!(log.lock().unwrap().len(), 1);
+        let sent = log.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].uri, expected);
     }
     for (reply, header) in [
         (RECEIPT.replace("\"ds\"", "\"ds@review\""), None),
