@@ -3548,9 +3548,15 @@ fn pull_planned<'ctx>(
         return Ok((rows, info, true));
     };
     let options = CursorOptions::default();
-    // The operators keep a copy of the plan, such as its tables of values, until they
-    // drop, which they do before this charge.
-    let _plan = OwnedCharge::new(&shared, plan_bytes(node))?;
+    // A checked source keeps the original plan admitted through the pull,
+    // including the shared compound programs. Ordinary eager plans need
+    // this charge to cover their shared backing as well as the copy.
+    let bytes = if ctx.source_preparation.is_some() {
+        cloned_plan_bytes(node)
+    } else {
+        plan_bytes(node)
+    };
+    let _plan = OwnedCharge::new(&shared, bytes)?;
     let mut root = Operator::build_for_internal(
         &shared,
         node.clone(),
@@ -3904,7 +3910,7 @@ pub(super) fn plan_bytes(node: &Node) -> u64 {
     )
 }
 
-/// Bytes copied when cloning a cached [`Node`] into a cursor (`exists_streams`, `drain`).
+/// Bytes copied when cloning an already admitted [`Node`] into a cursor.
 /// Counts all owned node, table, expression, and `Kind` storage via [`super::checked_layout`],
 /// while excluding `Arc`-shared `CompoundPath`, `ExistsSpec`, `PreparedGraphNames`,
 /// `PreparedGraphBranches`, and `Value` backing that `Node::clone` shares.
@@ -10038,9 +10044,18 @@ mod retained_variable_tests {
     }
 
     #[test]
-    fn compound_program_is_shared_with_a_tightly_budgeted_drain() {
+    fn compound_program_is_shared_with_tightly_budgeted_drains_and_pulls() {
+        use crate::access::{GraphAccess, Preparation};
         use crate::io::{RdfFormat, Source};
         use crate::store::Store;
+
+        fn path_node(mut node: &Node) -> &Node {
+            while !matches!(node.kind, Kind::Path { .. }) {
+                node = &node.children[0];
+            }
+            node
+        }
+
         let store = Store::in_memory(Default::default());
         store
             .load(&[Source::from_bytes(
@@ -10062,10 +10077,7 @@ mod retained_variable_tests {
         let prepared = super::super::prepare_query(store.snapshot(), &parsed, &opts, None).unwrap();
         let ctx = &prepared.ctx;
         ctx.share_batch_credit().unwrap();
-        let mut path = &prepared.node;
-        while !matches!(path.kind, Kind::Path { .. }) {
-            path = &path.children[0];
-        }
+        let path = path_node(&prepared.node);
         let mut shallow = path.clone();
         let Kind::Path { spec, .. } = &mut shallow.kind else {
             unreachable!()
@@ -10087,13 +10099,55 @@ mod retained_variable_tests {
         pair.children[1] = path.clone();
         assert_eq!(plan_bytes(&pair), once);
         drop(pair);
-        let _cached = OwnedCharge::new(ctx, plan_bytes(path)).unwrap();
         // The only edge is excluded, so the walk needs no output batch.
         // Leave less than the exclusion array beyond the cloned node.
-        let _pressure = OwnedCharge::new(ctx, ctx.memory_remaining() - copy - 4096).unwrap();
-        let before = ctx.live_bytes();
-        drain(ctx, path, &mut |_| panic!("excluded edge")).unwrap();
-        assert_eq!(ctx.live_bytes(), before);
+        let room = copy + 4096;
+        {
+            // An ordinary eager plan has no owner for the program.
+            let _pressure = OwnedCharge::new(ctx, ctx.memory_remaining() - room).unwrap();
+            assert!(matches!(
+                pull_planned(ctx, path, Some(1), true),
+                Err(Error::BudgetExceeded(_))
+            ));
+        }
+        {
+            let _cached = OwnedCharge::new(ctx, plan_bytes(path)).unwrap();
+            let _pressure = OwnedCharge::new(ctx, ctx.memory_remaining() - room).unwrap();
+            let before = ctx.live_bytes();
+            drain(ctx, path, &mut |_| panic!("excluded edge")).unwrap();
+            assert_eq!(ctx.live_bytes(), before);
+        }
+
+        // The checked source owns the program through the eager LIMIT or
+        // ASK pull. Constrain the query ledger independently of its parent.
+        let prep = Preparation::new(crate::task::Control::none(), 128 << 20).unwrap();
+        let view = GraphAccess::all()
+            .masked_controlled(&store.snapshot(), &prep)
+            .unwrap();
+        let checked = super::super::prepare_query_input(
+            store.snapshot(),
+            &parsed,
+            &opts,
+            None,
+            Some(view.read_source()),
+        )
+        .unwrap();
+        let path = path_node(&checked.node);
+        assert!(checked.plan_payload.is_some());
+        let Kind::Path { spec, .. } = &path.kind else {
+            unreachable!()
+        };
+        let backing = spec.compound.as_ref().unwrap().backing_bytes();
+        // Even the original node's spare capacity fits. Only charging the
+        // shared backing again would put the pull over budget.
+        let room = (cloned_plan_bytes(path) + 4096).max(plan_bytes(path) - backing);
+        assert!(plan_bytes(path) > room);
+        let ctx = &checked.ctx;
+        let _pressure = OwnedCharge::new(ctx, ctx.memory_remaining() - room).unwrap();
+        let (rows, _, ended) = pull_planned(ctx, path, Some(1), true).unwrap();
+        assert!(ended && rows.table.is_empty());
+        drop(rows);
+        assert_eq!(ctx.memory_remaining(), room);
     }
 
     #[test]
