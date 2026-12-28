@@ -129,6 +129,10 @@ SHACL embeds target selection inside the shapes graph (`sh:targetClass`), bindin
 
 This separation fits data-exchange boundaries where one RDF graph serves multiple consumers with different structural expectations: an ingestion pipeline validates strict completeness against one shape map, while a lightweight export validates a minimal subset against another.
 
+> **Check your intuition:** Suppose one RDF dataset must satisfy a strict completeness schema on internal ingest and a narrower subset schema when exported to an external partner. Which validation mechanism keeps node targeting separate from shape structure?
+>
+> **Answer:** ShEx with external shape maps. Because a ShEx schema defines structural blueprints without hard-coding global `sh:targetClass` bindings, each pipeline supplies its own shape map over the same dataset cleanly.
+
 ### ShEx Compact Syntax
 
 Here is the operations service, dependency component, and approval contract (`ops:ServiceShape`, `ops:ComponentShape`, and `ops:ApprovalGatedShape`) written in **ShEx Compact Syntax** (`ops-schema.shex`):
