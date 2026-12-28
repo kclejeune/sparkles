@@ -74,8 +74,8 @@ fn local_commands_override_the_server_environment() {
     let dir = tempfile::tempdir().unwrap();
     drop(fixture(dir.path()));
     for args in [
-        &["branch", "list", "--loc", "db"][..],
-        &["branch", "relink", "--loc", "db", "dev"],
+        &["branch", "list", "--store", "db"][..],
+        &["branch", "relink", "--store", "db", "dev"],
     ] {
         let output = common::cli_in(dir.path())
             .args(args)
@@ -112,7 +112,9 @@ fn relink_preserves_reopened_identity_state_blank_nodes_and_pin() {
 
     let output = ok(
         dir.path(),
-        &["branch", "relink", "--loc", "db", "dev", "--format", "json"],
+        &[
+            "branch", "relink", "--store", "db", "dev", "--format", "json",
+        ],
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["mode"], "relink");
@@ -166,7 +168,7 @@ fn relink_preserves_reopened_identity_state_blank_nodes_and_pin() {
     assert_eq!(blanks(&after).len(), blanks(&before).len() + 1);
     drop(branch);
     drop(store);
-    let output = ok(dir.path(), &["branch", "relink", "--loc", "db", "dev"]);
+    let output = ok(dir.path(), &["branch", "relink", "--store", "db", "dev"]);
     assert!(String::from_utf8_lossy(&output.stdout).starts_with("relinked branch dev into "));
     let store = Store::open(&dir.path().join("db"), Default::default()).unwrap();
     assert_eq!(state(&store.branch("dev").unwrap().snapshot()), after);
@@ -185,27 +187,29 @@ fn refusals_leave_existing_state_and_missing_paths_untouched() {
     drop(store);
     for (args, message) in [
         (
-            vec!["branch", "relink", "--loc", "db", "main"],
+            vec!["branch", "relink", "--store", "db", "main"],
             "main cannot be relinked",
         ),
         (
-            vec!["branch", "relink", "--loc", "db", "dev"],
+            vec!["branch", "relink", "--store", "db", "dev"],
             "already owns its index",
         ),
         (
-            vec!["branch", "relink", "--loc", "db", "absent"],
+            vec!["branch", "relink", "--store", "db", "absent"],
             "no such branch",
         ),
         (
-            vec!["branch", "relink", "--loc", "missing", "dev"],
+            vec!["branch", "relink", "--store", "missing", "dev"],
             "no CURRENT",
         ),
         (
-            vec!["branch", "relink", "--loc", "memory://", "dev"],
+            vec!["branch", "relink", "--store", "memory://", "dev"],
             "no CURRENT",
         ),
         (
-            vec!["branch", "relink", "--loc", "db", "dev", "--branch", "dev"],
+            vec![
+                "branch", "relink", "--store", "db", "dev", "--branch", "dev",
+            ],
             "does not take --branch",
         ),
     ] {
@@ -226,7 +230,7 @@ fn refusals_leave_existing_state_and_missing_paths_untouched() {
     assert!(stderr(&missing_dataset).contains("--dataset NAME is required with --server"));
     for args in [
         vec![
-            "branch", "relink", "--loc", "missing", "dev", "--format", "yaml",
+            "branch", "relink", "--store", "missing", "dev", "--format", "yaml",
         ],
         vec!["branch", "relink", "dev"],
     ] {
@@ -251,7 +255,7 @@ fn active_catalog_dataset_lock_refuses_offline_relink() {
     let identity = (branch.dataset_id(), branch.head_commit().seq);
     let output = run(
         dir.path(),
-        &["branch", "relink", "--loc", "data/databases/wiki", "dev"],
+        &["branch", "relink", "--store", "data/databases/wiki", "dev"],
     );
     assert!(!output.status.success());
     assert!(
@@ -281,7 +285,7 @@ fn relinked_branch_backup_restores_without_shared_index_dependencies() {
         &[
             "backup",
             "create",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "dev",
@@ -291,11 +295,12 @@ fn relinked_branch_backup_restores_without_shared_index_dependencies() {
             "before-relink",
         ],
     );
-    ok(dir.path(), &["branch", "relink", "--loc", "db", "dev"]);
+    ok(dir.path(), &["branch", "relink", "--store", "db", "dev"]);
     ok(
         dir.path(),
         &[
-            "backup", "create", "--loc", "db", "--branch", "dev", "--repo", &repo, "--name", "dev",
+            "backup", "create", "--store", "db", "--branch", "dev", "--repo", &repo, "--name",
+            "dev",
         ],
     );
     // Remove the source dataset entirely: restore must use the repository alone.
@@ -306,6 +311,7 @@ fn relinked_branch_backup_restores_without_shared_index_dependencies() {
             &[
                 "backup",
                 "restore",
+                "--yes",
                 name,
                 "--repo",
                 &repo,

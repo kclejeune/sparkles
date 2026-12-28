@@ -31,7 +31,15 @@ fn catalog_dataset_cli_crud_clone_and_lock() {
     let dir = dir.path();
     let create = ok(
         dir,
-        &["dataset", "create", "wiki", "--data-dir", "data", "--json"],
+        &[
+            "dataset",
+            "create",
+            "wiki",
+            "--data-dir",
+            "data",
+            "--format",
+            "json",
+        ],
     );
     let id = create["id"].clone();
     assert_eq!(create["name"], "wiki");
@@ -39,7 +47,7 @@ fn catalog_dataset_cli_crud_clone_and_lock() {
         dir,
         &[
             "update",
-            "--loc",
+            "--store",
             "data/databases/wiki",
             "INSERT DATA {<urn:s> <urn:p> 1}",
         ],
@@ -54,13 +62,16 @@ fn catalog_dataset_cli_crud_clone_and_lock() {
         &[
             "dataset",
             "clone",
+            "--dataset",
             "wiki",
+            "--to",
             "copy",
             "--data-dir",
             "data",
             "--at",
             "1",
-            "--json",
+            "--format",
+            "json",
         ],
     );
     assert_ne!(cloned["id"], id);
@@ -73,12 +84,16 @@ fn catalog_dataset_cli_crud_clone_and_lock() {
             "renamed",
             "--data-dir",
             "data",
-            "--json",
+            "--format",
+            "json",
         ],
     );
     assert_eq!(renamed["id"], id);
     assert_eq!(
-        ok(dir, &["dataset", "list", "--data-dir", "data", "--json"])["datasets"]
+        ok(
+            dir,
+            &["dataset", "list", "--data-dir", "data", "--format", "json"]
+        )["datasets"]
             .as_array()
             .unwrap()
             .len(),
@@ -86,7 +101,16 @@ fn catalog_dataset_cli_crud_clone_and_lock() {
     );
     ok(
         dir,
-        &["dataset", "delete", "copy", "--data-dir", "data", "--json"],
+        &[
+            "dataset",
+            "delete",
+            "--yes",
+            "copy",
+            "--data-dir",
+            "data",
+            "--format",
+            "json",
+        ],
     );
     assert!(
         !run(dir, &["dataset", "create", "../bad", "--data-dir", "data"])
@@ -94,9 +118,19 @@ fn catalog_dataset_cli_crud_clone_and_lock() {
             .success()
     );
     assert!(
-        !run(dir, &["dataset", "delete", "missing", "--data-dir", "data"])
-            .status
-            .success()
+        !run(
+            dir,
+            &[
+                "dataset",
+                "delete",
+                "--yes",
+                "missing",
+                "--data-dir",
+                "data"
+            ]
+        )
+        .status
+        .success()
     );
     let _lock = sparkles::Catalog::open(dir.join("data"), Default::default()).unwrap();
     let locked = run(dir, &["dataset", "list", "--data-dir", "data"]);
@@ -133,7 +167,8 @@ fn item62_audit_dataset_commands_log_local_identity_and_actual_clone_commit() {
         "audit-source",
         "--data-dir",
         "data",
-        "--json",
+        "--format",
+        "json",
     ]);
     assert!(
         created.status.success(),
@@ -146,7 +181,7 @@ fn item62_audit_dataset_commands_log_local_identity_and_actual_clone_commit() {
             dir,
             &[
                 "update",
-                "--loc",
+                "--store",
                 "data/databases/audit-source",
                 &format!("INSERT DATA {{ <urn:local:{number}> <urn:p> {number} }}"),
             ],
@@ -160,13 +195,16 @@ fn item62_audit_dataset_commands_log_local_identity_and_actual_clone_commit() {
     let (cloned, clone_events) = audited(&[
         "dataset",
         "clone",
+        "--dataset",
         "audit-source",
+        "--to",
         "audit-copy",
         "--at",
         "1",
         "--data-dir",
         "data",
-        "--json",
+        "--format",
+        "json",
     ]);
     assert!(
         cloned.status.success(),
@@ -177,10 +215,12 @@ fn item62_audit_dataset_commands_log_local_identity_and_actual_clone_commit() {
     let (deleted, delete_events) = audited(&[
         "dataset",
         "delete",
+        "--yes",
         "audit-source",
         "--data-dir",
         "data",
-        "--json",
+        "--format",
+        "json",
     ]);
     assert!(
         deleted.status.success(),
@@ -210,10 +250,12 @@ fn item62_audit_dataset_commands_log_local_identity_and_actual_clone_commit() {
     let (failed, events) = audited(&[
         "dataset",
         "delete",
+        "--yes",
         "missing",
         "--data-dir",
         "data",
-        "--json",
+        "--format",
+        "json",
     ]);
     assert!(!failed.status.success());
     assert_eq!(
@@ -233,7 +275,7 @@ fn online_dataset_cli_crud_clone() {
     let (_server, port) = common::ServerProcess::start(
         common::serve()
             .current_dir(dir)
-            .args(["--data", "data"])
+            .args(["--data-dir", "data"])
             .env_remove("SPARKLES_AUTH_CONFIG")
             .env_remove("SPARKLES_BACKUP_CONFIG"),
         &dir.join("server.log"),
@@ -242,26 +284,40 @@ fn online_dataset_cli_crud_clone() {
     let url = format!("http://127.0.0.1:{port}");
     let created = ok(
         dir,
-        &["dataset", "create", "wiki", "--server", &url, "--json"],
+        &[
+            "dataset", "create", "wiki", "--server", &url, "--format", "json",
+        ],
     );
     let id = created["id"].clone();
     assert!(id.is_string());
     let copied = ok(
         dir,
         &[
-            "dataset", "clone", "wiki", "copy", "--server", &url, "--json",
+            "dataset",
+            "clone",
+            "--dataset",
+            "wiki",
+            "--to",
+            "copy",
+            "--server",
+            &url,
+            "--format",
+            "json",
         ],
     );
     assert_ne!(copied["id"], id);
     let renamed = ok(
         dir,
         &[
-            "dataset", "rename", "wiki", "renamed", "--server", &url, "--json",
+            "dataset", "rename", "wiki", "renamed", "--server", &url, "--format", "json",
         ],
     );
     assert_eq!(renamed["id"], id);
     assert_eq!(
-        ok(dir, &["dataset", "list", "--server", &url, "--json"])["datasets"]
+        ok(
+            dir,
+            &["dataset", "list", "--server", &url, "--format", "json"]
+        )["datasets"]
             .as_array()
             .unwrap()
             .len(),
@@ -269,6 +325,8 @@ fn online_dataset_cli_crud_clone() {
     );
     ok(
         dir,
-        &["dataset", "delete", "copy", "--server", &url, "--json"],
+        &[
+            "dataset", "delete", "--yes", "copy", "--server", &url, "--format", "json",
+        ],
     );
 }

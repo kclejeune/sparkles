@@ -40,7 +40,7 @@ fn serve(root: &Path, more: &[&str]) -> (common::ServerProcess, String) {
     std::fs::create_dir_all(root).unwrap();
     let mut command = common::serve();
     command
-        .arg("--data")
+        .arg("--data-dir")
         .arg(root)
         .arg("--outbound-allow-private")
         .args(more);
@@ -77,7 +77,7 @@ fn a_clone_between_servers_matches_the_exported_archives() {
     let at = format!("commit:{cut}");
     let (a, a_url) = serve(
         &dir.join("a"),
-        &["--loc", &format!("prod={}", dir.join("db").display())],
+        &["--mount", &format!("prod={}", dir.join("db").display())],
     );
     let (b, b_url) = serve(&dir.join("b"), &[]);
     let http = Client::new();
@@ -124,6 +124,8 @@ fn a_clone_between_servers_matches_the_exported_archives() {
     ok(
         dir,
         &[
+            "dataset",
+            "archive",
             "export",
             "--server",
             &a_url,
@@ -141,8 +143,10 @@ fn a_clone_between_servers_matches_the_exported_archives() {
     ok(
         dir,
         &[
+            "dataset",
+            "archive",
             "export",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "dev",
@@ -155,7 +159,15 @@ fn a_clone_between_servers_matches_the_exported_archives() {
     let wire = std::fs::read(dir.join("files.spkx")).unwrap();
     ok(
         dir,
-        &["clone", "--from-archive", "files.spkx", "--to", "offline"],
+        &[
+            "dataset",
+            "archive",
+            "import",
+            "--input",
+            "files.spkx",
+            "--to",
+            "offline",
+        ],
     );
     let offline = contents(&open(&dir.join("offline")));
     assert_eq!(offline.0, quads);
@@ -166,14 +178,24 @@ fn a_clone_between_servers_matches_the_exported_archives() {
     {
         ok(
             dir,
-            &["clone", "--from-archive", "server.spkx", "--to", "served"],
+            &[
+                "dataset",
+                "archive",
+                "import",
+                "--input",
+                "server.spkx",
+                "--to",
+                "served",
+            ],
         );
         assert_eq!(contents(&open(&dir.join("served"))), offline);
     }
 
     // a cut archive makes no database
     std::fs::write(dir.join("cut.spkx"), &wire[..wire.len() - 1]).unwrap();
-    let args = ["clone", "--from-archive", "cut.spkx", "--to", "nothing"];
+    let args = [
+        "dataset", "archive", "import", "--input", "cut.spkx", "--to", "nothing",
+    ];
     assert!(!common::run_local(dir, &args).status.success());
     assert!(!dir.join("nothing").exists());
 }

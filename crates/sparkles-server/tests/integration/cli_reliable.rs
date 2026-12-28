@@ -12,29 +12,29 @@ fn preflight_rejects_competing_targets_and_inputs_before_io() {
     for args in [
         &[
             "load",
-            "--loc",
+            "--store",
             "db",
             "--server",
             &server.url,
             "missing.ttl",
         ][..],
-        &["dump", "--loc", "db", "--insecure-http"],
-        &["patch", "--loc", "db", "--dataset", "d", "missing.patch"],
-        &["vector", "list", "--loc", "db", "--server", &server.url],
+        &["dump", "--store", "db", "--insecure-http"],
+        &["patch", "--store", "db", "--dataset", "d", "missing.patch"],
+        &["vector", "list", "--store", "db", "--server", &server.url],
         &[
             "index",
             "vector",
             "list",
-            "--loc",
+            "--store",
             "db",
             "--server",
             &server.url,
         ],
-        &["update", "--loc", "db", "--file", "-", INSERT],
+        &["update", "--store", "db", "--file", "-", INSERT],
         &[
             "vector",
             "create",
-            "--loc",
+            "--store",
             "db",
             "--name",
             "v",
@@ -45,25 +45,47 @@ fn preflight_rejects_competing_targets_and_inputs_before_io() {
             "4",
         ],
         &[
-            "queries", "put", "--loc", "db", "q", "--query", "-", "--json", "-",
+            "graph",
+            "stored",
+            "put",
+            "--store",
+            "db",
+            "q",
+            "--query",
+            "-",
+            "--definition",
+            "-",
         ],
         &[
-            "shacl", "validate", "--loc", "db", "--data", "-", "--shapes", "-",
+            "graph", "validate", "shacl", "--store", "db", "--input", "-", "--shapes", "-",
         ],
-        &["query", "--loc", "db", "--file", "-", "ASK {}"],
-        &["views", "--loc", "db", "explain", "--file", "-", "ASK {}"],
-        #[cfg(feature = "memory")]
-        &["memory", "--loc", "db", "--server", &server.url, "status"],
-        #[cfg(feature = "memory")]
-        &["memory", "--loc", "db", "query", "why", "--sparql", "-"],
-        #[cfg(feature = "memory")]
+        &["query", "--store", "db", "--file", "-", "ASK {}"],
         &[
-            "memory", "--loc", "db", "assert", "--file", "-", "--fact", "s p o",
+            "graph", "view", "--store", "db", "explain", "--file", "-", "ASK {}",
         ],
         #[cfg(feature = "memory")]
         &[
+            "ai",
+            "memory",
+            "--store",
+            "db",
+            "--server",
+            &server.url,
+            "status",
+        ],
+        #[cfg(feature = "memory")]
+        &[
+            "ai", "memory", "--store", "db", "query", "why", "--sparql", "-",
+        ],
+        #[cfg(feature = "memory")]
+        &[
+            "ai", "memory", "--store", "db", "assert", "--file", "-", "--fact", "s p o",
+        ],
+        #[cfg(feature = "memory")]
+        &[
+            "ai",
             "graphrag",
-            "--loc",
+            "--store",
             "db",
             "--server",
             &server.url,
@@ -82,7 +104,7 @@ fn preflight_rejects_competing_targets_and_inputs_before_io() {
                 &run(
                     dir.path(),
                     Some(&server.url),
-                    &[command, "--loc", "empty", "status"],
+                    &["ai", command, "status", "--store", "empty"],
                 ),
                 2,
             );
@@ -123,13 +145,13 @@ fn local_writes_and_validation_need_explicit_creation() {
     )
     .unwrap();
     for args in [
-        &["load", "--loc", "missing", "a.ttl"][..],
-        &["update", "--loc", "missing", INSERT],
-        &["patch", "--loc", "missing", "a.rdfp"],
-        &["validation", "--loc", "missing", "--status"],
-        &["settings", "validation", "status", "--loc", "missing"],
+        &["load", "--store", "missing", "a.ttl"][..],
+        &["update", "--store", "missing", INSERT],
+        &["patch", "--store", "missing", "a.rdfp"],
+        &["config", "show", "validation", "--store", "missing"],
+        &["config", "show", "validation", "--store", "missing"],
         &[
-            "update", "--loc", "missing", "--create", "--branch", "review", INSERT,
+            "update", "--store", "missing", "--create", "--branch", "review", INSERT,
         ],
     ] {
         expect(&run(d.path(), None, args), 1);
@@ -139,7 +161,7 @@ fn local_writes_and_validation_need_explicit_creation() {
         &[
             "update",
             "--create",
-            "--loc",
+            "--store",
             "missing",
             "--dry-run",
             INSERT,
@@ -156,16 +178,16 @@ fn local_writes_and_validation_need_explicit_creation() {
 fn reads_and_index_creation_never_create_a_missing_database() {
     let d = tempfile::tempdir().unwrap();
     for args in [
-        &["query", "--loc", "db", "ASK {}"][..],
-        &["dump", "--loc", "db"],
-        &["stats", "--loc", "db"],
-        &["branch", "list", "--loc", "db"],
-        &["history", "--loc", "db"],
+        &["query", "--store", "db", "ASK {}"][..],
+        &["dump", "--store", "db"],
+        &["dataset", "stats", "--store", "db"],
+        &["branch", "list", "--store", "db"],
+        &["log", "--changes", "--store", "db"],
         &[
             "index",
             "vector",
             "create",
-            "--loc",
+            "--store",
             "db",
             "--name",
             "v",
@@ -190,7 +212,7 @@ fn load_preflights_every_path_even_with_an_explicit_codec() {
         None,
         &[
             "load",
-            "--loc",
+            "--store",
             "db",
             "--create",
             "--compression",
@@ -229,7 +251,7 @@ fn load_refuses_table_pipes_before_conversion_including_csvw_urls() {
         let child = crate::common::ServerProcess::spawn(
             Command::new(env!("CARGO_BIN_EXE_sparkles"))
                 .current_dir(path)
-                .args(["load", "--loc", "db", "--create"])
+                .args(["load", "--store", "db", "--create"])
                 .args(args),
             fs::File::create(&log).unwrap(),
         );
@@ -250,7 +272,7 @@ fn stdin_and_atomic_batch_use_the_local_target() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_sparkles"))
         .current_dir(d.path())
         .env("SPARKLES_SERVER", "invalid://ambient")
-        .args(["update", "--create", "--loc", "db", "--file", "-"])
+        .args(["update", "--create", "--store", "db", "--file", "-"])
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -273,7 +295,7 @@ fn stdin_and_atomic_batch_use_the_local_target() {
         expect(
             &local(&[
                 "update",
-                "--loc",
+                "--store",
                 "db",
                 "--statement",
                 "INSERT DATA { <urn:b> <urn:p> 2 }",
@@ -284,9 +306,9 @@ fn stdin_and_atomic_batch_use_the_local_target() {
         );
         let o = local(&[
             "query",
-            "--loc",
+            "--store",
             "db",
-            "--results",
+            "--format",
             "json",
             "ASK { <urn:b> ?p ?o }",
         ]);
@@ -298,7 +320,7 @@ fn stdin_and_atomic_batch_use_the_local_target() {
     }
     let o = local(&[
         "update",
-        "--loc",
+        "--store",
         "db",
         "--statement",
         "PREFIX e: <urn:> INSERT DATA { e:b e:p \";\" } # comment",
@@ -318,8 +340,8 @@ fn dump_is_staged_until_compressor_finish_and_refuses_implicit_graph_loss() {
     fs::write(&file, "old").unwrap();
     fs::write(d.path().join("a.ttl"), "<urn:a> <urn:p> 1 .").unwrap();
     let local = |args: &[&str]| run(d.path(), Some("invalid://ambient"), args);
-    expect(&local(&["load", "--create", "--loc", "db", "a.ttl"]), 0);
-    let backup = local(&["backup", "--loc", "db", "--out", "repository"]);
+    expect(&local(&["load", "--create", "--store", "db", "a.ttl"]), 0);
+    let backup = local(&["dump", "--store", "db", "--output-dir", "repository"]);
     assert!(expect(&backup, 1).contains("backup repository"));
     assert_eq!(fs::read_dir(&repo).unwrap().count(), 1);
     for flags in [
@@ -327,7 +349,13 @@ fn dump_is_staged_until_compressor_finish_and_refuses_implicit_graph_loss() {
         &["--graph", "default", "--max-bytes", "1"],
         &["--graph", "default", "--compress", "bad"],
     ] {
-        let o = local(&[&["dump", "--loc", "db", "--out", "out.ttl.gz"][..], flags].concat());
+        let o = local(
+            &[
+                &["dump", "--store", "db", "--output", "out.ttl.gz"][..],
+                flags,
+            ]
+            .concat(),
+        );
         expect(&o, 1);
         assert_eq!(fs::read(&file).unwrap(), b"old");
         assert!(!fs::read_dir(d.path()).unwrap().flatten().any(|f| {
@@ -339,9 +367,9 @@ fn dump_is_staged_until_compressor_finish_and_refuses_implicit_graph_loss() {
     expect(
         &local(&[
             "dump",
-            "--loc",
+            "--store",
             "db",
-            "--out",
+            "--output",
             "out.ttl.gz",
             "--format",
             "nt",
@@ -371,7 +399,7 @@ mod remote {
         let (_child, port) = crate::common::ServerProcess::start(
             crate::common::serve()
                 .args(["--mem", "ds"])
-                .arg("--data")
+                .arg("--data-dir")
                 .arg(d.path().join("data")),
             &d.path().join("server.log"),
         );
@@ -677,7 +705,7 @@ mod remote {
                 "snapshot:missing",
                 "--graph",
                 "default",
-                "--out",
+                "--output",
                 "kept.nq",
             ],
         );
@@ -703,7 +731,7 @@ mod remote {
             let probe = HttpProbe::truncated(&BODY, "application/n-quads");
             let mut args = vec!["dump", "--dataset", "ds"];
             if file {
-                args.extend(["--out", "kept.nq"]);
+                args.extend(["--output", "kept.nq"]);
             }
             let output = run(d.path(), Some(&probe.url), &args);
             let err = expect(&output, 1);
@@ -721,7 +749,7 @@ mod remote {
         let output = run(
             d.path(),
             Some(&probe.url),
-            &["query", "--dataset", "ds", "--results", "json", "ASK {}"],
+            &["query", "--dataset", "ds", "--format", "json", "ASK {}"],
         );
         assert!(expect(&output, 1).contains("unexpected result media type"));
         assert!(output.stdout.is_empty());
@@ -737,7 +765,7 @@ mod remote {
         let (_child, port) = crate::common::ServerProcess::start(
             crate::common::serve()
                 .args(["--mem", "ds"])
-                .arg("--data")
+                .arg("--data-dir")
                 .arg(d.path().join("data")),
             &d.path().join("server.log"),
         );
@@ -791,7 +819,7 @@ mod remote {
             .current_dir(d.path())
             .env("XDG_CONFIG_HOME", d.path().join("config"))
             .args(["load", "--server", &base, "--dataset", "ds", "--dry-run"])
-            .args(["--format", "nt", "-"])
+            .args(["--input-format", "nt", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -1034,20 +1062,29 @@ fn orphan_options_and_competing_sources_fail_before_io() {
             "auto",
             "missing.ttl",
         ],
-        &["load", "--loc", "db", "--lookup", "missing.csv"],
+        &["load", "--store", "db", "--lookup", "missing.csv"],
         &[
             "load",
-            "--loc",
+            "--store",
             "db",
             "--mapping-kind",
             "template",
             "missing.csv",
         ],
-        &["schema", "--loc", "db", "--data", "missing.ttl"],
-        &["schema", "--profiles", "--shapes", "guard", "--loc", "db"],
-        &["schema", "--data", "missing.ttl", "--diff", "1"],
+        &["graph", "schema", "--store", "db", "--input", "missing.ttl"],
         &[
-            "views",
+            "graph",
+            "schema",
+            "--profiles",
+            "--shapes",
+            "guard",
+            "--store",
+            "db",
+        ],
+        &["graph", "schema", "--input", "missing.ttl", "--diff", "1"],
+        &[
+            "graph",
+            "view",
             "put",
             "v",
             "--dataset",
@@ -1093,7 +1130,7 @@ fn orphan_options_and_competing_sources_fail_before_io() {
         &[
             "vector",
             "create",
-            "--loc",
+            "--store",
             "db",
             "--name",
             "v",
@@ -1103,27 +1140,48 @@ fn orphan_options_and_competing_sources_fail_before_io() {
             "--exact-threshold",
             "1",
         ],
-        &["qparse", "--file", "-", "ASK {}"],
-        &["uparse", "--file", "-", INSERT],
+        &["tools", "parse-query", "--file", "-", "ASK {}"],
+        &["tools", "parse-update", "--file", "-", INSERT],
         &[
-            "queries", "put", "--loc", "db", "q", "--file", "-", "--json", "missing",
+            "graph",
+            "stored",
+            "put",
+            "--store",
+            "db",
+            "q",
+            "--file",
+            "-",
+            "--definition",
+            "missing",
         ],
         #[cfg(feature = "memory")]
-        &["memory", "--dataset", "d", "query", "--file", "-", "why"],
-        #[cfg(feature = "memory")]
         &[
+            "ai",
             "memory",
             "--dataset",
             "d",
             "query",
-            "--json",
-            "--results",
+            "--file",
+            "-",
+            "why",
+        ],
+        #[cfg(feature = "memory")]
+        &[
+            "ai",
+            "memory",
+            "--dataset",
+            "d",
+            "query",
+            "--format",
+            "json",
+            "--format",
             "csv",
             "--file",
             "-",
         ],
         #[cfg(feature = "memory")]
         &[
+            "ai",
             "memory",
             "--dataset",
             "d",
@@ -1135,6 +1193,7 @@ fn orphan_options_and_competing_sources_fail_before_io() {
         ],
         #[cfg(feature = "memory")]
         &[
+            "ai",
             "memory",
             "--dataset",
             "d",
@@ -1146,6 +1205,7 @@ fn orphan_options_and_competing_sources_fail_before_io() {
         ],
         #[cfg(feature = "memory")]
         &[
+            "ai",
             "graphrag",
             "--dataset",
             "d",
@@ -1155,6 +1215,7 @@ fn orphan_options_and_competing_sources_fail_before_io() {
         ],
         #[cfg(feature = "memory")]
         &[
+            "ai",
             "graphrag",
             "--dataset",
             "d",
@@ -1167,8 +1228,8 @@ fn orphan_options_and_competing_sources_fail_before_io() {
         assert_eq!(out.status.code(), Some(2), "{args:?} {out:?}");
     }
     for args in [
-        &["query", "--data", "-", "--file", "-"][..],
-        &["load", "--create", "--loc", "db", "-", "-"],
+        &["query", "--input", "-", "--file", "-"][..],
+        &["load", "--create", "--store", "db", "-", "-"],
     ] {
         assert!(
             expect(&run(dir.path(), Some(&server.url), args), 1)
@@ -1205,44 +1266,38 @@ fn with_stdin(dir: &std::path::Path, args: &[&str], input: &str) -> Output {
 fn local_stdin_and_receipts_follow_the_chosen_database_and_branch() {
     let d = tempfile::tempdir().unwrap();
     let local = |args: &[&str], input| with_stdin(d.path(), args, input);
-    let missing = local(&["update", "--loc", "db", "--file", "-"], INSERT);
+    let missing = local(&["update", "--store", "db", "--file", "-"], INSERT);
     expect(&missing, 1);
     assert!(!d.path().join("db").exists());
     fs::create_dir(d.path().join("db")).unwrap();
     #[cfg(feature = "mcp")]
-    expect(&local(&["mcp", "--loc", "db"], ""), 1);
+    expect(&local(&["ai", "mcp", "--store", "db"], ""), 1);
     #[cfg(feature = "memory")]
     for command in [
-        &["memory", "--loc", "db", "query", "--file", "-"][..],
-        &["graphrag", "--loc", "db", "reports"],
+        &["ai", "memory", "--store", "db", "query", "--file", "-"][..],
+        &["ai", "graphrag", "--store", "db", "reports"],
     ] {
         expect(&local(command, ""), 2);
     }
     assert_eq!(fs::read_dir(d.path().join("db")).unwrap().count(), 0);
     fs::write(d.path().join("data.ttl"), "<urn:a> <urn:p> 1 .").unwrap();
-    let load = local(&["load", "--loc", "db", "--create", "data.ttl"], "");
+    let load = local(&["load", "--store", "db", "--create", "data.ttl"], "");
     assert!(expect(&load, 0).contains("db @ main"));
     expect(
-        &local(&["branch", "create", "--loc", "db", "review"], ""),
+        &local(&["branch", "create", "--store", "db", "review"], ""),
         0,
     );
     let update = local(
-        &["update", "--loc", "db", "--branch", "review", "--file", "-"],
+        &[
+            "update", "--store", "db", "--branch", "review", "--file", "-",
+        ],
         "INSERT DATA { <urn:branch> <urn:p> 1 }",
     );
     assert!(expect(&update, 0).contains("db @ review"));
     for (branch, expected) in [("review", true), ("main", false)] {
         let query = local(
             &[
-                "query",
-                "--loc",
-                "db",
-                "--branch",
-                branch,
-                "--file",
-                "-",
-                "--results",
-                "json",
+                "query", "--store", "db", "--branch", branch, "--file", "-", "--format", "json",
             ],
             "ASK { <urn:branch> <urn:p> 1 }",
         );
@@ -1257,7 +1312,7 @@ fn local_stdin_and_receipts_follow_the_chosen_database_and_branch() {
             "index",
             "vector",
             "create",
-            "--loc",
+            "--store",
             "db",
             "--name",
             "v",
@@ -1272,7 +1327,9 @@ fn local_stdin_and_receipts_follow_the_chosen_database_and_branch() {
     #[cfg(feature = "memory")]
     {
         let assertion = local(
-            &["memory", "--loc", "db", "--json", "assert", "--file", "-"],
+            &[
+                "ai", "memory", "--store", "db", "--format", "json", "assert", "--file", "-",
+            ],
             r#"{"graph":"urn:g","allowUnknownIris":true,"facts":[{"s":"<urn:a>","p":"<urn:p>","o":"<urn:b>"}]}"#,
         );
         assert!(assertion.status.success(), "{assertion:?}");
@@ -1281,16 +1338,7 @@ fn local_stdin_and_receipts_follow_the_chosen_database_and_branch() {
         assert_eq!(receipt["branch"], "main");
         assert!(receipt["target"].as_str().unwrap().ends_with("/db"));
         let query = local(
-            &[
-                "memory",
-                "query",
-                "--loc",
-                "db",
-                "--file",
-                "-",
-                "--results",
-                "json",
-            ],
+            &["query", "--store", "db", "--file", "-", "--format", "json"],
             "ASK { GRAPH <urn:g> { <urn:a> <urn:p> <urn:b> } }",
         );
         expect(&query, 0);
@@ -1300,12 +1348,15 @@ fn local_stdin_and_receipts_follow_the_chosen_database_and_branch() {
         );
         let conflict = local(
             &[
-                "memory", "assert", "--loc", "db", "--branch", "main", "--file", "-",
+                "ai", "memory", "assert", "--store", "db", "--branch", "main", "--file", "-",
             ],
             r#"{"branch":"review","graph":"urn:g"}"#,
         );
         assert!(expect(&conflict, 2).contains("--branch conflicts"));
-        expect(&local(&["graphrag", "--loc", "db", "reports"], ""), 0);
+        expect(
+            &local(&["ai", "graphrag", "--store", "db", "reports"], ""),
+            0,
+        );
     }
 }
 
@@ -1313,8 +1364,8 @@ fn local_stdin_and_receipts_follow_the_chosen_database_and_branch() {
 fn convert_and_load_reject_the_same_incompatible_mapping_options() {
     let dir = tempfile::tempdir().unwrap();
     for command in [
-        &["csv", "convert"][..],
-        &["load", "--loc", "db", "--create"],
+        &["tools", "convert", "--input-format", "csv"][..],
+        &["load", "--store", "db", "--create"],
     ] {
         for (kind, option, value, message) in [
             (

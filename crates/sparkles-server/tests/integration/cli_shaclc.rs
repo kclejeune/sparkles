@@ -42,14 +42,17 @@ fn shacl_validate_matches_the_legacy_report() {
     )
     .unwrap();
     let args = [
-        "--data",
+        "--input",
         "data.ttl",
         "--shapes",
         "shapes.ttl",
         "--format",
         "json",
     ];
-    for command in [&["shacl"][..], &["shacl", "validate"][..]] {
+    for command in [
+        &["graph", "validate", "shacl"][..],
+        &["graph", "validate", "shacl"][..],
+    ] {
         let output = sparkles(
             dir,
             &[
@@ -57,7 +60,7 @@ fn shacl_validate_matches_the_legacy_report() {
                 &[
                     "--shapes",
                     "missing.ttl",
-                    "--data",
+                    "--input",
                     "missing.ttl",
                     "--timeout",
                     "NaN",
@@ -69,8 +72,8 @@ fn shacl_validate_matches_the_legacy_report() {
         assert!(output.stdout.is_empty());
         assert!(text(&output).contains("--timeout"), "{}", text(&output));
     }
-    let legacy = sparkles(dir, &[&["shacl"][..], &args].concat());
-    let explicit = sparkles(dir, &[&["shacl", "validate"][..], &args].concat());
+    let legacy = sparkles(dir, &[&["graph", "validate", "shacl"][..], &args].concat());
+    let explicit = sparkles(dir, &[&["graph", "validate", "shacl"][..], &args].concat());
     assert_eq!(legacy.status.code(), Some(1), "{}", text(&legacy));
     assert_eq!(
         explicit.status.code(),
@@ -103,8 +106,10 @@ fn shaclc_files_on_the_command_line() {
     let o = sparkles(
         dir,
         &[
+            "graph",
+            "validate",
             "shacl",
-            "--data",
+            "--input",
             "data.ttl",
             "--shapes",
             "shapes.shaclc",
@@ -118,18 +123,20 @@ fn shaclc_files_on_the_command_line() {
     let o = sparkles(
         dir,
         &[
-            "shacl", "validate", "--data", "data.ttl", "--shapes", "bad.shc",
+            "graph", "validate", "shacl", "--input", "data.ttl", "--shapes", "bad.shc",
         ],
     );
     assert_ne!(o.status.code(), Some(0));
     assert!(text(&o).contains("SHACLC syntax error"), "{}", text(&o));
 
     // write-time validation from a SHACLC file: refused while carol does not conform
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "data.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "data.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let enable = [
+        "config",
+        "set",
         "validation",
-        "--loc",
+        "--store",
         "db",
         "--shapes",
         "shapes.shaclc",
@@ -140,7 +147,7 @@ fn shaclc_files_on_the_command_line() {
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     let fix = "PREFIX ex: <http://ex.org/> PREFIX foaf: <http://xmlns.com/foaf/0.1/> \
                DELETE DATA { ex:carol foaf:age 200 } ; INSERT DATA { ex:carol foaf:name \"Carol\" }";
-    let o = sparkles(dir, &["update", "--loc", "db", fix]);
+    let o = sparkles(dir, &["update", "--store", "db", fix]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let o = sparkles(dir, &enable);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
@@ -151,7 +158,7 @@ fn shaclc_files_on_the_command_line() {
         dir,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "PREFIX ex: <http://ex.org/> INSERT DATA { ex:dave a ex:Person }",
         ],
@@ -162,8 +169,9 @@ fn shaclc_files_on_the_command_line() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "schema",
-            "--loc",
+            "--store",
             "db",
             "--draft-shapes",
             "--format",
@@ -186,12 +194,26 @@ fn shacl_parse_converts_between_syntaxes() {
     std::fs::write(dir.join("shapes.shaclc"), SHAPES).unwrap();
 
     // SHACLC to Turtle, and the Turtle back to SHACLC, read to the same graph
-    let o = sparkles(dir, &["shacl", "parse", "shapes.shaclc", "--out", "turtle"]);
+    let o = sparkles(
+        dir,
+        &[
+            "graph",
+            "validate",
+            "shacl",
+            "--parse-only",
+            "shapes.shaclc",
+            "--output",
+            "turtle",
+        ],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let ttl = String::from_utf8(o.stdout).unwrap();
     assert!(ttl.contains("sh:targetClass ex:Person"), "{ttl}");
     std::fs::write(dir.join("shapes.ttl"), &ttl).unwrap();
-    let o = sparkles(dir, &["shacl", "p", "shapes.ttl"]);
+    let o = sparkles(
+        dir,
+        &["graph", "validate", "shacl", "--parse-only", "shapes.ttl"],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let shc = String::from_utf8(o.stdout).unwrap();
     assert!(shc.contains("shape ex:PersonShape -> ex:Person {"), "{shc}");
@@ -203,11 +225,13 @@ fn shacl_parse_converts_between_syntaxes() {
     let o = sparkles(
         dir,
         &[
+            "graph",
+            "validate",
             "shacl",
-            "parse",
+            "--parse-only",
             "shapes.ttl",
             "shapes.shaclc",
-            "--out",
+            "--output",
             "nt",
         ],
     );
@@ -216,7 +240,17 @@ fn shacl_parse_converts_between_syntaxes() {
     assert!(nt.starts_with("# shapes.ttl\n"), "{nt}");
     assert!(nt.contains("\n# shapes.shaclc\n"), "{nt}");
     let mut child = Command::new(BIN)
-        .args(["shacl", "parse", "-", "--in", "shaclc", "--out", "ttl"])
+        .args([
+            "graph",
+            "validate",
+            "shacl",
+            "--parse-only",
+            "-",
+            "--in",
+            "shaclc",
+            "--output",
+            "ttl",
+        ])
         .current_dir(dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -237,7 +271,10 @@ fn shacl_parse_converts_between_syntaxes() {
         format!("{ttl}\nex:PersonShape <http://ex.org/note> \"n\" .\n"),
     )
     .unwrap();
-    let o = sparkles(dir, &["shacl", "parse", "extra.ttl"]);
+    let o = sparkles(
+        dir,
+        &["graph", "validate", "shacl", "--parse-only", "extra.ttl"],
+    );
     assert_ne!(o.status.code(), Some(0));
     assert!(text(&o).contains("has no SHACLC form"), "{}", text(&o));
     std::fs::write(
@@ -245,15 +282,48 @@ fn shacl_parse_converts_between_syntaxes() {
         "@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:s> a sh:NodeShape ; sh:minCount \"x\" .",
     )
     .unwrap();
-    let o = sparkles(dir, &["shacl", "parse", "bad.ttl", "--out", "turtle"]);
+    let o = sparkles(
+        dir,
+        &[
+            "graph",
+            "validate",
+            "shacl",
+            "--parse-only",
+            "bad.ttl",
+            "--output",
+            "turtle",
+        ],
+    );
     assert_ne!(o.status.code(), Some(0), "{}", text(&o));
-    let o = sparkles(dir, &["shacl", "parse", "shapes.ttl", "--out", "yaml"]);
+    let o = sparkles(
+        dir,
+        &[
+            "graph",
+            "validate",
+            "shacl",
+            "--parse-only",
+            "shapes.ttl",
+            "--output",
+            "yaml",
+        ],
+    );
     assert_ne!(o.status.code(), Some(0));
     assert!(text(&o).contains("unknown output syntax"), "{}", text(&o));
     // validation still needs --shapes, and its flags do not mix with parse
-    let o = sparkles(dir, &["shacl", "--data", "x.ttl"]);
+    let o = sparkles(dir, &["graph", "validate", "shacl", "--input", "x.ttl"]);
     assert_eq!(o.status.code(), Some(2), "{}", text(&o));
-    let o = sparkles(dir, &["shacl", "--data", "x.ttl", "parse", "shapes.ttl"]);
+    let o = sparkles(
+        dir,
+        &[
+            "graph",
+            "validate",
+            "shacl",
+            "--input",
+            "x.ttl",
+            "parse",
+            "shapes.ttl",
+        ],
+    );
     assert_eq!(o.status.code(), Some(2), "{}", text(&o));
 }
 

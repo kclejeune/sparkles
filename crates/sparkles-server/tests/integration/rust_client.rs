@@ -28,7 +28,7 @@ fn serve(dir: &Path, extra: &[&str]) -> Server {
     let (child, port) = common::ServerProcess::start(
         common::serve()
             .args(extra)
-            .arg("--data")
+            .arg("--data-dir")
             .arg(dir.join("data")),
         &dir.join("server.log"),
     );
@@ -427,7 +427,7 @@ async fn async_client_against_a_server() {
 fn blocking_client_with_authentication() {
     let dir = tempfile::tempdir().unwrap();
     let minted = Command::new(BIN)
-        .args(["auth", "gen-token", "--name", "ci"])
+        .args(["auth", "token", "create", "--offline", "--name", "ci"])
         .output()
         .unwrap();
     assert!(minted.status.success());

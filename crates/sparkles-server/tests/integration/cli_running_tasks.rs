@@ -148,7 +148,7 @@ fn task(state: &str) -> J {
 #[test]
 fn running_lists_queries_with_their_progress() {
     let s = Scripted::start(|_, _, _| (200, running()));
-    let args = ["running", "--dataset", "/wiki"];
+    let args = ["server", "queries", "list", "--dataset", "/wiki"];
     let out = s.run(&args);
     common::assert_exit_code(&out, 0, &args);
     let text = common::stdout(&out);
@@ -162,7 +162,7 @@ fn running_lists_queries_with_their_progress() {
     ] {
         assert!(text.contains(cell), "{cell} in {text}");
     }
-    let args = ["running", "list", "--format", "json"];
+    let args = ["server", "queries", "list", "--format", "json"];
     let out = s.run(&args);
     common::assert_exit_code(&out, 0, &args);
     let list: J = serde_json::from_str(&common::stdout(&out)).unwrap();
@@ -182,12 +182,12 @@ fn the_token_reaches_the_server() {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("http://127.0.0.1:{}", s.port);
     let out = common::cli_isolated_in(dir.path())
-        .args(["running", "--server", &url])
+        .args(["server", "queries", "list", "--server", &url])
         .env("SPARKLES_TOKEN", "t0ken")
         .env_remove("SPARKLES_SERVER")
         .output()
         .unwrap();
-    common::assert_exit_code(&out, 0, &["running"]);
+    common::assert_exit_code(&out, 0, &["server", "queries", "list"]);
     assert_eq!(common::stdout(&out), "no running queries\n");
     assert_eq!(s.seen(), ["GET /api/v1/server/queries Bearer t0ken"]);
 }
@@ -209,7 +209,8 @@ fn running_cancel_selects_a_registration_and_reports_refusals() {
         }
     });
     let args = [
-        "running",
+        "server",
+        "queries",
         "cancel",
         "q-1",
         "--registration",
@@ -226,10 +227,10 @@ fn running_cancel_selects_a_registration_and_reports_refusals() {
     let wanted = "DELETE /api/v1/server/queries/q-1?registration=9%3Aq-1&principal=user%3Abob";
     assert_eq!(s.seen(), [wanted, wanted]);
 
-    let out = s.run(&["running", "cancel", "q-1"]);
+    let out = s.run(&["server", "queries", "cancel", "q-1"]);
     common::assert_exit_code(&out, 1, &["ambiguous"]);
     assert!(common::stderr(&out).contains("--registration"));
-    let out = s.run(&["running", "cancel", "gone"]);
+    let out = s.run(&["server", "queries", "cancel", "gone"]);
     common::assert_exit_code(&out, 1, &["gone"]);
     assert!(common::stderr(&out).contains("no running query \"gone\""));
 }
@@ -253,10 +254,13 @@ fn tasks_filters_by_dataset_and_activity() {
             .map(|t| t["id"].as_str().unwrap().to_string())
             .collect()
     };
-    assert_eq!(ids(&["tasks"]), ["7", "8", "9"]);
-    assert_eq!(ids(&["tasks", "list", "--active"]), ["7", "9"]);
-    assert_eq!(ids(&["tasks", "--active", "--dataset", "wiki"]), ["7"]);
-    let out = s.run(&["tasks", "--dataset", "wiki"]);
+    assert_eq!(ids(&["server", "tasks", "list"]), ["7", "8", "9"]);
+    assert_eq!(ids(&["server", "tasks", "list", "--active"]), ["7", "9"]);
+    assert_eq!(
+        ids(&["server", "tasks", "list", "--active", "--dataset", "wiki"]),
+        ["7"]
+    );
+    let out = s.run(&["server", "tasks", "list", "--dataset", "wiki"]);
     let text = common::stdout(&out);
     assert_eq!(text.lines().count(), 3, "{text}");
     assert!(text.contains("writing N-Quads  50%"), "{text}");
@@ -266,7 +270,15 @@ fn tasks_filters_by_dataset_and_activity() {
 #[test]
 fn tasks_show_watches_until_the_task_ends() {
     let s = Scripted::start(|_, _, n| (200, task(if n < 2 { "running" } else { "done" })));
-    let args = ["tasks", "show", "7", "--watch", "--interval", "0.1"];
+    let args = [
+        "server",
+        "tasks",
+        "show",
+        "7",
+        "--watch",
+        "--interval",
+        "0.1",
+    ];
     let out = s.run(&args);
     common::assert_exit_code(&out, 0, &args);
     assert_eq!(s.seen(), ["GET /api/v1/server/tasks/7"; 3]);
@@ -275,6 +287,7 @@ fn tasks_show_watches_until_the_task_ends() {
 
     let s = Scripted::start(|_, _, n| (200, task(if n == 0 { "running" } else { "failed" })));
     let args = [
+        "server",
         "tasks",
         "show",
         "7",
@@ -291,7 +304,7 @@ fn tasks_show_watches_until_the_task_ends() {
     assert_eq!(ended["state"], "failed");
     assert!(common::stderr(&out).contains("task 7 failed"));
     // reading a failed task is no failure of the command
-    let args = ["tasks", "show", "7"];
+    let args = ["server", "tasks", "show", "7"];
     common::assert_exit_code(&s.run(&args), 0, &args);
 }
 
@@ -314,11 +327,11 @@ fn tasks_cancel_reports_what_the_server_decided() {
             _ => (404, json!({ "error": "no such task" })),
         }
     });
-    let out = s.run(&["tasks", "cancel", "7"]);
+    let out = s.run(&["server", "tasks", "cancel", "7"]);
     common::assert_exit_code(&out, 0, &["7"]);
     assert_eq!(common::stdout(&out), "cancelling task 7\n");
     // a task that still waited for its turn has ended with the answer
-    let out = s.run(&["tasks", "cancel", "6"]);
+    let out = s.run(&["server", "tasks", "cancel", "6"]);
     common::assert_exit_code(&out, 0, &["6"]);
     assert_eq!(common::stdout(&out), "cancelled task 6\n");
     for (id, wanted) in [
@@ -326,7 +339,7 @@ fn tasks_cancel_reports_what_the_server_decided() {
         ("9", "admin access to /wiki required (403)"),
         ("a/b", "no task \"a/b\""),
     ] {
-        let out = s.run(&["tasks", "cancel", id]);
+        let out = s.run(&["server", "tasks", "cancel", id]);
         common::assert_exit_code(&out, 1, &[id]);
         assert_eq!(common::stdout(&out), "");
         assert!(
@@ -346,20 +359,25 @@ fn tasks_cancel_reports_what_the_server_decided() {
 #[test]
 fn a_success_that_does_not_describe_the_request_is_an_error() {
     const HTML: &str = "<html>signed out</html>";
-    let show = ["tasks", "show", "7"];
-    let watch = ["tasks", "show", "7", "--watch"];
-    let stop_task = ["tasks", "cancel", "7"];
-    let stop_query = ["running", "cancel", "q-1"];
+    let show = ["server", "tasks", "show", "7"];
+    let watch = ["server", "tasks", "show", "7", "--watch"];
+    let stop_task = ["server", "tasks", "cancel", "7"];
+    let stop_query = ["server", "queries", "cancel", "q-1"];
     let cases: &[(&[&str], u16, &str, &str)] = &[
-        (&["running"], 200, HTML, "no JSON array"),
+        (&["server", "queries", "list"], 200, HTML, "no JSON array"),
         (
-            &["running"],
+            &["server", "queries", "list"],
             200,
             r#"[{"id":"q-1"}]"#,
             "in entry 1, it has no state",
         ),
-        (&["tasks"], 200, "{}", "no JSON array"),
-        (&["tasks"], 200, r#"[{"state":"running"}]"#, "it has no id"),
+        (&["server", "tasks", "list"], 200, "{}", "no JSON array"),
+        (
+            &["server", "tasks", "list"],
+            200,
+            r#"[{"state":"running"}]"#,
+            "it has no id",
+        ),
         (&show, 200, HTML, "no JSON object"),
         (&show, 200, "null", "no JSON object"),
         (
@@ -539,7 +557,15 @@ mod terminal {
         }
     }
 
-    const WATCH: [&str; 6] = ["tasks", "show", "7", "--watch", "--interval", "0.1"];
+    const WATCH: [&str; 7] = [
+        "server",
+        "tasks",
+        "show",
+        "7",
+        "--watch",
+        "--interval",
+        "0.1",
+    ];
 
     /// A server whose task ends with the third answer.
     fn ending() -> Scripted {
@@ -590,7 +616,7 @@ mod terminal {
     #[test]
     fn quiet_leaves_only_the_tables_of_a_watched_list() {
         let refreshes = |text: &str| text.matches("\x1b[H\x1b[2J").count();
-        let args = ["running", "--watch", "--interval", "0.1"];
+        let args = ["server", "queries", "list", "--watch", "--interval", "0.1"];
         for quiet in [None, Some("--quiet")] {
             let s = Scripted::start(|_, _, _| (200, running()));
             let args: Vec<&str> = args.into_iter().chain(quiet).collect();
@@ -612,16 +638,16 @@ fn both_commands_read_a_real_server() {
         &dir.path().join("server.log"),
     );
     common::wait_ready(port);
-    let out = run(port, &["running"]);
-    common::assert_exit_code(&out, 0, &["running"]);
+    let out = run(port, &["server", "queries", "list"]);
+    common::assert_exit_code(&out, 0, &["server", "queries", "list"]);
     assert_eq!(common::stdout(&out), "no running queries\n");
-    let out = run(port, &["tasks", "--dataset", "absent"]);
-    common::assert_exit_code(&out, 0, &["tasks"]);
+    let out = run(port, &["server", "tasks", "list", "--dataset", "absent"]);
+    common::assert_exit_code(&out, 0, &["server", "tasks", "list"]);
     assert_eq!(common::stdout(&out), "no tasks\n");
     for args in [
-        ["running", "cancel", "absent"],
-        ["tasks", "cancel", "absent"],
-        ["tasks", "show", "absent"],
+        ["server", "queries", "cancel", "absent"],
+        ["server", "tasks", "cancel", "absent"],
+        ["server", "tasks", "show", "absent"],
     ] {
         let out = run(port, &args);
         common::assert_exit_code(&out, 1, &args);

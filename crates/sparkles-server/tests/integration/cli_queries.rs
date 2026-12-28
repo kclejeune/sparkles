@@ -27,7 +27,7 @@ fn setup() -> tempfile::TempDir {
     std::fs::write(dir.path().join("data.ttl"), DATA).unwrap();
     expect(
         dir.path(),
-        &["load", "--create", "--loc", "db", "data.ttl"],
+        &["load", "--create", "--store", "db", "data.ttl"],
         0,
     );
     dir
@@ -45,9 +45,10 @@ fn stored_queries_from_the_command_line() {
     let o = expect(
         d,
         &[
-            "queries",
+            "graph",
+            "stored",
             "put",
-            "--loc",
+            "--store",
             "db",
             "adults",
             "--query",
@@ -61,9 +62,10 @@ fn stored_queries_from_the_command_line() {
     let o = expect(
         d,
         &[
-            "queries",
+            "graph",
+            "stored",
             "put",
-            "--loc",
+            "--store",
             "db",
             "adults",
             "--query",
@@ -74,29 +76,29 @@ fn stored_queries_from_the_command_line() {
         0,
     );
     assert_eq!(out(&o).trim(), "adults: unchanged at version 1");
-    let o = expect(d, &["queries", "list", "--loc", "db"], 0);
+    let o = expect(d, &["graph", "stored", "list", "--store", "db"], 0);
     assert!(out(&o).starts_with("adults  v1  SELECT"), "{}", out(&o));
     let o = expect(
         d,
-        &["queries", "list", "--loc", "db", "--format", "json"],
+        &[
+            "graph", "stored", "list", "--store", "db", "--format", "json",
+        ],
         0,
     );
     let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(j[0]["name"], "adults");
-    let o = expect(d, &["queries", "get", "--loc", "db", "adults"], 0);
+    let o = expect(d, &["graph", "stored", "get", "--store", "db", "adults"], 0);
     assert!(out(&o).contains("?min: integer = 18"), "{}", out(&o));
-    expect(d, &["queries", "versions", "--loc", "db", "adults"], 0);
+    expect(
+        d,
+        &["graph", "stored", "versions", "--store", "db", "adults"],
+        0,
+    );
 
     let o = expect(
         d,
         &[
-            "queries",
-            "run",
-            "--loc",
-            "db",
-            "adults",
-            "--results",
-            "csv",
+            "graph", "stored", "run", "--store", "db", "adults", "--format", "csv",
         ],
         0,
     );
@@ -104,14 +106,7 @@ fn stored_queries_from_the_command_line() {
     let o = expect(
         d,
         &[
-            "queries",
-            "run",
-            "--loc",
-            "db",
-            "adults",
-            "--set",
-            "min=50",
-            "--results",
+            "graph", "stored", "run", "--store", "db", "adults", "--set", "min=50", "--format",
             "csv",
         ],
         0,
@@ -119,15 +114,44 @@ fn stored_queries_from_the_command_line() {
     assert!(!out(&o).contains("http://ex.org/al"), "{}", out(&o));
     expect(
         d,
-        &["queries", "run", "--loc", "db", "adults", "--version", "7"],
+        &[
+            "graph",
+            "stored",
+            "run",
+            "--store",
+            "db",
+            "adults",
+            "--version",
+            "7",
+        ],
         1,
     );
-    expect(d, &["queries", "run", "--loc", "db", "missing"], 1);
-    expect(d, &["queries", "run", "--loc", "nowhere", "adults"], 1);
+    expect(
+        d,
+        &["graph", "stored", "run", "--store", "db", "missing"],
+        1,
+    );
+    expect(
+        d,
+        &["graph", "stored", "run", "--store", "nowhere", "adults"],
+        1,
+    );
     assert!(!d.join("nowhere").exists());
 
-    expect(d, &["queries", "delete", "--loc", "db", "adults"], 0);
-    expect(d, &["queries", "delete", "--loc", "db", "adults"], 1);
+    expect(
+        d,
+        &[
+            "graph", "stored", "delete", "--yes", "--store", "db", "adults",
+        ],
+        0,
+    );
+    expect(
+        d,
+        &[
+            "graph", "stored", "delete", "--yes", "--store", "db", "adults",
+        ],
+        1,
+    );
 }
 
 /// A repeated `--set` binds a list parameter's values, and two runs of one definition
@@ -144,18 +168,21 @@ fn list_parameters_from_the_command_line() {
     expect(
         d,
         &[
-            "queries",
+            "graph",
+            "stored",
             "put",
-            "--loc",
+            "--store",
             "db",
             "who",
-            "--json",
+            "--definition",
             "ages.json",
         ],
         0,
     );
     let run = |values: &[&str]| {
-        let mut args = vec!["queries", "run", "--loc", "db", "who", "--results", "csv"];
+        let mut args = vec![
+            "graph", "stored", "run", "--store", "db", "who", "--format", "csv",
+        ];
         for v in values {
             args.extend(["--set", v]);
         }
@@ -193,7 +220,9 @@ fn runs_follow_the_dataset_settings() {
     for (name, file) in [("al", "describe.rq"), ("people", "people.rq")] {
         expect(
             d,
-            &["queries", "put", "--loc", "db", name, "--query", file],
+            &[
+                "graph", "stored", "put", "--store", "db", name, "--query", file,
+            ],
             0,
         );
     }
@@ -201,18 +230,30 @@ fn runs_follow_the_dataset_settings() {
     // the symmetric description adds the triples that point at the resource
     let o = expect(
         d,
-        &["queries", "run", "--loc", "db", "al", "--results", "nt"],
+        &[
+            "graph", "stored", "run", "--store", "db", "al", "--format", "nt",
+        ],
         0,
     );
     assert!(!out(&o).contains("http://ex.org/bo"), "{}", out(&o));
     expect(
         d,
-        &["describe-settings", "--loc", "db", "--set", "mode=scbd"],
+        &[
+            "config",
+            "set",
+            "describe",
+            "--store",
+            "db",
+            "--set",
+            "mode=scbd",
+        ],
         0,
     );
     let o = expect(
         d,
-        &["queries", "run", "--loc", "db", "al", "--results", "nt"],
+        &[
+            "graph", "stored", "run", "--store", "db", "al", "--format", "nt",
+        ],
         0,
     );
     assert!(out(&o).contains("http://ex.org/bo"), "{}", out(&o));
@@ -221,13 +262,7 @@ fn runs_follow_the_dataset_settings() {
     let o = expect(
         d,
         &[
-            "queries",
-            "run",
-            "--loc",
-            "db",
-            "people",
-            "--results",
-            "csv",
+            "graph", "stored", "run", "--store", "db", "people", "--format", "csv",
         ],
         0,
     );
@@ -240,13 +275,7 @@ fn runs_follow_the_dataset_settings() {
     let o = expect(
         d,
         &[
-            "queries",
-            "run",
-            "--loc",
-            "db",
-            "people",
-            "--results",
-            "csv",
+            "graph", "stored", "run", "--store", "db", "people", "--format", "csv",
         ],
         0,
     );
@@ -260,10 +289,12 @@ fn a_catalog_that_cannot_be_read_is_an_error() {
     std::fs::write(d.join("db/queries.json"), "{ not json").unwrap();
     std::fs::write(d.join("q.rq"), "SELECT * WHERE { ?s ?p ?o }").unwrap();
     for args in [
-        &["queries", "list", "--loc", "db"][..],
-        &["queries", "put", "--loc", "db", "all", "--query", "q.rq"],
-        &["queries", "delete", "--loc", "db", "all"],
-        &["queries", "run", "--loc", "db", "all"],
+        &["graph", "stored", "list", "--store", "db"][..],
+        &[
+            "graph", "stored", "put", "--store", "db", "all", "--query", "q.rq",
+        ],
+        &["graph", "stored", "delete", "--yes", "--store", "db", "all"],
+        &["graph", "stored", "run", "--store", "db", "all"],
     ] {
         let o = expect(d, args, 1);
         assert!(
@@ -291,17 +322,18 @@ fn stored_update_receipt_names_the_database_and_branch() {
     expect(
         d,
         &[
-            "queries",
+            "graph",
+            "stored",
             "put",
-            "--loc",
+            "--store",
             "db",
             "write",
-            "--json",
+            "--definition",
             "write.json",
         ],
         0,
     );
-    let run = expect(d, &["queries", "run", "--loc", "db", "write"], 0);
+    let run = expect(d, &["graph", "stored", "run", "--store", "db", "write"], 0);
     assert!(
         out(&run).starts_with("db @ main · inserted 1, deleted 0"),
         "{run:?}"
@@ -315,7 +347,7 @@ fn stored_queries_over_http() {
     let d = dir.path();
     let (_server, port) = common::ServerProcess::start(
         common::serve()
-            .args(["--mem", "ds", "--data"])
+            .args(["--mem", "ds", "--data-dir"])
             .arg(d.join("data"))
             .env_remove("SPARKLES_SERVER"),
         &d.join("server.log"),
@@ -323,7 +355,7 @@ fn stored_queries_over_http() {
     common::wait_ready(port);
     let url = format!("http://127.0.0.1:{port}");
     let remote = |args: &[&str]| {
-        let mut a = vec!["queries"];
+        let mut a = vec!["graph", "stored"];
         a.extend_from_slice(args);
         a.extend(["--server", &url, "--dataset", "ds"]);
         out(&expect(d, &a, 0))
@@ -347,12 +379,12 @@ fn stored_queries_over_http() {
         "value=42",
         "--version",
         "1",
-        "--results",
+        "--format",
         "json",
     ]);
     let body: serde_json::Value = serde_json::from_str(&result).unwrap();
     assert_eq!(body["results"]["bindings"][0]["n"]["value"], "42");
-    remote(&["delete", "number"]);
+    remote(&["delete", "--yes", "number"]);
     assert!(!remote(&["list"]).contains("number"));
 }
 
@@ -374,12 +406,21 @@ fn metrics_from_the_command_line() {
         std::fs::write(d.join("age.json"), def(status)).unwrap();
         expect(
             d,
-            &["queries", "put", "--loc", "db", "age", "--json", "age.json"],
+            &[
+                "graph",
+                "stored",
+                "put",
+                "--store",
+                "db",
+                "age",
+                "--definition",
+                "age.json",
+            ],
             0,
         );
     };
     let run = |args: &[&str], code: i32| {
-        let mut a = vec!["queries", "run", "--loc", "db", "age"];
+        let mut a = vec!["graph", "stored", "run", "--store", "db", "age"];
         a.extend_from_slice(args);
         expect(d, &a, code)
     };
@@ -394,5 +435,5 @@ fn metrics_from_the_command_line() {
         "http://ex.org/al"
     );
     run(&["--by", "age"], 1);
-    run(&["--results", "csv"], 1);
+    run(&["--format", "csv"], 1);
 }

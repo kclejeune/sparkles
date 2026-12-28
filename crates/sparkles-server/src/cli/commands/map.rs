@@ -1,12 +1,12 @@
 //! `sparkles map` (spec F19 §2.1): run, check and convert R2RML, RML and YARRRML
 //! mappings, draft an R2RML mapping from a SQLite database, and manage the mappings
-//! stored with a database (`--loc`) or on a server (`--server` and `--dataset`).
+//! stored with a database (`--store`) or on a server (`--server` and `--dataset`).
 //!
 //! `map render FILE` and `map apply NAME` each select one action of `map run`. `render`
 //! takes no target and reads the mapping's sources without opening a Sparkles store.
 //! `apply` requires exactly one explicit stored target and takes no output options.
 //! Both call the same
-//! code as `map run`, which keeps choosing its action by whether `--loc` or `--server`
+//! code as `map run`, which keeps choosing its action by whether `--store` or `--server`
 //! is given. No `map` route reads `SPARKLES_SERVER` or the saved login default to
 //! choose a target.
 
@@ -71,13 +71,13 @@ pub struct ApplyInputs {
     /// resolve against the current directory. A run on a server uploads these files
     #[arg(long, value_name = "NAME=PATH")]
     pub source: Vec<String>,
-    /// A database connection of a run with --loc: NAME=URL with sqlite:PATH (repeatable)
+    /// A database connection of a run with --store: NAME=URL with sqlite:PATH (repeatable)
     #[arg(long, value_name = "NAME=URL", conflicts_with = "server")]
     pub connection: Vec<String>,
     /// The base IRI of generated relative IRIs, over the mapping's own
     #[arg(long, value_name = "IRI")]
     pub base: Option<String>,
-    /// JSON sources of a run with --loc: the largest document, in MiB (default 512)
+    /// JSON sources of a run with --store: the largest document, in MiB (default 512)
     #[arg(long, value_name = "MB", conflicts_with = "server")]
     pub max_json_mb: Option<u64>,
 }
@@ -106,8 +106,8 @@ pub struct ApplyTarget {
         required_unless_present = "server"
     )]
     pub loc: Option<PathBuf>,
-    /// The server URL that stores the mapping, with --dataset. SPARKLES_SERVER and the
-    /// saved login default are not read
+    /// Server URL for the stored mapping operation. Supply --dataset.
+    /// The command ignores environment and saved login defaults.
     #[arg(long, value_name = "URL", requires = "dataset")]
     pub server: Option<String>,
     /// The server's dataset that receives the quads
@@ -145,7 +145,7 @@ pub enum MapCmd {
         #[arg(long, short = 'o', value_name = "FILE")]
         output: Option<PathBuf>,
     },
-    /// Run a stored mapping into a database (--loc) or a server's dataset (--server and
+    /// Run a stored mapping into a database (--store) or a server's dataset (--server and
     /// --dataset) and commit its quads
     Apply {
         /// The stored mapping's name
@@ -157,17 +157,17 @@ pub enum MapCmd {
         /// Add the quads (default) or replace the graphs the mapping writes
         #[arg(long, value_parser = ["add", "replace"])]
         mode: Option<String>,
-        /// With --loc, report generated rows and quads without validating a write
+        /// With --store, report generated rows and quads without validating a write
         #[arg(long, conflicts_with = "server")]
         dry_run: bool,
         /// The commit message
         #[arg(long)]
         message: Option<String>,
     },
-    /// Run a mapping file and write its quads (or, with --loc or --server and a stored
+    /// Run a mapping file and write its quads (or, with --store or --server and a stored
     /// mapping's NAME, run that mapping into the dataset)
     Run {
-        /// The mapping file, or a stored mapping's name with --loc or --server
+        /// The mapping file, or a stored mapping's name with --store or --server
         mapping: String,
         #[command(flatten)]
         inputs: RunInputs,
@@ -363,7 +363,7 @@ pub fn run(args: MapArgs, opts: StoreOptions) -> Result<()> {
             }
             if mode.is_some() || dry_run || message.is_some() {
                 bail!(
-                    "--mode, --dry-run and --message run a stored mapping: give --loc or --server"
+                    "--mode, --dry-run and --message run a stored mapping: give --store or --server"
                 );
             }
             render(&m, Path::new(&m), &inputs, &format, output.as_deref())
@@ -754,7 +754,7 @@ fn remote(
 #[cfg(not(feature = "auth"))]
 fn remote(target: &Target, _f: impl FnOnce(&(), &str) -> Result<()>) -> Result<()> {
     let _ = target;
-    bail!("give --loc: this build has no remote client (cargo feature auth)")
+    bail!("give --store: this build has no remote client (cargo feature auth)")
 }
 
 #[cfg(feature = "auth")]

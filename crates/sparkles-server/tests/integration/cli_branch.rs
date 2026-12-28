@@ -19,11 +19,11 @@ fn subjects(dir: &Path, branch: &str) -> String {
         dir,
         &[
             "query",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             branch,
-            "--results",
+            "--format",
             "csv",
             "SELECT ?s { ?s ?p ?o } ORDER BY ?s",
         ],
@@ -39,12 +39,12 @@ fn a22_branches_and_merges_on_a_local_database() {
         &[
             "update",
             "--create",
-            "--loc",
+            "--store",
             "db",
             "INSERT DATA { <urn:a> <urn:age> 30 }",
         ],
     );
-    let o = ok(dir, &["branch", "create", "--loc", "db", "dev"]);
+    let o = ok(dir, &["branch", "create", "--store", "db", "dev"]);
     assert!(
         err(&o).contains("created branch dev from main@1"),
         "{}",
@@ -54,7 +54,7 @@ fn a22_branches_and_merges_on_a_local_database() {
         dir,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "dev",
@@ -65,16 +65,16 @@ fn a22_branches_and_merges_on_a_local_database() {
     assert!(subjects(dir, "dev").contains("urn:c"));
     assert!(!subjects(dir, "main").contains("urn:c"));
     // the listing
-    let o = ok(dir, &["branch", "list", "--loc", "db"]);
+    let o = ok(dir, &["branch", "list", "--store", "db"]);
     let text = out(&o);
     assert!(text.starts_with("branch"), "{text}");
     assert!(text.contains("dev") && text.contains("main@1"), "{text}");
     // a fast-forward merge exits 0
-    let o = run(dir, &["merge", "--loc", "db", "dev"]);
+    let o = run(dir, &["branch", "merge", "--store", "db", "dev"]);
     assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
     assert!(out(&o).contains("merged (fast-forward)"), "{}", out(&o));
     assert!(subjects(dir, "main").contains("urn:c"));
-    let o = run(dir, &["merge", "--loc", "db", "dev"]);
+    let o = run(dir, &["branch", "merge", "--store", "db", "dev"]);
     assert!(out(&o).contains("up to date"), "{}", out(&o));
 
     // a conflict exits 2 and prints the cell
@@ -82,7 +82,7 @@ fn a22_branches_and_merges_on_a_local_database() {
         dir,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "DELETE DATA { <urn:a> <urn:age> 30 } ; INSERT DATA { <urn:a> <urn:age> 31 }",
         ],
@@ -91,14 +91,14 @@ fn a22_branches_and_merges_on_a_local_database() {
         dir,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "dev",
             "DELETE DATA { <urn:a> <urn:age> 30 } ; INSERT DATA { <urn:a> <urn:age> 32 }",
         ],
     );
-    let o = run(dir, &["merge", "--loc", "db", "dev"]);
+    let o = run(dir, &["branch", "merge", "--store", "db", "dev"]);
     assert_eq!(o.status.code(), Some(2), "{}{}", out(&o), err(&o));
     let text = out(&o);
     assert!(text.contains("CONFLICT  <urn:a> <urn:age>"), "{text}");
@@ -112,15 +112,26 @@ fn a22_branches_and_merges_on_a_local_database() {
         r#"[{"graph": null, "subject": "<urn:a>", "predicate": "<urn:age>", "take": "theirs"}]"#,
     )
     .unwrap();
-    let o = run(dir, &["merge", "--loc", "db", "dev", "--resolve", "r.json"]);
+    let o = run(
+        dir,
+        &[
+            "branch",
+            "merge",
+            "--store",
+            "db",
+            "dev",
+            "--resolve",
+            "r.json",
+        ],
+    );
     assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
     let o = ok(
         dir,
         &[
             "query",
-            "--loc",
+            "--store",
             "db",
-            "--results",
+            "--format",
             "csv",
             "SELECT ?o { <urn:a> <urn:age> ?o }",
         ],
@@ -133,18 +144,20 @@ fn a22_branches_and_merges_on_a_local_database() {
     // the branch's own log, and a dump of the branch
     let o = ok(
         dir,
-        &["log", "--loc", "db", "--branch", "dev", "--format", "json"],
+        &[
+            "log", "--store", "db", "--branch", "dev", "--format", "json",
+        ],
     );
     assert!(out(&o).contains("\"seq\""), "{}", out(&o));
-    let o = ok(dir, &["dump", "--loc", "db", "--branch", "dev"]);
+    let o = ok(dir, &["dump", "--store", "db", "--branch", "dev"]);
     assert!(out(&o).contains("<urn:c>"), "{}", out(&o));
     // protection and deletion
-    ok(dir, &["branch", "protect", "--loc", "db", "dev"]);
+    ok(dir, &["branch", "protect", "--store", "db", "dev"]);
     let o = run(
         dir,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "dev",
@@ -153,12 +166,15 @@ fn a22_branches_and_merges_on_a_local_database() {
     );
     assert!(!o.status.success());
     assert!(err(&o).contains("protected"), "{}", err(&o));
-    ok(dir, &["branch", "protect", "--loc", "db", "dev", "--off"]);
-    ok(dir, &["branch", "delete", "--loc", "db", "dev"]);
-    let o = run(dir, &["branch", "show", "--loc", "db", "dev"]);
+    ok(dir, &["branch", "protect", "--store", "db", "dev", "--off"]);
+    ok(dir, &["branch", "delete", "--yes", "--store", "db", "dev"]);
+    let o = run(dir, &["branch", "show", "--store", "db", "dev"]);
     assert!(!o.status.success());
     // a command that takes no branch refuses one
-    let o = run(dir, &["check", "--loc", "db", "--branch", "x"]);
+    let o = run(
+        dir,
+        &["dataset", "verify", "--store", "db", "--branch", "x"],
+    );
     assert!(!o.status.success());
 }
 
@@ -170,7 +186,7 @@ fn item62_audit_local_branch_create_delete_records_actual_branch_identity() {
         &[
             "update",
             "--create",
-            "--loc",
+            "--store",
             "db",
             "INSERT DATA { <urn:local> <urn:p> 1 }",
         ],
@@ -196,13 +212,13 @@ fn item62_audit_local_branch_create_delete_records_actual_branch_identity() {
             .filter(|record| record["target"] == "sparkles::audit")
             .collect::<Vec<_>>()
     };
-    let created = audited(&["branch", "create", "--loc", "db", "audit-review"]);
+    let created = audited(&["branch", "create", "--store", "db", "audit-review"]);
     let info = ok(
         dir.path(),
         &[
             "branch",
             "show",
-            "--loc",
+            "--store",
             "db",
             "audit-review",
             "--format",
@@ -210,7 +226,7 @@ fn item62_audit_local_branch_create_delete_records_actual_branch_identity() {
         ],
     );
     let info: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap();
-    let deleted = audited(&["branch", "delete", "--loc", "db", "audit-review"]);
+    let deleted = audited(&["branch", "delete", "--yes", "--store", "db", "audit-review"]);
     for (name, events) in [("branch_created", created), ("branch_deleted", deleted)] {
         assert_eq!(
             events.len(),
@@ -237,31 +253,37 @@ fn a22_the_listing_reads_the_files_while_a_server_holds_the_database() {
         &[
             "update",
             "--create",
-            "--loc",
+            "--store",
             "db",
             "INSERT DATA { <urn:a> <urn:p> 1 }",
         ],
     );
     ok(
         dir,
-        &["branch", "create", "--loc", "db", "dev", "--note", "a test"],
+        &[
+            "branch", "create", "--store", "db", "dev", "--note", "a test",
+        ],
     );
     let (mut child, port) = common::ServerProcess::start(
         common::serve()
-            .arg("--loc")
+            .arg("--mount")
             .arg(format!("ds={}", dir.join("db").display()))
-            .arg("--data")
+            .arg("--data-dir")
             .arg(dir.join("data")),
         &dir.join("server.log"),
     );
     common::wait_ready(port);
-    let o = run(dir, &["branch", "list", "--loc", "db", "--format", "json"]);
+    let o = run(
+        dir,
+        &["branch", "list", "--store", "db", "--format", "json"],
+    );
     #[cfg(feature = "auth")]
     let remote = {
         let base = format!("http://127.0.0.1:{port}");
         run(
             dir,
             &[
+                "branch",
                 "merge",
                 "--server",
                 &base,
@@ -327,6 +349,9 @@ fn a_local_merge_into_a_named_branch_reads_the_owner_stored_queries() {
             .update("INSERT DATA { <urn:x> a <urn:Good> }")
             .unwrap();
     }
-    let o = run(dir, &["merge", "--loc", "db", "dev", "--into", "rel"]);
+    let o = run(
+        dir,
+        &["branch", "merge", "--store", "db", "dev", "--into", "rel"],
+    );
     assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
 }

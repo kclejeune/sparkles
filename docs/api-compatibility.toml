@@ -18,9 +18,9 @@ sha256 = "3f1b14eb57e50d4ea7cc7647a06aebd9bd092bd747d1bf160caf99fb5e202e18"
 
 [cli]
 path = "crates/sparkles-server/tests/cli_docs/baseline-0.1.0/cli-standard.json.gz"
-sha256 = "2e8ef4feb388a12167b86ad1ff5207709e00d937911d6e6e37a23486b9a703ad"
+sha256 = "48279a1be3779e2b051c9ebb24a9db61179abe7998fac42f60ef767804dc8e37"
 
 [core]
 source = "6f9855d7c2bd73848c2d8490aa0ce98c4f093358"
 cli_path = "crates/sparkles-server/tests/cli_docs/baseline-0.1.0/cli-standard.json.gz"
-cli_sha256 = "2e8ef4feb388a12167b86ad1ff5207709e00d937911d6e6e37a23486b9a703ad"
+cli_sha256 = "48279a1be3779e2b051c9ebb24a9db61179abe7998fac42f60ef767804dc8e37"

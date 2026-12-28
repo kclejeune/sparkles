@@ -32,7 +32,7 @@ fn assert_same(left: &Output, right: &Output) {
 
 #[cfg(feature = "shacl")]
 #[test]
-fn set_status_and_disable_match_legacy() {
+fn validation_round_trips_with_joined_and_separate_options() {
     use serde_json::Value;
     use std::fs;
 
@@ -48,7 +48,7 @@ fn set_status_and_disable_match_legacy() {
     )
     .unwrap();
     assert_code(
-        &run(dir, &["load", "--create", "--loc", "db", "data.ttl"]),
+        &run(dir, &["load", "--create", "--store", "db", "data.ttl"]),
         0,
     );
     let db = dir.join("db");
@@ -58,12 +58,18 @@ fn set_status_and_disable_match_legacy() {
         db.join("validation-status.json"),
     ];
 
-    let legacy_status = ["validation", "--loc", "db", "--status", "--format", "json"];
-    let status = [
-        "settings",
+    let joined_status = [
+        "config",
+        "show",
         "validation",
-        "status",
-        "--loc",
+        "--store=db",
+        "--format=json",
+    ];
+    let status = [
+        "config",
+        "show",
+        "validation",
+        "--store",
         "db",
         "--format",
         "json",
@@ -71,16 +77,16 @@ fn set_status_and_disable_match_legacy() {
     let before = run(dir, &status);
     assert_code(&before, 0);
     assert_eq!(before.stdout, b"{\n  \"config\": null\n}\n");
-    assert_same(&before, &run(dir, &legacy_status));
+    assert_same(&before, &run(dir, &joined_status));
 
-    let legacy_set = ["validation"];
-    let set = ["settings", "validation", "set"];
+    let joined_set = ["config", "set", "validation", "--store=db"];
+    let set = ["config", "set", "validation", "--store", "db"];
     let run_set = |prefix: &[&str], mode| {
         let mut args = prefix.to_vec();
-        args.extend(["--loc", "db", "--mode", mode, "--shapes", "shapes.ttl"]);
+        args.extend(["--mode", mode, "--shapes", "shapes.ttl"]);
         run(dir, &args)
     };
-    let refused = [run_set(&legacy_set, "reject"), run_set(&set, "reject")];
+    let refused = [run_set(&joined_set, "reject"), run_set(&set, "reject")];
     for output in &refused {
         assert_code(output, 1);
         assert_eq!(
@@ -101,11 +107,11 @@ fn set_status_and_disable_match_legacy() {
     assert_eq!(report(&refused[0]), report(&refused[1]));
     assert!(guard_files.iter().all(|p| !p.exists()));
 
-    let legacy_disable = ["validation", "--loc", "db", "--off"];
-    let disable = ["settings", "validation", "disable", "--loc", "db"];
+    let joined_disable = ["config", "reset", "validation", "--store=db"];
+    let disable = ["config", "reset", "validation", "--store", "db"];
     let mut installed_configs = Vec::new();
     for (set, disable) in [
-        (&legacy_set[..], &legacy_disable[..]),
+        (&joined_set[..], &joined_disable[..]),
         (&set[..], &disable[..]),
     ] {
         let output = run_set(set, "warn");
@@ -128,12 +134,13 @@ fn set_status_and_disable_match_legacy() {
 
         let output = run(dir, &status);
         assert_code(&output, 0);
-        assert_same(&output, &run(dir, &legacy_status));
-        let legacy_with_set_flags = [
+        assert_same(&output, &run(dir, &joined_status));
+        let joined_with_set_flags = [
+            "config",
+            "show",
             "validation",
-            "--loc",
+            "--store",
             "db",
-            "--status",
             "--format",
             "json",
             "--mode",
@@ -143,11 +150,7 @@ fn set_status_and_disable_match_legacy() {
             "--schema",
             "missing.shex",
         ];
-        assert_same(&output, &run(dir, &legacy_with_set_flags));
-        assert_same(
-            &run(dir, &["settings", "validation", "status", "--loc", "db"]),
-            &run(dir, &["validation", "--loc", "db"]),
-        );
+        assert_code(&run(dir, &joined_with_set_flags), 2);
         assert_eq!(installed, files(), "status must not change the guard");
 
         let output = run(dir, disable);
@@ -167,55 +170,58 @@ fn local_target_and_argument_rejections() {
     let dir = d.path();
     drop(sparkles::Dataset::open(dir.join("db")).unwrap());
     let server = "invalid-server-url";
-    let status = ["settings", "validation", "status", "--loc", "db"];
+    let status = ["config", "show", "validation", "--store", "db"];
     let local = command(dir, &status)
         .env("SPARKLES_SERVER", server)
         .output()
         .unwrap();
     assert_code(&local, 0);
-    assert_same(&local, &run(dir, &["validation", "--loc", "db"]));
+    assert_same(
+        &local,
+        &run(dir, &["config", "show", "validation", "--store", "db"]),
+    );
 
     let cases = [
         (
-            "settings --server invalid-server-url validation status --loc untouched",
+            "config show validation --server invalid-server-url --store untouched",
             1,
-            "takes a local --loc DIR",
+            "takes a local --store DIR",
         ),
         (
-            "settings validation disable --loc untouched --server invalid-server-url",
+            "config reset validation --store untouched --server invalid-server-url",
             1,
-            "takes a local --loc DIR",
+            "takes a local --store DIR",
         ),
         (
-            "settings validation status --loc untouched --insecure-http",
+            "config show validation --store untouched --insecure-http",
             1,
-            "takes a local --loc DIR",
+            "takes a local --store DIR",
         ),
         (
-            "settings validation status --loc untouched --json",
-            1,
-            "status --format json",
+            "config show validation --store untouched --json",
+            2,
+            "retired option",
         ),
         (
-            "settings validation status --loc untouched --branch other",
+            "config show validation --store untouched --branch other",
             1,
             "this command does not take --branch",
         ),
         (
-            "settings validation status --loc untouched --dataset org",
+            "config show validation --store untouched --dataset org",
             2,
             "unexpected argument '--dataset'",
         ),
-        ("settings validation set --loc untouched", 2, "--mode"),
+        ("config set validation --store untouched", 2, "--mode"),
         (
-            "settings validation set --loc untouched --mode warn --schema-format shexc",
+            "config set validation --store untouched --mode warn --schema-format shexc",
             2,
             "--schema",
         ),
         (
-            "validation --loc untouched --mode warn --off",
+            "config reset validation --store untouched --mode warn",
             2,
-            "cannot be used with",
+            "unexpected argument",
         ),
     ];
     for (args, code, diagnostic) in cases {
@@ -236,7 +242,11 @@ fn local_target_and_argument_rejections() {
 #[test]
 fn invalid_guard_options_keep_store_open_error_precedence() {
     for loc in ["blocked", "existing"] {
-        let results = [&["validation"][..], &["settings", "validation", "set"][..]].map(|prefix| {
+        let results = [
+            &["config", "set", "validation"][..],
+            &["config", "set", "validation"][..],
+        ]
+        .map(|prefix| {
             let d = tempfile::tempdir().unwrap();
             let dir = d.path();
             if loc == "blocked" {
@@ -245,7 +255,7 @@ fn invalid_guard_options_keep_store_open_error_precedence() {
                 drop(sparkles::Dataset::open(dir.join(loc)).unwrap());
             }
             let flags = [
-                "--loc",
+                "--store",
                 loc,
                 "--mode",
                 "warn",
@@ -277,18 +287,15 @@ fn inherited_server_option_keeps_clap_utf8_validation() {
     let dir = d.path();
     drop(sparkles::Dataset::open(dir.join("legacy")).unwrap());
     let server = OsStr::from_bytes(b"\xff");
-    let legacy = command(dir, &["validation", "--loc", "legacy"])
+    let legacy = command(dir, &["config", "show", "validation", "--store", "legacy"])
         .env("SPARKLES_SERVER", server)
         .output()
         .unwrap();
-    assert_code(&legacy, 0);
-    let nested = command(
-        dir,
-        &["settings", "validation", "status", "--loc", "nested"],
-    )
-    .env("SPARKLES_SERVER", server)
-    .output()
-    .unwrap();
+    assert_code(&legacy, 2);
+    let nested = command(dir, &["config", "show", "validation", "--store", "nested"])
+        .env("SPARKLES_SERVER", server)
+        .output()
+        .unwrap();
     assert_code(&nested, 2);
     assert!(!dir.join("nested").exists());
 }
@@ -299,14 +306,17 @@ fn disable_recovers_a_broken_guard() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     drop(sparkles::Dataset::open(dir.join("db")).unwrap());
-    assert_code(&run(dir, &["validation", "--loc", "db"]), 0);
+    assert_code(
+        &run(dir, &["config", "show", "validation", "--store", "db"]),
+        0,
+    );
     let config = dir.join("db/validation.json");
     for args in [
-        &["validation", "--loc", "db", "--off"][..],
-        &["settings", "validation", "disable", "--loc", "db"][..],
+        &["config", "reset", "validation", "--store=db"][..],
+        &["config", "reset", "validation", "--store", "db"][..],
     ] {
         std::fs::write(&config, "not a validation config").unwrap();
-        let status = run(dir, &["settings", "validation", "status", "--loc", "db"]);
+        let status = run(dir, &["config", "show", "validation", "--store", "db"]);
         assert_code(&status, 1);
         assert!(status.stdout.is_empty());
         assert!(config.exists());
@@ -339,14 +349,12 @@ fn single_language_build_refuses_unavailable_guards() {
             "combined validation needs both the `shacl` and `shex` features",
         ),
     ] {
-        let flags = ["--loc", "db", "--mode", "warn", "--lang", language];
-        let legacy = run(dir, &[&["validation"][..], &flags[..]].concat());
+        let flags = ["--store", "db", "--mode", "warn", "--lang", language];
         let nested = run(
             dir,
-            &[&["settings", "validation", "set"][..], &flags[..]].concat(),
+            &[&["config", "set", "validation"][..], &flags[..]].concat(),
         );
         assert_code(&nested, 1);
-        assert_same(&legacy, &nested);
         assert!(nested.stdout.is_empty());
         assert!(String::from_utf8_lossy(&nested.stderr).contains(diagnostic));
         assert!(!dir.join("db/validation.json").exists());
@@ -359,8 +367,8 @@ fn both_routes_require_a_validation_feature() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     for args in [
-        &["validation", "--loc", "db"][..],
-        &["settings", "validation", "status", "--loc", "db"][..],
+        &["config", "show", "validation", "--store=db"][..],
+        &["config", "show", "validation", "--store", "db"][..],
     ] {
         let output = run(dir, args);
         assert_code(&output, 2);

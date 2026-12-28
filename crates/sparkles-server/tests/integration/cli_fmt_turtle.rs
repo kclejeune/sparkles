@@ -195,7 +195,7 @@ struct Server {
 impl Server {
     fn start(data: &Path, env: &[(&str, &str)]) -> Server {
         let mut command = common::serve();
-        command.arg("--data").arg(data.join("data"));
+        command.arg("--data-dir").arg(data.join("data"));
         for (k, v) in env {
             command.env(k, v);
         }

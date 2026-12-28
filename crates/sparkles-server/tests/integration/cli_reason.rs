@@ -30,34 +30,63 @@ fn materialize_inspect_explain_and_clear() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     std::fs::write(dir.join("data.ttl"), DATA).unwrap();
-    run(dir, &["load", "--create", "--loc", "db", "data.ttl"], 0);
-    let status = ["reason", "status", "--loc", "db", "--format", "json"];
+    run(dir, &["load", "--create", "--store", "db", "data.ttl"], 0);
+    let status = [
+        "graph", "reason", "status", "--store", "db", "--format", "json",
+    ];
     let before = json(run(dir, &status, 0));
     run(
         dir,
-        &["reason", "diagnostics", "--loc", "db", "--limit", "1"],
+        &[
+            "graph",
+            "reason",
+            "diagnostics",
+            "--store",
+            "db",
+            "--limit",
+            "1",
+        ],
         0,
     );
     run(
         dir,
-        &["reason", "diagnostics", "--loc", "db", "--profile", "rl"],
+        &[
+            "graph",
+            "reason",
+            "diagnostics",
+            "--store",
+            "db",
+            "--profile",
+            "rl",
+        ],
         2,
     );
-    run(dir, &["reason", "explain", "--loc", "db"], 2);
+    run(dir, &["graph", "reason", "explain", "--store", "db"], 2);
     assert_eq!(before, json(run(dir, &status, 0)));
-    let auto = run(dir, &["reason", "run", "--loc", "db"], 0);
+    let auto = run(dir, &["graph", "reason", "run", "--store", "db"], 0);
     assert!(stderr(&auto).contains("[auto ->"), "{}", stderr(&auto));
-    let legacy = ["infer", "--loc", "db", "--status", "--format", "json"];
+    let legacy = [
+        "graph", "reason", "status", "--store", "db", "--format", "json",
+    ];
     assert_eq!(run(dir, &status, 0).stdout, run(dir, &legacy, 0).stdout);
     run(
         dir,
-        &["reason", "run", "--profile", "rdfs", "--loc", "db"],
+        &[
+            "graph",
+            "reason",
+            "run",
+            "--profile",
+            "rdfs",
+            "--store",
+            "db",
+        ],
         0,
     );
     let why = [
+        "graph",
         "reason",
         "explain",
-        "--loc",
+        "--store",
         "db",
         "--why",
         "<http://ex.org/tom> a <http://ex.org/Animal>",
@@ -66,9 +95,10 @@ fn materialize_inspect_explain_and_clear() {
     ];
     assert_eq!(json(run(dir, &why, 0))["trees"][0]["rule"]["name"], "rdfs9");
     let diff = [
+        "graph",
         "reason",
         "diff",
-        "--loc",
+        "--store",
         "db",
         "head..head",
         "--profile",
@@ -77,7 +107,11 @@ fn materialize_inspect_explain_and_clear() {
         "json",
     ];
     assert_eq!(json(run(dir, &diff, 0))["added"], 0);
-    run(dir, &["reason", "clear", "--loc", "db"], 0);
+    run(
+        dir,
+        &["graph", "reason", "clear", "--yes", "--store", "db"],
+        0,
+    );
     assert!(!dir.join("db/reasoning.json").exists());
     std::fs::write(
         dir.join("custom.rules"),
@@ -86,7 +120,15 @@ fn materialize_inspect_explain_and_clear() {
     .unwrap();
     run(
         dir,
-        &["reason", "run", "--loc", "db", "--rules", "custom.rules"],
+        &[
+            "graph",
+            "reason",
+            "run",
+            "--store",
+            "db",
+            "--rules",
+            "custom.rules",
+        ],
         0,
     );
     assert_eq!(json(run(dir, &status, 0))["profile"], "rules");
@@ -97,16 +139,16 @@ fn query_rewrites_or_derives_over_assertions() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     std::fs::write(dir.join("data.ttl"), DATA).unwrap();
-    let args = ["--data", "data.ttl", "--results", "json", ASK];
+    let args = ["--input", "data.ttl", "--format", "json", ASK];
     let plain = run(dir, &[&["query"][..], &args].concat(), 0);
     assert_eq!(json(plain)["boolean"], false);
     for flags in [
-        &["--profile", "owl-ql"][..],
-        &["--profile", "rl"],
+        &["--reasoning", "auto", "--profile", "owl-ql"][..],
+        &["--reasoning", "auto", "--profile", "rl"],
         &["--reasoning", "rdfs"],
         &["--profile", "auto", "--reasoning", "auto"],
     ] {
-        let query = [&["reason", "query"][..], flags, &args].concat();
+        let query = [&["query"][..], flags, &args].concat();
         assert_eq!(json(run(dir, &query, 0))["boolean"], true, "{query:?}");
     }
     #[cfg(feature = "auth")]
@@ -114,7 +156,6 @@ fn query_rewrites_or_derives_over_assertions() {
         let invalid = run(
             dir,
             &[
-                "reason",
                 "query",
                 "--server",
                 "http://localhost:1",
@@ -138,6 +179,7 @@ fn ontology_file_profiles_and_dl_query() {
     let ql = run(
         dir,
         &[
+            "graph",
             "reason",
             "run",
             "--profile",
@@ -153,6 +195,7 @@ fn ontology_file_profiles_and_dl_query() {
     assert_eq!(json(ql)["conforms"], true);
     for (command, profile) in [("run", "el"), ("classify", "dl")] {
         let args = [
+            "graph",
             "reason",
             command,
             "data.ttl",
@@ -166,7 +209,8 @@ fn ontology_file_profiles_and_dl_query() {
         ];
         let result = json(run(dir, &args, 0));
         let mut legacy = vec![
-            "ontology",
+            "graph",
+            "reason",
             "classify",
             "data.ttl",
             "--strict",
@@ -185,6 +229,7 @@ fn ontology_file_profiles_and_dl_query() {
         assert_eq!(result["classes"], expected["classes"]);
     }
     let dl = [
+        "graph",
         "reason",
         "dl-query",
         ":Animal",
@@ -200,6 +245,7 @@ fn ontology_file_profiles_and_dl_query() {
     let outside = run(
         dir,
         &[
+            "graph",
             "reason",
             "run",
             "--profile",
@@ -236,21 +282,24 @@ fn datalog_and_shacl_af_write_inferences() {
         (?x rdf:type ex:Pet) :- cat(?x).",
     )
     .unwrap();
-    run(dir, &["load", "--create", "--loc", "db", "data.ttl"], 0);
+    run(dir, &["load", "--create", "--store", "db", "data.ttl"], 0);
     for (option, value, fact) in [
         ("--rules", "pet.rules", "a ex:Pet"),
         ("--profile", "shacl-af?max-rounds=5", "ex:says ex:meow"),
     ] {
-        run(dir, &["reason", "run", "--loc", "db", option, value], 0);
+        run(
+            dir,
+            &["graph", "reason", "run", "--store", "db", option, value],
+            0,
+        );
         let ask = format!("PREFIX ex: <http://ex.org/> ASK {{ ex:tom {fact} }}");
         let args = [
-            "reason",
             "query",
-            "--loc",
+            "--store",
             "db",
             "--reasoning",
             "materialized",
-            "--results",
+            "--format",
             "json",
             &ask,
         ];
@@ -264,12 +313,14 @@ fn unchanged_inference_returns_an_empty_preview() {
     std::fs::write(dir.path().join("data.ttl"), DATA).unwrap();
     run(
         dir.path(),
-        &["load", "--create", "--loc", "db", "data.ttl"],
+        &["load", "--create", "--store", "db", "data.ttl"],
         0,
     );
     let mut args = vec![
-        "infer",
-        "--loc",
+        "graph",
+        "reason",
+        "run",
+        "--store",
         "db",
         "--profile",
         "rdfs",

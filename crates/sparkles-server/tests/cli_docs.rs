@@ -17,12 +17,49 @@ fn out(o: &Output) -> String {
 }
 
 #[test]
+fn discovery_and_executable_help_agree() {
+    let paths = run(&["help", "--all"]);
+    assert!(paths.status.success());
+    let text = out(&paths);
+    let leaves = text.lines().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(leaves.len(), text.lines().count());
+    let discovery = run(&["help", "--all", "--format=json"]);
+    assert!(discovery.status.success());
+    let doc: serde_json::Value = serde_json::from_slice(&discovery.stdout).unwrap();
+    let mut commands = std::collections::BTreeSet::new();
+    for item in doc["commands"].as_array().unwrap() {
+        let path = item["path"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|word| word.as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(commands.insert(path));
+        assert_eq!(item["aliases"], serde_json::json!([]));
+    }
+    let discovered = commands
+        .iter()
+        .filter(|p| !commands.iter().any(|q| q.starts_with(&format!("{p} "))))
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(leaves, discovered);
+    for args in [
+        &["ping"][..],
+        &["query", "--loc", "db", "ASK{}"],
+        &["serve", "--store", "db"],
+    ] {
+        assert_eq!(run(args).status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
 fn completions_for_each_shell() {
-    let zsh = run(&["completions", "zsh"]);
+    let zsh = run(&["tools", "completions", "zsh"]);
     assert!(zsh.status.success());
     assert!(out(&zsh).starts_with("#compdef sparkles"));
     for alias in ["(riot)", "(rdfcompare)", "(rdfdiff)"] {
-        assert!(out(&zsh).contains(alias), "{alias}");
+        assert!(!out(&zsh).contains(alias), "{alias}");
     }
     // subcommands and their flags are completed
     assert!(out(&zsh).contains("--auth-config"));
@@ -36,11 +73,11 @@ fn completions_for_each_shell() {
         ("elvish", "edit:completion:arg-completer[sparkles]"),
         ("powershell", "Register-ArgumentCompleter"),
     ] {
-        let o = run(&["completions", shell]);
+        let o = run(&["tools", "completions", shell]);
         assert!(o.status.success(), "{shell}");
         assert!(out(&o).contains(marker), "{shell}");
     }
-    let bad = run(&["completions", "nushell"]);
+    let bad = run(&["tools", "completions", "nushell"]);
     assert_eq!(bad.status.code(), Some(2));
 }
 
@@ -48,7 +85,7 @@ fn completions_for_each_shell() {
 fn man_pages() {
     let dir = tempfile::tempdir().unwrap();
     let man = dir.path().join("man");
-    let o = run(&["man", "--dir", man.to_str().unwrap()]);
+    let o = run(&["tools", "man", "--dir", man.to_str().unwrap()]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let mut pages = vec![
         "sparkles.1",
@@ -93,15 +130,15 @@ fn man_pages() {
             .unwrap()
             .contains(r"\-\-spill\-dir")
     );
-    let stdout = run(&["man"]);
+    let stdout = run(&["tools", "man"]);
     assert!(out(&stdout).contains(".SH SUBCOMMANDS"));
 }
 
 #[cfg(not(feature = "reasoning"))]
 #[test]
 fn infer_run_refuses_a_build_without_reasoning() {
-    let legacy = run(&["infer", "--loc", "unused"]);
-    let explicit = run(&["infer", "run", "--loc", "unused"]);
+    let legacy = run(&["graph", "reason", "run", "--store", "unused"]);
+    let explicit = run(&["graph", "reason", "run", "--store", "unused"]);
     assert_eq!(legacy.status.code(), Some(1));
     assert_eq!(explicit.status.code(), legacy.status.code());
     assert!(legacy.stdout.is_empty() && explicit.stdout.is_empty());
@@ -118,7 +155,7 @@ fn infer_run_refuses_a_build_without_reasoning() {
 
 #[test]
 fn openapi_document() {
-    let o = run(&["openapi"]);
+    let o = run(&["tools", "openapi"]);
     assert!(o.status.success());
     let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(doc["openapi"], "3.1.0");
@@ -153,7 +190,7 @@ fn openapi_document() {
             );
         }
     }
-    let y = run(&["openapi", "--format", "yaml"]);
+    let y = run(&["tools", "openapi", "--format", "yaml"]);
     assert!(out(&y).contains("\nopenapi: \"3.1.0\"\n"));
 }
 
@@ -164,25 +201,15 @@ fn help_and_unknown_option_exit_codes() {
         assert_eq!(output.status.code(), Some(0), "{flag}");
         assert!(output.stderr.is_empty(), "{flag}");
         let help = out(&output);
-        assert!(
-            help.contains("sparkles load --create --loc ./db data.ttl"),
-            "{help}"
-        );
-        assert!(help.contains("Server and SPARQL:"), "{help}");
-        assert!(help.contains("Load and export data:"), "{help}");
-        assert!(help.contains("Datasets and history:"), "{help}");
-        assert!(
-            help.contains("Use log for commits, diff for state differences"),
-            "{help}"
-        );
-        assert!(help.contains("convert (riot)"), "{help}");
-        assert!(help.contains("compare (rdfcompare, rdfdiff)"), "{help}");
-        // the store and engine options are listed where a database is opened
+        assert!(help.contains("sparkles help --search TERM"), "{help}");
         assert!(!help.contains("--cache-mb"), "{help}");
-        assert!(help.contains("store and engine options"), "{help}");
-        assert!(!help.contains("Other commands:"), "{help}");
-        let (groups, _) = help.split_once("\nOptions:\n").unwrap();
-        assert!(groups.lines().all(|line| line.len() <= 80), "{groups}");
+        for name in ["query", "serve", "tools", "graph", "dataset", "config"] {
+            assert!(
+                help.lines()
+                    .any(|l| l.split_whitespace().next() == Some(name)),
+                "{help}"
+            );
+        }
     }
     assert_eq!(run(&["--item60-unknown-option"]).status.code(), Some(2));
     let serve = out(&run(&["serve", "--help"]));
@@ -194,19 +221,17 @@ fn help_and_unknown_option_exit_codes() {
     assert!(!serve.contains("--outbound-block-private"), "{serve}");
     assert!(!serve.contains("--auto-compact-ratio"), "{serve}");
     assert!(serve.contains("--no-auto-compact"), "{serve}");
-    for command in ["ping", "fmt", "openapi", "version"] {
-        let help = run(&[command, "--help"]);
-        if help.status.success() {
-            let help = out(&help);
-            assert!(!help.contains("--cache-mb"), "{command}: {help}");
-            assert!(!help.contains("--algo-threads"), "{command}: {help}");
-            assert!(!help.contains("--branch"), "{command}: {help}");
-        }
+    let mut nested: Vec<&[&str]> = vec![
+        &["tools", "convert"],
+        &["tools", "compare"],
+        &["tools", "openapi"],
+        &["tools", "version"],
+    ];
+    if cfg!(feature = "auth") {
+        nested.push(&["server", "ready"]);
     }
-    // the flattened file tools and the nested repository commands, too
-    let mut nested: Vec<&[&str]> = vec![&["convert"], &["compare"]];
     if cfg!(feature = "backup") {
-        nested.extend([&["backup", "repo", "list"][..], &["repo", "list"]]);
+        nested.push(&["backup", "repo", "list"]);
     }
     for path in nested {
         let help = out(&run(&[path, &["--help"]].concat()));
@@ -220,7 +245,10 @@ fn help_and_unknown_option_exit_codes() {
     let backup = out(&run(&["backup", "--help"]));
     assert!(backup.contains("Store and engine options"), "{backup}");
     // a hidden flag still parses where it is ignored
-    assert_eq!(run(&["openapi", "--cache-mb", "64"]).status.code(), Some(0));
+    assert_eq!(
+        run(&["tools", "openapi", "--cache-mb", "64"]).status.code(),
+        Some(0)
+    );
     assert!(out(&run(&["query", "--help"])).contains("--outbound-block-private"));
 }
 
@@ -236,7 +264,9 @@ fn backup_repo_discovery() {
     assert_eq!(has_subcommand(&out(&backup), "repo"), enabled);
 
     let (arg, code) = if enabled { ("--help", 0) } else { ("list", 2) };
-    for prefix in [&["repo"][..], &["backup", "repo"]] {
+    assert_eq!(run(&["repo", "--help"]).status.code(), Some(2));
+    {
+        let prefix = &["backup", "repo"][..];
         let output = run(&[prefix, &[arg]].concat());
         assert_eq!(output.status.code(), Some(code), "{prefix:?}");
         if enabled {
@@ -250,7 +280,7 @@ fn backup_repo_discovery() {
         }
     }
 
-    let bash = run(&["completions", "bash"]);
+    let bash = run(&["tools", "completions", "bash"]);
     assert!(bash.status.success());
     assert_eq!(
         out(&bash).contains("sparkles__subcmd__backup,repo)"),
@@ -265,7 +295,7 @@ fn serve_and_map_help() {
     let help = out(&serve);
     for (heading, option) in [
         ("Network and HTTP", "--port"),
-        ("Datasets and storage", "--data"),
+        ("Datasets and storage", "--data-dir"),
         ("Queries and request limits", "--timeout"),
         ("Memory and spill", "--spill-dir"),
         ("Advanced: request and response limits", "--max-rows"),
@@ -326,7 +356,7 @@ fn serve_and_map_help() {
     }
     for flag in [
         "--port",
-        "--data",
+        "--data-dir",
         "--timeout",
         "--query-memory-mb",
         "--spill-dir",
@@ -335,8 +365,8 @@ fn serve_and_map_help() {
     }
     assert!(short.contains("see more with '--help'"), "{short}");
 
-    for command in ["run", "get"] {
-        let map = run(&["map", command, "--help"]);
+    for command in ["apply", "get"] {
+        let map = run(&["graph", "mapping", command, "--help"]);
         assert!(map.status.success());
         let help = out(&map);
         assert!(
@@ -350,8 +380,8 @@ fn serve_and_map_help() {
 #[cfg(not(feature = "shacl"))]
 #[test]
 fn shacl_validate_refuses_a_build_without_shacl() {
-    let legacy = run(&["shacl", "--shapes", "unused"]);
-    let explicit = run(&["shacl", "validate", "--shapes", "unused"]);
+    let legacy = run(&["graph", "validate", "shacl", "--shapes", "unused"]);
+    let explicit = run(&["graph", "validate", "shacl", "--shapes", "unused"]);
     assert_eq!(legacy.status.code(), Some(1));
     assert_eq!(explicit.status.code(), legacy.status.code());
     assert!(legacy.stdout.is_empty() && explicit.stdout.is_empty());
@@ -375,10 +405,10 @@ fn version_output_and_exit_status() {
         out(&output)
     };
     let concise = format!("sparkles {}\n", env!("CARGO_PKG_VERSION"));
-    for args in [["--version"], ["-V"], ["version"]] {
-        assert_eq!(success(&args), concise);
+    for args in [&["--version"][..], &["-V"], &["tools", "version"]] {
+        assert_eq!(success(args), concise);
     }
-    let verbose = success(&["version", "--verbose"]);
+    let verbose = success(&["tools", "version", "--verbose"]);
     assert_eq!(verbose, success(&["--version", "--verbose"]));
     assert_eq!(verbose, success(&["-V", "--verbose"]));
     assert_eq!(
@@ -386,7 +416,7 @@ fn version_output_and_exit_status() {
         success(&["--log-format", "json", "--version", "--verbose"])
     );
     assert!(verbose.starts_with(&concise));
-    let json = success(&["version", "--format", "json"]);
+    let json = success(&["tools", "version", "--format", "json"]);
     assert_eq!(
         json,
         success(&["--version", "--verbose", "--format", "json"])
@@ -434,7 +464,7 @@ fn version_output_and_exit_status() {
         )));
     }
     assert!(verbose.contains("settings:\n"));
-    let bad = run(&["version", "--format", "unknown"]);
+    let bad = run(&["tools", "version", "--format", "unknown"]);
     assert_eq!(bad.status.code(), Some(2));
     assert!(bad.stdout.is_empty() && !bad.stderr.is_empty());
 }

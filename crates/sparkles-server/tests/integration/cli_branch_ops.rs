@@ -20,7 +20,7 @@ fn seed(dir: &Path) {
         &[
             "update",
             "--create",
-            "--loc",
+            "--store",
             "db",
             "INSERT DATA { <urn:a> <urn:age> 30 }",
         ],
@@ -28,7 +28,7 @@ fn seed(dir: &Path) {
 }
 
 fn update(dir: &Path, branch: &str, text: &str) {
-    ok(dir, &["update", "--loc", "db", "--branch", branch, text]);
+    ok(dir, &["update", "--store", "db", "--branch", branch, text]);
 }
 
 fn subjects(dir: &Path, branch: &str) -> String {
@@ -36,11 +36,11 @@ fn subjects(dir: &Path, branch: &str) -> String {
         dir,
         &[
             "query",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             branch,
-            "--results",
+            "--format",
             "csv",
             "SELECT ?s { ?s ?p ?o } ORDER BY ?s",
         ],
@@ -52,13 +52,16 @@ fn a24_a25_squash_and_revert() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     seed(dir);
-    ok(dir, &["branch", "create", "--loc", "db", "dev"]);
+    ok(dir, &["branch", "create", "--store", "db", "dev"]);
     update(dir, "dev", "INSERT DATA { <urn:c> <urn:p> 1 }");
-    let o = ok(dir, &["merge", "--loc", "db", "dev", "--squash"]);
+    let o = ok(
+        dir,
+        &["branch", "merge", "--store", "db", "dev", "--squash"],
+    );
     assert!(out(&o).contains("merged (squash)"), "{}", out(&o));
     assert!(subjects(dir, "main").contains("urn:c"));
     // commit 2 of main is the squash; revert it
-    let o = ok(dir, &["revert", "--loc", "db", "2"]);
+    let o = ok(dir, &["branch", "revert", "--store", "db", "2"]);
     assert!(out(&o).contains("revert commit 2 on main"), "{}", out(&o));
     assert!(
         out(&o).contains("changed: +0 -1 as commit 3"),
@@ -66,7 +69,10 @@ fn a24_a25_squash_and_revert() {
         out(&o)
     );
     assert!(!subjects(dir, "main").contains("urn:c"));
-    let o = ok(dir, &["revert", "--loc", "db", "2", "--format", "json"]);
+    let o = ok(
+        dir,
+        &["branch", "revert", "--store", "db", "2", "--format", "json"],
+    );
     let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(j["upToDate"], true, "{j}");
     // a conflicting revert exits 2
@@ -75,7 +81,7 @@ fn a24_a25_squash_and_revert() {
         "main",
         "DELETE DATA { <urn:a> <urn:age> 30 } ; INSERT DATA { <urn:a> <urn:age> 31 }",
     );
-    let o = run(dir, &["revert", "--loc", "db", "1"]);
+    let o = run(dir, &["branch", "revert", "--store", "db", "1"]);
     assert_eq!(o.status.code(), Some(2), "{}{}", out(&o), err(&o));
     assert!(
         out(&o).contains("CONFLICT  <urn:a> <urn:age>"),
@@ -84,11 +90,22 @@ fn a24_a25_squash_and_revert() {
     );
     ok(
         dir,
-        &["revert", "--loc", "db", "1", "--on-conflict", "theirs"],
+        &[
+            "branch",
+            "revert",
+            "--store",
+            "db",
+            "1",
+            "--on-conflict",
+            "theirs",
+        ],
     );
     assert!(!subjects(dir, "main").contains("urn:a"));
     // on a branch, with the global --branch
-    ok(dir, &["revert", "--loc", "db", "--branch", "dev", "2"]);
+    ok(
+        dir,
+        &["branch", "revert", "--store", "db", "--branch", "dev", "2"],
+    );
     assert!(!subjects(dir, "dev").contains("urn:c"));
 }
 
@@ -97,10 +114,10 @@ fn a26_cherry_pick() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     seed(dir);
-    ok(dir, &["branch", "create", "--loc", "db", "dev"]);
+    ok(dir, &["branch", "create", "--store", "db", "dev"]);
     update(dir, "dev", "INSERT DATA { <urn:c> <urn:p> 1 }");
     update(dir, "dev", "INSERT DATA { <urn:d> <urn:p> 1 }");
-    let o = ok(dir, &["cherry-pick", "--loc", "db", "dev", "3"]);
+    let o = ok(dir, &["branch", "cherry-pick", "--store", "db", "dev", "3"]);
     assert!(
         out(&o).contains("cherry-pick commit 3 of dev into main"),
         "{}",
@@ -113,13 +130,22 @@ fn a26_cherry_pick() {
     );
     let main = subjects(dir, "main");
     assert!(main.contains("urn:d") && !main.contains("urn:c"), "{main}");
-    let o = ok(dir, &["cherry-pick", "--loc", "db", "dev", "3"]);
+    let o = ok(dir, &["branch", "cherry-pick", "--store", "db", "dev", "3"]);
     assert!(out(&o).contains("nothing to change"), "{}", out(&o));
     // into another branch, with the global --branch
-    ok(dir, &["branch", "create", "--loc", "db", "qa"]);
+    ok(dir, &["branch", "create", "--store", "db", "qa"]);
     ok(
         dir,
-        &["cherry-pick", "--loc", "db", "--branch", "qa", "dev", "2"],
+        &[
+            "branch",
+            "cherry-pick",
+            "--store",
+            "db",
+            "--branch",
+            "qa",
+            "dev",
+            "2",
+        ],
     );
     assert!(subjects(dir, "qa").contains("urn:c"));
 }
@@ -129,17 +155,20 @@ fn a27_replay() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     seed(dir);
-    ok(dir, &["branch", "create", "--loc", "db", "dev"]);
+    ok(dir, &["branch", "create", "--store", "db", "dev"]);
     update(dir, "dev", "INSERT DATA { <urn:c> <urn:p> 1 }");
     update(dir, "dev", "INSERT DATA { <urn:d> <urn:p> 1 }");
-    let o = ok(dir, &["merge", "--loc", "db", "dev", "--replay"]);
+    let o = ok(
+        dir,
+        &["branch", "merge", "--store", "db", "dev", "--replay"],
+    );
     assert!(
         out(&o).contains("merged (replay): +2 -0 as commit 3"),
         "{}",
         out(&o)
     );
     assert_eq!(subjects(dir, "main"), subjects(dir, "dev"));
-    let o = ok(dir, &["log", "--loc", "db", "--format", "json"]);
+    let o = ok(dir, &["log", "--store", "db", "--format", "json"]);
     let text = out(&o);
     assert!(
         text.contains("\"seq\": 3") || text.contains("\"seq\":3"),
@@ -157,7 +186,7 @@ fn the_log_reports_an_unreadable_current() {
     let current = dir.join("db/CURRENT");
     std::fs::remove_file(&current).unwrap();
     std::fs::create_dir(&current).unwrap();
-    let args = ["log", "--loc", "db", "--format", "json"];
+    let args = ["log", "--store", "db", "--format", "json"];
     let o = run(dir, &args);
     assert!(!o.status.success(), "{}", out(&o));
     assert!(err(&o).contains("readable commits"), "{}", err(&o));
@@ -168,29 +197,42 @@ fn a28_a29_rename_and_delete_with_reparent() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     seed(dir);
-    ok(dir, &["branch", "create", "--loc", "db", "dev"]);
+    ok(dir, &["branch", "create", "--store", "db", "dev"]);
     update(dir, "dev", "INSERT DATA { <urn:c> <urn:p> 1 }");
-    let o = ok(dir, &["branch", "rename", "--loc", "db", "dev", "work"]);
+    let o = ok(dir, &["branch", "rename", "--store", "db", "dev", "work"]);
     assert!(
         err(&o).contains("renamed branch dev to work"),
         "{}",
         err(&o)
     );
     assert!(subjects(dir, "work").contains("urn:c"));
-    let o = run(dir, &["query", "--loc", "db", "--branch", "dev", "ASK {}"]);
+    let o = run(
+        dir,
+        &["query", "--store", "db", "--branch", "dev", "ASK {}"],
+    );
     assert!(!o.status.success());
     ok(
         dir,
-        &["branch", "create", "--loc", "db", "feat", "--from", "work"],
+        &[
+            "branch", "create", "--store", "db", "feat", "--from", "work",
+        ],
     );
-    let o = run(dir, &["branch", "delete", "--loc", "db", "work"]);
+    let o = run(dir, &["branch", "delete", "--yes", "--store", "db", "work"]);
     assert!(!o.status.success());
     assert!(err(&o).contains("re-parent"), "{}", err(&o));
     ok(
         dir,
-        &["branch", "delete", "--loc", "db", "work", "--reparent"],
+        &[
+            "branch",
+            "delete",
+            "--yes",
+            "--store",
+            "db",
+            "work",
+            "--reparent",
+        ],
     );
-    let o = ok(dir, &["branch", "list", "--loc", "db"]);
+    let o = ok(dir, &["branch", "list", "--store", "db"]);
     let text = out(&o);
     assert!(
         text.contains("(deleted)@2") && !text.contains("work"),
@@ -205,7 +247,7 @@ fn a30_exempt_predicates() {
     let dir = d.path();
     let label = "http://www.w3.org/2000/01/rdf-schema#label";
     seed(dir);
-    ok(dir, &["branch", "create", "--loc", "db", "dev"]);
+    ok(dir, &["branch", "create", "--store", "db", "dev"]);
     update(
         dir,
         "main",
@@ -216,13 +258,17 @@ fn a30_exempt_predicates() {
         "dev",
         &format!("INSERT DATA {{ <urn:a> <{label}> \"theirs\" }}"),
     );
-    let o = run(dir, &["merge", "--loc", "db", "dev", "--dry-run"]);
+    let o = run(
+        dir,
+        &["branch", "merge", "--store", "db", "dev", "--dry-run"],
+    );
     assert_eq!(o.status.code(), Some(2), "{}{}", out(&o), err(&o));
     let o = ok(
         dir,
         &[
+            "branch",
             "merge",
-            "--loc",
+            "--store",
             "db",
             "dev",
             "--dry-run",
@@ -231,9 +277,9 @@ fn a30_exempt_predicates() {
         ],
     );
     assert!(out(&o).contains("would merge"), "{}", out(&o));
-    let o = ok(dir, &["branch", "exempt", "--loc", "db", label]);
+    let o = ok(dir, &["branch", "exempt", "--store", "db", label]);
     assert_eq!(out(&o).trim(), format!("<{label}>"));
-    ok(dir, &["merge", "--loc", "db", "dev"]);
-    let o = ok(dir, &["branch", "exempt", "--loc", "db", "--clear"]);
+    ok(dir, &["branch", "merge", "--store", "db", "dev"]);
+    let o = ok(dir, &["branch", "exempt", "--store", "db", "--clear"]);
     assert!(out(&o).contains("no predicates"), "{}", out(&o));
 }

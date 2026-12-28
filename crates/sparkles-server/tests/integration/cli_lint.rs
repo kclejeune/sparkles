@@ -44,7 +44,7 @@ fn reports_and_exit_statuses() {
     let d = setup();
     let dir = d.path();
     // warnings only: exit 0; the walk skips the RDF/XML file
-    let o = run(dir, &["lint", "q"]);
+    let o = run(dir, &["tools", "lint", "q"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let text = out(&o);
     assert!(
@@ -77,12 +77,22 @@ fn reports_and_exit_statuses() {
     );
     assert!(err(&o).contains("problems ("), "{}", err(&o));
     // --strict fails on warnings, and --rule raises one to an error
-    assert_eq!(run(dir, &["lint", "--strict", "q"]).status.code(), Some(1));
-    let o = run(dir, &["lint", "--rule", "unused-prefix=error", "q/a.rq"]);
+    assert_eq!(
+        run(dir, &["tools", "lint", "--strict", "q"]).status.code(),
+        Some(1)
+    );
+    let o = run(
+        dir,
+        &["tools", "lint", "--rule", "unused-prefix=error", "q/a.rq"],
+    );
     assert_eq!(o.status.code(), Some(1));
     assert!(out(&o).contains("error [unused-prefix]"));
     // a syntax error is an error
-    let o = run_stdin(dir, &["lint", "--language", "sparql"], "SELECT * {");
+    let o = run_stdin(
+        dir,
+        &["tools", "lint", "--language", "sparql"],
+        "SELECT * {",
+    );
     assert_eq!(o.status.code(), Some(1));
     assert!(
         out(&o).starts_with("<stdin>:1:11: error [syntax]"),
@@ -90,15 +100,19 @@ fn reports_and_exit_statuses() {
         out(&o)
     );
     // files lint does not take, and bad flags
-    let o = run(dir, &["lint", "q/d.rdf"]);
+    let o = run(dir, &["tools", "lint", "q/d.rdf"]);
     assert_eq!(o.status.code(), Some(2));
     assert!(err(&o).contains("RDF/XML is not linted"), "{}", err(&o));
     assert_eq!(
-        run(dir, &["lint", "--rule", "nope=off", "q"]).status.code(),
+        run(dir, &["tools", "lint", "--rule", "nope=off", "q"])
+            .status
+            .code(),
         Some(2)
     );
     assert_eq!(
-        run(dir, &["lint", "--format", "xml", "q"]).status.code(),
+        run(dir, &["tools", "lint", "--format", "xml", "q"])
+            .status
+            .code(),
         Some(2)
     );
 }
@@ -106,7 +120,7 @@ fn reports_and_exit_statuses() {
 #[test]
 fn json_report() {
     let d = setup();
-    let o = run(d.path(), &["lint", "--format", "json", "q/a.rq"]);
+    let o = run(d.path(), &["tools", "lint", "--format", "json", "q/a.rq"]);
     assert_eq!(o.status.code(), Some(0));
     let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     let file = &doc["files"][0];
@@ -127,7 +141,7 @@ fn json_report() {
 fn fixes_in_place_and_on_stdin() {
     let d = setup();
     let dir = d.path();
-    let o = run(dir, &["lint", "--fix", "q/a.rq"]);
+    let o = run(dir, &["tools", "lint", "--fix", "q/a.rq"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(
         err(&o).contains("fixed 2 problems in 1 file"),
@@ -143,7 +157,7 @@ fn fixes_in_place_and_on_stdin() {
     // stdin: the fixed text on stdout, the findings on stderr
     let o = run_stdin(
         dir,
-        &["lint", "--fix", "--stdin-filepath", "x.ttl"],
+        &["tools", "lint", "--fix", "--stdin-filepath", "x.ttl"],
         "@prefix ex: <http://e/> .\n@prefix u: <http://u/> .\nex:a ex:b \"c\"^^<http://www.w3.org/2001/XMLSchema#string> .\n",
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
@@ -159,7 +173,7 @@ fn the_config_file_sets_levels_and_fmt_ignores_them() {
         "indent-width = 2\n\n[lint]\nunused-prefix = \"off\"\nsuspicious-datatype = \"error\"\n",
     )
     .unwrap();
-    let o = run(dir, &["lint", "q"]);
+    let o = run(dir, &["tools", "lint", "q"]);
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
     assert!(!out(&o).contains("unused-prefix"), "{}", out(&o));
     assert!(
@@ -168,7 +182,7 @@ fn the_config_file_sets_levels_and_fmt_ignores_them() {
         out(&o)
     );
     // the formatter reads the same file
-    let o = run(dir, &["fmt", "q/b.ttl"]);
+    let o = run(dir, &["tools", "fmt", "q/b.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     // a bad level names the file and the key
     std::fs::write(
@@ -176,7 +190,7 @@ fn the_config_file_sets_levels_and_fmt_ignores_them() {
         "[lint]\nunused-prefix = \"loud\"\n",
     )
     .unwrap();
-    let o = run(dir, &["lint", "q"]);
+    let o = run(dir, &["tools", "lint", "q"]);
     assert_eq!(o.status.code(), Some(2));
     assert!(err(&o).contains("lint.unused-prefix"), "{}", err(&o));
 }
@@ -184,7 +198,7 @@ fn the_config_file_sets_levels_and_fmt_ignores_them() {
 #[test]
 fn list_rules() {
     let d = tempfile::tempdir().unwrap();
-    let o = run(d.path(), &["lint", "--list-rules"]);
+    let o = run(d.path(), &["tools", "lint", "--list-rules"]);
     assert_eq!(o.status.code(), Some(0));
     let text = out(&o);
     assert!(text.contains("cartesian-product"), "{text}");
@@ -216,14 +230,21 @@ fn an_ontology_flags_patterns_without_a_match() {
     .unwrap();
     // without an ontology, and with one that says too little
     for args in [
-        &["lint", "q.rq"][..],
-        &["lint", "--ontology", "o.ttl", "q.rq"],
+        &["tools", "lint", "q.rq"][..],
+        &["tools", "lint", "--ontology", "o.ttl", "q.rq"],
     ] {
         let o = run(dir, args);
         assert_eq!(o.status.code(), Some(0), "{}", err(&o));
         assert_eq!(out(&o), "");
     }
-    let both = ["lint", "--ontology", "o.ttl", "--ontology", "more.nt"];
+    let both = [
+        "tools",
+        "lint",
+        "--ontology",
+        "o.ttl",
+        "--ontology",
+        "more.nt",
+    ];
     let o = run(dir, &[&both[..], &["q.rq"]].concat());
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let text = out(&o);
@@ -244,7 +265,7 @@ fn an_ontology_flags_patterns_without_a_match() {
     std::fs::write(dir.join("bad.ttl"), "ex:a ex:b").unwrap();
     std::fs::write(dir.join("o.rdf"), "<rdf:RDF/>").unwrap();
     for file in ["bad.ttl", "o.rdf", "missing.ttl"] {
-        let o = run(dir, &["lint", "--ontology", file, "q.rq"]);
+        let o = run(dir, &["tools", "lint", "--ontology", file, "q.rq"]);
         assert_eq!(o.status.code(), Some(2), "{file}: {}", err(&o));
         assert!(err(&o).contains(file), "{}", err(&o));
     }

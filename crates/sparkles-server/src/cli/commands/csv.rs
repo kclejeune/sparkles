@@ -749,7 +749,7 @@ pub fn run(args: CsvCmdArgs) -> Result<()> {
                 bail!("an R2RML, RML or YARRRML mapping runs with `sparkles map run`");
             }
             if csv.lookup {
-                bail!("--lookup reads a database; use it with sparkles load --loc");
+                bail!("--lookup reads a database; use it with sparkles load --store");
             }
             let (jobs, keys) = order_for_keys(jobs(&files, &csv)?, &csv)?;
             // written through a temporary file that replaces the output at the end

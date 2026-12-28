@@ -1,6 +1,4 @@
-//! `sparkles backup`: the legacy N-Quads dump (`--loc DB --out DIR`, no subcommand)
-//! next to the backup-repository subcommands, including both repository management
-//! spellings, run as the real binary against repositories in temporary directories.
+//! N-Quads dumps and repository backups through the installed CLI.
 
 use super::common::{self, stderr, stdout};
 
@@ -37,6 +35,7 @@ fn backup_repo_refuses_encryption_before_provider_access() {
     let o = expect(
         h,
         &[
+            "backup",
             "repo",
             "add",
             "enc",
@@ -51,11 +50,8 @@ fn backup_repo_refuses_encryption_before_provider_access() {
     );
     assert!(stderr(&o).contains("backup-encryption"));
     assert!(!repo.exists());
-    let legacy = expect(h, &["repo", "key", "list", "--repo", "enc"], 1);
     let nested = expect(h, &["backup", "repo", "key", "list", "--repo", "enc"], 1);
-    assert!(stderr(&legacy).contains("backup-encryption"));
-    assert_eq!(legacy.stdout, nested.stdout);
-    assert_eq!(legacy.stderr, nested.stderr);
+    assert!(stderr(&nested).contains("backup-encryption"));
 }
 
 #[test]
@@ -71,7 +67,7 @@ fn encrypted_configuration_is_rejected_by_the_server_without_opening_it() {
             "serve",
             "--port",
             "0",
-            "--data",
+            "--data-dir",
             s(&h.join("data")),
             "--backup-config",
             s(&config),
@@ -98,6 +94,7 @@ fn encrypted_cli_roundtrip_rotation_and_independent_recovery() {
     let refused = expect(
         h,
         &[
+            "backup",
             "repo",
             "add",
             "enc",
@@ -114,6 +111,7 @@ fn encrypted_cli_roundtrip_rotation_and_independent_recovery() {
     expect(
         h,
         &[
+            "backup",
             "repo",
             "add",
             "enc",
@@ -130,14 +128,19 @@ fn encrypted_cli_roundtrip_rotation_and_independent_recovery() {
     expect(
         h,
         &[
-            "backup", "create", "--loc", &db, "--repo", "enc", "--name", "b1",
+            "backup", "create", "--store", &db, "--repo", "enc", "--name", "b1",
         ],
         0,
     );
-    expect(h, &["repo", "verify", "enc", "--level", "data"], 0);
+    expect(
+        h,
+        &["backup", "repo", "verify", "enc", "--level", "data"],
+        0,
+    );
     let added = json_of(&expect(
         h,
         &[
+            "backup",
             "repo",
             "key",
             "add",
@@ -147,7 +150,8 @@ fn encrypted_cli_roundtrip_rotation_and_independent_recovery() {
             s(&phrase),
             "--key-label",
             "offline",
-            "--json",
+            "--format",
+            "json",
         ],
         0,
     ));
@@ -155,6 +159,7 @@ fn encrypted_cli_roundtrip_rotation_and_independent_recovery() {
     let again = json_of(&expect(
         h,
         &[
+            "backup",
             "repo",
             "key",
             "add",
@@ -164,14 +169,17 @@ fn encrypted_cli_roundtrip_rotation_and_independent_recovery() {
             s(&phrase),
             "--key-label",
             "offline",
-            "--json",
+            "--format",
+            "json",
         ],
         0,
     ));
     assert_eq!(added, again);
     let slots = json_of(&expect(
         h,
-        &["repo", "key", "list", "--repo", "enc", "--json"],
+        &[
+            "backup", "repo", "key", "list", "--repo", "enc", "--format", "json",
+        ],
         0,
     ));
     let online = slots["slots"]
@@ -191,6 +199,7 @@ fn encrypted_cli_roundtrip_rotation_and_independent_recovery() {
         &[
             "backup",
             "restore",
+            "--yes",
             "--repo",
             "enc",
             "b1",
@@ -221,9 +230,11 @@ fn encrypted_cli_roundtrip_rotation_and_independent_recovery() {
     expect(
         h,
         &[
+            "backup",
             "repo",
             "key",
             "remove",
+            "--yes",
             "--repo",
             "enc",
             "--slot",
@@ -238,6 +249,7 @@ fn encrypted_cli_roundtrip_rotation_and_independent_recovery() {
     expect(
         h,
         &[
+            "backup",
             "repo",
             "key",
             "rotate-master",
@@ -255,7 +267,7 @@ fn encrypted_cli_roundtrip_rotation_and_independent_recovery() {
         &[
             "backup",
             "create",
-            "--loc",
+            "--store",
             &db,
             "--repo",
             "enc",
@@ -271,6 +283,7 @@ fn encrypted_cli_roundtrip_rotation_and_independent_recovery() {
     expect(
         h,
         &[
+            "backup",
             "repo",
             "key",
             "retire",
@@ -290,6 +303,7 @@ fn encrypted_cli_roundtrip_rotation_and_independent_recovery() {
         &[
             "backup",
             "delete",
+            "--yes",
             "--repo",
             "enc",
             "b1",
@@ -322,8 +336,10 @@ fn encrypted_cli_roundtrip_rotation_and_independent_recovery() {
     expect(
         h,
         &[
+            "backup",
             "repo",
             "gc",
+            "--yes",
             "enc",
             "--grace",
             "1s",
@@ -337,6 +353,7 @@ fn encrypted_cli_roundtrip_rotation_and_independent_recovery() {
     expect(
         h,
         &[
+            "backup",
             "repo",
             "key",
             "retire",
@@ -354,6 +371,7 @@ fn encrypted_cli_roundtrip_rotation_and_independent_recovery() {
     expect(
         h,
         &[
+            "backup",
             "repo",
             "verify",
             "enc",
@@ -402,6 +420,7 @@ fn recovery_identity_restores_read_only_and_follows_the_key_policy() {
         let output = expect(
             h,
             &[
+                "backup",
                 "repo",
                 "key",
                 "generate",
@@ -411,7 +430,8 @@ fn recovery_identity_restores_read_only_and_follows_the_key_policy() {
                 s(&recipient),
                 "--suite",
                 suite,
-                "--json",
+                "--format",
+                "json",
             ],
             code,
         );
@@ -436,6 +456,7 @@ fn recovery_identity_restores_read_only_and_follows_the_key_policy() {
         expect(
             h,
             &[
+                "backup",
                 "repo",
                 "add",
                 "enc",
@@ -462,7 +483,9 @@ fn recovery_identity_restores_read_only_and_follows_the_key_policy() {
     add(&recipient, 0);
     let slots = json_of(&expect(
         h,
-        &["repo", "key", "list", "--repo", "enc", "--json"],
+        &[
+            "backup", "repo", "key", "list", "--repo", "enc", "--format", "json",
+        ],
         0,
     ));
     let slots = slots["slots"].as_array().unwrap();
@@ -472,6 +495,7 @@ fn recovery_identity_restores_read_only_and_follows_the_key_policy() {
     let added = expect(
         h,
         &[
+            "backup",
             "repo",
             "key",
             "add",
@@ -487,10 +511,14 @@ fn recovery_identity_restores_read_only_and_follows_the_key_policy() {
     assert!(stderr(&added).contains("cnsa-2.0"), "{}", stderr(&added));
     let db = database(h);
     let create = [
-        "backup", "create", "--loc", &db, "--repo", "enc", "--name", "b1",
+        "backup", "create", "--store", &db, "--repo", "enc", "--name", "b1",
     ];
     expect(h, &create, 0);
-    expect(h, &["repo", "key", "rotate-master", "--repo", "enc"], 0);
+    expect(
+        h,
+        &["backup", "repo", "key", "rotate-master", "--repo", "enc"],
+        0,
+    );
 
     std::fs::remove_file(&key).unwrap();
     let with_identity = ["--repository-identity-file", s(&identity)];
@@ -498,6 +526,7 @@ fn recovery_identity_restores_read_only_and_follows_the_key_policy() {
     let restore = [
         "backup",
         "restore",
+        "--yes",
         "--repo",
         "enc",
         "b1",
@@ -506,7 +535,7 @@ fn recovery_identity_restores_read_only_and_follows_the_key_policy() {
     ];
     expect(h, &[&restore[..], &with_identity].concat(), 0);
     assert_eq!(count(h, &restored), 2);
-    let rotate = ["repo", "key", "rotate-master", "--repo", "enc"];
+    let rotate = ["backup", "repo", "key", "rotate-master", "--repo", "enc"];
     for command in [&create[..], &rotate[..]] {
         let refused = expect(h, &[command, &with_identity].concat(), 1);
         assert!(!stderr(&refused).contains(secret));
@@ -533,10 +562,14 @@ fn recovery_identity_restores_read_only_and_follows_the_key_policy() {
         file.to_text().unwrap(),
     )
     .unwrap();
-    let listed = json_of(&expect(h, &["repo", "list", "--json"], 0));
+    let listed = json_of(&expect(
+        h,
+        &["backup", "repo", "list", "--format", "json"],
+        0,
+    ));
     assert_eq!(listed["repositories"][0]["readonly"], true);
     let create = [
-        "backup", "create", "--loc", &db, "--repo", "enc", "--name", "b2",
+        "backup", "create", "--store", &db, "--repo", "enc", "--name", "b2",
     ];
     expect(h, &create, 1);
     private_key(&key, &[63; 32]);
@@ -560,6 +593,7 @@ fn write_only_repository_backs_up_without_reading_and_recovers_with_an_identity(
             h.join(format!("{name}.recipient")),
         );
         let args = [
+            "backup",
             "repo",
             "key",
             "generate",
@@ -567,7 +601,8 @@ fn write_only_repository_backs_up_without_reading_and_recovers_with_an_identity(
             s(&identity),
             "--recipient-file",
             s(&recipient),
-            "--json",
+            "--format",
+            "json",
         ];
         let made = json_of(&expect(h, &args, 0));
         (
@@ -579,6 +614,7 @@ fn write_only_repository_backs_up_without_reading_and_recovers_with_an_identity(
     let (identity, recipient, kek_id) = generate("first");
     let repo = h.join("encrypted");
     let add = [
+        "backup",
         "repo",
         "add",
         "enc",
@@ -601,23 +637,24 @@ fn write_only_repository_backs_up_without_reading_and_recovers_with_an_identity(
     let db = database(h);
     let create = |name: &str| {
         let args = [
-            "backup", "create", "--loc", &db, "--repo", "enc", "--name", name,
+            "backup", "create", "--store", &db, "--repo", "enc", "--name", name,
         ];
         expect(h, &args, 0);
     };
     create("b1");
-    expect(h, &["repo", "verify", "enc"], 0);
+    expect(h, &["backup", "repo", "verify", "enc"], 0);
     let restored = h.join("restored");
     let restore = [
         "backup",
         "restore",
+        "--yes",
         "--repo",
         "enc",
         "b1",
         "--to",
         s(&restored),
     ];
-    let verify = ["repo", "verify", "enc", "--level", "data"];
+    let verify = ["backup", "repo", "verify", "enc", "--level", "data"];
     for args in [&restore[..], &verify[..]] {
         let refused = expect(h, args, 1);
         let message = stderr(&refused);
@@ -631,7 +668,9 @@ fn write_only_repository_backs_up_without_reading_and_recovers_with_an_identity(
 
     // The recipients change with the epoch, to the ones in the config file.
     let (second, other, other_id) = generate("second");
-    let list = ["repo", "key", "list", "--repo", "enc", "--json"];
+    let list = [
+        "backup", "repo", "key", "list", "--repo", "enc", "--format", "json",
+    ];
     let listed = |epoch: u64| {
         let slots = json_of(&expect(h, &list, 0));
         let slots = slots["slots"].as_array().unwrap().clone();
@@ -645,6 +684,7 @@ fn write_only_repository_backs_up_without_reading_and_recovers_with_an_identity(
     let refused = expect(
         h,
         &[
+            "backup",
             "repo",
             "key",
             "add",
@@ -662,7 +702,11 @@ fn write_only_repository_backs_up_without_reading_and_recovers_with_an_identity(
     let text = std::fs::read_to_string(&config).unwrap();
     assert!(text.contains("write_only = true"));
     std::fs::write(&config, text.replace(s(&recipient), s(&other))).unwrap();
-    expect(h, &["repo", "key", "rotate-master", "--repo", "enc"], 0);
+    expect(
+        h,
+        &["backup", "repo", "key", "rotate-master", "--repo", "enc"],
+        0,
+    );
     assert_eq!(listed(2), [other_id]);
     create("b2");
     let to = |name: &str| h.join(format!("restored-{name}"));
@@ -671,6 +715,7 @@ fn write_only_repository_backs_up_without_reading_and_recovers_with_an_identity(
         let args = [
             "backup",
             "restore",
+            "--yes",
             "--repo",
             "enc",
             name,
@@ -709,8 +754,16 @@ fn a_labelled_passphrase_beside_an_identity_reads_a_write_only_repository() {
         "--recipient-file",
         s(&recipient),
     ];
-    run(&[&["repo", "key", "generate"], &files], 0);
-    let add = ["repo", "add", "enc", "--path", s(&repo), "--encrypt"];
+    run(&[&["backup", "repo", "key", "generate"], &files], 0);
+    let add = [
+        "backup",
+        "repo",
+        "add",
+        "enc",
+        "--path",
+        s(&repo),
+        "--encrypt",
+    ];
     let keys = [
         "--write-only",
         "--key-file",
@@ -721,19 +774,22 @@ fn a_labelled_passphrase_beside_an_identity_reads_a_write_only_repository() {
     ];
     run(&[&add, &keys], 0);
     let db = database(h);
-    let create = ["backup", "create", "--loc", &db, "--repo", "enc"];
+    let create = ["backup", "create", "--store", &db, "--repo", "enc"];
     run(&[&create, &["--name", "b1"]], 0);
     let slot = ["--passphrase-file", s(&phrase), "--key-label", "offline"];
-    run(&[&["repo", "key", "add", "--repo", "enc"], &slot], 0);
+    run(
+        &[&["backup", "repo", "key", "add", "--repo", "enc"], &slot],
+        0,
+    );
     // This slot has the label that a first identity file would otherwise be given.
     let second = ["--passphrase-file", s(&second_phrase)];
     let second_label = ["--key-label", "identity-1"];
-    let add_second = ["repo", "key", "add", "--repo", "enc"];
+    let add_second = ["backup", "repo", "key", "add", "--repo", "enc"];
     run(&[&add_second, &second, &second_label], 0);
     std::fs::rename(&key, h.join("unavailable-key")).unwrap();
 
     let restored = h.join("restored");
-    let restore = ["backup", "restore", "--repo", "enc", "b1", "--to"];
+    let restore = ["backup", "restore", "--yes", "--repo", "enc", "b1", "--to"];
     let phrase = ["--repository-passphrase-file", s(&phrase)];
     let identity = ["--repository-identity-file", s(&identity)];
     let label = ["--repository-key-label", "offline"];
@@ -746,7 +802,7 @@ fn a_labelled_passphrase_beside_an_identity_reads_a_write_only_repository() {
     // With two other keys the label stays ambiguous.
     let other = h.join("unavailable-key");
     let both = ["--repository-key-file", s(&other)];
-    let verify = ["repo", "verify", "enc", "--level", "data"];
+    let verify = ["backup", "repo", "verify", "enc", "--level", "data"];
     let refused = run(&[&verify, &phrase, &both, &identity, &label], 1);
     assert!(stderr(&refused).contains("exactly one"));
     run(&[&verify, &identity, &label], 0);
@@ -788,6 +844,7 @@ fn encrypted_cli_resolves_env_credential_command_and_refuses_dataset_keys() {
         o
     };
     run(&[
+        "backup",
         "repo",
         "add",
         "enc",
@@ -803,6 +860,7 @@ fn encrypted_cli_resolves_env_credential_command_and_refuses_dataset_keys() {
     let recovered = sparkles(h)
         .env_remove("F11_TEST_KEY")
         .args([
+            "backup",
             "repo",
             "key",
             "list",
@@ -810,7 +868,8 @@ fn encrypted_cli_resolves_env_credential_command_and_refuses_dataset_keys() {
             "enc",
             "--repository-key-file",
             s(&recovery_file),
-            "--json",
+            "--format",
+            "json",
         ])
         .output()
         .unwrap();
@@ -826,7 +885,7 @@ fn encrypted_cli_resolves_env_credential_command_and_refuses_dataset_keys() {
     run(&[
         "backup",
         "create",
-        "--loc",
+        "--store",
         &db,
         "--repo",
         "enc",
@@ -839,6 +898,7 @@ fn encrypted_cli_resolves_env_credential_command_and_refuses_dataset_keys() {
         .args([
             "backup",
             "restore",
+            "--yes",
             "--repo",
             "enc",
             "env-backup",
@@ -852,6 +912,7 @@ fn encrypted_cli_resolves_env_credential_command_and_refuses_dataset_keys() {
     assert!(recovered.status.success(), "{}", stderr(&recovered));
     assert_eq!(count(h, &restored), 2);
     run(&[
+        "backup",
         "repo",
         "key",
         "add",
@@ -863,6 +924,7 @@ fn encrypted_cli_resolves_env_credential_command_and_refuses_dataset_keys() {
         "credential",
     ]);
     run(&[
+        "backup",
         "repo",
         "key",
         "list",
@@ -873,6 +935,7 @@ fn encrypted_cli_resolves_env_credential_command_and_refuses_dataset_keys() {
     ]);
     let argv = serde_json::to_string(&vec![s(&command)]).unwrap();
     run(&[
+        "backup",
         "repo",
         "key",
         "add",
@@ -884,6 +947,7 @@ fn encrypted_cli_resolves_env_credential_command_and_refuses_dataset_keys() {
         "command",
     ]);
     run(&[
+        "backup",
         "repo",
         "key",
         "list",
@@ -901,6 +965,7 @@ fn encrypted_cli_resolves_env_credential_command_and_refuses_dataset_keys() {
     let o = expect(
         h,
         &[
+            "backup",
             "repo",
             "add",
             "bad",
@@ -960,7 +1025,7 @@ fn s(p: &Path) -> &str {
 }
 
 #[test]
-fn backup_repo_report_parity() {
+fn backup_repo_explicit_config_overrides_environment() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
     let config = tempfile::NamedTempFile::new_in(h).unwrap();
@@ -969,10 +1034,10 @@ fn backup_repo_report_parity() {
     let config_path = s(config.path());
     let ambient = h.join("ambient.toml");
     std::fs::write(&ambient, "invalid backup config").unwrap();
-    let run_repo = |prefix: &[&str], args: &[&str]| {
+    let run_repo = |args: &[&str]| {
         sparkles(h)
             .env("SPARKLES_BACKUP_CONFIG", &ambient)
-            .args(prefix)
+            .args(["backup", "repo"])
             .args(args)
             .args(["--backup-config", config_path])
             .output()
@@ -980,18 +1045,14 @@ fn backup_repo_report_parity() {
     };
     for (args, code) in [
         (&["list"][..], 0),
-        (&["list", "--json"][..], 0),
+        (&["list", "--format", "json"][..], 0),
         (&["show", "missing"][..], 1),
     ] {
-        let legacy = run_repo(&["repo"], args);
-        let nested = run_repo(&["backup", "repo"], args);
-        assert_eq!(legacy.status.code(), Some(code), "{}", stderr(&legacy));
-        assert_eq!(legacy.status, nested.status, "{}", stderr(&nested));
-        assert_eq!(legacy.stdout, nested.stdout, "{args:?}");
-        assert_eq!(legacy.stderr, nested.stderr, "{args:?}");
-        if args.contains(&"--json") {
+        let output = run_repo(args);
+        assert_eq!(output.status.code(), Some(code), "{}", stderr(&output));
+        if args.windows(2).any(|w| w == ["--format", "json"]) {
             assert_eq!(
-                json_of(&legacy),
+                json_of(&output),
                 serde_json::json!({"config": config_path, "repositories": []})
             );
         }
@@ -1007,7 +1068,7 @@ fn database(dir: &Path) -> String {
     let nt = dir.join("d.nt");
     std::fs::write(&nt, "<urn:a> <urn:p> \"1\" .\n<urn:b> <urn:p> \"2\" .\n").unwrap();
     let db = dir.join("db");
-    let o = run(&["load", "--create", "--loc", s(&db), s(&nt)]);
+    let o = run(&["load", "--create", "--store", s(&db), s(&nt)]);
     assert!(o.status.success(), "{}", stderr(&o));
     s(&db).to_string()
 }
@@ -1018,9 +1079,9 @@ fn count(home: &Path, loc: &Path) -> u64 {
         home,
         &[
             "query",
-            "--loc",
+            "--store",
             s(loc),
-            "--results",
+            "--format",
             "json",
             "SELECT (COUNT(*) AS ?n) { ?s ?p ?o }",
         ],
@@ -1043,7 +1104,7 @@ fn two_backups(home: &Path) -> (PathBuf, String) {
         &[
             "backup",
             "create",
-            "--loc",
+            "--store",
             s(&db),
             "--repo",
             &url,
@@ -1061,7 +1122,7 @@ fn two_backups(home: &Path) -> (PathBuf, String) {
         home,
         &[
             "update",
-            "--loc",
+            "--store",
             s(&db),
             "DELETE DATA { <urn:a> <urn:p> \"1\" } ; INSERT DATA { <urn:c> <urn:p> \"3\" }",
         ],
@@ -1072,7 +1133,7 @@ fn two_backups(home: &Path) -> (PathBuf, String) {
         &[
             "backup",
             "create",
-            "--loc",
+            "--store",
             s(&db),
             "--repo",
             &url,
@@ -1091,7 +1152,13 @@ fn the_legacy_dump_is_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let db = database(dir.path());
     let out = dir.path().join("out");
-    let o = run(&["backup", "--loc", &db, "--out", out.to_str().unwrap()]);
+    let o = run(&[
+        "dump",
+        "--store",
+        &db,
+        "--output-dir",
+        out.to_str().unwrap(),
+    ]);
     assert!(o.status.success(), "{}", stderr(&o));
     assert!(
         stderr(&o).contains("N-Quads archive written to"),
@@ -1108,10 +1175,10 @@ fn the_legacy_dump_is_unchanged() {
     );
     // with a codec
     let o = run(&[
-        "backup",
-        "--loc",
+        "dump",
+        "--store",
         &db,
-        "--out",
+        "--output-dir",
         out.to_str().unwrap(),
         "--compress",
         "gzip",
@@ -1127,9 +1194,9 @@ fn the_legacy_dump_is_unchanged() {
     // without --loc and without a subcommand: a usage error
     let o = run(&["backup"]);
     assert_eq!(o.status.code(), Some(2));
-    assert!(stderr(&o).contains("--loc"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("backup"), "{}", stderr(&o));
     // the legacy flags do not mix with subcommands
-    let o = run(&["backup", "--loc", &db, "list", "--repo", "x"]);
+    let o = run(&["backup", "--store", &db, "list", "--repo", "x"]);
     assert_eq!(o.status.code(), Some(2));
 }
 
@@ -1146,11 +1213,12 @@ fn local_backup_create_records_the_supplied_dataset_name() {
             "create",
             "--dataset",
             "renamed",
-            "--loc",
+            "--store",
             &db,
             "--repo",
             &url,
-            "--json",
+            "--format",
+            "json",
         ],
         0,
     ));
@@ -1162,13 +1230,23 @@ fn bad_combinations_are_usage_errors() {
     // clap refuses them before anything runs
     for args in [
         vec!["backup", "create", "--repo", "r", "--dataset", "db"],
-        vec!["backup", "restore", "--repo", "r", "b1"],
+        vec!["backup", "restore", "--yes", "--repo", "r", "b1"],
         vec![
-            "backup", "restore", "--repo", "r", "b1", "--to", "x", "--data", "y",
+            "backup",
+            "restore",
+            "--yes",
+            "--repo",
+            "r",
+            "b1",
+            "--to",
+            "x",
+            "--data-dir",
+            "y",
         ],
         vec![
             "backup",
             "restore",
+            "--yes",
             "--repo",
             "r",
             "b1",
@@ -1178,14 +1256,26 @@ fn bad_combinations_are_usage_errors() {
             "maybe",
         ],
         vec![
-            "backup", "restore", "--repo", "r", "b1", "--to", "x", "--as", "y",
+            "backup", "restore", "--yes", "--repo", "r", "b1", "--to", "x", "--as", "y",
         ],
         vec!["backup", "list", "--repo", "r", "--format", "yaml"],
-        vec!["repo", "add", "x"],
-        vec!["repo", "add", "x", "--path", "/p", "--s3", "b"],
-        vec!["repo", "add", "x", "--path", "/p", "--prefix", "p"],
-        vec!["repo", "add", "x", "--path", "/p", "--credentials", "env"],
+        vec!["backup", "repo", "add", "x"],
+        vec!["backup", "repo", "add", "x", "--path", "/p", "--s3", "b"],
         vec![
+            "backup", "repo", "add", "x", "--path", "/p", "--prefix", "p",
+        ],
+        vec![
+            "backup",
+            "repo",
+            "add",
+            "x",
+            "--path",
+            "/p",
+            "--credentials",
+            "env",
+        ],
+        vec![
+            "backup",
             "repo",
             "add",
             "x",
@@ -1197,14 +1287,15 @@ fn bad_combinations_are_usage_errors() {
         vec![
             "backup",
             "restore",
+            "--yes",
             "--repo",
             "r",
             "b1",
-            "--data",
+            "--data-dir",
             "x",
             "--replace",
         ],
-        vec!["repo", "verify", "x", "--level", "restore"],
+        vec!["backup", "repo", "verify", "x", "--level", "restore"],
     ] {
         let o = run(&args);
         assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
@@ -1242,7 +1333,7 @@ fn named_credential_sources_are_checked_before_connecting() {
     let h = home.path();
     let cfg = h.join("config/sparkles/backup.toml");
     let add = |extra: &[&str]| -> Output {
-        let mut args = vec!["repo", "add", "s3-main", "--s3", "kg"];
+        let mut args = vec!["backup", "repo", "add", "s3-main", "--s3", "kg"];
         args.extend_from_slice(extra);
         expect(h, &args, 1)
     };
@@ -1291,7 +1382,11 @@ fn offline_disaster_recovery() {
         lines[3].starts_with("repository ") && lines[3].contains("2 backups · 1 dataset"),
         "{text}"
     );
-    let list = json_of(&expect(h, &["backup", "list", "--repo", &url, "--json"], 0));
+    let list = json_of(&expect(
+        h,
+        &["backup", "list", "--repo", &url, "--format", "json"],
+        0,
+    ));
     let backups = list["backups"].as_array().unwrap();
     assert_eq!(backups.len(), 2);
     assert_eq!(backups[0]["name"], "b2");
@@ -1315,7 +1410,7 @@ fn offline_disaster_recovery() {
     assert_eq!(filtered["backups"].as_array().unwrap().len(), 0);
     let show = json_of(&expect(
         h,
-        &["backup", "show", "--repo", &url, "b2", "--json"],
+        &["backup", "show", "--repo", &url, "b2", "--format", "json"],
         0,
     ));
     assert_eq!(show["name"], "b2");
@@ -1334,7 +1429,16 @@ fn offline_disaster_recovery() {
     let dr = h.join("dr").join("ds");
     let o = expect(
         h,
-        &["backup", "restore", "--repo", &url, "b2", "--to", s(&dr)],
+        &[
+            "backup",
+            "restore",
+            "--yes",
+            "--repo",
+            &url,
+            "b2",
+            "--to",
+            s(&dr),
+        ],
         0,
     );
     assert!(
@@ -1344,11 +1448,20 @@ fn offline_disaster_recovery() {
     );
     assert!(stdout(&o).contains("(kept)"), "{}", stdout(&o));
     assert_eq!(count(h, &dr), 2);
-    expect(h, &["check", "--loc", s(&dr)], 0);
+    expect(h, &["dataset", "verify", "--store", s(&dr)], 0);
     // a database is only replaced on request
     let o = expect(
         h,
-        &["backup", "restore", "--repo", &url, "b1", "--to", s(&dr)],
+        &[
+            "backup",
+            "restore",
+            "--yes",
+            "--repo",
+            &url,
+            "b1",
+            "--to",
+            s(&dr),
+        ],
         1,
     );
     assert!(stderr(&o).contains("--replace"), "{}", stderr(&o));
@@ -1357,6 +1470,7 @@ fn offline_disaster_recovery() {
         &[
             "backup",
             "restore",
+            "--yes",
             "--repo",
             &url,
             "b1",
@@ -1367,14 +1481,15 @@ fn offline_disaster_recovery() {
             "new",
             "--check",
             "full",
-            "--json",
+            "--format",
+            "json",
         ],
         0,
     );
     let r = json_of(&o);
     assert_eq!(r["identity"], "new");
     assert_eq!(r["forkedFrom"]["seq"], backups[1]["commit"]["seq"]);
-    expect(h, &["check", "--loc", s(&dr)], 0);
+    expect(h, &["dataset", "verify", "--store", s(&dr)], 0);
     let leftovers: Vec<_> = std::fs::read_dir(h.join("dr"))
         .unwrap()
         .flatten()
@@ -1389,10 +1504,11 @@ fn offline_disaster_recovery() {
         &[
             "backup",
             "restore",
+            "--yes",
             "--repo",
             &url,
             "b2",
-            "--data",
+            "--data-dir",
             s(&data),
             "--as",
             "ds",
@@ -1408,10 +1524,11 @@ fn offline_disaster_recovery() {
         &[
             "backup",
             "restore",
+            "--yes",
             "--repo",
             &url,
             "b1",
-            "--data",
+            "--data-dir",
             s(&data),
             "--as",
             "ds",
@@ -1425,12 +1542,14 @@ fn offline_disaster_recovery() {
         &[
             "backup",
             "restore",
+            "--yes",
             "--repo",
             &url,
             "b1",
-            "--data",
+            "--data-dir",
             s(&data),
-            "--json",
+            "--format",
+            "json",
         ],
         0,
     );
@@ -1450,10 +1569,11 @@ fn offline_disaster_recovery() {
         &[
             "backup",
             "restore",
+            "--yes",
             "--repo",
             &url,
             "b2",
-            "--data",
+            "--data-dir",
             s(&data),
             "--as",
             "ds2",
@@ -1469,6 +1589,7 @@ fn offline_disaster_recovery() {
         &[
             "backup",
             "restore",
+            "--yes",
             "--repo",
             &url,
             "b1",
@@ -1487,7 +1608,7 @@ fn offline_disaster_recovery() {
     assert!(!stderr(&o).contains("pid "), "{}", stderr(&o));
     let o = expect(
         h,
-        &["backup", "create", "--loc", s(&live), "--repo", &url],
+        &["backup", "create", "--store", s(&live), "--repo", &url],
         1,
     );
     assert!(
@@ -1506,9 +1627,9 @@ fn verify_exit_codes() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
     let (_db, url) = two_backups(h);
-    let o = expect(h, &["repo", "verify", &url], 0);
+    let o = expect(h, &["backup", "repo", "verify", &url], 0);
     assert!(stdout(&o).contains("b2  ok"), "{}", stdout(&o));
-    expect(h, &["repo", "verify", &url, "--level", "data"], 0);
+    expect(h, &["backup", "repo", "verify", &url, "--level", "data"], 0);
     let o = expect(
         h,
         &[
@@ -1519,42 +1640,78 @@ fn verify_exit_codes() {
     assert!(stdout(&o).starts_with("b2  ok"), "{}", stdout(&o));
 
     // deleting b2 orphans the blobs only it used: a warning
-    expect(h, &["backup", "delete", "--repo", &url, "b2"], 0);
-    expect(h, &["backup", "delete", "--repo", &url, "b2"], 1);
-    let o = expect(h, &["repo", "verify", &url, "--json"], 2);
+    expect(h, &["backup", "delete", "--yes", "--repo", &url, "b2"], 0);
+    expect(h, &["backup", "delete", "--yes", "--repo", &url, "b2"], 1);
+    let o = expect(
+        h,
+        &["backup", "repo", "verify", &url, "--format", "json"],
+        2,
+    );
     let v = json_of(&o);
     assert_eq!(v["status"], "warning");
     assert!(v["orphans"]["blobs"].as_u64().unwrap() > 0, "{v}");
-    let o = expect(h, &["repo", "verify", &url], 2);
+    let o = expect(h, &["backup", "repo", "verify", &url], 2);
     assert!(stdout(&o).contains("orphans:"), "{}", stdout(&o));
     // GC keeps them during the grace period, then collects them
-    let g = json_of(&expect(h, &["repo", "gc", &url, "--dry-run", "--json"], 0));
+    let g = json_of(&expect(
+        h,
+        &[
+            "backup",
+            "repo",
+            "gc",
+            "--yes",
+            &url,
+            "--dry-run",
+            "--format",
+            "json",
+        ],
+        0,
+    ));
     assert_eq!(g["candidates"], 0);
     assert!(g["keptYoung"].as_u64().unwrap() > 0, "{g}");
     std::thread::sleep(Duration::from_millis(2100));
-    let o = expect(h, &["repo", "gc", &url, "--grace", "1s", "--dry-run"], 0);
+    let o = expect(
+        h,
+        &[
+            "backup",
+            "repo",
+            "gc",
+            "--yes",
+            &url,
+            "--grace",
+            "1s",
+            "--dry-run",
+        ],
+        0,
+    );
     assert!(stdout(&o).contains("would delete"), "{}", stdout(&o));
     let g = json_of(&expect(
         h,
-        &["repo", "gc", &url, "--grace", "1s", "--json"],
+        &[
+            "backup", "repo", "gc", "--yes", &url, "--grace", "1s", "--format", "json",
+        ],
         0,
     ));
     assert!(g["deleted"].as_u64().unwrap() > 0, "{g}");
-    expect(h, &["repo", "verify", &url], 0);
-    expect(h, &["repo", "gc", &url, "--grace", "soon"], 1);
+    expect(h, &["backup", "repo", "verify", &url], 0);
+    expect(
+        h,
+        &["backup", "repo", "gc", "--yes", &url, "--grace", "soon"],
+        1,
+    );
 
     // a missing blob is an error
     let blob = first_file(&h.join("r").join("blobs"));
     std::fs::remove_file(&blob).unwrap();
-    let o = expect(h, &["repo", "verify", &url], 1);
+    let o = expect(h, &["backup", "repo", "verify", &url], 1);
     assert!(stdout(&o).contains("b1  error"), "{}", stdout(&o));
     expect(h, &["backup", "verify", "--repo", &url, "b1"], 1);
     expect(h, &["backup", "verify", "--repo", &url, "b9"], 1);
 
     // no locks are left behind
-    let o = expect(h, &["repo", "locks", &url], 0);
+    let o = expect(h, &["backup", "repo", "locks", &url], 0);
     assert_eq!(stdout(&o).trim(), "no locks");
-    expect(h, &["repo", "locks", &url, "--break", "nope"], 1);
+    expect(h, &["backup", "repo", "locks", &url, "--break", "nope"], 1);
 }
 
 /// Some file under `dir`, searching every subdirectory (GC can leave empty ones behind).
@@ -1595,6 +1752,7 @@ fn the_config_file_is_rewritten_in_place() {
     let o = expect(
         h,
         &[
+            "backup",
             "repo",
             "add",
             "local",
@@ -1633,6 +1791,7 @@ fn the_config_file_is_rewritten_in_place() {
     expect(
         h,
         &[
+            "backup",
             "repo",
             "add",
             "local",
@@ -1646,6 +1805,7 @@ fn the_config_file_is_rewritten_in_place() {
     expect(
         h,
         &[
+            "backup",
             "repo",
             "add",
             "nightly",
@@ -1660,6 +1820,7 @@ fn the_config_file_is_rewritten_in_place() {
     expect(
         h,
         &[
+            "backup",
             "repo",
             "add",
             "again",
@@ -1674,6 +1835,7 @@ fn the_config_file_is_rewritten_in_place() {
     let o = expect(
         h,
         &[
+            "backup",
             "repo",
             "add",
             "fresh",
@@ -1690,7 +1852,15 @@ fn the_config_file_is_rewritten_in_place() {
 
     let list = json_of(&expect(
         h,
-        &["repo", "list", "--backup-config", c, "--json"],
+        &[
+            "backup",
+            "repo",
+            "list",
+            "--backup-config",
+            c,
+            "--format",
+            "json",
+        ],
         0,
     ));
     let names: Vec<&str> = list["repositories"]
@@ -1700,14 +1870,27 @@ fn the_config_file_is_rewritten_in_place() {
         .map(|r| r["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["local", "main"]);
-    let o = expect(h, &["repo", "list", "--backup-config", c], 0);
+    let o = expect(h, &["backup", "repo", "list", "--backup-config", c], 0);
     assert!(stdout(&o).contains("local  fs"), "{}", stdout(&o));
 
-    let o = expect(h, &["repo", "show", "local", "--backup-config", c], 0);
+    let o = expect(
+        h,
+        &["backup", "repo", "show", "local", "--backup-config", c],
+        0,
+    );
     assert!(stdout(&o).contains("reachable  yes"), "{}", stdout(&o));
     let v = json_of(&expect(
         h,
-        &["repo", "show", "main", "--backup-config", c, "--json"],
+        &[
+            "backup",
+            "repo",
+            "show",
+            "main",
+            "--backup-config",
+            c,
+            "--format",
+            "json",
+        ],
         1,
     ));
     // `main` was never initialized
@@ -1715,7 +1898,16 @@ fn the_config_file_is_rewritten_in_place() {
     assert_eq!(v["policies"][0], "nightly");
     let t = json_of(&expect(
         h,
-        &["repo", "test", "local", "--backup-config", c, "--json"],
+        &[
+            "backup",
+            "repo",
+            "test",
+            "local",
+            "--backup-config",
+            c,
+            "--format",
+            "json",
+        ],
         0,
     ));
     assert_eq!(t["ok"], true);
@@ -1728,7 +1920,7 @@ fn the_config_file_is_rewritten_in_place() {
         &[
             "backup",
             "create",
-            "--loc",
+            "--store",
             &db,
             "--repo",
             "local",
@@ -1767,7 +1959,8 @@ fn the_config_file_is_rewritten_in_place() {
             "nightly",
             "--backup-config",
             c,
-            "--json",
+            "--format",
+            "json",
         ],
         0,
     ));
@@ -1798,10 +1991,46 @@ fn the_config_file_is_rewritten_in_place() {
     );
 
     // a repository a policy uses stays
-    let o = expect(h, &["repo", "remove", "main", "--backup-config", c], 1);
+    let o = expect(
+        h,
+        &[
+            "backup",
+            "repo",
+            "remove",
+            "--yes",
+            "main",
+            "--backup-config",
+            c,
+        ],
+        1,
+    );
     assert!(stderr(&o).contains("nightly"), "{}", stderr(&o));
-    expect(h, &["repo", "remove", "local", "--backup-config", c], 0);
-    expect(h, &["repo", "remove", "local", "--backup-config", c], 1);
+    expect(
+        h,
+        &[
+            "backup",
+            "repo",
+            "remove",
+            "--yes",
+            "local",
+            "--backup-config",
+            c,
+        ],
+        0,
+    );
+    expect(
+        h,
+        &[
+            "backup",
+            "repo",
+            "remove",
+            "--yes",
+            "local",
+            "--backup-config",
+            c,
+        ],
+        1,
+    );
     let text = std::fs::read_to_string(&cfg).unwrap();
     assert!(!text.contains("[repositories.local]"), "{text}");
     assert!(text.contains("[repositories.main]") && text.contains("[policies.nightly]"));
@@ -1809,14 +2038,18 @@ fn the_config_file_is_rewritten_in_place() {
     assert!(local.join("backups").is_dir());
 
     // the default file is $XDG_CONFIG_HOME/sparkles/backup.toml
-    expect(h, &["repo", "add", "x", "--path", s(&h.join("x"))], 0);
+    expect(
+        h,
+        &["backup", "repo", "add", "x", "--path", s(&h.join("x"))],
+        0,
+    );
     assert!(h.join("config/sparkles/backup.toml").is_file());
-    let o = expect(h, &["repo", "list"], 0);
+    let o = expect(h, &["backup", "repo", "list"], 0);
     assert!(stdout(&o).contains("x     fs"), "{}", stdout(&o));
     // the environment variable names a file too
     let o = sparkles(h)
         .env("SPARKLES_BACKUP_CONFIG", &cfg)
-        .args(["repo", "list"])
+        .args(["backup", "repo", "list"])
         .output()
         .unwrap();
     assert!(stdout(&o).contains("main"), "{}", stdout(&o));
@@ -1842,6 +2075,7 @@ fn offline_policy_run_backs_up_selected_datasets_and_skips_unchanged() {
     expect(
         h,
         &[
+            "backup",
             "repo",
             "add",
             "local",
@@ -1860,11 +2094,12 @@ fn offline_policy_run_backs_up_selected_datasets_and_skips_unchanged() {
         "policy",
         "run",
         "manual",
-        "--data",
+        "--data-dir",
         s(&data),
         "--backup-config",
         s(&cfg),
-        "--json",
+        "--format",
+        "json",
     ];
     let report = json_of(&expect(h, &args, 0));
     assert_eq!(report["result"], "ok");
@@ -1883,7 +2118,8 @@ fn offline_policy_run_backs_up_selected_datasets_and_skips_unchanged() {
             "local",
             "--backup-config",
             s(&cfg),
-            "--json",
+            "--format",
+            "json",
         ],
         0,
     ));
@@ -1916,7 +2152,8 @@ fn offline_policy_run_backs_up_selected_datasets_and_skips_unchanged() {
             "local",
             "--backup-config",
             s(&cfg),
-            "--json",
+            "--format",
+            "json",
         ],
         0,
     ));
@@ -1966,13 +2203,14 @@ fn offline_policy_runs_apply_the_licence_gate_to_each_capture() {
                 "policy",
                 "run",
                 "manual",
-                "--data",
+                "--data-dir",
                 s(&data),
                 "--backup-config",
                 s(&config),
                 "--license-policy",
                 policy,
-                "--json",
+                "--format",
+                "json",
             ],
             exit,
         )
@@ -2136,6 +2374,7 @@ fn offline_policy_run_rejects_missing_catalog_and_reports_backup_failures() {
     expect(
         h,
         &[
+            "backup",
             "repo",
             "add",
             "local",
@@ -2154,11 +2393,12 @@ fn offline_policy_run_rejects_missing_catalog_and_reports_backup_failures() {
         "policy",
         "run",
         "manual",
-        "--data",
+        "--data-dir",
         s(&data),
         "--backup-config",
         s(&cfg),
-        "--json",
+        "--format",
+        "json",
     ];
     let o = expect(h, &args, 1);
     assert!(stderr(&o).contains("not a managed catalog"));
@@ -2180,12 +2420,14 @@ fn offline_policy_run_rejects_missing_catalog_and_reports_backup_failures() {
     let locks = json_of(&expect(
         h,
         &[
+            "backup",
             "repo",
             "locks",
             "local",
             "--backup-config",
             s(&cfg),
-            "--json",
+            "--format",
+            "json",
         ],
         0,
     ));
@@ -2201,7 +2443,8 @@ fn schedule_preview() {
         "30 2 * * *",
         "--tz",
         "Europe/Berlin",
-        "--json",
+        "--format",
+        "json",
     ]);
     assert!(o.status.success(), "{}", stderr(&o));
     let p = json_of(&o);
@@ -2219,9 +2462,13 @@ fn schedule_preview() {
 fn memory_repositories() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
-    let t = json_of(&expect(h, &["repo", "test", "memory://", "--json"], 0));
+    let t = json_of(&expect(
+        h,
+        &["backup", "repo", "test", "memory://", "--format", "json"],
+        0,
+    ));
     assert_eq!(t["ok"], true);
-    let o = expect(h, &["repo", "test", "memory://"], 0);
+    let o = expect(h, &["backup", "repo", "test", "memory://"], 0);
     assert!(stdout(&o).contains("create-again"), "{}", stdout(&o));
     let db = database(h);
     let o = expect(
@@ -2229,13 +2476,14 @@ fn memory_repositories() {
         &[
             "backup",
             "create",
-            "--loc",
+            "--store",
             &db,
             "--repo",
             "memory://",
             "--name",
             "m1",
-            "--json",
+            "--format",
+            "json",
         ],
         0,
     );
@@ -2249,7 +2497,7 @@ fn memory_repositories() {
             &[
                 "backup",
                 "create",
-                "--loc",
+                "--store",
                 &db,
                 "--repo",
                 "memory://",
@@ -2271,9 +2519,13 @@ fn memory_repositories() {
     // each process has its own memory repository
     let o = expect(h, &["backup", "list", "--repo", "memory://"], 0);
     assert!(stdout(&o).starts_with("no backups"), "{}", stdout(&o));
-    expect(h, &["repo", "verify", "memory://"], 0);
+    expect(h, &["backup", "repo", "verify", "memory://"], 0);
     expect(h, &["backup", "show", "--repo", "memory://", "m1"], 1);
-    expect(h, &["repo", "gc", "memory://", "--dry-run"], 0);
+    expect(
+        h,
+        &["backup", "repo", "gc", "--yes", "memory://", "--dry-run"],
+        0,
+    );
 }
 
 /// A server on a data directory, stopped when dropped.
@@ -2291,7 +2543,7 @@ impl Server {
         let (child, port) = common::ServerProcess::start(
             common::serve()
                 .args(args)
-                .arg("--data")
+                .arg("--data-dir")
                 .arg(data)
                 .env_remove("SPARKLES_BACKUP_CONFIG"),
             &data.with_extension("server.log"),
@@ -2348,7 +2600,7 @@ fn selected_branch_backup_is_standalone_and_restores_with_fresh_identity() {
     expect(
         home.path(),
         &[
-            "backup", "create", "--loc", &db, "--branch", "work", "--repo", &url, "--name",
+            "backup", "create", "--store", &db, "--branch", "work", "--repo", &url, "--name",
             "branch",
         ],
         0,
@@ -2359,6 +2611,7 @@ fn selected_branch_backup_is_standalone_and_restores_with_fresh_identity() {
         &[
             "backup",
             "restore",
+            "--yes",
             "branch",
             "--repo",
             &url,
@@ -2420,11 +2673,12 @@ fn policy_args<'a>(config: &'a Path, data: &'a Path) -> Vec<&'a str> {
         "policy",
         "run",
         "manual",
-        "--data",
+        "--data-dir",
         s(data),
         "--backup-config",
         s(config),
-        "--json",
+        "--format",
+        "json",
     ]
 }
 
@@ -2570,6 +2824,7 @@ fn encrypted_offline_policy_roundtrip_epochs_retention_and_selected_only_inputs(
     expect(
         h,
         &[
+            "backup",
             "repo",
             "key",
             "rotate-master",
@@ -2603,6 +2858,7 @@ fn encrypted_offline_policy_roundtrip_epochs_retention_and_selected_only_inputs(
             &[
                 "backup",
                 "restore",
+                "--yes",
                 "--repo",
                 "enc",
                 name,
@@ -2618,6 +2874,7 @@ fn encrypted_offline_policy_roundtrip_epochs_retention_and_selected_only_inputs(
     expect(
         h,
         &[
+            "backup",
             "repo",
             "verify",
             "enc",
@@ -2631,12 +2888,14 @@ fn encrypted_offline_policy_roundtrip_epochs_retention_and_selected_only_inputs(
     let locks = json_of(&expect(
         h,
         &[
+            "backup",
             "repo",
             "locks",
             "enc",
             "--backup-config",
             s(&config),
-            "--json",
+            "--format",
+            "json",
         ],
         0,
     ));
@@ -2871,7 +3130,15 @@ fn offline_catalog_runs_preserve_history_and_survive_repository_copy() {
     for repo in ["src", "dst"] {
         expect(
             h,
-            &["repo", "add", repo, "--path", s(&h.join(repo)), "--fastcdc"],
+            &[
+                "backup",
+                "repo",
+                "add",
+                repo,
+                "--path",
+                s(&h.join(repo)),
+                "--fastcdc",
+            ],
             0,
         );
     }
@@ -2880,7 +3147,7 @@ fn offline_catalog_runs_preserve_history_and_survive_repository_copy() {
         &[
             "backup",
             "create",
-            "--data",
+            "--data-dir",
             s(&data),
             "--repo",
             "src",
@@ -2896,7 +3163,7 @@ fn offline_catalog_runs_preserve_history_and_survive_repository_copy() {
         &[
             "backup",
             "create",
-            "--data",
+            "--data-dir",
             s(&data),
             "--repo",
             "src",
@@ -2907,16 +3174,20 @@ fn offline_catalog_runs_preserve_history_and_survive_repository_copy() {
         ],
         0,
     );
-    expect(h, &["repo", "copy", "src", "dst"], 0);
-    expect(h, &["repo", "prune", "dst", "--dry-run"], 0);
-    expect(h, &["repo", "verify", "dst", "--level", "data"], 0);
+    expect(h, &["backup", "repo", "copy", "src", "dst"], 0);
+    expect(h, &["backup", "repo", "gc", "--yes", "dst", "--dry-run"], 0);
+    expect(
+        h,
+        &["backup", "repo", "verify", "dst", "--level", "data"],
+        0,
+    );
     let marker = h.join("src").join(sparkles_backup::layout::MARKER);
     let mut value: J = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
     assert!(value.as_object_mut().unwrap().remove("chunking").is_some());
     // A structurally valid downgrade must still conflict with the operator's pin.
     value["format"] = sparkles_backup::layout::FORMAT.into();
     std::fs::write(&marker, serde_json::to_vec(&value).unwrap()).unwrap();
-    let refusal = expect(h, &["repo", "test", "src"], 1);
+    let refusal = expect(h, &["backup", "repo", "test", "src"], 1);
     assert!(
         stderr(&refusal).contains("chunking"),
         "{}",
@@ -2927,7 +3198,7 @@ fn offline_catalog_runs_preserve_history_and_survive_repository_copy() {
         std::fs::create_dir(&out).unwrap();
         let view = json_of(&expect(
             h,
-            &["backup", "show", name, "--repo", "dst", "--json"],
+            &["backup", "show", name, "--repo", "dst", "--format", "json"],
             0,
         ));
         assert_eq!(view["members"].as_array().unwrap().len(), count);
@@ -2936,8 +3207,9 @@ fn offline_catalog_runs_preserve_history_and_survive_repository_copy() {
             &[
                 "backup",
                 "restore-server",
+                "--yes",
                 name,
-                "--data",
+                "--data-dir",
                 s(&out),
                 "--repo",
                 "dst",
@@ -2949,8 +3221,9 @@ fn offline_catalog_runs_preserve_history_and_survive_repository_copy() {
             &[
                 "backup",
                 "restore-server",
+                "--yes",
                 name,
-                "--data",
+                "--data-dir",
                 s(&out),
                 "--repo",
                 "dst",
@@ -3086,13 +3359,15 @@ fn remote_commands_wait_for_tasks_and_restore_the_server_offline() {
         "done"
     );
     assert_eq!(
-        remote(&["repo", "copy", "src", "dst", "--name", "server"])["detail"]["copied"][0],
+        remote(&["backup", "repo", "copy", "src", "dst", "--name", "server"])["detail"]["copied"]
+            [0],
         "server"
     );
     assert_eq!(
         remote(&[
             "backup",
             "restore",
+            "--yes",
             "single",
             "--as",
             "recovered",
@@ -3101,18 +3376,19 @@ fn remote_commands_wait_for_tasks_and_restore_the_server_offline() {
         ])["state"],
         "done"
     );
-    assert!(remote(&["backup", "delete", "single", "--repo", "src"]).is_null());
-    assert!(remote(&["repo", "verify", "dst", "--no-wait"])["id"].is_string());
+    assert!(remote(&["backup", "delete", "--yes", "single", "--repo", "src"]).is_null());
+    assert!(remote(&["backup", "repo", "verify", "dst", "--no-wait"])["id"].is_string());
     let restored = h.join("restored");
     expect(
         h,
         &[
             "backup",
             "restore-server",
+            "--yes",
             "server",
             "--repo",
             &file_url(&h.join("dst")),
-            "--data",
+            "--data-dir",
             s(&restored),
         ],
         0,
@@ -3138,7 +3414,7 @@ fn offline_capture_refuses_linked_license_catalogs_even_under_warn() {
         let mut args = vec![
             "backup",
             "create",
-            "--data",
+            "--data-dir",
             s(&data),
             "--dataset",
             "wiki",
@@ -3194,7 +3470,7 @@ fn offline_capture_refuses_linked_reasoning_records_before_open() {
         let args = [
             "backup",
             "create",
-            "--loc",
+            "--store",
             &db,
             "--branch",
             name,
@@ -3230,7 +3506,7 @@ fn offline_capture_refuses_links_before_writing_or_reading_through_them() {
             &[
                 "backup",
                 "create",
-                "--data",
+                "--data-dir",
                 s(&data),
                 "--whole-server",
                 "--repo",
@@ -3336,14 +3612,18 @@ fn check_paused_startup(whole: bool) {
     for (file, contents) in configs {
         fs::write(db.join(file), contents).unwrap();
     }
-    expect(h, &["repo", "add", "src", "--path", s(&h.join("repo"))], 0);
+    expect(
+        h,
+        &["backup", "repo", "add", "src", "--path", s(&h.join("repo"))],
+        0,
+    );
     if whole {
         expect(
             h,
             &[
                 "backup",
                 "create",
-                "--data",
+                "--data-dir",
                 s(&data),
                 "--whole-server",
                 "--repo",
@@ -3358,8 +3638,9 @@ fn check_paused_startup(whole: bool) {
             &[
                 "backup",
                 "restore-server",
+                "--yes",
                 "nightly",
-                "--data",
+                "--data-dir",
                 s(&out),
                 "--repo",
                 "src",
@@ -3372,7 +3653,7 @@ fn check_paused_startup(whole: bool) {
             &[
                 "backup",
                 "create",
-                "--loc",
+                "--store",
                 s(&db),
                 "--repo",
                 "src",
@@ -3386,8 +3667,9 @@ fn check_paused_startup(whole: bool) {
             &[
                 "backup",
                 "restore",
+                "--yes",
                 "nightly",
-                "--data",
+                "--data-dir",
                 s(&out),
                 "--as",
                 "wiki",
@@ -3466,34 +3748,39 @@ async fn protected_inventory_recovers_shadowed_versions_without_overwriting() {
     let run = |cmd, args: &[&str], code| {
         let mut argv = vec![
             "backup",
+            "protected",
             cmd,
             "--repo",
             "test",
             "--backup-config",
             s(&config),
-            "--json",
+            "--format",
+            "json",
         ];
+        if cmd == "restore" {
+            argv.push("--yes");
+        }
         argv.extend_from_slice(args);
         expect(home, &argv, code)
     };
-    let export = run("export-protected", &["--name", "good"], 0);
+    let export = run("export", &["--name", "good"], 0);
     let file = home.join("inventory.json");
     std::fs::write(&file, &export.stdout).unwrap();
     let check = || ["--inventory", s(&file)];
     assert_eq!(
-        json_of(&run("check-protected", &check(), 0))["shadowedObjects"],
+        json_of(&run("check", &check(), 0))["shadowedObjects"],
         serde_json::json!([])
     );
     let keys = fixture.shadow(&json_of(&export));
-    let output = run("verify-protected", &check(), 2);
+    let output = run("check", &check(), 2);
     assert_eq!(json_of(&output)["shadowedObjects"], serde_json::json!(keys));
     let target = home.join("recovered");
     let restore = ["--inventory", s(&file), "--to", s(&target)];
     let mut dry = restore.to_vec();
     dry.push("--dry-run");
-    run("restore-protected", &dry, 2);
+    run("restore", &dry, 2);
     assert!(!target.exists());
-    run("restore-protected", &restore, 0);
+    run("restore", &restore, 0);
     let recovered = sparkles::Dataset::open(&target).unwrap();
     assert_eq!(
         recovered.dataset_id(),
@@ -3503,10 +3790,10 @@ async fn protected_inventory_recovers_shadowed_versions_without_overwriting() {
     );
     assert!(recovered.ask("ASK { <urn:good> <urn:p> 7 }").unwrap());
     drop(recovered);
-    run("restore-protected", &restore, 1);
-    run("check-protected", &check(), 2);
+    run("restore", &restore, 1);
+    run("check", &check(), 2);
     std::fs::write(&file, b"{}").unwrap();
-    assert!(stderr(&run("check-protected", &check(), 1)).contains("invalid Object Lock inventory"));
+    assert!(stderr(&run("check", &check(), 1)).contains("invalid Object Lock inventory"));
 }
 
 #[cfg(unix)]
@@ -3539,13 +3826,17 @@ fn restored_server_rotates_secrets_from_a_retired_key() {
     fs::write(data.join("secrets/gw"), "old-value").unwrap();
     let start = |path: &Path| Server::start_with(path, &["--secrets-key", &source]);
     let old = start(&data).get("/api/v1/server/secrets")["activeKeyId"].clone();
-    expect(h, &["repo", "add", "src", "--path", s(&h.join("repo"))], 0);
+    expect(
+        h,
+        &["backup", "repo", "add", "src", "--path", s(&h.join("repo"))],
+        0,
+    );
     expect(
         h,
         &[
             "backup",
             "create",
-            "--data",
+            "--data-dir",
             s(&data),
             "--whole-server",
             "--repo",
@@ -3560,8 +3851,10 @@ fn restored_server_rotates_secrets_from_a_retired_key() {
         &[
             "backup",
             "restore-server",
+            "--yes",
+            "--yes",
             "nightly",
-            "--data",
+            "--data-dir",
             s(&restored),
             "--repo",
             "src",

@@ -29,7 +29,7 @@ fn ask(dir: &Path, ambient: Option<&str>, query: &str) -> bool {
     let result = run(
         dir,
         ambient,
-        &["query", "--loc", "db", "--results", "json", query],
+        &["query", "--store", "db", "--format", "json", query],
     );
     assert_eq!(
         result.status.code(),
@@ -47,7 +47,7 @@ fn an_ambient_server_does_not_override_explicit_local_targets() {
     let result = run(
         dir.path(),
         Some(SERVER),
-        &["update", "--create", "--loc", "db", LOCAL_WRITE],
+        &["update", "--create", "--store", "db", LOCAL_WRITE],
     );
     assert_eq!(
         result.status.code(),
@@ -69,7 +69,7 @@ fn explicit_local_and_remote_targets_refuse_before_writing() {
     let initial = run(
         dir.path(),
         None,
-        &["update", "--create", "--loc", "db", LOCAL_WRITE],
+        &["update", "--create", "--store", "db", LOCAL_WRITE],
     );
     assert_eq!(
         initial.status.code(),
@@ -83,7 +83,7 @@ fn explicit_local_and_remote_targets_refuse_before_writing() {
         None,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--server",
             SERVER,
@@ -97,7 +97,7 @@ fn explicit_local_and_remote_targets_refuse_before_writing() {
     assert_eq!((result.status.code(), wrote), (Some(2), false), "{stderr}");
     assert!(result.stdout.is_empty());
     assert!(
-        stderr.contains("--loc") && stderr.contains("--server"),
+        stderr.contains("--store") && stderr.contains("--server"),
         "{stderr}"
     );
 }

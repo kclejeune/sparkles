@@ -111,7 +111,7 @@ fn answer(json: &str) -> J {
 
 fn query(home: &Path, db: &str, fixture: &Path, q: &str, flags: &[&str]) -> J {
     let text = std::fs::read_to_string(fixture.join("queries").join(format!("{q}.rq"))).unwrap();
-    let mut args = vec!["query", "--loc", db, "--results", "json"];
+    let mut args = vec!["query", "--store", db, "--format", "json"];
     args.extend_from_slice(flags);
     args.push(&text);
     answer(&ok(home, &args))
@@ -167,13 +167,21 @@ fn every_fixture_opens_answers_writes_and_restores() {
         // inside the window, with nothing that must be upgraded first
         let plan: J = serde_json::from_str(&ok(
             h,
-            &["migrate", "--data", data_s, "--check", "--format", "json"],
+            &[
+                "dataset",
+                "migrate",
+                "--data-dir",
+                data_s,
+                "--check",
+                "--format",
+                "json",
+            ],
         ))
         .unwrap();
         for d in plan["datasets"].as_array().unwrap() {
             assert_eq!(d["inWindow"], true, "{d}");
         }
-        let o = sparkles(h, &["check", "--loc", db]);
+        let o = sparkles(h, &["dataset", "verify", "--store", db]);
         assert_ne!(
             o.status.code(),
             Some(1),
@@ -185,9 +193,10 @@ fn every_fixture_opens_answers_writes_and_restores() {
         let stored = ok(
             h,
             &[
-                "queries",
+                "graph",
+                "stored",
                 "run",
-                "--loc",
+                "--store",
                 db,
                 "adults",
                 "--set",
@@ -215,6 +224,7 @@ fn every_fixture_opens_answers_writes_and_restores() {
             &[
                 "backup",
                 "restore",
+                "--yes",
                 "--repo",
                 &repo,
                 "b1",
@@ -238,6 +248,7 @@ fn every_fixture_opens_answers_writes_and_restores() {
                 &[
                     "backup",
                     "restore",
+                    "--yes",
                     "--repo",
                     &repo,
                     "b1",
@@ -255,14 +266,14 @@ fn every_fixture_opens_answers_writes_and_restores() {
             h,
             &[
                 "update",
-                "--loc",
+                "--store",
                 db,
                 "INSERT DATA { <http://ex.org/new> <http://ex.org/p> 1 }",
             ],
         );
-        ok(h, &["compact", "--loc", db]);
+        ok(h, &["dataset", "compact", "--store", db]);
         assert_eq!(count(h, db, &fixture), before + 1);
-        let o = sparkles(h, &["check", "--loc", db]);
+        let o = sparkles(h, &["dataset", "verify", "--store", db]);
         assert_ne!(
             o.status.code(),
             Some(1),
@@ -272,7 +283,9 @@ fn every_fixture_opens_answers_writes_and_restores() {
         // the new generation's log has its header, and the dataset records this release
         let plan: J = serde_json::from_str(&ok(
             h,
-            &["migrate", "--loc", db, "--check", "--format", "json"],
+            &[
+                "dataset", "migrate", "--store", db, "--check", "--format", "json",
+            ],
         ))
         .unwrap();
         let d = &plan["datasets"][0];
@@ -300,7 +313,16 @@ fn every_pre_release_fixture_is_refused_by_the_cli() {
         let data = h.join("data");
         let db = data.join("databases/books");
         let before = std::fs::read(db.join("dataset.json")).unwrap();
-        let o = sparkles(h, &["migrate", "--data", data.to_str().unwrap(), "--check"]);
+        let o = sparkles(
+            h,
+            &[
+                "dataset",
+                "migrate",
+                "--data-dir",
+                data.to_str().unwrap(),
+                "--check",
+            ],
+        );
         assert_eq!(o.status.code(), Some(1), "{}", fixture.display());
         let out = String::from_utf8_lossy(&o.stdout);
         assert!(
@@ -308,7 +330,7 @@ fn every_pre_release_fixture_is_refused_by_the_cli() {
             "{out}"
         );
         assert!(!out.contains("`sparkles migrate`"), "{out}");
-        let o = sparkles(h, &["query", "--loc", db.to_str().unwrap(), "ASK {}"]);
+        let o = sparkles(h, &["query", "--store", db.to_str().unwrap(), "ASK {}"]);
         assert!(!o.status.success());
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(
@@ -333,7 +355,16 @@ fn a_newer_index_format_is_refused_by_name() {
     m["format_version"] = 99.into();
     std::fs::write(&meta, serde_json::to_vec(&m).unwrap()).unwrap();
 
-    let o = sparkles(h, &["migrate", "--data", data.to_str().unwrap(), "--check"]);
+    let o = sparkles(
+        h,
+        &[
+            "dataset",
+            "migrate",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--check",
+        ],
+    );
     assert_eq!(o.status.code(), Some(1));
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(
@@ -341,7 +372,7 @@ fn a_newer_index_format_is_refused_by_name() {
         "{out}"
     );
 
-    let o = sparkles(h, &["query", "--loc", db.to_str().unwrap(), "ASK {}"]);
+    let o = sparkles(h, &["query", "--store", db.to_str().unwrap(), "ASK {}"]);
     assert!(!o.status.success());
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("index version 99"), "{err}");
@@ -378,8 +409,9 @@ fn migrate_check_reports_an_interrupted_run_and_changes_nothing() {
     let o = sparkles(
         h,
         &[
+            "dataset",
             "migrate",
-            "--data",
+            "--data-dir",
             data.to_str().unwrap(),
             "--check",
             "--format",
@@ -393,7 +425,16 @@ fn migrate_check_reports_an_interrupted_run_and_changes_nothing() {
     assert!(interrupted.contains(".migrate-books"), "{out}");
     assert_eq!(v["datasets"][0]["opens"], J::Bool(false), "{out}");
     assert_eq!(std::fs::read(stale.join("partial")).unwrap(), b"partial");
-    let o = sparkles(h, &["migrate", "--data", data.to_str().unwrap(), "--check"]);
+    let o = sparkles(
+        h,
+        &[
+            "dataset",
+            "migrate",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--check",
+        ],
+    );
     assert_eq!(o.status.code(), Some(1));
     let text = String::from_utf8_lossy(&o.stdout);
     assert!(
@@ -406,8 +447,9 @@ fn migrate_check_reports_an_interrupted_run_and_changes_nothing() {
     let out = ok(
         h,
         &[
+            "dataset",
             "migrate",
-            "--data",
+            "--data-dir",
             data.to_str().unwrap(),
             "--format",
             "json",
@@ -445,7 +487,10 @@ fn check_data_skips_migration_copies() {
     }
     std::fs::create_dir(dbs.join(".migrate-other")).unwrap();
 
-    let o = sparkles(h, &["check", "--data", data.to_str().unwrap()]);
+    let o = sparkles(
+        h,
+        &["dataset", "verify", "--data-dir", data.to_str().unwrap()],
+    );
     let out = String::from_utf8_lossy(&o.stdout);
     let err = String::from_utf8_lossy(&o.stderr);
     // Older fixtures may emit warnings for rebuildable secondary index files (exit 2),
@@ -513,7 +558,18 @@ fn newer_shapes_refuse_only_their_dataset() {
         std::fs::write(&p, b).unwrap();
     }
 
-    let o = sparkles(h, &["migrate", "--data", d, "--check", "--format", "json"]);
+    let o = sparkles(
+        h,
+        &[
+            "dataset",
+            "migrate",
+            "--data-dir",
+            d,
+            "--check",
+            "--format",
+            "json",
+        ],
+    );
     assert_eq!(o.status.code(), Some(1));
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("newer release"), "{out}");
@@ -558,8 +614,9 @@ fn algo_catalog_cli_inventory_and_future_plan() {
         .unwrap();
     drop(ds);
     let args = [
+        "dataset",
         "migrate",
-        "--loc",
+        "--store",
         db.to_str().unwrap(),
         "--check",
         "--format",

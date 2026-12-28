@@ -47,7 +47,7 @@ fn serve_times_out_dripping_headers_while_answering_other_clients() {
     let dir = tempfile::tempdir().unwrap();
     let (_child, port) = common::ServerProcess::start(
         common::serve()
-            .arg("--data")
+            .arg("--data-dir")
             .arg(dir.path().join("data"))
             .args(["--http-header-timeout", "0.5", "--http-idle-timeout", "0"]),
         &dir.path().join("serve.log"),
@@ -108,7 +108,7 @@ fn check_connection_cap(flag: &str, limit: &str) {
     let log = dir.path().join("serve.log");
     let (_child, port) = common::ServerProcess::start(
         common::serve()
-            .arg("--data")
+            .arg("--data-dir")
             .arg(dir.path().join("data"))
             .args(["--metrics-addr", "127.0.0.1:0", flag, "2"]),
         &log,

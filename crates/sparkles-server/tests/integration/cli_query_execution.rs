@@ -21,14 +21,14 @@ fn a_default_local_query_matches_auto_and_rejects_eager() {
     let data = dir.path().join("data.ttl");
     std::fs::write(&data, "<urn:a> <urn:p> 1 .\n<urn:b> <urn:p> 2 .\n").unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
-    run(&["load", "--create", "--loc", &db, data.to_str().unwrap()]);
+    run(&["load", "--create", "--store", &db, data.to_str().unwrap()]);
     for format in ["json", "tsv", "csv", "xml"] {
-        let default = run(&["query", "--loc", &db, "--results", format, SELECT]);
+        let default = run(&["query", "--store", &db, "--format", format, SELECT]);
         let auto = run(&[
             "query",
-            "--loc",
+            "--store",
             &db,
-            "--results",
+            "--format",
             format,
             "--execution",
             "auto",
@@ -38,16 +38,16 @@ fn a_default_local_query_matches_auto_and_rejects_eager() {
     }
     // Omitted --execution with explicit --results text renders a padded table; explicit
     // --execution auto or streaming streams TSV.
-    let text_default = run(&["query", "--loc", &db, "--results", "text", SELECT]);
+    let text_default = run(&["query", "--store", &db, "--format", "text", SELECT]);
     assert!(
         text_default.contains('|') && text_default.contains("<urn:a>"),
         "{text_default}"
     );
     let text_auto = run(&[
         "query",
-        "--loc",
+        "--store",
         &db,
-        "--results",
+        "--format",
         "text",
         "--execution",
         "auto",
@@ -55,19 +55,19 @@ fn a_default_local_query_matches_auto_and_rejects_eager() {
     ]);
     let text_streaming = run(&[
         "query",
-        "--loc",
+        "--store",
         &db,
-        "--results",
+        "--format",
         "text",
         "--execution",
         "streaming",
         SELECT,
     ]);
-    let tsv = run(&["query", "--loc", &db, "--results", "tsv", SELECT]);
+    let tsv = run(&["query", "--store", &db, "--format", "tsv", SELECT]);
     assert_eq!(text_auto, tsv);
     assert_eq!(text_streaming, tsv);
     common::expect_exit(
-        common::cli().args(["query", "--loc", &db, "--execution", "eager", SELECT]),
+        common::cli().args(["query", "--store", &db, "--execution", "eager", SELECT]),
         2,
         &["query", "--execution", "eager"],
     );
@@ -83,16 +83,16 @@ fn progress_profiles_a_local_query_on_stderr() {
     let slow = "SELECT ?s { ?s <urn:p> ?o FILTER(<http://jena.apache.org/ARQ/function#wait>(700)) } ORDER BY ?s";
     let args = [
         "query",
-        "--data",
+        "--input",
         data,
-        "--results",
+        "--format",
         "csv",
         "--progress",
         slow,
     ];
     let out = common::expect_ok(common::cli().args(args), &args);
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let plain = ["query", "--data", data, "--results", "csv", slow];
+    let plain = ["query", "--input", data, "--format", "csv", slow];
     assert_eq!(common::stdout(&out), run(&plain), "the answer is unchanged");
     assert!(stderr.contains("running 1.0 s · 0 rows"), "{stderr}");
     let table: Vec<&str> = stderr
@@ -105,7 +105,7 @@ fn progress_profiles_a_local_query_on_stderr() {
     let hot: Vec<_> = table.iter().filter(|l| l.contains("● #1")).collect();
     assert_eq!(hot.len(), 1, "{stderr}");
 
-    let both = ["query", "--data", data, "--progress", "--explain", SELECT];
+    let both = ["query", "--input", data, "--progress", "--explain", SELECT];
     let out = common::cli().args(both).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     let remote = [
@@ -132,7 +132,7 @@ fn explain_never_executes_query_or_service() {
     let data = dir.path().join("data.ttl");
     std::fs::write(&data, "<urn:a> <urn:p> 1 .\n").unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
-    run(&["load", "--create", "--loc", &db, data.to_str().unwrap()]);
+    run(&["load", "--create", "--store", &db, data.to_str().unwrap()]);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -141,10 +141,10 @@ fn explain_never_executes_query_or_service() {
     );
     let ask_svc = format!("ASK {{ SERVICE <http://127.0.0.1:{port}/sparql> {{ ?s <urn:p> ?o }} }}");
     for args in [
-        vec!["query", "--loc", &db, "--explain", &select_svc],
+        vec!["query", "--store", &db, "--explain", &select_svc],
         vec![
             "query",
-            "--loc",
+            "--store",
             &db,
             "--explain",
             "--plan-format",
@@ -153,7 +153,7 @@ fn explain_never_executes_query_or_service() {
         ],
         vec![
             "query",
-            "--loc",
+            "--store",
             &db,
             "--explain",
             "--plan-format",
@@ -162,16 +162,16 @@ fn explain_never_executes_query_or_service() {
         ],
         vec![
             "query",
-            "--loc",
+            "--store",
             &db,
             "--explain",
-            "--results",
+            "--format",
             "json",
             &select_svc,
         ],
         vec![
             "query",
-            "--loc",
+            "--store",
             &db,
             "--execution",
             "auto",
@@ -182,7 +182,7 @@ fn explain_never_executes_query_or_service() {
         ],
         vec![
             "query",
-            "--loc",
+            "--store",
             &db,
             "--explain",
             "--plan-format",
@@ -210,15 +210,15 @@ fn a_streamed_local_query_matches_auto() {
     let data = dir.path().join("data.ttl");
     std::fs::write(&data, "<urn:a> <urn:p> 1 .\n<urn:b> <urn:p> 2 .\n").unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
-    run(&["load", "--create", "--loc", &db, data.to_str().unwrap()]);
+    run(&["load", "--create", "--store", &db, data.to_str().unwrap()]);
     for query in [SELECT, "ASK { ?s <urn:p> ?o }"] {
         for format in ["json", "tsv", "csv", "xml"] {
             let output = |execution: &str| {
                 run(&[
                     "query",
-                    "--loc",
+                    "--store",
                     &db,
-                    "--results",
+                    "--format",
                     format,
                     "--execution",
                     execution,
@@ -266,7 +266,7 @@ fn a_remote_answer_cut_off_after_it_started_fails_the_command() {
             &format!("http://127.0.0.1:{port}"),
             "--dataset",
             "ds",
-            "--results",
+            "--format",
             "tsv",
             SELECT,
         ])

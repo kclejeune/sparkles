@@ -37,12 +37,12 @@ fn database(dir: &Path, ttl: Option<&str>) {
         &[
             "update",
             "--create",
-            "--loc",
+            "--store",
             "db",
             "INSERT DATA { <urn:a> <urn:p> 1 }",
         ],
     );
-    run(dir, &["branch", "create", "--loc", "db", BRANCH]);
+    run(dir, &["branch", "create", "--store", "db", BRANCH]);
     let table = dir.join("db/branches.json");
     let mut v: Value = serde_json::from_slice(&std::fs::read(&table).unwrap()).unwrap();
     fn mark(v: &mut Value) -> bool {
@@ -146,9 +146,9 @@ fn serve(dir: &Path, extra: &[&str]) -> Running {
     let log = dir.join("serve.log");
     let (server, port) = common::ServerProcess::start(
         common::serve()
-            .arg("--data")
+            .arg("--data-dir")
             .arg(dir.join("data"))
-            .arg("--loc")
+            .arg("--mount")
             .arg(format!("db={}", dir.join("db").display()))
             .arg("--mcp")
             .args(extra)

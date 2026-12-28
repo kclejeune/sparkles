@@ -21,7 +21,7 @@ fn cli_load_modes_and_jsonld_profile() {
             .args([
                 "load",
                 "--create",
-                "--loc",
+                "--store",
                 mode,
                 "--parse-mode",
                 mode,
@@ -50,7 +50,7 @@ fn cli_load_modes_and_jsonld_profile() {
         .args([
             "load",
             "--create",
-            "--loc",
+            "--store",
             "json",
             "--parse-mode",
             "streaming",
@@ -101,22 +101,32 @@ fn stdin_needs_a_syntax_and_checked_input_has_a_hard_staging_limit() {
     let run = |flags: &[&str]| {
         pipe(
             d.path(),
-            &[&["load", "--loc", "db", "--create"][..], flags].concat(),
+            &[&["load", "--store", "db", "--create"][..], flags].concat(),
             NT,
         )
     };
     for (args, marker) in [
         (&["-"][..], "--format"),
-        (&["--format", "bogus", "-"], "unknown RDF syntax"),
+        (&["--input-format", "bogus", "-"], "unknown RDF syntax"),
         (
-            &["--format", "nt", "--parse-mode", "buffered", "-"],
+            &["--input-format", "nt", "--parse-mode", "buffered", "-"],
             "buffered",
         ),
         (
-            &["--format", "nt", "--check", "--max-stage-bytes", "2", "-"],
+            &[
+                "--input-format",
+                "nt",
+                "--check",
+                "--max-stage-bytes",
+                "2",
+                "-",
+            ],
             "--max-stage-bytes",
         ),
-        (&["--format", "nt", "-", "-"], "stdin can only be read once"),
+        (
+            &["--input-format", "nt", "-", "-"],
+            "stdin can only be read once",
+        ),
     ] {
         let out = run(args);
         assert!(expect(&out, 1).contains(marker), "{out:?}");
@@ -124,7 +134,7 @@ fn stdin_needs_a_syntax_and_checked_input_has_a_hard_staging_limit() {
         assert!(out.stdout.is_empty());
     }
     let out = run(&[
-        "--format",
+        "--input-format",
         "nt",
         "--check",
         "--max-stage-bytes",
@@ -144,11 +154,11 @@ fn mixed_local_files_and_compressed_stdin_commit_once_or_roll_back() {
             &[
                 "load",
                 "--create",
-                "--loc",
+                "--store",
                 "db",
                 "--receipt",
                 "json",
-                "--format",
+                "--input-format",
                 "application/n-quads",
                 "data.ttl",
                 "-",
@@ -202,7 +212,7 @@ fn remote_stdin_retry_is_explicit_and_never_follows_a_redirect() {
             &probe.url,
             "--dataset",
             "ds",
-            "--format",
+            "--input-format",
             "nt",
             "--receipt",
             "json",
@@ -237,7 +247,7 @@ fn remote_mixed_upload_and_streamed_patches_return_checked_receipts() {
     let (_child, port) = common::ServerProcess::start(
         common::serve()
             .args(["--mem", "ds"])
-            .arg("--data")
+            .arg("--data-dir")
             .arg(p.join("data")),
         &p.join("server.log"),
     );
@@ -266,7 +276,7 @@ fn remote_mixed_upload_and_streamed_patches_return_checked_receipts() {
     let load = |data: &[u8]| {
         run(
             "load",
-            &["data.ttl", "--format", "nt", "-"],
+            &["data.ttl", "--input-format", "nt", "-"],
             &compressed(Codec::Gzip, data),
         )
     };
@@ -285,9 +295,12 @@ fn remote_mixed_upload_and_streamed_patches_return_checked_receipts() {
     assert_eq!(loaded["receipt"]["commit"]["seq"], 1);
     assert_eq!(loaded["receipt"]["count"], 2);
     let patch = b"TX .\nA <urn:a> <urn:p> <urn:o> .\nTC .\n";
-    let applied = receipt(run("patch", &["--format", "text", "-"], patch), 0);
+    let applied = receipt(run("patch", &["--input-format", "text", "-"], patch), 0);
     assert_eq!(applied["receipt"]["commit"]["seq"], 2);
-    let aborted = receipt(run("patch", &["--format", "text", "-"], b"TX .\nTA .\n"), 0);
+    let aborted = receipt(
+        run("patch", &["--input-format", "text", "-"], b"TX .\nTA .\n"),
+        0,
+    );
     assert_eq!(aborted["outcome"], "aborted");
     assert_eq!(aborted["receipt"]["commit"]["seq"], 2);
     std::fs::write(
@@ -306,18 +319,22 @@ fn staging_limits_stop_remote_inputs_before_http_and_remove_temporary_files() {
     for (command, flags, data) in [
         (
             "load",
-            &["--format", "nt", "--replay-stdin"][..],
-            NT.to_vec(),
-        ),
-        ("load", &["--format", "nt"][..], compressed(Codec::Xz, NT)),
-        (
-            "patch",
-            &["--format", "text", "--replay-stdin"][..],
+            &["--input-format", "nt", "--replay-stdin"][..],
             NT.to_vec(),
         ),
         (
+            "load",
+            &["--input-format", "nt"][..],
+            compressed(Codec::Xz, NT),
+        ),
+        (
             "patch",
-            &["--format", "text"][..],
+            &["--input-format", "text", "--replay-stdin"][..],
+            NT.to_vec(),
+        ),
+        (
+            "patch",
+            &["--input-format", "text"][..],
             compressed(Codec::Gzip, NT),
         ),
     ] {
@@ -366,7 +383,7 @@ async fn remote_input_streams_before_eof_and_stops_on_cancellation_or_refusal() 
                 &url,
                 "--dataset",
                 "ds",
-                "--format",
+                "--input-format",
                 format,
                 "-",
             ])
@@ -433,11 +450,11 @@ fn compressed_ofn_check_charges_decoded_bytes_and_reuses_the_staged_document() {
             d.path(),
             &[
                 "load",
-                "--loc",
+                "--store",
                 "db",
                 "--create",
                 "--check",
-                "--format",
+                "--input-format",
                 "ofn",
                 "--max-stage-bytes",
                 &limit.to_string(),
@@ -488,7 +505,7 @@ fn compressed_ofn_legacy_preflight_uses_bounded_decoded_stdin() {
                 &probe.url,
                 "--dataset",
                 "ds",
-                "--format",
+                "--input-format",
                 "ofn",
                 "--max-stage-bytes",
                 &limit.to_string(),
@@ -618,7 +635,7 @@ fn load_reports_progress_on_stderr_unless_quiet() {
         (out.status, String::from_utf8(out.stderr).unwrap())
     };
 
-    let (status, err) = load(&["--loc", "a", "data.nt"]);
+    let (status, err) = load(&["--store", "a", "data.nt"]);
     assert!(status.success(), "{err}");
     assert!(err.contains("  0% parsing\n"), "{err}");
     assert!(err.contains("100% done · 1 quads\n"), "{err}");
@@ -627,17 +644,17 @@ fn load_reports_progress_on_stderr_unless_quiet() {
 
     // Several files are counted, and a pipe still gets no cursor movements.
     std::fs::write(dir.path().join("more.nt"), "<urn:s> <urn:p> <urn:o2> .\n").unwrap();
-    let (status, err) = load(&["--loc", "two", "data.nt", "more.nt"]);
+    let (status, err) = load(&["--store", "two", "data.nt", "more.nt"]);
     assert!(status.success(), "{err}");
     assert!(err.contains("  0% parsing · 0 of 2 files\n"), "{err}");
     assert!(err.contains("100% done · 2 quads\n"), "{err}");
     assert!(!err.contains(['\r', '\x1b']), "{err}");
-    let (status, err) = load(&["--quiet", "--loc", "silent", "data.nt", "more.nt"]);
+    let (status, err) = load(&["--quiet", "--store", "silent", "data.nt", "more.nt"]);
     assert!(status.success(), "{err}");
     assert_eq!(err.lines().count(), 1, "{err}");
 
     for quiet in ["--quiet", "-q"] {
-        let (status, err) = load(&[quiet, "--loc", quiet.trim_matches('-'), "data.nt"]);
+        let (status, err) = load(&[quiet, "--store", quiet.trim_matches('-'), "data.nt"]);
         assert!(status.success(), "{err}");
         assert!(!err.contains('%'), "{err}");
         // the result of the load is not progress
@@ -645,7 +662,7 @@ fn load_reports_progress_on_stderr_unless_quiet() {
         assert!(err.contains("loaded 1 quads"), "{err}");
     }
 
-    let (status, err) = load(&["--loc", "bad", "bad.nt"]);
+    let (status, err) = load(&["--store", "bad", "bad.nt"]);
     assert!(!status.success());
     assert!(!err.contains("100%"), "{err}");
 }
@@ -719,7 +736,15 @@ fn interrupted_load(signal: rustix::process::Signal, suspended: bool) -> String 
         Command::new(BIN)
             .current_dir(dir.path())
             .env_remove("RUST_LOG")
-            .args(["load", "--create", "--loc", "db", "--format", "nt", "-"])
+            .args([
+                "load",
+                "--create",
+                "--store",
+                "db",
+                "--input-format",
+                "nt",
+                "-",
+            ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(slave)

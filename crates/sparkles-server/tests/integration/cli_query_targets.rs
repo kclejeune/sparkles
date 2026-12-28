@@ -14,6 +14,45 @@ fn assert_ask(output: &std::process::Output, answer: bool) {
 }
 
 #[test]
+fn catalog_selection_keeps_an_ambient_server_out_of_reads_and_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = HttpProbe::new(None);
+    expect(
+        &run(
+            dir.path(),
+            None,
+            &["dataset", "create", "--data-dir", "catalog", "books"],
+        ),
+        0,
+    );
+    let invoke = |args: &[&str]| run(dir.path(), Some(&server.url), args);
+    expect(
+        &invoke(&[
+            "update",
+            "--dataset=books",
+            "--data-dir=catalog",
+            "INSERT DATA { <urn:a> <urn:p> 1 }",
+        ]),
+        0,
+    );
+    assert_ask(
+        &invoke(&[
+            "query",
+            "--data-dir",
+            "catalog",
+            "--dataset",
+            "books",
+            "--format=json",
+            ASK,
+        ]),
+        true,
+    );
+    let missing = invoke(&["query", "--data-dir", "catalog", "--dataset", "other", ASK]);
+    assert!(expect(&missing, 1).contains("no such persistent dataset"));
+    assert!(server.finish().is_empty());
+}
+
+#[test]
 fn local_query_uses_the_selected_branch_and_ignores_the_ambient_server() {
     let dir = tempfile::tempdir().unwrap();
     let server = HttpProbe::new(None);
@@ -22,7 +61,7 @@ fn local_query_uses_the_selected_branch_and_ignores_the_ambient_server() {
         &run(&[
             "update",
             "--create",
-            "--loc",
+            "--store",
             "db",
             "INSERT DATA { <urn:b> <urn:p> 1 }",
         ]),
@@ -32,14 +71,14 @@ fn local_query_uses_the_selected_branch_and_ignores_the_ambient_server() {
         &support::run(
             dir.path(),
             None,
-            &["branch", "create", "--loc", "db", "review"],
+            &["branch", "create", "--store", "db", "review"],
         ),
         0,
     );
     expect(
         &run(&[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "review",
@@ -48,19 +87,12 @@ fn local_query_uses_the_selected_branch_and_ignores_the_ambient_server() {
         0,
     );
     assert_ask(
-        &run(&["query", "--loc", "db", "--results", "json", ASK]),
+        &run(&["query", "--store", "db", "--format", "json", ASK]),
         false,
     );
     assert_ask(
         &run(&[
-            "query",
-            "--loc",
-            "db",
-            "--branch",
-            "review",
-            "--results",
-            "json",
-            ASK,
+            "query", "--store", "db", "--branch", "review", "--format", "json", ASK,
         ]),
         true,
     );
@@ -82,17 +114,8 @@ fn repeated_jena_data_uses_both_files_and_a_single_query_source() {
         dir.path(),
         Some(&server.url),
         &[
-            "query",
-            "--data",
-            "one.ttl",
-            "--data",
-            "two.nt",
-            "--branch",
-            "main",
-            "--results",
-            "json",
-            "--query",
-            "ask.rq",
+            "query", "--input", "one.ttl", "--input", "two.nt", "--branch", "main", "--format",
+            "json", "--file", "ask.rq",
         ],
     );
     assert_ask(&output, true);
@@ -114,7 +137,7 @@ fn bare_query_uses_empty_memory_even_with_a_saved_login() {
     )
     .unwrap();
     assert_ask(
-        &run(dir.path(), None, &["query", "--results", "json", ASK]),
+        &run(dir.path(), None, &["query", "--format", "json", ASK]),
         false,
     );
     assert!(server.finish().is_empty());
@@ -127,7 +150,7 @@ fn missing_remote_dataset_precedes_query_input() {
     let output = run(
         dir.path(),
         Some(&server.url),
-        &["query", "--query", "missing.rq"],
+        &["query", "--file", "missing.rq"],
     );
     assert_eq!(
         expect(&output, 1),
@@ -146,11 +169,11 @@ fn non_main_memory_branch_precedes_query_and_data_input() {
         Some(&server.url),
         &[
             "query",
-            "--data",
+            "--input",
             "missing.ttl",
             "--branch",
             "review",
-            "--query",
+            "--file",
             "missing.rq",
         ],
     );
@@ -181,7 +204,7 @@ fn normal_remote_query_keeps_wire_parameters_and_raw_bytes() {
             "ds",
             "--branch",
             "review",
-            "--results",
+            "--format",
             "json",
             "--timeout",
             "2.5",
@@ -203,7 +226,7 @@ fn normal_remote_query_keeps_wire_parameters_and_raw_bytes() {
             "rdfs-simple",
             "--max-derived",
             "9",
-            "--query",
+            "--file",
             "ask.rq",
         ],
     );
@@ -257,7 +280,7 @@ fn ambient_live_query_keeps_the_sse_route_and_json_lines() {
             "--live",
             "--dataset",
             "ds@review",
-            "--results",
+            "--format",
             "json",
             "ASK {}",
         ],
@@ -303,7 +326,7 @@ fn invalid_remote_url_and_path_specific_options_precede_input_and_credentials() 
             "bad://USER:SECRET@remote/?token=secret",
             "--dataset",
             "ds",
-            "--query",
+            "--file",
             "missing.rq",
         ],
     );
@@ -319,7 +342,7 @@ fn invalid_remote_url_and_path_specific_options_precede_input_and_credentials() 
             "missing.rules",
             "--rules needs a local database (--loc or --data), not --server",
         ),
-        ("--results", "unknown", "unknown result format 'unknown'"),
+        ("--format", "unknown", "unknown result format 'unknown'"),
     ] {
         let output = run(
             dir.path(),
@@ -330,7 +353,7 @@ fn invalid_remote_url_and_path_specific_options_precede_input_and_credentials() 
                 "ds",
                 flag,
                 value,
-                "--query",
+                "--file",
                 "missing.rq",
             ],
         );
@@ -347,7 +370,7 @@ fn reduced_build_refuses_normal_and_live_remote_before_query_input() {
     let server = HttpProbe::new(None);
     for mode in [&[][..], &["--live"][..]] {
         let args = [
-            &["query", "--dataset", "ds", "--query", "missing.rq"][..],
+            &["query", "--dataset", "ds", "--file", "missing.rq"][..],
             mode,
         ]
         .concat();
@@ -376,24 +399,27 @@ fn conflicting_explicit_query_targets_refuse_before_input_store_or_http() {
     let dir = tempfile::tempdir().unwrap();
     let server = HttpProbe::new(None);
     for (first, second) in [
-        (&["--loc", "missing-db"][..], &["--data", "missing.ttl"][..]),
         (
-            &["--loc", "missing-db"],
+            &["--store", "missing-db"][..],
+            &["--input", "missing.ttl"][..],
+        ),
+        (
+            &["--store", "missing-db"],
             &["--server", &server.url, "--dataset", "ds"],
         ),
-        (&["--loc", "missing-db"], &["--dataset", "ds"]),
-        (&["--loc", "missing-db"], &["--insecure-http"]),
+        (&["--store", "missing-db"], &["--dataset", "ds"]),
+        (&["--store", "missing-db"], &["--insecure-http"]),
         (
-            &["--data", "missing.ttl"],
+            &["--input", "missing.ttl"],
             &["--server", &server.url, "--dataset", "ds"],
         ),
-        (&["--data", "missing.ttl"], &["--dataset", "ds"]),
-        (&["--data", "missing.ttl"], &["--insecure-http"]),
+        (&["--input", "missing.ttl"], &["--dataset", "ds"]),
+        (&["--input", "missing.ttl"], &["--insecure-http"]),
     ] {
-        let args = [&["query", "--query", "missing.rq"][..], first, second].concat();
+        let args = [&["query", "--file", "missing.rq"][..], first, second].concat();
         assert_query_usage(
             &run(dir.path(), Some(&server.url), &args),
-            "choose one query target: --loc PATH, --data FILE, or --server URL --dataset NAME",
+            "choose one query target: --store PATH, --input FILE, --data-dir DIR --dataset NAME, --endpoint URL or --server URL --dataset NAME",
         );
     }
     assert!(!dir.path().join("missing-db").exists());
@@ -404,7 +430,7 @@ fn conflicting_explicit_query_targets_refuse_before_input_store_or_http() {
 fn dangling_remote_query_options_refuse_before_input() {
     let dir = tempfile::tempdir().unwrap();
     for options in [&["--dataset", "ds"][..], &["--insecure-http"][..]] {
-        let args = [&["query", "--query", "missing.rq"][..], options].concat();
+        let args = [&["query", "--file", "missing.rq"][..], options].concat();
         assert_query_usage(
             &run(dir.path(), None, &args),
             "remote query options require --server URL or SPARKLES_SERVER, with --dataset NAME",
@@ -424,7 +450,7 @@ fn conflicting_remote_branches_refuse_before_input_or_http() {
                 "ds@review",
                 "--branch",
                 branch,
-                "--query",
+                "--file",
                 "missing.rq",
             ][..],
             mode,
@@ -452,7 +478,7 @@ fn matching_remote_branch_selectors_use_one_qualified_path() {
             "ds@review",
             "--branch",
             "review",
-            "--results",
+            "--format",
             "json",
             ASK,
         ],
@@ -492,7 +518,7 @@ fn remote_query_refuses_explicit_local_options_even_at_their_defaults() {
         &["--service-parallel-max", "4"],
     ] {
         let args = [
-            &["query", "--dataset", "ds", "--query", "missing.rq"][..],
+            &["query", "--dataset", "ds", "--file", "missing.rq"][..],
             options,
         ]
         .concat();
@@ -527,7 +553,7 @@ fn a_remote_read_receipt_goes_to_standard_error() {
     let body = "{ \"boolean\": true }\n";
     let query = |content_type: &'static str| {
         let server = HttpProbe::with_content_type(Some(("200 OK", body)), content_type);
-        let args = ["query", "--dataset", "ds", "--results", "json", "--receipt"];
+        let args = ["query", "--dataset", "ds", "--format", "json", "--receipt"];
         let output = run(dir.path(), Some(&server.url), &[&args[..], &[ASK]].concat());
         let requests = server.finish();
         assert_eq!(requests.len(), 1);
@@ -575,14 +601,7 @@ fn live_query_refuses_options_only_used_by_normal_queries() {
         &["--memory-mb", "0"],
     ] {
         let args = [
-            &[
-                "query",
-                "--live",
-                "--dataset",
-                "ds",
-                "--query",
-                "missing.rq",
-            ][..],
+            &["query", "--live", "--dataset", "ds", "--file", "missing.rq"][..],
             options,
         ]
         .concat();
@@ -612,23 +631,23 @@ fn dataset_default_applies_only_to_remote_dataset_commands() {
             .output()
             .unwrap()
     };
-    assert_ask(&invoke(&["query", "--results", "json", ASK]), false);
+    assert_ask(&invoke(&["query", "--format", "json", ASK]), false);
     assert_ask(
-        &invoke(&["query", "--dataset", "explicit", "--results", "json", ASK]),
+        &invoke(&["query", "--dataset", "explicit", "--format", "json", ASK]),
         false,
     );
     expect(
         &invoke(&[
             "update",
             "--create",
-            "--loc",
+            "--store",
             "db",
             "INSERT DATA { <urn:a> <urn:p> 1 }",
         ]),
         0,
     );
     assert_ask(
-        &invoke(&["query", "--loc", "db", "--results", "json", ASK]),
+        &invoke(&["query", "--store", "db", "--format", "json", ASK]),
         true,
     );
     let requests = probe.finish();

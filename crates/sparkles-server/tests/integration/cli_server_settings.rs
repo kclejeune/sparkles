@@ -31,7 +31,7 @@ impl Server {
     fn start(data: &Path, extra: &[&str], log: &Path) -> Server {
         let (child, port) = common::ServerProcess::start(
             common::serve()
-                .arg("--data")
+                .arg("--data-dir")
                 .arg(data)
                 .args(extra)
                 .env_remove("SPARKLES_BACKUP_CONFIG")
@@ -217,7 +217,7 @@ fn server_settings_restart_reload_and_log() {
         )
         .unwrap();
         Command::new(BIN)
-            .args(["settings", "check"])
+            .args(["config", "check"])
             .arg(&settings)
             .arg("--model-config")
             .arg(&cfg)
@@ -464,22 +464,28 @@ fn global_settings_and_secrets_commands() {
     };
 
     // get --global: every field with its source, the lock among them
-    let o = run(&["settings", "get", "--global"], "").ok();
+    let o = run(&["config", "show", "--scope", "server"], "").ok();
     assert!(o.stdout.starts_with("models on the server"), "{}", o.stdout);
     assert!(line(&o.stdout, "providers.gw.endpoint").contains("locked"));
     assert!(line(&o.stdout, "providers.gw.kind").contains("declared"));
-    let j = run(&["settings", "get", "--global", "models", "--json"], "")
-        .ok()
-        .json();
+    let j = run(
+        &[
+            "config", "show", "--scope", "server", "models", "--format", "json",
+        ],
+        "",
+    )
+    .ok()
+    .json();
     assert_eq!(j["scope"], "server");
     assert_eq!(j["overrides"], json!([]));
 
     // set --global: a budget and a role list; the locked endpoint is refused
     let o = run(
         &[
-            "settings",
+            "config",
             "set",
-            "--global",
+            "--scope",
+            "server",
             "models.providers.gw.budget.tokensPerDay=5000",
             r#"models.roles.draft=[{"provider":"gw","model":"m2"}]"#,
         ],
@@ -494,9 +500,10 @@ fn global_settings_and_secrets_commands() {
     );
     let o = run(
         &[
-            "settings",
+            "config",
             "set",
-            "--global",
+            "--scope",
+            "server",
             "models.providers.gw.endpoint=http://127.0.0.1:1/v1",
         ],
         "",
@@ -508,20 +515,24 @@ fn global_settings_and_secrets_commands() {
         o.stderr
     );
     // the role list now overrides the declared one, and get says so
-    let o = run(&["settings", "get", "--global", "models"], "").ok();
+    let o = run(&["config", "show", "--scope", "server", "models"], "").ok();
     let draft = line(&o.stdout, "roles.draft");
     assert!(
         draft.contains(r#"runtime, overrides declared [{"model":"m","provider":"gw"}]"#),
         "{draft}"
     );
-    let o = run(&["settings", "get", "--global", "--layer", "runtime"], "").ok();
+    let o = run(
+        &["config", "show", "--scope", "server", "--layer", "runtime"],
+        "",
+    )
+    .ok();
     assert!(
         line(&o.stdout, "roles.draft").contains("(overrides declared"),
         "{}",
         o.stdout
     );
     // diff --global lists both changes
-    let o = run(&["settings", "diff", "--global"], "").ok();
+    let o = run(&["config", "diff", "--scope", "server"], "").ok();
     assert!(
         o.stdout.contains(
             r#"server models.roles.draft: runtime [{"model":"m2","provider":"gw"}], declared [{"model":"m","provider":"gw"}]"#
@@ -537,7 +548,11 @@ fn global_settings_and_secrets_commands() {
         o.stdout
     );
     // reset --global says which value applies now
-    let o = run(&["settings", "reset", "--global", "models.roles.draft"], "").ok();
+    let o = run(
+        &["config", "reset", "--scope", "server", "models.roles.draft"],
+        "",
+    )
+    .ok();
     assert!(
         o.stdout.contains(
             r#"models.roles.draft on the server = [{"model":"m","provider":"gw"}], the declared value applies"#
@@ -547,9 +562,10 @@ fn global_settings_and_secrets_commands() {
     );
     let o = run(
         &[
-            "settings",
+            "config",
             "reset",
-            "--global",
+            "--scope",
+            "server",
             "models.providers.gw.budget.tokensPerDay",
         ],
         "",
@@ -561,12 +577,12 @@ fn global_settings_and_secrets_commands() {
         o.stdout
     );
     // the dataset form names --global for a server-wide kind
-    let o = run(&["settings", "get", "models"], "");
+    let o = run(&["config", "show", "--dataset", "models"], "");
     assert_eq!(o.code, Some(1));
-    assert!(o.stderr.contains("--global"), "{}", o.stderr);
+    assert!(o.stderr.contains("--scope server"), "{}", o.stderr);
 
     // secrets: list, set from standard input, unset
-    let o = run(&["secrets", "list"], "").ok();
+    let o = run(&["server", "secrets", "list"], "").ok();
     let gw = line(&o.stdout, "gw");
     assert!(gw.contains("declared"), "{}", o.stdout);
     // a server without --secrets-key seals with a key it generates, and the list says
@@ -576,7 +592,7 @@ fn global_settings_and_secrets_commands() {
     } else {
         assert!(o.stdout.contains("kept unencrypted"), "{}", o.stdout);
     }
-    let o = run(&["secrets", "set", "gw"], &format!("{CLI_KEY}\n")).ok();
+    let o = run(&["server", "secrets", "set", "gw"], &format!("{CLI_KEY}\n")).ok();
     assert!(
         o.stdout.contains("stored a runtime value for secret gw"),
         "{}",
@@ -598,7 +614,9 @@ fn global_settings_and_secrets_commands() {
         seen.lock().unwrap().last().cloned().unwrap_or_default(),
         format!("Bearer {CLI_KEY}")
     );
-    let j = run(&["secrets", "list", "--json"], "").ok().json();
+    let j = run(&["server", "secrets", "list", "--format", "json"], "")
+        .ok()
+        .json();
     if cfg!(feature = "backup") {
         assert_eq!(j["storage"], "sealed", "{j}");
         assert_eq!(j["keySource"], "generated", "{j}");
@@ -611,19 +629,19 @@ fn global_settings_and_secrets_commands() {
     assert!(gw["setAt"].is_string(), "{j}");
     assert_eq!(gw["overridden"], false);
     assert_eq!(gw["providers"], json!(["gw"]));
-    let o = run(&["secrets", "list"], "").ok();
+    let o = run(&["server", "secrets", "list"], "").ok();
     assert!(
         line(&o.stdout, "gw").contains("overrides the declared source"),
         "{}",
         o.stdout
     );
     // an empty value and a bad name are refused before anything is sent
-    let o = run(&["secrets", "set", "gw"], "\n");
+    let o = run(&["server", "secrets", "set", "gw"], "\n");
     assert_eq!(o.code, Some(1));
     assert!(o.stderr.contains("no value"), "{}", o.stderr);
-    let o = run(&["secrets", "set", ".bad"], "x\n");
+    let o = run(&["server", "secrets", "set", ".bad"], "x\n");
     assert_eq!(o.code, Some(1));
-    let o = run(&["secrets", "unset", "gw"], "").ok();
+    let o = run(&["server", "secrets", "unset", "gw"], "").ok();
     assert!(
         o.stdout.contains("the declared source applies; used by gw"),
         "{}",
@@ -670,9 +688,10 @@ fn provider_presets_and_insecure_warning() {
     };
 
     let o = run(&[
-        "settings",
+        "config",
         "set",
-        "--global",
+        "--scope",
+        "server",
         "--preset",
         "anthropic",
         "claude",
@@ -702,9 +721,10 @@ fn provider_presets_and_insecure_warning() {
     );
     // the assignments replace the preset's fields
     run(&[
-        "settings",
+        "config",
         "set",
-        "--global",
+        "--scope",
+        "server",
         "--preset",
         "openai",
         "oai",
@@ -722,7 +742,7 @@ fn provider_presets_and_insecure_warning() {
         })
     );
     let j = run(&[
-        "settings", "set", "--global", "--preset", "ollama", "local", "--json",
+        "config", "set", "--scope", "server", "--preset", "ollama", "local", "--format", "json",
     ])
     .ok()
     .json();
@@ -738,9 +758,10 @@ fn provider_presets_and_insecure_warning() {
 
     // refusals: a provider that exists, an unknown preset, tls on http, no --global
     let o = run(&[
-        "settings",
+        "config",
         "set",
-        "--global",
+        "--scope",
+        "server",
         "--preset",
         "anthropic",
         "claude",
@@ -751,13 +772,16 @@ fn provider_presets_and_insecure_warning() {
         "{}",
         o.stderr
     );
-    let o = run(&["settings", "set", "--global", "--preset", "gateway", "gw2"]);
+    let o = run(&[
+        "config", "set", "--scope", "server", "--preset", "gateway", "gw2",
+    ]);
     assert_eq!(o.code, Some(1));
     assert!(o.stderr.contains("no preset named"), "{}", o.stderr);
     let o = run(&[
-        "settings",
+        "config",
         "set",
-        "--global",
+        "--scope",
+        "server",
         "--preset",
         "ollama",
         "local2",
@@ -766,14 +790,15 @@ fn provider_presets_and_insecure_warning() {
     assert_eq!(o.code, Some(1));
     assert!(o.stderr.contains("https endpoints only"), "{}", o.stderr);
     assert_eq!(provider("local2"), J::Null);
-    let o = run(&["settings", "set", "--preset", "ollama", "x"]);
+    let o = run(&["config", "set", "--preset", "ollama", "x"]);
     assert_eq!(o.code, Some(2), "{}", o.stderr);
 
     // certificate checks off: unverified in GET /api/v1/server/models, and a warning in the log
     run(&[
-        "settings",
+        "config",
         "set",
-        "--global",
+        "--scope",
+        "server",
         "models.providers.oai.tls.insecureSkipVerify=true",
     ])
     .ok();
@@ -848,7 +873,7 @@ fn secrets_key_none_and_unseal() {
     test(&s);
     let unseal = || {
         Command::new(BIN)
-            .args(["secrets", "unseal", "--data"])
+            .args(["server", "secrets", "unseal", "--data-dir"])
             .arg(&data)
             .env_remove("SPARKLES_SECRETS_KEY")
             .output()
@@ -894,7 +919,7 @@ fn rekey_guidance_never_echoes_a_command_key_source() {
         .expect("an absolute printf executable on PATH");
     let source = format!("command:{}", json!([printf, "%s", key_hex]));
     let output = Command::new(BIN)
-        .args(["secrets", "rekey", "--data"])
+        .args(["server", "secrets", "rekey", "--data-dir"])
         .arg(&data)
         .args(["--new-key", &source])
         .env_remove("SPARKLES_BACKUP_CONFIG")
@@ -926,7 +951,7 @@ fn rekey_guidance_never_echoes_a_command_key_source() {
     assert!(stdout.contains("sealed 1 value(s)"));
     // The same command source opens the value through the supported offline CLI.
     let opened = Command::new(BIN)
-        .args(["secrets", "unseal", "--data"])
+        .args(["server", "secrets", "unseal", "--data-dir"])
         .arg(&data)
         .args(["--secrets-key", &source])
         .env_remove("SPARKLES_BACKUP_CONFIG")
@@ -1016,9 +1041,9 @@ fn online_ring_rotation_and_recovery_kit() {
     fs::write(backup.join("repositories.json"), repositories.to_string()).unwrap();
     let out = root.path().join("kit");
     let result = Command::new(BIN)
-        .args(["secrets", "recovery-kit", "--data"])
+        .args(["server", "secrets", "rekey", "--recovery-kit", "--data-dir"])
         .arg(&data)
-        .arg("--out")
+        .arg("--output")
         .arg(&out)
         .output()
         .unwrap();
@@ -1073,9 +1098,9 @@ fn generated_recovery_kit_is_private_exclusive_and_online() {
     assert!(!status.to_string().contains(key.trim()));
     let kit = |out: &Path| {
         Command::new(BIN)
-            .args(["secrets", "recovery-kit", "--data-dir"])
+            .args(["server", "secrets", "rekey", "--recovery-kit", "--data-dir"])
             .arg(&data)
-            .arg("--out")
+            .arg("--output")
             .arg(out)
             .output()
             .unwrap()
@@ -1114,9 +1139,9 @@ fn generated_recovery_inventory_can_be_retried_without_another_secret_edit() {
     let out = root.path().join("kit");
     let kit = || {
         Command::new(BIN)
-            .args(["secrets", "recovery-kit", "--data-dir"])
+            .args(["server", "secrets", "rekey", "--recovery-kit", "--data-dir"])
             .arg(&data)
-            .arg("--out")
+            .arg("--output")
             .arg(&out)
             .output()
             .unwrap()

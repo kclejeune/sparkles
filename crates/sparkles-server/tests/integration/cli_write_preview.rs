@@ -35,19 +35,19 @@ fn ok(dir: &Path, args: &[&str]) -> Output {
 }
 
 fn preview(dir: &Path, loc: &str, text: &str, extra: &[&str], status: i32) -> Value {
-    let args = &["update", "--loc", loc, "--dry-run", "--format", "json"];
+    let args = &["update", "--store", loc, "--dry-run", "--format", "json"];
     let output = invoke(dir, &[args.as_slice(), extra, &[text]].concat());
     expect(&output, status);
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
 fn seed(dir: &Path, branch: bool) -> Option<PathBuf> {
-    ok(dir, &["update", "--create", "--loc", "db", SEED]);
+    ok(dir, &["update", "--create", "--store", "db", SEED]);
     if branch {
-        ok(dir, &["branch", "create", "--loc", "db", "review"]);
+        ok(dir, &["branch", "create", "--store", "db", "review"]);
         ok(
             dir,
-            &["update", "--loc", "db", "--branch", "review", BRANCH_EDIT],
+            &["update", "--store", "db", "--branch", "review", BRANCH_EDIT],
         );
         Some(settle(&dir.join("db"), Some("review")).unwrap())
     } else {
@@ -200,7 +200,7 @@ fn named_branch_preview_uses_its_head_and_does_not_publish() {
         d,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "review",
@@ -258,7 +258,7 @@ fn explicit_local_preview_ignores_ambient_and_reports_rollback_in_text() {
         Some("invalid://remote"),
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--dry-run",
             "--changes",
@@ -292,7 +292,7 @@ fn missing_preview_file_precedes_credentials_and_connections() {
             "--dataset",
             "ds",
             "--dry-run",
-            "--update",
+            "--file",
             "missing.rq",
         ];
         let output = run(d, ambient, &[args.as_slice(), flags].concat());
@@ -319,7 +319,7 @@ fn invalid_preview_options_cannot_open_the_store() {
     ] {
         let output = invoke(
             d,
-            &[&["update", "--loc", "missing"][..], flags, &[CANDIDATE]].concat(),
+            &[&["update", "--store", "missing"][..], flags, &[CANDIDATE]].concat(),
         );
         expect(&output, 2);
         assert!(output.stdout.is_empty());
@@ -330,7 +330,7 @@ fn invalid_preview_options_cannot_open_the_store() {
         &[
             "update",
             "--create",
-            "--loc",
+            "--store",
             "db",
             "--commit-digests",
             SEED,
@@ -350,7 +350,7 @@ fn preview_requires_an_existing_root_and_selected_member() {
     let empty = d.join("empty");
     fs::create_dir(&empty).unwrap();
     for path in ["missing", "empty"] {
-        let output = invoke(d, &["update", "--loc", path, "--dry-run", CANDIDATE]);
+        let output = invoke(d, &["update", "--store", path, "--dry-run", CANDIDATE]);
         expect(&output, 1);
         assert!(output.stdout.is_empty());
     }
@@ -360,8 +360,8 @@ fn preview_requires_an_existing_root_and_selected_member() {
     let member = seed(d, true).unwrap();
     let relative = member.strip_prefix(d).unwrap().to_str().unwrap();
     for flags in [
-        &["--loc", relative][..],
-        &["--loc", "db", "--branch", "missing"],
+        &["--store", relative][..],
+        &["--store", "db", "--branch", "missing"],
     ] {
         let output = invoke(
             d,
@@ -380,7 +380,7 @@ fn preview_requires_an_existing_root_and_selected_member() {
         d,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "review",
@@ -414,7 +414,7 @@ fn preview_requires_an_existing_root_and_selected_member() {
         d,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "review",
@@ -430,7 +430,7 @@ fn preview_requires_an_existing_root_and_selected_member() {
         d,
         &[
             "query",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "review",
@@ -461,7 +461,7 @@ fn preview_confines_redirected_storage_locks_and_current() {
     let saved_root_lock = fs::read(root.join("sparkles.lock")).unwrap();
     fs::remove_file(root.join("sparkles.lock")).unwrap();
     symlink(&sentinel, root.join("sparkles.lock")).unwrap();
-    let output = invoke(d, &["update", "--loc", "db", "--dry-run", CANDIDATE]);
+    let output = invoke(d, &["update", "--store", "db", "--dry-run", CANDIDATE]);
     expect(&output, 1);
     assert!(output.stdout.is_empty());
     assert_eq!(fs::read(&sentinel).unwrap(), sentinel_bytes);
@@ -479,7 +479,7 @@ fn preview_confines_redirected_storage_locks_and_current() {
     outside_wal_bytes.extend_from_slice(sentinel_bytes);
     fs::write(&outside_gen_wal, &outside_wal_bytes).unwrap();
     fs::write(root.join("CURRENT"), b"../outside-gen\n").unwrap();
-    let output = invoke(d, &["update", "--loc", "db", "--dry-run", CANDIDATE]);
+    let output = invoke(d, &["update", "--store", "db", "--dry-run", CANDIDATE]);
     expect(&output, 1);
     assert!(output.stdout.is_empty());
     assert_eq!(fs::read(&outside_gen_wal).unwrap(), outside_wal_bytes);
@@ -488,7 +488,7 @@ fn preview_confines_redirected_storage_locks_and_current() {
     let saved_gen = d.join("saved-gen");
     fs::rename(&real_gen, &saved_gen).unwrap();
     symlink(&outside_gen, &real_gen).unwrap();
-    let output = invoke(d, &["update", "--loc", "db", "--dry-run", CANDIDATE]);
+    let output = invoke(d, &["update", "--store", "db", "--dry-run", CANDIDATE]);
     expect(&output, 1);
     assert!(output.stdout.is_empty());
     assert_eq!(fs::read(&outside_gen_wal).unwrap(), outside_wal_bytes);
@@ -504,7 +504,7 @@ fn preview_confines_redirected_storage_locks_and_current() {
         d,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "review",
@@ -537,7 +537,7 @@ fn preview_confines_redirected_storage_locks_and_current() {
         d,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "review",
@@ -557,7 +557,10 @@ fn preview_confines_redirected_storage_locks_and_current() {
     let outside_member = outside.path().join("member-target");
     copy_tree(&member, &outside_member);
     let outside_member_before = files(&outside_member);
-    ok(d, &["branch", "rename", "--loc", "db", "review", "renamed"]);
+    ok(
+        d,
+        &["branch", "rename", "--store", "db", "review", "renamed"],
+    );
     let saved_member = d.join("saved-member");
     fs::rename(&member, &saved_member).unwrap();
     symlink(&outside_member, &member).unwrap();
@@ -565,7 +568,7 @@ fn preview_confines_redirected_storage_locks_and_current() {
         d,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "renamed",
@@ -590,7 +593,7 @@ fn preview_confines_redirected_storage_locks_and_current() {
         d,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "renamed",
@@ -611,7 +614,7 @@ fn preview_confines_redirected_storage_locks_and_current() {
     fs::write(&dvocab_sentinel, &dvocab_bytes).unwrap();
     fs::remove_file(&dvocab_path).unwrap();
     symlink(&dvocab_sentinel, &dvocab_path).unwrap();
-    let output = invoke(d, &["update", "--loc", "db", "--dry-run", CANDIDATE]);
+    let output = invoke(d, &["update", "--store", "db", "--dry-run", CANDIDATE]);
     expect(&output, 1);
     assert!(output.stdout.is_empty());
     assert_eq!(fs::read(&dvocab_sentinel).unwrap(), dvocab_bytes);
@@ -623,7 +626,7 @@ fn preview_confines_redirected_storage_locks_and_current() {
     fs::write(&merges_sentinel, sentinel_bytes).unwrap();
     let _ = fs::remove_file(&merges_path);
     symlink(&merges_sentinel, &merges_path).unwrap();
-    let output = invoke(d, &["update", "--loc", "db", "--dry-run", CANDIDATE]);
+    let output = invoke(d, &["update", "--store", "db", "--dry-run", CANDIDATE]);
     expect(&output, 1);
     assert!(output.stdout.is_empty());
     assert_eq!(fs::read(&merges_sentinel).unwrap(), sentinel_bytes);
@@ -640,7 +643,7 @@ fn preview_leaves_a_substituted_member_descriptor_untouched() {
     let foreign_member = seed(foreign.path(), true).unwrap();
     ok(
         foreign.path(),
-        &["branch", "rename", "--loc", "db", "review", "foreign"],
+        &["branch", "rename", "--store", "db", "review", "foreign"],
     );
     let descriptor = fs::read(foreign_member.join("branch.json")).unwrap();
     let identity: Value = serde_json::from_slice(&descriptor).unwrap();
@@ -655,7 +658,7 @@ fn preview_leaves_a_substituted_member_descriptor_untouched() {
         d,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "review",
@@ -699,7 +702,7 @@ fn preview_preserves_holds_when_a_member_descriptor_masks_substituted_storage() 
         d,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "review",
@@ -723,7 +726,10 @@ fn preview_repairs_a_stale_member_name_only_under_the_member_lock() {
     let member = seed(d, true).unwrap();
     let descriptor = member.join("branch.json");
     let old = fs::read(&descriptor).unwrap();
-    ok(d, &["branch", "rename", "--loc", "db", "review", "renamed"]);
+    ok(
+        d,
+        &["branch", "rename", "--store", "db", "review", "renamed"],
+    );
     let renamed = files(&root);
     // The rename's table commit survives, but its descriptor write did not.
     fs::write(&descriptor, &old).unwrap();
@@ -739,7 +745,7 @@ fn preview_repairs_a_stale_member_name_only_under_the_member_lock() {
         d,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "renamed",
@@ -779,7 +785,7 @@ fn preview_observes_root_and_member_locks_and_protection() {
             d,
             &[
                 "update",
-                "--loc",
+                "--store",
                 "db",
                 "--branch",
                 "review",
@@ -792,14 +798,14 @@ fn preview_observes_root_and_member_locks_and_protection() {
         lock.unlock().unwrap();
     }
 
-    ok(d, &["branch", "protect", "--loc", "db", "review"]);
+    ok(d, &["branch", "protect", "--store", "db", "review"]);
     let root = d.join("db");
     let before = files(&root);
     let output = invoke(
         d,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--branch",
             "review",
@@ -869,7 +875,7 @@ fn preview_uses_normal_torn_wal_recovery_on_root_and_member() {
         let mut damaged = good;
         damaged[5] ^= 0x55;
         fs::write(&wal, damaged).unwrap();
-        let args = &["update", "--loc", "db", "--dry-run", CANDIDATE];
+        let args = &["update", "--store", "db", "--dry-run", CANDIDATE];
         let output = invoke(d, &[args.as_slice(), flags].concat());
         assert!(expect(&output, 1).contains("wal.log"));
         assert!(output.stdout.is_empty());
@@ -883,7 +889,7 @@ fn parse_and_load_follow_the_regular_update_pipeline() {
     let root = d.join("db");
     let _ = seed(d, false);
     let before = files(&root);
-    let output = invoke(d, &["update", "--loc", "db", "--dry-run", "INSERT ???"]);
+    let output = invoke(d, &["update", "--store", "db", "--dry-run", "INSERT ???"]);
     expect(&output, 1);
     assert!(output.stdout.is_empty());
 
@@ -892,7 +898,7 @@ fn parse_and_load_follow_the_regular_update_pipeline() {
         d,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--dry-run",
             "--message",
@@ -915,7 +921,7 @@ fn parse_and_load_follow_the_regular_update_pipeline() {
     assert_eq!(report["graphs"][0]["graph"], "urn:loaded-graph");
     assert_eq!(report["changes"]["quads"][0]["subject"], "<urn:loaded>");
     assert_same_files(&before, &files(&root));
-    ok(d, &["update", "--loc", "db", &update]);
+    ok(d, &["update", "--store", "db", &update]);
     let store = Store::open_existing(&root, opts(), None).unwrap();
     assert_eq!(report["commit"]["seq"], store.head_commit().seq);
     assert!(dump(&store).contains("<urn:loaded> <urn:p> \"payload\" <urn:loaded-graph>"));
@@ -935,7 +941,7 @@ fn preview_rolls_back_a_staged_insert_when_a_later_local_load_fails() {
         &[
             "update",
             "--create",
-            "--loc",
+            "--store",
             "db",
             "--message",
             MESSAGE,
@@ -960,7 +966,7 @@ fn preview_rolls_back_a_staged_insert_when_a_later_local_load_fails() {
         d,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--dry-run",
             "--format",
@@ -985,7 +991,7 @@ fn preview_rolls_back_a_staged_insert_when_a_later_local_load_fails() {
     }
 
     for loc in ["db", "control"] {
-        let output = ok(d, &["update", "--loc", loc, "--message", "next", INSERT]);
+        let output = ok(d, &["update", "--store", loc, "--message", "next", INSERT]);
         assert!(output.stdout.is_empty());
     }
     let store = Store::open_existing(&root, opts(), None).unwrap();
@@ -1052,8 +1058,10 @@ fn guard_rejection_and_bypass_keep_c15_preview_and_real_write_statuses() {
     ok(
         d,
         &[
+            "config",
+            "set",
             "validation",
-            "--loc",
+            "--store",
             "db",
             "--shapes",
             "shapes.ttl",
@@ -1081,7 +1089,7 @@ fn guard_rejection_and_bypass_keep_c15_preview_and_real_write_statuses() {
     assert_eq!(bypassed["validation"]["status"], "bypassed");
     assert_same_files(&before, &files(&root));
 
-    let real = invoke(d, &["update", "--loc", "db", update]);
+    let real = invoke(d, &["update", "--store", "db", update]);
     let stderr = expect(&real, 3);
     assert!(real.stdout.is_empty());
     assert!(
@@ -1110,25 +1118,25 @@ mod remote_infer {
         fs::write(d.join("a.nt"), DATA).unwrap();
         let (_child, port) = crate::common::ServerProcess::start(
             crate::common::serve()
-                .arg("--data")
+                .arg("--data-dir")
                 .arg(d.join("data"))
-                .arg("--loc")
+                .arg("--mount")
                 .arg(format!("ds={}", d.join("db").display())),
             &d.join("server.log"),
         );
         crate::common::wait_ready(port);
         let base = format!("http://127.0.0.1:{port}");
-        let call = |command: &str, dataset: &str, args: &[&str]| {
-            let target = &[command, "--server", &base, "--dataset", dataset];
-            let output = invoke(d, &[target.as_slice(), args].concat());
+        let call = |command: &[&str], dataset: &str, args: &[&str]| {
+            let target = &["--server", &base, "--dataset", dataset];
+            let output = invoke(d, &[command, target.as_slice(), args].concat());
             expect(&output, 0);
             output.stdout
         };
         for (dataset, branch) in [("ds", "main"), ("ds@review", "review")] {
-            call("load", dataset, &["a.nt"]);
+            call(&["load"], dataset, &["a.nt"]);
             let preview = || -> Value {
                 let args = ["--dry-run", "--profile", "rdfs"];
-                serde_json::from_slice(&call("infer", dataset, &args)).unwrap()
+                serde_json::from_slice(&call(&["graph", "reason", "run"], dataset, &args)).unwrap()
             };
             let r = preview();
             assert_eq!(r["outcome"], "commit", "{r}");
@@ -1151,7 +1159,7 @@ mod remote_infer {
     fn remote_inference_options_are_checked_first() {
         let dir = tempfile::tempdir().unwrap();
         for (args, status, what) in [
-            (&["--dry-run", "--loc", "db"][..], 2, "--loc"),
+            (&["--dry-run", "--store", "db"][..], 2, "--store"),
             (&[], 2, "--dry-run"),
             (&["--dry-run", "--storage", "layer"], 1, "graph storage"),
             (&["--dry-run", "--refresh-imports"], 1, "imports"),
@@ -1159,7 +1167,15 @@ mod remote_infer {
             (&["--dry-run", "--max-inferred", "0"], 1, "--max-inferred"),
             (&["--dry-run", "--status"], 1, "materialization"),
         ] {
-            let target = &["infer", "--server", "http://127.0.0.1:1", "--dataset", "ds"];
+            let target = &[
+                "graph",
+                "reason",
+                "run",
+                "--server",
+                "http://127.0.0.1:1",
+                "--dataset",
+                "ds",
+            ];
             let output = invoke(dir.path(), &[target.as_slice(), args].concat());
             let stderr = expect(&output, status);
             assert!(stderr.contains(what), "{args:?}: {stderr}");
@@ -1183,7 +1199,9 @@ mod remote_infer {
                 "application/json",
             );
             let mut args = vec![
-                "infer",
+                "graph",
+                "reason",
+                "run",
                 "--server",
                 &probe.url,
                 "--dataset",
@@ -1223,7 +1241,9 @@ mod remote_infer {
         ] {
             let probe = HttpProbe::new(Some(("200 OK", discovery)));
             let args = [
-                "infer",
+                "graph",
+                "reason",
+                "run",
                 "--server",
                 &probe.url,
                 "--dataset",

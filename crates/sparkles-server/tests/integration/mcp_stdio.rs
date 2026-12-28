@@ -19,7 +19,7 @@ fn stdio_session() {
     let data = dir.path().join("fixture.ttl");
     std::fs::write(&data, FIXTURE).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_sparkles"))
-        .args(["mcp", "--data"])
+        .args(["ai", "mcp", "--input"])
         .arg(&data)
         .args([
             "--name",
@@ -124,7 +124,7 @@ fn stdio_modern_session() {
     let data = dir.path().join("fixture.ttl");
     std::fs::write(&data, FIXTURE).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_sparkles"))
-        .args(["mcp", "--name", "t", "--data"])
+        .args(["ai", "mcp", "--name", "t", "--input"])
         .arg(&data)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -168,7 +168,7 @@ fn stdio_modern_session() {
 #[test]
 fn startup_error_exits_1() {
     let out = Command::new(env!("CARGO_BIN_EXE_sparkles"))
-        .args(["mcp", "--data", "/nonexistent/file.ttl"])
+        .args(["ai", "mcp", "--input", "/nonexistent/file.ttl"])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -196,11 +196,11 @@ fn db_with_idle_scratch_branch(dir: &std::path::Path, ttl: Option<&str>) {
     run(&[
         "update",
         "--create",
-        "--loc",
+        "--store",
         "db",
         "INSERT DATA { <urn:a> <urn:p> 1 }",
     ]);
-    run(&["branch", "create", "--loc", "db", "old"]);
+    run(&["branch", "create", "--store", "db", "old"]);
     let table = dir.join("db/branches.json");
     let mut v: Value = serde_json::from_slice(&std::fs::read(&table).unwrap()).unwrap();
     fn mark(v: &mut Value) -> bool {
@@ -229,7 +229,7 @@ fn db_with_idle_scratch_branch(dir: &std::path::Path, ttl: Option<&str>) {
 /// The branch names `list_branches` returns in a stdio session over `dir/db`.
 fn session_branches(dir: &std::path::Path, extra: &[&str]) -> Vec<String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_sparkles"))
-        .args(["mcp", "--loc", "db"])
+        .args(["ai", "mcp", "--store", "db"])
         .args(extra)
         .current_dir(dir)
         .stdin(Stdio::piped())
@@ -311,6 +311,7 @@ fn stdio_tool_profiles() {
     std::fs::write(&data, FIXTURE).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_sparkles"))
         .args([
+            "ai",
             "mcp",
             "--name",
             "t",
@@ -318,7 +319,7 @@ fn stdio_tool_profiles() {
             "memory",
             "--tools",
             "find_paths,list_commits",
-            "--data",
+            "--input",
         ])
         .arg(&data)
         .stdin(Stdio::piped())
@@ -367,7 +368,7 @@ fn stdio_tool_profiles() {
 
     let refused = |flags: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_sparkles"))
-            .args(["mcp", "--data"])
+            .args(["ai", "mcp", "--input"])
             .arg(&data)
             .args(flags)
             .stdin(Stdio::null())
@@ -390,7 +391,7 @@ fn stdio_tool_profiles() {
     #[cfg(feature = "auth")]
     for flags in [["--profile", "explore"], ["--tools", "find_paths"]] {
         let out = Command::new(env!("CARGO_BIN_EXE_sparkles"))
-            .args(["mcp", "--url", "http://127.0.0.1:9/mcp"])
+            .args(["ai", "mcp", "--url", "http://127.0.0.1:9/mcp"])
             .args(flags)
             .stdin(Stdio::null())
             .output()
@@ -410,7 +411,7 @@ fn stdio_rapid_sequential_id_reuse() {
     let data = dir.path().join("fixture.ttl");
     std::fs::write(&data, FIXTURE).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_sparkles"))
-        .args(["mcp", "--data"])
+        .args(["ai", "mcp", "--input"])
         .arg(&data)
         .args(["--name", "t"])
         .stdin(Stdio::piped())
@@ -570,7 +571,7 @@ fn stdio_cli_exits_after_eof_with_stalled_stdout() {
     std::fs::write(&data, FIXTURE).unwrap();
     let mut child = ChildGuard(Some(
         Command::new(env!("CARGO_BIN_EXE_sparkles"))
-            .args(["mcp", "--data"])
+            .args(["ai", "mcp", "--input"])
             .arg(&data)
             .args(["--name", "t", "--allow-update"])
             .stdin(Stdio::piped())
@@ -746,7 +747,7 @@ fn stdio_ask_model_config_secret_read_only_and_url_refusal() {
 
     // Load a persistent database directory via `sparkles load`.
     let loaded = Command::new(env!("CARGO_BIN_EXE_sparkles"))
-        .args(["load", "--create", "--loc"])
+        .args(["load", "--create", "--store"])
         .arg(&db)
         .arg(&ttl)
         .output()
@@ -906,7 +907,13 @@ fn stdio_ask_model_config_secret_read_only_and_url_refusal() {
     #[cfg(feature = "auth")]
     {
         let out = Command::new(env!("CARGO_BIN_EXE_sparkles"))
-            .args(["mcp", "--url", "http://127.0.0.1:9/mcp", "--model-config"])
+            .args([
+                "ai",
+                "mcp",
+                "--url",
+                "http://127.0.0.1:9/mcp",
+                "--model-config",
+            ])
             .arg(&model_cfg)
             .stdin(Stdio::null())
             .output()
@@ -922,7 +929,7 @@ fn stdio_ask_model_config_secret_read_only_and_url_refusal() {
     // 2. Default read-only `sparkles mcp --loc` loads `--model-config` and `--model-secret`,
     //    lists `ask`, answers an ordinary call and `tryHarder`, and never writes `asks.json`.
     let mut child = Command::new(env!("CARGO_BIN_EXE_sparkles"))
-        .args(["mcp", "--loc"])
+        .args(["ai", "mcp", "--store"])
         .arg(&db)
         .arg("--model-config")
         .arg(&model_cfg)

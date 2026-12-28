@@ -14,11 +14,11 @@ fn queries_translations_and_errors() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("data.ttl"), DATA).unwrap();
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "data.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "data.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
     let run = |args: &[&str]| {
-        let mut all = vec!["cypher", "--loc", "db"];
+        let mut all = vec!["graph", "cypher", "--store", "db"];
         all.extend(args);
         sparkles(dir, &all)
     };
@@ -28,7 +28,7 @@ fn queries_translations_and_errors() {
     assert_eq!(out(&o), "?name\n\"Ann\"\n");
 
     std::fs::write(dir.join("q.cypher"), "MATCH (a)-[k:KNOWS]->(b) RETURN k").unwrap();
-    let o = run(&["--file", "q.cypher", "--results", "json"]);
+    let o = run(&["--file", "q.cypher", "--format", "json"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let j: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
     let k = &j["data"]["values"][0][0];
@@ -40,7 +40,7 @@ fn queries_translations_and_errors() {
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let sparql = out(&o);
     assert!(sparql.contains("http://example.org/Person"), "{sparql}");
-    let o = sparkles(dir, &["query", "--loc", "db", "--results", "csv", &sparql]);
+    let o = sparkles(dir, &["query", "--store", "db", "--format", "csv", &sparql]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     // `sparkles query` ends the answer with an empty line
     let answer = out(&o).replace('\r', "");
@@ -71,7 +71,7 @@ fn queries_translations_and_errors() {
         r#"{"names": {"labels": {"Human": "http://example.org/Person"}}}"#,
     )
     .unwrap();
-    let o = run(&["--results", "csv", "MATCH (p:Human) RETURN count(p) AS n"]);
+    let o = run(&["--format", "csv", "MATCH (p:Human) RETURN count(p) AS n"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert_eq!(out(&o).replace('\r', ""), "n\n2\n");
 }

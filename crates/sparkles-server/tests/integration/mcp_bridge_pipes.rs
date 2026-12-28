@@ -19,7 +19,7 @@ async fn spawn_bridge(app: Router) -> (Child, JoinHandle<()>) {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let child = Command::new(env!("CARGO_BIN_EXE_sparkles"))
-        .args(["mcp", "--url", &url])
+        .args(["ai", "mcp", "--url", &url])
         .env("NO_PROXY", "*")
         .env("no_proxy", "*")
         .env_remove("SPARKLES_TOKEN")

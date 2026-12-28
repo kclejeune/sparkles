@@ -673,8 +673,15 @@ fn write_answer(
     }
     let solutions = matches!(cursor.kind(), QueryKind::Select | QueryKind::Ask);
     let format = || {
-        SolutionsFormat::from_name(if fmt == "text" { "tsv" } else { fmt })
-            .context("unknown result format")
+        cli_target::exit_on_usage(
+            SolutionsFormat::from_name(if fmt == "text" { "tsv" } else { fmt }).ok_or_else(|| {
+                cli_target::usage(
+                    "query",
+                    clap::error::ErrorKind::InvalidValue,
+                    "unknown result --format",
+                )
+            }),
+        )
     };
     match cursor {
         QueryExecution::Eager(r) | QueryExecution::Ask(r) => {

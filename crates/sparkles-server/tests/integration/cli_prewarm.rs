@@ -18,9 +18,9 @@ struct Server {
 fn start(dir: &Path, log: &Path) -> Server {
     let (child, port) = common::ServerProcess::start(
         common::serve()
-            .arg("--data")
+            .arg("--data-dir")
             .arg(dir.join("data"))
-            .arg("--loc")
+            .arg("--mount")
             .arg(format!("ds={}", dir.join("db").display()))
             .arg("--prewarm")
             .env_remove("SPARKLES_AUTH_CONFIG")
@@ -102,7 +102,7 @@ fn a_restart_reads_the_list_the_last_run_recorded() {
     let out = Command::new(BIN)
         .arg("load")
         .arg("--create")
-        .arg("--loc")
+        .arg("--store")
         .arg(dir.join("db"))
         .arg(dir.join("data.nt"))
         .output()
@@ -115,7 +115,7 @@ fn a_restart_reads_the_list_the_last_run_recorded() {
 
     // Prewarming records reads of immutable index blocks.
     let out = Command::new(BIN)
-        .args(["compact", "--loc"])
+        .args(["dataset", "compact", "--store"])
         .arg(dir.join("db"))
         .output()
         .unwrap();
@@ -168,7 +168,7 @@ fn an_interval_under_a_second_or_too_large_is_refused() {
     for bad in ["0", "1e-12", "0.5", "-3", "NaN", "inf", "1e20"] {
         let out = Command::new(BIN)
             .args(["serve", "--host", "127.0.0.1", "--port", "0", "--mem", "ds"])
-            .arg("--data")
+            .arg("--data-dir")
             .arg(tmp.path().join("data"))
             .arg("--prewarm")
             .arg(format!("--prewarm-interval={bad}"))

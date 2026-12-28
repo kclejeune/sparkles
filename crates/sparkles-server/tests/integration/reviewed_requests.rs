@@ -16,7 +16,7 @@ impl Server {
         let dir = tempfile::tempdir().unwrap();
         let (child, port) = common::ServerProcess::start(
             common::serve()
-                .args(["--mem", "review", "--data"])
+                .args(["--mem", "review", "--data-dir"])
                 .arg(dir.path()),
             &dir.path().join("server.log"),
         );

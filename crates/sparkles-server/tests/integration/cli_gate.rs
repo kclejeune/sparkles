@@ -73,7 +73,10 @@ fn gate_life(call: &dyn Fn(&[&str]) -> Output, principal: &str) {
     assert!(err(&o).contains("no-such-branch"), "{}", err(&o));
 
     // a merge names a missing branch and a stale head, and so does its preview
-    for args in [&["merge", "nope"][..], &["merge", "dev", "--into", "nope"]] {
+    for args in [
+        &["branch", "merge", "nope"][..],
+        &["branch", "merge", "dev", "--into", "nope"],
+    ] {
         for dry in [None, Some("--dry-run")] {
             let args: Vec<&str> = args.iter().copied().chain(dry).collect();
             let o = call(&args);
@@ -82,7 +85,7 @@ fn gate_life(call: &dyn Fn(&[&str]) -> Output, principal: &str) {
         }
     }
     for head in ["--expect-source", "--expect-target"] {
-        let o = call(&["merge", "dev", "--dry-run", head, "1000"]);
+        let o = call(&["branch", "merge", "dev", "--dry-run", head, "1000"]);
         exits(&o, 1);
         assert!(err(&o).contains("head-moved"), "{head}: {}", err(&o));
     }
@@ -100,14 +103,14 @@ fn gate_life(call: &dyn Fn(&[&str]) -> Output, principal: &str) {
     assert!(out(&o).contains(&suite), "{}", out(&o));
 
     // a dry run meets the gate and merges nothing
-    let o = call(&["merge", "dev", "--dry-run"]);
+    let o = call(&["branch", "merge", "dev", "--dry-run"]);
     exits(&o, 1);
     assert!(
         out(&o).contains("the merge would be refused"),
         "{}",
         out(&o)
     );
-    let o = call(&["merge", "dev", "--format", "json"]);
+    let o = call(&["branch", "merge", "dev", "--format", "json"]);
     exits(&o, 1);
     let refused = json(&o);
     assert_eq!(refused["code"], "gate-failed");
@@ -115,7 +118,7 @@ fn gate_life(call: &dyn Fn(&[&str]) -> Output, principal: &str) {
     assert_eq!(gate["passed"], false);
     assert_eq!(gate["suites"][0]["blocked"], serde_json::json!([CHECK]));
     // the text names every option of the override
-    let o = call(&["merge", "dev"]);
+    let o = call(&["branch", "merge", "dev"]);
     exits(&o, 1);
     assert!(err(&o).contains("gate"), "{}", err(&o));
     for part in ["nothing merged", CHECK, "--gate-override-check"] {
@@ -130,7 +133,7 @@ fn gate_life(call: &dyn Fn(&[&str]) -> Output, principal: &str) {
 
     let bound = bound(gate);
     let merge = |bound: &[String], check: &str| {
-        let mut args = vec!["merge", "dev", "--format", "json"];
+        let mut args = vec!["branch", "merge", "dev", "--format", "json"];
         args.extend(["--gate-override-reason", "known exception"]);
         args.extend(["--gate-override-check", check]);
         args.extend(bound.iter().map(String::as_str));
@@ -198,7 +201,7 @@ fn a_local_gate_is_required_refuses_and_is_overridden() {
         &|args| {
             let mut c = common::cli_in(dir);
             c.args(args)
-                .args(["--loc", "db"])
+                .args(["--store", "db"])
                 .env("USER", "gatekeeper")
                 .env_remove("SPARKLES_SERVER");
             c.output().unwrap()
@@ -213,17 +216,33 @@ fn local_gate_changes_are_audited() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     fixture(dir);
-    exits(&run(dir, &["branch", "protect", "--loc", "db", "main"]), 0);
+    exits(
+        &run(dir, &["branch", "protect", "--store", "db", "main"]),
+        0,
+    );
     let o = run(
         dir,
-        &["branch", "gate", "set", "--loc", "db", "main", SUITE],
+        &["branch", "gate", "set", "--store", "db", "main", SUITE],
     );
     exits(&o, 0);
     assert!(err(&o).contains("gate_requirement"), "{}", err(&o));
-    let o = run(dir, &["merge", "--loc", "db", "dev", "--format", "json"]);
+    let o = run(
+        dir,
+        &[
+            "branch", "merge", "--store", "db", "dev", "--format", "json",
+        ],
+    );
     let bound = bound(&json(&o)["gate"]);
     let merge = |check: &str| {
-        let mut args = vec!["merge", "--loc", "db", "dev", "--gate-override-reason", "x"];
+        let mut args = vec![
+            "branch",
+            "merge",
+            "--store",
+            "db",
+            "dev",
+            "--gate-override-reason",
+            "x",
+        ];
         args.extend(["--gate-override-check", check]);
         args.extend(bound.iter().map(String::as_str));
         run(dir, &args)
@@ -247,27 +266,34 @@ fn a_passing_gate_merges_and_is_recorded() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     fixture(dir);
-    exits(&run(dir, &["branch", "protect", "--loc", "db", "main"]), 0);
+    exits(
+        &run(dir, &["branch", "protect", "--store", "db", "main"]),
+        0,
+    );
     exits(
         &run(
             dir,
-            &["branch", "gate", "set", "--loc", "db", "main", SUITE],
+            &["branch", "gate", "set", "--store", "db", "main", SUITE],
         ),
         0,
     );
     let fix = "DELETE DATA { <urn:x> a <urn:Bad> }";
     exits(
-        &run(dir, &["update", "--loc", "db", "--branch", "dev", fix]),
+        &run(dir, &["update", "--store", "db", "--branch", "dev", fix]),
         0,
     );
     for dry in [true, false] {
-        let mut args = vec!["merge", "--loc", "db", "dev", "--format", "json"];
+        let mut args = vec![
+            "branch", "merge", "--store", "db", "dev", "--format", "json",
+        ];
         args.extend(dry.then_some("--dry-run"));
         let o = run(dir, &args);
         exits(&o, 0);
         assert_eq!(json(&o)["gate"]["passed"], true, "{}", out(&o));
     }
-    let args = ["branch", "gate", "runs", "--loc", "db", "--format", "json"];
+    let args = [
+        "branch", "gate", "runs", "--store", "db", "--format", "json",
+    ];
     let j = json(&run(dir, &args));
     assert_eq!(j["runs"][0]["passed"], true);
     assert_eq!(j["runs"][0]["overridden"], J::Null);
@@ -294,7 +320,7 @@ fn invalid_gate_options_are_usage_errors() {
     ];
     // an override without any one of its parts
     for skip in 0..whole.len() / 2 {
-        let mut args = vec!["merge", "--loc", "db", "dev"];
+        let mut args = vec!["branch", "merge", "--store", "db", "dev"];
         for (i, pair) in whole.chunks(2).enumerate() {
             if i != skip {
                 args.extend(pair);
@@ -302,25 +328,36 @@ fn invalid_gate_options_are_usage_errors() {
         }
         exits(&run(d.path(), &args), 2);
     }
-    let mut dry = vec!["merge", "--loc", "db", "dev", "--dry-run"];
+    let mut dry = vec!["branch", "merge", "--store", "db", "dev", "--dry-run"];
     dry.extend(whole);
     exits(&run(d.path(), &dry), 2);
     for args in [
-        &["merge", "--loc", "db", "dev", "--expect-source-id", "x"][..],
-        &["branch", "gate", "set", "--loc", "db", "main"],
         &[
-            "branch", "gate", "set", "--loc", "db", "main", SUITE, "--clear",
+            "branch",
+            "merge",
+            "--store",
+            "db",
+            "dev",
+            "--expect-source-id",
+            "x",
+        ][..],
+        &["branch", "gate", "set", "--store", "db", "main"],
+        &[
+            "branch", "gate", "set", "--store", "db", "main", SUITE, "--clear",
         ],
-        &["branch", "gate", "runs", "--loc", "db", "--limit", "0"],
-        &["branch", "gate", "runs", "--loc", "db", "--limit", "1001"],
-        &["branch", "gate", "runs", "--loc", "db", "--after", "x"],
-        &["branch", "gate", "get", "--loc", "db", "--format", "xml"],
+        &["branch", "gate", "runs", "--store", "db", "--limit", "0"],
+        &["branch", "gate", "runs", "--store", "db", "--limit", "1001"],
+        &["branch", "gate", "runs", "--store", "db", "--after", "x"],
+        &["branch", "gate", "get", "--store", "db", "--format", "xml"],
     ] {
         exits(&run(d.path(), args), 2);
     }
     // nothing was created on the way
     assert!(!d.path().join("db").exists());
-    exits(&run(d.path(), &["branch", "gate", "get", "--loc", "db"]), 1);
+    exits(
+        &run(d.path(), &["branch", "gate", "get", "--store", "db"]),
+        1,
+    );
     assert!(!d.path().join("db").exists());
 }
 
@@ -337,7 +374,7 @@ mod server {
 
     /// A static token and its configuration entry with one level on `ds`.
     fn token(dir: &Path, name: &str, level: &str) -> (String, String) {
-        let args = ["auth", "gen-token", "--name", name];
+        let args = ["auth", "token", "create", "--offline", "--name", name];
         let o = common::expect_ok(sparkles(dir).args(args), &args);
         let token = out(&o).trim().to_string();
         let entry = err(&o);
@@ -397,12 +434,12 @@ mod server {
         ];
         let dry = |target: &[&str], options: &[&str]| {
             let mut c = sparkles(dir);
-            c.args(["merge", "dev", "--dry-run", "--format", "json"])
+            c.args(["branch", "merge", "dev", "--dry-run", "--format", "json"])
                 .args(options)
                 .args(target);
             c.output().unwrap()
         };
-        let local: Vec<Output> = cases.iter().map(|c| dry(&["--loc", "db"], c.0)).collect();
+        let local: Vec<Output> = cases.iter().map(|c| dry(&["--store", "db"], c.0)).collect();
         let inserted = |o: &Output| json(o)["changes"]["inserted"].clone();
         assert_ne!(
             inserted(&local[1]),
@@ -410,14 +447,14 @@ mod server {
             "the inferred graph makes no difference"
         );
         let list = || {
-            let args = ["branch", "list", "--loc", "db", "--format", "json"];
+            let args = ["branch", "list", "--store", "db", "--format", "json"];
             json(&common::expect_ok(sparkles(dir).args(args), &args))
         };
         let (_server, port) = common::ServerProcess::start(
             common::serve()
-                .arg("--loc")
+                .arg("--mount")
                 .arg(format!("ds={}", dir.join("db").display()))
-                .arg("--data")
+                .arg("--data-dir")
                 .arg(dir.join("data")),
             &dir.join("server.log"),
         );
@@ -483,8 +520,10 @@ mod server {
         )
         .unwrap();
         let args = [
+            "config",
+            "set",
             "validation",
-            "--loc",
+            "--store",
             "db",
             "--shapes",
             "shape.ttl",
@@ -494,9 +533,9 @@ mod server {
         common::expect_ok(sparkles(dir).args(args), &args);
         let (_server, port) = common::ServerProcess::start(
             common::serve()
-                .arg("--loc")
+                .arg("--mount")
                 .arg(format!("ds={}", dir.join("db").display()))
-                .arg("--data")
+                .arg("--data-dir")
                 .arg(dir.join("data")),
             &dir.join("server.log"),
         );
@@ -513,7 +552,7 @@ mod server {
             assert!(!out(o).contains("would"), "{}", out(o));
         };
         // the matching head makes the dry run a POST, which judges the commit
-        let merge = ["merge", "dev", "--expect-source", &dev];
+        let merge = ["branch", "merge", "dev", "--expect-source", &dev];
         let dry = [&merge[..], &["--dry-run"]].concat();
         let o = call(&dry);
         refused(&o);
@@ -526,14 +565,28 @@ mod server {
         assert_eq!(j["validation"]["status"], "rejected", "{j}");
         assert_eq!(j["merge"]["source"]["branch"], "dev", "{j}");
         // a cherry-pick reads the same answer
-        let pick = ["cherry-pick", "dev", &dev, "--expect-target", &picked];
+        let pick = [
+            "branch",
+            "cherry-pick",
+            "dev",
+            &dev,
+            "--expect-target",
+            &picked,
+        ];
         refused(&call(&[&pick[..], &["--dry-run"]].concat()));
         refused(&call(&merge));
 
         // a message that the merge refuses is refused by its preview too
         let options: [&[&str]; 2] = [&[], &["--expect-source", &dev]];
         for options in options {
-            let bad = ["merge", "dev", "--dry-run", "--message", "a\u{7}b"];
+            let bad = [
+                "branch",
+                "merge",
+                "dev",
+                "--dry-run",
+                "--message",
+                "a\u{7}b",
+            ];
             let o = call(&[&bad[..], options].concat());
             exits(&o, 1);
             assert!(err(&o).contains("U+0007"), "{}", err(&o));
@@ -557,9 +610,9 @@ mod server {
         }
         let (_server, port) = common::ServerProcess::start(
             common::serve()
-                .arg("--loc")
+                .arg("--mount")
                 .arg(format!("ds={}", dir.join("db").display()))
-                .arg("--data")
+                .arg("--data-dir")
                 .arg(dir.join("data"))
                 .arg("--auth-config")
                 .arg(&cfg),
@@ -594,17 +647,23 @@ mod server {
         exits(&call(Some(&owner), &["branch", "protect", "main"]), 0);
         let set = ["branch", "gate", "set", "main", SUITE];
         exits(&call(Some(&owner), &set), 0);
-        let o = call(Some(&writer), &["merge", "dev", "--format", "json"]);
+        let o = call(
+            Some(&writer),
+            &["branch", "merge", "dev", "--format", "json"],
+        );
         exits(&o, 1);
         let bound = bound(&json(&o)["gate"]);
-        let mut args = vec!["merge", "dev", "--gate-override-reason", "x"];
+        let mut args = vec!["branch", "merge", "dev", "--gate-override-reason", "x"];
         args.extend(["--gate-override-check", CHECK]);
         args.extend(bound.iter().map(String::as_str));
         let o = call(Some(&writer), &args);
         exits(&o, 1);
         assert!(err(&o).contains("403"), "{}", err(&o));
         // one expected head alone reaches the server as it was given
-        let o = call(Some(&writer), &["merge", "dev", "--expect-source", "1"]);
+        let o = call(
+            Some(&writer),
+            &["branch", "merge", "dev", "--expect-source", "1"],
+        );
         exits(&o, 1);
         assert!(err(&o).contains("head-moved"), "{}", err(&o));
 

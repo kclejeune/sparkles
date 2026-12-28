@@ -18,7 +18,7 @@ impl Server {
     fn start(data: &Path, extra: &[&str], log: &Path, env: &[(&str, &str)]) -> Server {
         let (child, port) = common::ServerProcess::start(
             common::serve()
-                .arg("--data")
+                .arg("--data-dir")
                 .arg(data)
                 .args(extra)
                 .envs(env.iter().copied())
@@ -209,7 +209,7 @@ fn watch_config_false_takes_the_environment_as_a_fallback() {
     }
     let dir = tempfile::tempdir().unwrap();
     let out = common::serve()
-        .arg("--data")
+        .arg("--data-dir")
         .arg(dir.path().join("data"))
         .args(["--no-watch-config"])
         .env_remove("SPARKLES_WATCH_CONFIG")

@@ -181,7 +181,7 @@ fn response(status: &str, media: &str, body: &str) -> String {
 #[test]
 fn remote_query_preserves_data_then_reports_stream_failures() {
     let f = Fixture::new();
-    let args = ["query", "--results", "json", ASK_ABSENT];
+    let args = ["query", "--format", "json", ASK_ABSENT];
     let (o, request) = remote(
         &f,
         &args,
@@ -211,7 +211,7 @@ fn remote_query_preserves_data_then_reports_stream_failures() {
          Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{partial}\r\n",
         partial.len()
     );
-    let args = ["query", "--results", "tsv", SELECT];
+    let args = ["query", "--format", "tsv", SELECT];
     let (o, request) = remote(&f, &args, &wire);
     let request = request.unwrap();
     request.expect(
@@ -233,7 +233,7 @@ fn live_query_emits_json_lines_before_a_terminal_error() {
         "event: snapshot\ndata: {\"commit\":5,\"value\":false}\n\n",
         "event: error\ndata: {\"error\":\"fixture stream ended\"}\n\n"
     );
-    let args = ["query", "--live", "--results", "json", ASK_ABSENT];
+    let args = ["query", "--live", "--format", "json", ASK_ABSENT];
     let (o, request) = remote(&f, &args, &response("200 OK", "text/event-stream", events));
     request.unwrap().expect(
         "GET /api/v1/datasets/fixture/live?query=ASK+%7B+%3Curn%3Aabsent%3E+%3Curn%3Ap%3E+%3Fo+%7D HTTP/1.1",
@@ -298,15 +298,15 @@ fn remote_update_keeps_raw_receipt_and_refusal_on_separate_channels() {
 }
 
 #[test]
-fn remote_map_apply_and_run_share_the_machine_receipt() {
+fn remote_map_apply_returns_the_machine_receipt() {
     let f = Fixture::new();
     let wire = response(
         "200 OK",
         "application/json",
         r#"{"rows":1,"quads":1,"mode":"add"}"#,
     );
-    for verb in ["apply", "run"] {
-        let args = ["map", verb, "people"];
+    {
+        let args = ["graph", "mapping", "apply", "people"];
         let (o, request) = remote(&f, &args, &wire);
         if cfg!(feature = "auth") {
             request.unwrap().expect(

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 fn serve(data: &Path, extra: &[&str]) -> Command {
     let mut command = common::serve();
     command
-        .arg("--data")
+        .arg("--data-dir")
         .arg(data)
         .args(extra)
         .env_remove("SPARKLES_BACKUP_CONFIG")

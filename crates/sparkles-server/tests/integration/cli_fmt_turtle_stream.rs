@@ -14,7 +14,9 @@ use std::time::{Duration, SystemTime};
 /// `sparkles fmt ARGS` in `dir`, with stdin, isolated `TMPDIR`, and environment variables.
 fn fmt_env(dir: &Path, args: &[&str], stdin: Option<&str>, env: &[(&str, &str)]) -> Output {
     let mut c = common::cli_isolated_in(dir);
-    c.arg("fmt").args(args).env("TMPDIR", dir.join("tmp"));
+    c.args(["tools", "fmt"])
+        .args(args)
+        .env("TMPDIR", dir.join("tmp"));
     for (k, v) in env {
         c.env(k, v);
     }

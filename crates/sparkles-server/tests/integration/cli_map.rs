@@ -1,8 +1,8 @@
 //! `sparkles map` and `sparkles load --mapping` run as the real binary (spec F19): a
 //! YARRRML mapping over CSV files run to standard output and loaded, a check that names
 //! a missing column, conversion to RML-Core, stored mappings run into a database in add
-//! and replace mode, and CSVW standard mode with a failing foreign key. `map render` and
-//! `map apply` match the legacy `map run` actions byte for byte, and their refusals leave
+//! and replace mode, and CSVW standard mode with a failing foreign key. The file and
+//! stored mapping commands accept options in either order. Refusals leave
 //! the store and an ambient `SPARKLES_SERVER` untouched.
 
 #[cfg(feature = "auth")]
@@ -58,7 +58,7 @@ fn setup() -> tempfile::TempDir {
 fn runs_checks_and_converts_a_mapping() {
     let dir = setup();
     let d = dir.path();
-    let o = expect(d, &["map", "run", "map.yml"], 0);
+    let o = expect(d, &["tools", "map", "render", "map.yml"], 0);
     let nq = out(&o);
     assert!(
         nq.contains("<http://ex.org/person/1> <http://ex.org/city> <http://ex.org/city/b> ."),
@@ -76,13 +76,14 @@ fn runs_checks_and_converts_a_mapping() {
 
     // a source given by name
     std::fs::rename(d.join("cities.csv"), d.join("towns.csv")).unwrap();
-    let o = expect(d, &["map", "run", "map.yml"], 1);
+    let o = expect(d, &["tools", "map", "render", "map.yml"], 1);
     assert!(err(&o).contains("cities.csv"), "{}", err(&o));
     expect(
         d,
         &[
+            "tools",
             "map",
-            "run",
+            "render",
             "map.yml",
             "--source",
             "cities.csv=towns.csv",
@@ -96,7 +97,7 @@ fn runs_checks_and_converts_a_mapping() {
     std::fs::rename(d.join("towns.csv"), d.join("cities.csv")).unwrap();
 
     // check lists the sources and the join, and names a missing column
-    let o = expect(d, &["map", "check", "map.yml"], 0);
+    let o = expect(d, &["tools", "map", "check", "map.yml"], 0);
     let s = out(&o);
     assert!(s.contains("CSV file people.csv"), "{s}");
     assert!(
@@ -105,21 +106,21 @@ fn runs_checks_and_converts_a_mapping() {
     );
     assert!(s.contains("joins:"), "{s}");
     std::fs::write(d.join("people.csv"), "id,fullname,city\n1,Ann,b\n").unwrap();
-    let o = expect(d, &["map", "check", "map.yml"], 0);
+    let o = expect(d, &["tools", "map", "check", "map.yml"], 0);
     assert!(out(&o).contains("missing columns: \"name\""), "{}", out(&o));
     std::fs::write(d.join("people.csv"), "id,name,city\n1,Ann,b\n2,Bo,p\n").unwrap();
 
     // functions are listed
-    let o = expect(d, &["map", "check", "--functions"], 0);
+    let o = expect(d, &["tools", "map", "check", "--functions"], 0);
     assert!(out(&o).contains("toUpperCase"), "{}", out(&o));
 
     // convert prints RML-Core that runs to the same quads
-    let o = expect(d, &["map", "convert", "map.yml"], 0);
+    let o = expect(d, &["tools", "map", "convert", "map.yml"], 0);
     let ttl = out(&o);
     assert!(ttl.contains("rml:"), "{ttl}");
     std::fs::write(d.join("map.rml.ttl"), &ttl).unwrap();
-    let a = out(&expect(d, &["map", "run", "map.yml"], 0));
-    let b = out(&expect(d, &["map", "run", "map.rml.ttl"], 0));
+    let a = out(&expect(d, &["tools", "map", "render", "map.yml"], 0));
+    let b = out(&expect(d, &["tools", "map", "render", "map.rml.ttl"], 0));
     let sort = |s: &str| {
         let mut v: Vec<&str> = s.lines().collect();
         v.sort();
@@ -133,7 +134,7 @@ fn runs_checks_and_converts_a_mapping() {
         r#"{"@context": "http://www.w3.org/ns/csvw", "url": "people.csv"}"#,
     )
     .unwrap();
-    let o = expect(d, &["map", "run", "m.json"], 1);
+    let o = expect(d, &["tools", "map", "render", "m.json"], 1);
     assert!(err(&o).contains("sparkles load"), "{}", err(&o));
 }
 
@@ -143,14 +144,14 @@ fn loads_through_a_mapping() {
     let d = dir.path();
     expect(
         d,
-        &["load", "--create", "--loc", "db", "--mapping", "map.yml"],
+        &["load", "--create", "--store", "db", "--mapping", "map.yml"],
         0,
     );
     let o = expect(
         d,
         &[
             "query",
-            "--loc",
+            "--store",
             "db",
             "SELECT ?n WHERE { ?p <http://ex.org/city> ?c . ?c <http://ex.org/label> ?n } ORDER BY ?n",
         ],
@@ -164,7 +165,7 @@ fn loads_through_a_mapping() {
         &[
             "load",
             "--create",
-            "--loc",
+            "--store",
             "db2",
             "--mapping",
             "map.yml",
@@ -177,7 +178,7 @@ fn loads_through_a_mapping() {
         d,
         &[
             "query",
-            "--loc",
+            "--store",
             "db2",
             "ASK { GRAPH <urn:g> { ?p <http://ex.org/city> ?c } }",
         ],
@@ -193,7 +194,7 @@ fn loads_through_a_mapping() {
         d,
         &[
             "load",
-            "--loc",
+            "--store",
             "db2",
             "--mapping",
             "graphed.yml",
@@ -223,10 +224,10 @@ fn load_with_lookup_keeps_stored_blank_nodes() {
         "CONSTRUCT { ?c <urn:related> [ <urn:value> ?id ] } WHERE { ?c <urn:code> ?code }",
     )
     .unwrap();
-    expect(d, &["load", "--create", "--loc", "db", "seed.ttl"], 0);
+    expect(d, &["load", "--create", "--store", "db", "seed.ttl"], 0);
     let load = [
         "load",
-        "--loc",
+        "--store",
         "db",
         "--lookup",
         "--template",
@@ -237,7 +238,7 @@ fn load_with_lookup_keeps_stored_blank_nodes() {
     ];
     expect(d, &load, 0);
     let ask = |q: &str| {
-        let o = expect(d, &["query", "--loc", "db", q], 0);
+        let o = expect(d, &["query", "--store", "db", q], 0);
         out(&o).trim().to_owned()
     };
     // both tables link to the stored node, each with a fresh node of its own
@@ -264,7 +265,7 @@ fn stored_mappings_run_into_a_database() {
         "<http://ex.org/x> <http://ex.org/y> 1 .\n",
     )
     .unwrap();
-    expect(d, &["load", "--create", "--loc", "db", "seed.ttl"], 0);
+    expect(d, &["load", "--create", "--store", "db", "seed.ttl"], 0);
     // a mapping into a named graph, so replace mode knows what it clears
     let graphed = YARRRML
         .replace(
@@ -279,11 +280,12 @@ fn stored_mappings_run_into_a_database() {
     let o = expect(
         d,
         &[
-            "map",
+            "graph",
+            "mapping",
             "put",
             "people",
             "g.yml",
-            "--loc",
+            "--store",
             "db",
             "--description",
             "people and cities",
@@ -291,21 +293,41 @@ fn stored_mappings_run_into_a_database() {
         0,
     );
     assert!(out(&o).contains("version 1"), "{}", out(&o));
-    let o = expect(d, &["map", "list", "--loc", "db"], 0);
+    let o = expect(d, &["graph", "mapping", "list", "--store", "db"], 0);
     assert!(out(&o).contains("people  v1  yarrrml"), "{}", out(&o));
-    let o = expect(d, &["map", "get", "people", "--loc", "db"], 0);
+    let o = expect(
+        d,
+        &["graph", "mapping", "get", "people", "--store", "db"],
+        0,
+    );
     assert_eq!(out(&o), graphed);
 
-    let o = expect(d, &["map", "run", "people", "--loc", "db", "--dry-run"], 0);
+    let o = expect(
+        d,
+        &[
+            "graph",
+            "mapping",
+            "apply",
+            "people",
+            "--store",
+            "db",
+            "--dry-run",
+        ],
+        0,
+    );
     assert!(out(&o).contains("dry run"), "{}", out(&o));
-    let o = expect(d, &["map", "run", "people", "--loc", "db"], 0);
+    let o = expect(
+        d,
+        &["graph", "mapping", "apply", "people", "--store", "db"],
+        0,
+    );
     assert!(out(&o).contains("commit"), "{}", out(&o));
     let count = |d: &Path| {
         let o = expect(
             d,
             &[
                 "query",
-                "--loc",
+                "--store",
                 "db",
                 "SELECT (COUNT(*) AS ?n) WHERE { GRAPH <http://ex.org/g> { ?s ?p ?o } }",
             ],
@@ -318,7 +340,9 @@ fn stored_mappings_run_into_a_database() {
     std::fs::write(d.join("people.csv"), "id,name,city\n1,Ann,b\n").unwrap();
     expect(
         d,
-        &["map", "run", "people", "--loc", "db", "--mode", "replace"],
+        &[
+            "graph", "mapping", "apply", "people", "--store", "db", "--mode", "replace",
+        ],
         0,
     );
     assert!(count(d).contains("5"), "{}", count(d));
@@ -327,14 +351,14 @@ fn stored_mappings_run_into_a_database() {
         d,
         &[
             "query",
-            "--loc",
+            "--store",
             "db",
             "ASK { <http://ex.org/x> <http://ex.org/y> 1 }",
         ],
         0,
     );
     assert!(out(&o).trim() == "yes", "{}", out(&o));
-    let o = expect(d, &["map", "list", "--loc", "db"], 0);
+    let o = expect(d, &["graph", "mapping", "list", "--store", "db"], 0);
     assert!(out(&o).contains("last run"), "{}", out(&o));
 
     // replace mode refuses a template graph map
@@ -343,16 +367,32 @@ fn stored_mappings_run_into_a_database() {
         "    s: ex:person/$(id)\n    graphs: ex:g/$(id)\n",
     );
     std::fs::write(d.join("t.yml"), templated).unwrap();
-    expect(d, &["map", "put", "tg", "t.yml", "--loc", "db"], 0);
+    expect(
+        d,
+        &["graph", "mapping", "put", "tg", "t.yml", "--store", "db"],
+        0,
+    );
     let o = expect(
         d,
-        &["map", "run", "tg", "--loc", "db", "--mode", "replace"],
+        &[
+            "graph", "mapping", "apply", "tg", "--store", "db", "--mode", "replace",
+        ],
         1,
     );
     assert!(err(&o).contains("constant graph maps"), "{}", err(&o));
 
-    expect(d, &["map", "delete", "people", "--loc", "db"], 0);
-    expect(d, &["map", "get", "people", "--loc", "db"], 1);
+    expect(
+        d,
+        &[
+            "graph", "mapping", "delete", "--yes", "people", "--store", "db",
+        ],
+        0,
+    );
+    expect(
+        d,
+        &["graph", "mapping", "get", "people", "--store", "db"],
+        1,
+    );
 }
 
 #[test]
@@ -379,7 +419,7 @@ fn csvw_standard_mode_checks_foreign_keys() {
         &[
             "load",
             "--create",
-            "--loc",
+            "--store",
             "db",
             "--mapping",
             "meta.json",
@@ -399,7 +439,7 @@ fn csvw_standard_mode_checks_foreign_keys() {
         &[
             "load",
             "--create",
-            "--loc",
+            "--store",
             "db",
             "--mapping",
             "meta.json",
@@ -412,7 +452,7 @@ fn csvw_standard_mode_checks_foreign_keys() {
         d,
         &[
             "query",
-            "--loc",
+            "--store",
             "db",
             "ASK { ?g a <http://www.w3.org/ns/csvw#TableGroup> ; <http://www.w3.org/ns/csvw#table> ?t . ?t <http://www.w3.org/ns/csvw#row> ?r }",
         ],
@@ -424,7 +464,7 @@ fn csvw_standard_mode_checks_foreign_keys() {
         d,
         &[
             "query",
-            "--loc",
+            "--store",
             "db",
             "ASK { ?g a <http://www.w3.org/ns/csvw#TableGroup> ; <http://www.w3.org/ns/csvw#table> ?a , ?b . FILTER (?a != ?b) }",
         ],
@@ -442,7 +482,11 @@ fn templates_read_the_target_database_with_lookup() {
         "<http://ex.org/country/de> <http://ex.org/isoCode> \"DE\" .\n",
     )
     .unwrap();
-    expect(d, &["load", "--create", "--loc", "db", "countries.ttl"], 0);
+    expect(
+        d,
+        &["load", "--create", "--store", "db", "countries.ttl"],
+        0,
+    );
     std::fs::write(d.join("people.csv"), "id,code\n1,DE\n").unwrap();
     std::fs::write(
         d.join("t.rq"),
@@ -452,17 +496,17 @@ fn templates_read_the_target_database_with_lookup() {
     // without --lookup the template reads an empty dataset and makes nothing
     expect(
         d,
-        &["load", "--loc", "db", "--template", "t.rq", "people.csv"],
+        &["load", "--store", "db", "--template", "t.rq", "people.csv"],
         0,
     );
     let ask = "ASK { <http://ex.org/p/1> <http://ex.org/country> <http://ex.org/country/de> }";
-    let o = expect(d, &["query", "--loc", "db", ask], 0);
+    let o = expect(d, &["query", "--store", "db", ask], 0);
     assert_eq!(out(&o).trim(), "no");
     let o = expect(
         d,
         &[
             "load",
-            "--loc",
+            "--store",
             "db",
             "--template",
             "t.rq",
@@ -472,14 +516,16 @@ fn templates_read_the_target_database_with_lookup() {
         0,
     );
     assert!(err(&o).contains("read commit"), "{}", err(&o));
-    let o = expect(d, &["query", "--loc", "db", ask], 0);
+    let o = expect(d, &["query", "--store", "db", ask], 0);
     assert_eq!(out(&o).trim(), "yes");
     // --lookup needs the database
     let o = expect(
         d,
         &[
-            "csv",
+            "tools",
             "convert",
+            "--input-format",
+            "csv",
             "--template",
             "t.rq",
             "--lookup",
@@ -487,7 +533,7 @@ fn templates_read_the_target_database_with_lookup() {
         ],
         1,
     );
-    assert!(err(&o).contains("--loc"), "{}", err(&o));
+    assert!(err(&o).contains("--store"), "{}", err(&o));
 }
 
 /// `sparkles ARGS` in `dir` with `SPARKLES_SERVER` set to `server`, or removed when it is
@@ -590,37 +636,38 @@ impl QuietServer {
 }
 
 #[test]
-fn render_matches_the_legacy_file_run_and_ignores_the_ambient_server() {
+fn render_ignores_the_ambient_server() {
     let dir = setup();
     let d = dir.path();
     let server = QuietServer::new();
     let ambient = Some(server.url.as_str());
 
-    // standard output: the legacy run with and without SPARKLES_SERVER, and render
-    let plain = expect_ambient(d, &["map", "run", "map.yml"], ambient, 0);
+    // standard output: compare runs with and without SPARKLES_SERVER
+    let plain = expect_ambient(d, &["tools", "map", "render", "map.yml"], None, 0);
     assert!(
         out(&plain).contains("<http://ex.org/city/p>"),
         "{}",
         out(&plain)
     );
     assert!(err(&plain).ends_with(" 8 quads\n"), "{}", err(&plain));
-    let render = expect_ambient(d, &["map", "render", "map.yml"], ambient, 0);
+    let render = expect_ambient(d, &["tools", "map", "render", "map.yml"], ambient, 0);
     assert_same(&plain, &render, "map render");
 
     // a file, another syntax and inputs, with the options in either place
     std::fs::rename(d.join("cities.csv"), d.join("towns.csv")).unwrap();
-    let legacy = expect_ambient(
+    let first = expect_ambient(
         d,
         &[
+            "tools",
             "map",
-            "run",
+            "render",
             "map.yml",
             "--source",
             "cities.csv=towns.csv",
             "--format",
             "ttl",
             "-o",
-            "legacy.ttl",
+            "first.ttl",
         ],
         ambient,
         0,
@@ -628,6 +675,7 @@ fn render_matches_the_legacy_file_run_and_ignores_the_ambient_server() {
     let render = expect_ambient(
         d,
         &[
+            "tools",
             "map",
             "render",
             "--format",
@@ -641,22 +689,27 @@ fn render_matches_the_legacy_file_run_and_ignores_the_ambient_server() {
         ambient,
         0,
     );
-    assert_same(&legacy, &render, "map render -o");
+    assert_same(&first, &render, "map render -o");
     assert!(out(&render).is_empty(), "{}", out(&render));
     let ttl = std::fs::read_to_string(d.join("render.ttl")).unwrap();
     assert!(ttl.contains("Berlin"), "{ttl}");
     assert_ne!(ttl, out(&plain));
-    assert_eq!(ttl, std::fs::read_to_string(d.join("legacy.ttl")).unwrap());
+    assert_eq!(ttl, std::fs::read_to_string(d.join("first.ttl")).unwrap());
 
-    let legacy = expect_ambient(d, &["map", "run", "missing.yml"], ambient, 1);
-    let render = expect_ambient(d, &["map", "render", "missing.yml"], ambient, 1);
-    assert_same(&legacy, &render, "missing mapping file");
+    let first = expect_ambient(d, &["tools", "map", "render", "missing.yml"], None, 1);
+    let render = expect_ambient(d, &["tools", "map", "render", "missing.yml"], ambient, 1);
+    assert_same(&first, &render, "missing mapping file");
 
-    // the legacy refusal of stored-run options without a target is unchanged
-    let o = expect_ambient(d, &["map", "run", "map.yml", "--dry-run"], ambient, 1);
+    // file rendering has no preview
+    let o = expect_ambient(
+        d,
+        &["tools", "map", "render", "map.yml", "--dry-run"],
+        ambient,
+        1,
+    );
     assert!(out(&o).is_empty(), "{}", out(&o));
     assert!(
-        err(&o).contains("--mode, --dry-run and --message run a stored mapping"),
+        err(&o).contains("unsupported-preview: tools map render"),
         "{}",
         err(&o)
     );
@@ -687,9 +740,19 @@ fn twin_stores(d: &Path) {
     );
     std::fs::write(d.join("t.yml"), templated).unwrap();
     for db in ["a", "b"] {
-        expect_ambient(d, &["load", "--create", "--loc", db, "seed.ttl"], None, 0);
-        expect_ambient(d, &["map", "put", "people", "g.yml", "--loc", db], None, 0);
-        expect_ambient(d, &["map", "put", "tg", "t.yml", "--loc", db], None, 0);
+        expect_ambient(d, &["load", "--create", "--store", db, "seed.ttl"], None, 0);
+        expect_ambient(
+            d,
+            &["graph", "mapping", "put", "people", "g.yml", "--store", db],
+            None,
+            0,
+        );
+        expect_ambient(
+            d,
+            &["graph", "mapping", "put", "tg", "t.yml", "--store", db],
+            None,
+            0,
+        );
     }
 }
 
@@ -699,7 +762,7 @@ fn quads(d: &Path, db: &str) -> String {
         d,
         &[
             "query",
-            "--loc",
+            "--store",
             db,
             "SELECT ?g ?s ?p ?o WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } } ORDER BY ?g ?s ?p ?o",
         ],
@@ -709,22 +772,38 @@ fn quads(d: &Path, db: &str) -> String {
 }
 
 #[test]
-fn apply_matches_the_legacy_stored_run() {
+fn apply_is_reproducible_across_stores() {
     let dir = setup();
     let d = dir.path();
     twin_stores(d);
     let server = QuietServer::new();
     let ambient = Some(server.url.as_str());
-    let both = |legacy: &[&str], apply: &[&str], code: i32, what: &str| {
-        let l = expect_ambient(d, legacy, ambient, code);
+    let both = |first: &[&str], apply: &[&str], code: i32, what: &str| {
+        let l = expect_ambient(d, first, ambient, code);
         let a = expect_ambient(d, apply, ambient, code);
         assert_same(&l, &a, what);
         l
     };
 
     let o = both(
-        &["map", "run", "people", "--loc", "a", "--dry-run"],
-        &["map", "apply", "people", "--loc", "b", "--dry-run"],
+        &[
+            "graph",
+            "mapping",
+            "apply",
+            "people",
+            "--store",
+            "a",
+            "--dry-run",
+        ],
+        &[
+            "graph",
+            "mapping",
+            "apply",
+            "people",
+            "--store",
+            "b",
+            "--dry-run",
+        ],
         0,
         "dry run",
     );
@@ -742,20 +821,22 @@ fn apply_matches_the_legacy_stored_run() {
 
     let o = both(
         &[
-            "map",
-            "run",
+            "graph",
+            "mapping",
+            "apply",
             "people",
-            "--loc",
+            "--store",
             "a",
             "--message",
             "first run",
         ],
         &[
-            "map",
+            "graph",
+            "mapping",
             "apply",
             "--message",
             "first run",
-            "--loc",
+            "--store",
             "b",
             "people",
         ],
@@ -770,8 +851,12 @@ fn apply_matches_the_legacy_stored_run() {
     // one person fewer: replace mode removes Bo's triples on both
     std::fs::write(d.join("people.csv"), "id,name,city\n1,Ann,b\n").unwrap();
     both(
-        &["map", "run", "people", "--loc", "a", "--mode", "replace"],
-        &["map", "apply", "people", "--mode", "replace", "--loc", "b"],
+        &[
+            "graph", "mapping", "apply", "people", "--store", "a", "--mode", "replace",
+        ],
+        &[
+            "graph", "mapping", "apply", "people", "--mode", "replace", "--store", "b",
+        ],
         0,
         "replace",
     );
@@ -781,15 +866,19 @@ fn apply_matches_the_legacy_stored_run() {
 
     // the same refusals: a template graph map in replace mode and an unknown name
     let o = both(
-        &["map", "run", "tg", "--loc", "a", "--mode", "replace"],
-        &["map", "apply", "tg", "--loc", "b", "--mode", "replace"],
+        &[
+            "graph", "mapping", "apply", "tg", "--store", "a", "--mode", "replace",
+        ],
+        &[
+            "graph", "mapping", "apply", "tg", "--store", "b", "--mode", "replace",
+        ],
         1,
         "replace with a template graph map",
     );
     assert!(err(&o).contains("constant graph maps"), "{}", err(&o));
     both(
-        &["map", "run", "nobody", "--loc", "a"],
-        &["map", "apply", "nobody", "--loc", "b"],
+        &["graph", "mapping", "apply", "nobody", "--store", "a"],
+        &["graph", "mapping", "apply", "nobody", "--store", "b"],
         1,
         "unknown mapping",
     );
@@ -811,13 +900,15 @@ fn explicit_mapping_refusals_leave_the_store_and_server_untouched() {
     .unwrap();
     expect_ambient(
         d,
-        &["map", "put", "people", "map.yml", "--loc", "db"],
+        &[
+            "graph", "mapping", "put", "people", "map.yml", "--store", "db",
+        ],
         None,
         0,
     );
     let before = tree(d);
     let url = server.url.as_str();
-    let saved_only = expect_ambient(d, &["map", "apply", "people"], None, 2);
+    let saved_only = expect_ambient(d, &["graph", "mapping", "apply", "people"], None, 2);
     assert!(saved_only.stdout.is_empty(), "{}", out(&saved_only));
     assert!(
         err(&saved_only).contains("required arguments were not provided"),
@@ -826,16 +917,26 @@ fn explicit_mapping_refusals_leave_the_store_and_server_untouched() {
     );
     for (args, message) in [
         (
-            &["map", "apply", "people"][..],
+            &["graph", "mapping", "apply", "people"][..],
             "required arguments were not provided",
         ),
         (
-            &["map", "apply", "people", "--loc", "db", "--dataset", "ds"][..],
+            &[
+                "graph",
+                "mapping",
+                "apply",
+                "people",
+                "--store",
+                "db",
+                "--dataset",
+                "ds",
+            ][..],
             "cannot be used with",
         ),
         (
             &[
-                "map",
+                "graph",
+                "mapping",
                 "apply",
                 "people",
                 "--server",
@@ -847,7 +948,7 @@ fn explicit_mapping_refusals_leave_the_store_and_server_untouched() {
             "cannot be used with",
         ),
         (
-            &["map", "render", "map.yml", "--loc", "db"][..],
+            &["tools", "map", "render", "map.yml", "--store", "db"][..],
             "unexpected argument '--loc'",
         ),
     ] {
@@ -867,7 +968,8 @@ fn remote_apply_requires_a_remote_client() {
     let o = expect_ambient(
         dir.path(),
         &[
-            "map",
+            "graph",
+            "mapping",
             "apply",
             "people",
             "--server",
@@ -891,9 +993,9 @@ fn remote_apply_requires_a_remote_client() {
 fn render_and_apply_help() {
     let dir = setup();
     let d = dir.path();
-    let o = expect_ambient(d, &["map", "--help"], None, 0);
+    let o = expect_ambient(d, &["graph", "mapping", "--help"], None, 0);
     let help = out(&o);
-    for route in ["render", "apply", "run"] {
+    for route in ["apply", "get", "put"] {
         assert!(
             help.lines()
                 .any(|l| l.split_whitespace().next() == Some(route)),
@@ -914,7 +1016,7 @@ fn render_and_apply_help() {
             })
             .collect()
     };
-    let render = options(&["map", "render", "--help"]);
+    let render = options(&["tools", "map", "render", "--help"]);
     for flag in ["--format", "--output", "--source", "--mapping-kind"] {
         assert!(
             render.iter().any(|f| f == flag),
@@ -922,7 +1024,7 @@ fn render_and_apply_help() {
         );
     }
     for flag in [
-        "--loc",
+        "--store",
         "--server",
         "--dataset",
         "--mode",
@@ -934,9 +1036,9 @@ fn render_and_apply_help() {
             "render {flag}: {render:?}"
         );
     }
-    let apply = options(&["map", "apply", "--help"]);
+    let apply = options(&["graph", "mapping", "apply", "--help"]);
     for flag in [
-        "--loc",
+        "--store",
         "--server",
         "--dataset",
         "--mode",
@@ -948,7 +1050,7 @@ fn render_and_apply_help() {
     for flag in ["--format", "--output", "--mapping-kind"] {
         assert!(!apply.iter().any(|f| f == flag), "apply {flag}: {apply:?}");
     }
-    let o = expect_ambient(d, &["map", "apply", "--help"], None, 0);
+    let o = expect_ambient(d, &["graph", "mapping", "apply", "--help"], None, 0);
     assert!(!out(&o).contains("[env: SPARKLES_SERVER"), "{}", out(&o));
 }
 
@@ -960,7 +1062,7 @@ fn stored_mappings_on_a_server() {
     let (_server, port) = common::ServerProcess::start(
         common::serve()
             .current_dir(d)
-            .args(["--data", "data"])
+            .args(["--data-dir", "data"])
             .env_remove("SPARKLES_AUTH_CONFIG")
             .env_remove("SPARKLES_BACKUP_CONFIG"),
         &d.join("server.log"),
@@ -980,18 +1082,27 @@ fn stored_mappings_on_a_server() {
         expect(d, &a, code)
     };
     let o = run(
-        with(&["map", "put", "people", "map.yml", "--message", "first café"]),
+        with(&[
+            "graph",
+            "mapping",
+            "put",
+            "people",
+            "map.yml",
+            "--message",
+            "first café",
+        ]),
         0,
     );
     assert!(out(&o).contains("version 1"), "{}", out(&o));
-    let o = run(with(&["map", "list"]), 0);
+    let o = run(with(&["graph", "mapping", "list"]), 0);
     assert!(out(&o).contains("people  v1  yarrrml"), "{}", out(&o));
-    let o = run(with(&["map", "get", "people"]), 0);
+    let o = run(with(&["graph", "mapping", "get", "people"]), 0);
     assert_eq!(out(&o), YARRRML);
     let o = run(
         with(&[
-            "map",
-            "run",
+            "graph",
+            "mapping",
+            "apply",
             "people",
             "--source",
             "people.csv=people.csv",
@@ -1007,7 +1118,8 @@ fn stored_mappings_on_a_server() {
     expect(
         d,
         &[
-            "map",
+            "graph",
+            "mapping",
             "put",
             "people",
             "map.yml",
@@ -1021,7 +1133,8 @@ fn stored_mappings_on_a_server() {
     let applied = expect(
         d,
         &[
-            "map",
+            "graph",
+            "mapping",
             "apply",
             "people",
             "--source",
@@ -1037,15 +1150,19 @@ fn stored_mappings_on_a_server() {
     );
     assert_eq!(err(&applied), err(&o));
     let report = |o: &Output| -> serde_json::Value { serde_json::from_slice(&o.stdout).unwrap() };
-    let (legacy, applied) = (report(&o), report(&applied));
+    let (first, applied) = (report(&o), report(&applied));
     for key in [
         "mapping", "version", "mode", "rows", "quads", "count", "warnings",
     ] {
-        assert_eq!(legacy[key], applied[key], "{key}: {legacy} {applied}");
+        assert_eq!(first[key], applied[key], "{key}: {first} {applied}");
     }
     // a server without --dataset is refused before any request
-    let o = expect(d, &["map", "apply", "people", "--server", &url], 2);
+    let o = expect(
+        d,
+        &["graph", "mapping", "apply", "people", "--server", &url],
+        2,
+    );
     assert!(out(&o).is_empty(), "{}", out(&o));
-    run(with(&["map", "delete", "people"]), 0);
-    run(with(&["map", "get", "people"]), 1);
+    run(with(&["graph", "mapping", "delete", "--yes", "people"]), 0);
+    run(with(&["graph", "mapping", "get", "people"]), 1);
 }

@@ -30,11 +30,12 @@ fn cli_git_export_write_tree_and_verify() {
     // 1. Write canonical tree and verify it.
     let write_out = Command::new(BIN)
         .args([
+            "branch",
             "git",
             "write-tree",
-            "--loc",
+            "--store",
             db.to_str().unwrap(),
-            "--out",
+            "--output",
             tree_dir.to_str().unwrap(),
             "--format",
             "json",
@@ -55,6 +56,7 @@ fn cli_git_export_write_tree_and_verify() {
 
     let verify_out = Command::new(BIN)
         .args([
+            "branch",
             "git",
             "verify",
             "--dir",
@@ -82,7 +84,13 @@ fn cli_git_export_write_tree_and_verify() {
     )
     .unwrap();
     let bad_verify = Command::new(BIN)
-        .args(["git", "verify", "--dir", tree_dir.to_str().unwrap()])
+        .args([
+            "branch",
+            "git",
+            "verify",
+            "--dir",
+            tree_dir.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(!bad_verify.status.success());
@@ -95,11 +103,12 @@ fn cli_git_export_write_tree_and_verify() {
     // 2. Export branch to Git repository and verify JSON report + working tree.
     let export_out = Command::new(BIN)
         .args([
+            "branch",
             "git",
             "export",
-            "--loc",
+            "--store",
             db.to_str().unwrap(),
-            "--out",
+            "--output",
             repo_dir.to_str().unwrap(),
             "--mode",
             "commits",
@@ -124,7 +133,13 @@ fn cli_git_export_write_tree_and_verify() {
     );
 
     let verify_repo = Command::new(BIN)
-        .args(["git", "verify", "--dir", repo_dir.to_str().unwrap()])
+        .args([
+            "branch",
+            "git",
+            "verify",
+            "--dir",
+            repo_dir.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(
@@ -174,11 +189,12 @@ fn cli_git_supports_branch_option_and_scrubs_git_env() {
         .args([
             "--branch",
             "vocab-dev",
+            "branch",
             "git",
             "write-tree",
-            "--loc",
+            "--store",
             db.to_str().unwrap(),
-            "--out",
+            "--output",
             tree_dir.to_str().unwrap(),
             "--syntax",
             "nquads",
@@ -202,6 +218,7 @@ fn cli_git_supports_branch_option_and_scrubs_git_env() {
         .args([
             "--branch",
             "vocab-dev",
+            "branch",
             "git",
             "verify",
             "--dir",
@@ -219,11 +236,12 @@ fn cli_git_supports_branch_option_and_scrubs_git_env() {
         .args([
             "--branch",
             "vocab-dev",
+            "branch",
             "git",
             "export",
-            "--loc",
+            "--store",
             db.to_str().unwrap(),
-            "--out",
+            "--output",
             repo_dir.to_str().unwrap(),
             "--git-branch",
             "release/vocab",
@@ -264,6 +282,7 @@ fn cli_git_supports_branch_option_and_scrubs_git_env() {
     // 4. Verify `--no-checksums` works via CLI too.
     let ver = Command::new(BIN)
         .args([
+            "branch",
             "git",
             "verify",
             "--dir",
@@ -290,11 +309,12 @@ fn cli_git_supports_branch_option_and_scrubs_git_env() {
     let rel_exp = Command::new(BIN)
         .current_dir(rel_work.path())
         .args([
+            "branch",
             "git",
             "export",
-            "--loc",
+            "--store",
             db.to_str().unwrap(),
-            "--out",
+            "--output",
             rel_repo.to_str().unwrap(),
             "--mapping",
             "mapping.json",
@@ -312,11 +332,12 @@ fn cli_git_supports_branch_option_and_scrubs_git_env() {
     let rel_exp2 = Command::new(BIN)
         .current_dir(rel_work.path())
         .args([
+            "branch",
             "git",
             "export",
-            "--loc",
+            "--store",
             db.to_str().unwrap(),
-            "--out",
+            "--output",
             rel_repo.to_str().unwrap(),
             "--mapping",
             "mapping.json",
@@ -353,11 +374,12 @@ fn cli_git_export_accepts_relative_out_path_initial_and_incremental() {
     let exp1 = Command::new(BIN)
         .current_dir(tmp.path())
         .args([
+            "branch",
             "git",
             "export",
-            "--loc",
+            "--store",
             db.to_str().unwrap(),
-            "--out",
+            "--output",
             "rel-repo",
             "--format",
             "json",
@@ -385,11 +407,12 @@ fn cli_git_export_accepts_relative_out_path_initial_and_incremental() {
     let exp2 = Command::new(BIN)
         .current_dir(tmp.path())
         .args([
+            "branch",
             "git",
             "export",
-            "--loc",
+            "--store",
             db.to_str().unwrap(),
-            "--out",
+            "--output",
             "./rel-repo",
             "--format",
             "json",
@@ -408,7 +431,9 @@ fn cli_git_export_accepts_relative_out_path_initial_and_incremental() {
 
     let ver = Command::new(BIN)
         .current_dir(tmp.path())
-        .args(["git", "verify", "--dir", "rel-repo", "--format", "json"])
+        .args([
+            "branch", "git", "verify", "--dir", "rel-repo", "--format", "json",
+        ])
         .output()
         .unwrap();
     assert!(

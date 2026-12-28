@@ -92,7 +92,7 @@ fn text(b: &[u8]) -> String {
 fn local_service_reaches_loopback_by_default() {
     let (port, conns) = endpoint();
     let q = format!("SELECT ?o {{ SERVICE <http://127.0.0.1:{port}/sparql> {{ ?s ?p ?o }} }}");
-    let o = sparkles(&["query", "--results", "tsv", &q]);
+    let o = sparkles(&["query", "--format", "tsv", &q]);
     assert!(o.status.success(), "{}", text(&o.stderr));
     assert!(
         text(&o.stdout).contains("\"from the endpoint\""),
@@ -155,7 +155,7 @@ fn local_load_reaches_loopback_by_default() {
     let o = sparkles(&[
         "update",
         "--create",
-        "--loc",
+        "--store",
         loc,
         "--outbound-block-private",
         &load,
@@ -163,14 +163,14 @@ fn local_load_reaches_loopback_by_default() {
     assert!(!o.status.success());
     assert!(text(&o.stderr).contains("loopback"), "{}", text(&o.stderr));
     assert_eq!(conns.load(Ordering::SeqCst), 0);
-    let o = sparkles(&["update", "--loc", loc, &load]);
+    let o = sparkles(&["update", "--store", loc, &load]);
     assert!(o.status.success(), "{}", text(&o.stderr));
     assert_eq!(conns.load(Ordering::SeqCst), 1);
     let o = sparkles(&[
         "query",
-        "--loc",
+        "--store",
         loc,
-        "--results",
+        "--format",
         "tsv",
         "SELECT ?o { <urn:a> <urn:p> ?o }",
     ]);
@@ -196,11 +196,12 @@ fn shex_imports_use_the_same_outbound_policy_as_local_commands() {
     )
     .unwrap();
     let args = [
-        "shex",
+        "graph",
         "validate",
+        "shex",
         "--schema",
         schema.to_str().unwrap(),
-        "--data",
+        "--input",
         data.to_str().unwrap(),
         "--node",
         "<urn:a>",
@@ -261,14 +262,16 @@ fn shex_imports_use_the_same_outbound_policy_as_local_commands() {
     let load = sparkles(&[
         "load",
         "--create",
-        "--loc",
+        "--store",
         db.to_str().unwrap(),
         data.to_str().unwrap(),
     ]);
     assert!(load.status.success(), "{}", text(&load.stderr));
     let refused = sparkles(&[
+        "config",
+        "set",
         "validation",
-        "--loc",
+        "--store",
         db.to_str().unwrap(),
         "--mode",
         "warn",

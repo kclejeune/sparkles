@@ -1,4 +1,4 @@
-//! `sparkles config import fuseki`, `sparkles config check fuseki` and
+//! `sparkles config import fuseki` and
 //! `serve --fuseki-config` as the real binary
 //! (spec G08), on Apache Jena's example configurations in `testsuite/fuseki/jena`.
 
@@ -18,54 +18,17 @@ fn example(name: &str) -> String {
 }
 
 #[test]
-fn import_writes_the_output_and_reports() {
+fn import_requires_check_and_never_writes_output() {
     let d = tempfile::tempdir().unwrap();
-    let o = run(
-        d.path(),
-        &[
-            "config",
-            "import",
-            "fuseki",
-            &example("config-tdb2.ttl"),
-            "--out",
-            "out",
-        ],
-    );
-    assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
-    assert!(out(&o).contains("tdb2.tdbdump"), "{}", out(&o));
-    let serve = std::fs::read_to_string(d.path().join("out/serve.sh")).unwrap();
-    assert!(serve.contains("--loc dataset=db/dataset"), "{serve}");
-    assert!(serve.contains("--union-default-graph"), "{serve}");
-    let load = std::fs::read_to_string(d.path().join("out/load.sh")).unwrap();
-    assert!(load.contains("tdb2.tdbdump --loc"), "{load}");
-    assert!(
-        load.contains("\"$SPARKLES\" load --create --loc db/dataset dataset.nq"),
-        "{load}"
-    );
-    assert!(d.path().join("out/report.txt").is_file());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(d.path().join("out/serve.sh"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o111, 0o111);
-    }
-    // a second run does not overwrite without --force
-    let o = run(
-        d.path(),
-        &[
-            "config",
-            "import",
-            "fuseki",
-            &example("config-tdb2.ttl"),
-            "--out",
-            "out",
-        ],
-    );
-    assert_eq!(o.status.code(), Some(2), "{}", err(&o));
-    assert!(err(&o).contains("--force"), "{}", err(&o));
+    let path = example("config-tdb2.ttl");
+    let args = ["config", "import", "fuseki", &path, "--output", "out"];
+    let o = run(d.path(), &args);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(err(&o).contains("--check"));
+    let checked = run(d.path(), &[&args[..], &["--check"]].concat());
+    assert!(checked.status.success(), "{}", err(&checked));
+    assert!(out(&checked).contains("tdb2.tdbdump"));
+    assert!(!d.path().join("out").exists());
 }
 
 #[test]
@@ -129,43 +92,31 @@ fn exit_statuses_and_formats() {
     );
 }
 
-/// `config check` is `config import --check`: the same report and exit statuses, and
-/// nothing written.
 #[test]
-fn check_is_import_check() {
+fn fuseki_preview_requires_the_import_path() {
     let d = tempfile::tempdir().unwrap();
-    for (name, code) in [
-        ("config-tdb2.ttl", 0),
-        ("tdb2-select-graphs.ttl", 1),
-        ("rdfs/vocabulary.ttl", 2),
-    ] {
-        let check = run(d.path(), &["config", "check", "fuseki", &example(name)]);
-        let import = run(
-            d.path(),
-            &["config", "import", "fuseki", "--check", &example(name)],
-        );
-        assert_eq!(check.status.code(), Some(code), "{name}: {}", err(&check));
-        assert_eq!(check.status.code(), import.status.code(), "{name}");
-        assert_eq!(out(&check), out(&import), "{name}");
-    }
-    let o = run(
+    let path = example("config-tdb2.ttl");
+    let old = run(d.path(), &["config", "check", "fuseki", &path]);
+    assert_eq!(old.status.code(), Some(2));
+    assert!(err(&old).contains("config import fuseki"));
+    let checked = run(
         d.path(),
         &[
             "config",
-            "check",
+            "import",
             "fuseki",
-            "--format",
-            "json",
-            &example("config-text-tdb2.ttl"),
+            &path,
+            "--check",
+            "--format=json",
         ],
     );
-    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
-    serde_json::from_str::<serde_json::Value>(&out(&o)).unwrap();
+    assert!(checked.status.success(), "{}", err(&checked));
+    serde_json::from_slice::<serde_json::Value>(&checked.stdout).unwrap();
     assert!(std::fs::read_dir(d.path()).unwrap().next().is_none());
     // an unknown source is a usage error, and the help lists the sources
     let o = run(d.path(), &["config", "import", "jena", "config.ttl"]);
     assert_eq!(o.status.code(), Some(2));
-    assert!(err(&o).contains("fuseki"), "{}", err(&o));
+    assert!(err(&o).contains("config"), "{}", err(&o));
 }
 
 #[test]
@@ -185,7 +136,9 @@ fn a_fuseki_base_directory_with_shiro() {
     .unwrap();
     let o = run(
         d.path(),
-        &["config", "import", "fuseki", "run", "--out", "out"],
+        &[
+            "config", "import", "fuseki", "--check", "run", "--output", "out",
+        ],
     );
     // without the auth feature the passwords cannot be hashed, which the report lists as
     // unsupported
@@ -197,14 +150,7 @@ fn a_fuseki_base_directory_with_shiro() {
         !report.contains("passwd1") && !err(&o).contains("passwd1"),
         "{report}"
     );
-    let toml = std::fs::read_to_string(d.path().join("out/auth.toml")).unwrap();
-    assert!(!toml.contains("passwd1"), "{toml}");
-    #[cfg(feature = "auth")]
-    {
-        assert!(toml.contains("$argon2id$"), "{toml}");
-        let o = run(d.path(), &["auth", "check", "--config", "out/auth.toml"]);
-        assert!(o.status.success(), "{}{}\n{toml}", out(&o), err(&o));
-    }
+    assert!(!d.path().join("out").exists());
 }
 
 /// Whether the server on `port` answers `GET /api/v1/server/ready` with `200`: it listens before its
@@ -244,7 +190,7 @@ fn serve_from_a_fuseki_configuration() {
     .unwrap();
     let (mut child, port) = common::ServerProcess::start(
         common::serve()
-            .args(["--data", "data", "--fuseki-config", "config.ttl"])
+            .args(["--data-dir", "data", "--fuseki-config", "config.ttl"])
             .current_dir(d.path()),
         &d.path().join("server.log"),
     );
@@ -274,7 +220,7 @@ fn serve_from_a_fuseki_configuration() {
             "serve",
             "--port",
             "0",
-            "--data",
+            "--data-dir",
             "data2",
             "--fuseki-config",
             &example("tdb2-select-graphs.ttl"),
@@ -287,55 +233,25 @@ fn serve_from_a_fuseki_configuration() {
 /// The converted `serve.sh` starts a server: its flags parse, its settings files load.
 #[cfg(all(feature = "text", feature = "geo"))]
 #[test]
-fn serve_sh_starts() {
-    for (config, ds) in [
-        (example("config-text-tdb2.ttl"), "dataset"),
-        (
-            jena()
-                .join("testing/GeoAssembler/geo-config-ex.ttl")
-                .display()
-                .to_string(),
-            "ds2",
-        ),
+fn preview_import_does_not_create_a_server_or_databases() {
+    for path in [
+        example("config-text-tdb2.ttl"),
+        jena()
+            .join("testing/GeoAssembler/geo-config-ex.ttl")
+            .display()
+            .to_string(),
     ] {
         let d = tempfile::tempdir().unwrap();
         let o = run(
             d.path(),
-            &["config", "import", "fuseki", &config, "--out", "out"],
+            &[
+                "config", "import", "fuseki", &path, "--check", "--format", "json",
+            ],
         );
-        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
-        let (mut child, port) = common::ServerProcess::start(
-            Command::new("sh")
-                .arg(d.path().join("out/serve.sh"))
-                .args(["--port", "0"])
-                .env("SPARKLES", BIN)
-                .env("RUST_LOG", "info"),
-            &d.path().join("server.log"),
-        );
-        let t0 = Instant::now();
-        while !ready(port) {
-            if let Some(status) = child.try_wait().unwrap() {
-                let log = std::fs::read_to_string(d.path().join("server.log")).unwrap();
-                panic!("{config}: the server exited with {status}: {log}");
-            }
-            assert!(
-                t0.elapsed() < Duration::from_secs(120),
-                "server did not start"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let body = get(port, &format!("/api/v1/datasets/{ds}"), "application/json");
-        let _ = child.kill();
-        let _ = child.wait();
-        assert!(
-            body.starts_with("HTTP/1.0 200") || body.starts_with("HTTP/1.1 200"),
-            "{body}"
-        );
-        assert!(
-            body.contains("\"text\":{") || body.contains("\"geo\":{"),
-            "{body}"
-        );
-        assert!(d.path().join("out/db").join(ds).is_dir(), "{config}");
+        assert!(o.status.success(), "{}{}", out(&o), err(&o));
+        let report: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert!(!report["items"].as_array().unwrap().is_empty());
+        assert!(std::fs::read_dir(d.path()).unwrap().next().is_none());
     }
 }
 
@@ -507,11 +423,11 @@ fn source_roots_are_checked_only_during_preflight() {
         let args = [
             "config",
             "check",
-            "--data",
+            "--data-dir",
             data.to_str().unwrap(),
             "--source-file-root",
             root.to_str().unwrap(),
-            "--loc",
+            "--mount",
             &attached,
         ];
         let check = |flag: &str| run(&dir, &[&args[..], &[flag]].concat());

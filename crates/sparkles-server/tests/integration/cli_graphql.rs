@@ -21,18 +21,22 @@ fn draft_install_and_run() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("data.ttl"), DATA).unwrap();
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "data.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "data.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
     // no schema yet
-    let o = with_stdin(dir, &["graphql", "--loc", "db", "run"], "{ __typename }");
+    let o = with_stdin(
+        dir,
+        &["graph", "graphql", "run", "--store", "db"],
+        "{ __typename }",
+    );
     assert_ne!(o.status.code(), Some(0));
     assert!(err(&o).contains("schema draft"), "{}", err(&o));
 
     let o = sparkles(
         dir,
         &[
-            "graphql", "--loc", "db", "schema", "draft", "--source", "observed",
+            "graph", "graphql", "schema", "draft", "--store", "db", "--source", "observed",
         ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
@@ -43,11 +47,12 @@ fn draft_install_and_run() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "graphql",
-            "--loc",
-            "db",
             "schema",
             "put",
+            "--store",
+            "db",
             "schema.graphql",
             "--message",
             "first",
@@ -60,11 +65,12 @@ fn draft_install_and_run() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "graphql",
-            "--loc",
-            "db",
             "schema",
             "put",
+            "--store",
+            "db",
             "schema.graphql",
             "--force",
         ],
@@ -74,7 +80,7 @@ fn draft_install_and_run() {
 
     let o = with_stdin(
         dir,
-        &["graphql", "--loc", "db", "run"],
+        &["graph", "graphql", "run", "--store", "db"],
         r#"{ allPerson { nodes { name knows { name } } } }"#,
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
@@ -96,10 +102,11 @@ fn draft_install_and_run() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "graphql",
-            "--loc",
-            "db",
             "run",
+            "--store",
+            "db",
             "--query",
             "q.graphql",
             "--operation",
@@ -111,15 +118,32 @@ fn draft_install_and_run() {
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(out(&o).contains("\"age\": 31"), "{}", out(&o));
     // an error in the response exits with status 1
-    let o = with_stdin(dir, &["graphql", "--loc", "db", "run"], "{ nope }");
+    let o = with_stdin(
+        dir,
+        &["graph", "graphql", "run", "--store", "db"],
+        "{ nope }",
+    );
     assert_eq!(o.status.code(), Some(1));
     assert!(out(&o).contains("GRAPHQL_VALIDATION_FAILED"));
 
-    let o = sparkles(dir, &["graphql", "--loc", "db", "schema", "get", "--api"]);
+    let o = sparkles(
+        dir,
+        &[
+            "graph", "graphql", "schema", "get", "--store", "db", "--api",
+        ],
+    );
     assert!(out(&o).contains("allPerson("), "{}", out(&o));
-    let o = sparkles(dir, &["graphql", "--loc", "db", "schema", "versions"]);
+    let o = sparkles(
+        dir,
+        &["graph", "graphql", "schema", "versions", "--store", "db"],
+    );
     assert!(out(&o).starts_with("v1"), "{}", out(&o));
-    let o = sparkles(dir, &["graphql", "--loc", "db", "schema", "delete"]);
+    let o = sparkles(
+        dir,
+        &[
+            "graph", "graphql", "schema", "delete", "--yes", "--store", "db",
+        ],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(!dir.join("db").join("graphql.json").exists());
 }

@@ -33,7 +33,7 @@ fn run(db: &Path, command: &[&str], args: &[&str]) -> Output {
     Command::new(BIN)
         .env_remove("SPARKLES_SERVER")
         .args(command)
-        .arg("--loc")
+        .arg("--store")
         .arg(db)
         .args(args)
         .output()
@@ -65,9 +65,9 @@ fn remote_dump_tightens_the_server_policy_on_only_the_requested_graphs() {
     catalog(root, "CC-BY-NC-4.0");
     let mut serve = common::serve();
     serve
-        .arg("--data")
+        .arg("--data-dir")
         .arg(root)
-        .arg("--loc")
+        .arg("--mount")
         .arg(format!("wiki={}", db.display()));
     let log = root.join("server.log");
     let (_server, port) = common::ServerProcess::start(&mut serve, &log);
@@ -157,16 +157,16 @@ fn dump_and_git_check_licences_before_publishing() {
 
     for subcommand in ["export", "write-tree"] {
         let out = root.join(subcommand);
-        let args = ["--out", out.to_str().unwrap()];
+        let args = ["--output", out.to_str().unwrap()];
         let mut enforce = args.to_vec();
         enforce.extend(["--license-policy", "enforce"]);
-        let blocked = run(&db, &["git", subcommand], &enforce);
+        let blocked = run(&db, &["branch", "git", subcommand], &enforce);
         expect(&blocked, false, Some("license-policy-refused"));
         assert!(
             !out.exists(),
             "the policy must run before output is created"
         );
-        let warn = run(&db, &["git", subcommand], &args);
+        let warn = run(&db, &["branch", "git", subcommand], &args);
         expect(&warn, true, Some("license-policy-warning"));
         assert!(out.is_dir());
     }
@@ -181,9 +181,9 @@ fn dump_and_git_check_licences_before_publishing() {
     expect(
         &run(
             &db,
-            &["git", "export"],
+            &["branch", "git", "export"],
             &[
-                "--out",
+                "--output",
                 out.to_str().unwrap(),
                 "--license-policy",
                 "enforce",
@@ -290,9 +290,9 @@ graphs = ["{PUBLIC}"]
     fn start(root: &Path, db: &Path, auth: &Path) -> (common::ServerProcess, String, Client) {
         let mut command = common::serve();
         command
-            .arg("--data")
+            .arg("--data-dir")
             .arg(root)
-            .arg("--loc")
+            .arg("--mount")
             .arg(format!("wiki={}", db.display()))
             .args(["--outbound-allow-private", "--auth-config"])
             .arg(auth);
@@ -491,11 +491,11 @@ graphs = ["{PUBLIC}"]
         for branch in ["merge", "pick"] {
             let result = run(
                 &db,
-                &["git", "export"],
+                &["branch", "git", "export"],
                 &[
                     "--branch",
                     branch,
-                    "--out",
+                    "--output",
                     out.to_str().unwrap(),
                     "--mode",
                     "squash",
@@ -626,11 +626,11 @@ graphs = ["{PUBLIC}"]
         let out = root.join("git");
         let result = run(
             &db,
-            &["git", "export"],
+            &["branch", "git", "export"],
             &[
                 "--branch",
                 "replay",
-                "--out",
+                "--output",
                 out.to_str().unwrap(),
                 "--mode",
                 "squash",

@@ -28,7 +28,7 @@ struct Client {
 impl Client {
     fn start(dir: &Path, env: &[(&str, &str)]) -> Client {
         let mut child = Command::new(BIN)
-            .args(["lsp", "--stdio"])
+            .args(["tools", "lsp", "--stdio"])
             .current_dir(dir)
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
@@ -267,7 +267,7 @@ fn uri(path: &Path) -> String {
 /// `sparkles fmt --stdin-filepath PATH` on `text`, run in `dir`.
 fn fmt_cli(dir: &Path, path: &Path, text: &str) -> String {
     let mut child = Command::new(BIN)
-        .arg("fmt")
+        .args(["tools", "fmt"])
         .arg("--stdin-filepath")
         .arg(path)
         .current_dir(dir)
@@ -922,7 +922,7 @@ fn prefix_completion_and_the_undefined_prefix_fix() {
     assert!(formatted.starts_with("SELECT *"), "{formatted}");
     std::fs::write(d.path().join("x.rq"), formatted).unwrap();
     let o = Command::new(BIN)
-        .args(["lint", "x.rq"])
+        .args(["tools", "lint", "x.rq"])
         .current_dir(d.path())
         .output()
         .unwrap();

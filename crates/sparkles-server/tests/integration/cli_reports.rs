@@ -44,7 +44,7 @@ fn json_lines_preserve_terms_and_end_with_an_explicit_count() {
                     "query",
                     "--execution",
                     mode,
-                    "--results",
+                    "--format",
                     "jsonl",
                     "--time",
                     q,
@@ -69,7 +69,7 @@ fn json_lines_preserve_terms_and_end_with_an_explicit_count() {
             "<urn:s> <urn:p> <urn:o> ."
         );
     }
-    let invalid = run(d.path(), None, &["query", "--results", "jsonl", "invalid"]);
+    let invalid = run(d.path(), None, &["query", "--format", "jsonl", "invalid"]);
     expect(&invalid, 1);
     assert!(invalid.stdout.is_empty());
 }
@@ -116,13 +116,13 @@ fn redirects_stream_all_rows_and_explicit_formats_win() {
     assert!(out.stdout.starts_with(b"?v\n"));
     assert_eq!(
         out.stdout,
-        ok(d.path(), &["query", "--results", "tsv", &query]).stdout
+        ok(d.path(), &["query", "--format", "tsv", &query]).stdout
     );
     assert_eq!(out.stdout.iter().filter(|&&b| b == b'\n').count(), 5002);
-    let table = ok(d.path(), &["query", "--results", "text", SELECT]);
+    let table = ok(d.path(), &["query", "--format", "text", SELECT]);
     assert!(table.stdout.starts_with(b"---"));
     assert_eq!(
-        doc(&ok(d.path(), &["query", "--results", "json", SELECT]))["results"]["bindings"]
+        doc(&ok(d.path(), &["query", "--format", "json", SELECT]))["results"]["bindings"]
             .as_array()
             .unwrap()
             .len(),
@@ -137,7 +137,7 @@ fn terminal_preview_bounds_rows_and_explicit_output_is_complete() {
     let dir = tempfile::tempdir().unwrap();
     for (flags, term, rows, truncated) in [
         ("", "1 ", 50, true),
-        ("--results tsv", "1 ", 50, false),
+        ("--format tsv", "1 ", 50, false),
         ("", "UNDEF ", 20, false),
         ("", "UNDEF ", 21, true),
     ] {
@@ -182,10 +182,10 @@ fn terminal_preview_bounds_rows_and_explicit_output_is_complete() {
 #[test]
 fn closing_the_read_end_is_quiet_for_query_and_discovery() {
     for args in [
-        &["query", "--results", "jsonl", SELECT][..],
-        &["query", "--results", "json", SELECT],
+        &["query", "--format", "jsonl", SELECT][..],
+        &["query", "--format", "json", SELECT],
         &["query", "--explain", SELECT],
-        &["config", "commands"],
+        &["help", "--all", "--format", "json"],
     ] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
@@ -202,7 +202,7 @@ fn closing_the_read_end_is_quiet_for_query_and_discovery() {
 fn head(dir: &Path) -> Value {
     doc(&ok(
         dir,
-        &["log", "--loc", "db", "--format", "json", "--at", "head"],
+        &["log", "--store", "db", "--format", "json", "--at", "head"],
     ))["head"]
         .clone()
 }
@@ -216,7 +216,7 @@ fn load_update_and_no_change_receipts_name_the_actual_branch() {
         p,
         &[
             "load",
-            "--loc",
+            "--store",
             "db",
             "--create",
             "--receipt",
@@ -226,7 +226,7 @@ fn load_update_and_no_change_receipts_name_the_actual_branch() {
     );
     assert!(expect(&loaded, 0).contains("loaded"));
     assert_eq!(doc(&loaded)["receipt"]["commit"]["seq"], head(p));
-    ok(p, &["branch", "create", "--loc", "db", "review"]);
+    ok(p, &["branch", "create", "--store", "db", "review"]);
     let before = head(p);
     for (outcome, committed) in [("committed", true), ("noChange", false)] {
         let o = run(
@@ -234,7 +234,7 @@ fn load_update_and_no_change_receipts_name_the_actual_branch() {
             Some("invalid://ignored"),
             &[
                 "update",
-                "--loc",
+                "--store",
                 "db",
                 "--branch",
                 "review",
@@ -257,7 +257,7 @@ fn load_update_and_no_change_receipts_name_the_actual_branch() {
         p,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--dry-run",
             "--format",
@@ -281,7 +281,7 @@ fn partial_patch_and_initial_failure_have_different_exit_codes() {
         None,
         &[
             "patch",
-            "--loc",
+            "--store",
             "db",
             "--create",
             "--receipt",
@@ -296,7 +296,7 @@ fn partial_patch_and_initial_failure_have_different_exit_codes() {
     let refused = run(
         p,
         None,
-        &["patch", "--loc", "db", "--receipt", "jsonl", "bad.rdfp"],
+        &["patch", "--store", "db", "--receipt", "jsonl", "bad.rdfp"],
     );
     expect(&refused, 1);
     assert!(refused.stdout.is_empty());
@@ -313,7 +313,7 @@ fn commit_paging_uses_exclusive_boundaries_across_appends() {
             &[
                 "update",
                 "--create",
-                "--loc",
+                "--store",
                 "db",
                 &format!("INSERT DATA {{ <urn:{i}> <urn:p> 1 }}"),
             ],
@@ -325,14 +325,14 @@ fn commit_paging_uses_exclusive_boundaries_across_appends() {
     for fmt in ["json", "jsonl"] {
         let empty = doc(&ok(
             p,
-            &["log", "--loc", "db", "--format", fmt, "--limit", "0"],
+            &["log", "--store", "db", "--format", fmt, "--limit", "0"],
         ));
         assert_eq!(empty["more"], false);
         assert_eq!(empty["next"], Value::Null);
     }
     let page = doc(&ok(
         p,
-        &["log", "--loc", "db", "--format", "json", "--limit", "2"],
+        &["log", "--store", "db", "--format", "json", "--limit", "2"],
     ));
     assert_eq!(page["version"], 1);
     assert_eq!(page["next"]["before"], 3);
@@ -340,7 +340,7 @@ fn commit_paging_uses_exclusive_boundaries_across_appends() {
     let older = lines(&ok(
         p,
         &[
-            "log", "--loc", "db", "--format", "jsonl", "--limit", "2", "--before", "3",
+            "log", "--store", "db", "--format", "jsonl", "--limit", "2", "--before", "3",
         ],
     ));
     assert_eq!(older[0]["commit"]["seq"], 2);
@@ -348,7 +348,7 @@ fn commit_paging_uses_exclusive_boundaries_across_appends() {
     let newer = lines(&ok(
         p,
         &[
-            "log", "--loc", "db", "--format", "jsonl", "--limit", "2", "--after", "2",
+            "log", "--store", "db", "--format", "jsonl", "--limit", "2", "--after", "2",
         ],
     ));
     assert_eq!(newer[0]["commit"]["seq"], 3);
@@ -357,7 +357,14 @@ fn commit_paging_uses_exclusive_boundaries_across_appends() {
         p,
         None,
         &[
-            "history", "--loc", "db", "--limit", "1", "--format", "jsonl",
+            "log",
+            "--changes",
+            "--store",
+            "db",
+            "--limit",
+            "1",
+            "--format",
+            "jsonl",
         ],
     );
     assert!(expect(&history, 4).contains("change(s)"));
@@ -373,7 +380,7 @@ fn skipped_memory_hook_does_not_commit_or_emit_a_receipt() {
     use std::io::Write;
     let d = tempfile::tempdir().unwrap();
     let p = d.path();
-    ok(p, &["update", "--loc", "db", "--create", INSERT]);
+    ok(p, &["update", "--store", "db", "--create", INSERT]);
     let before = head(p);
     let mut child = Command::new(BIN)
         .current_dir(p)
@@ -381,14 +388,16 @@ fn skipped_memory_hook_does_not_commit_or_emit_a_receipt() {
         .env("XDG_CONFIG_HOME", p)
         .env_remove("SPARKLES_SERVER")
         .args([
+            "ai",
             "memory",
-            "--loc",
+            "--store",
             "db",
             "sync",
             "--from-hook",
             "claude-code",
             "--quiet",
-            "--json",
+            "--format",
+            "json",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -415,7 +424,7 @@ fn discovery_matches_installed_help_aliases_and_completions() {
     let output = run(
         p,
         Some("https://example.invalid/never-export-this"),
-        &["config", "commands"],
+        &["help", "--all", "--format", "json"],
     );
     expect(&output, 0);
     assert!(!String::from_utf8_lossy(&output.stdout).contains("never-export-this"));
@@ -464,13 +473,13 @@ fn discovery_matches_installed_help_aliases_and_completions() {
             assert!(text.contains(policy));
         }
     }
-    let mut items = lines(&ok(p, &["config", "commands", "--format", "jsonl"]));
+    let mut items = lines(&ok(p, &["help", "--all", "--format", "jsonl"]));
     let summary = items.pop().unwrap();
     assert_eq!(summary["exitCodes"], inventory["exitCodes"]);
     assert_eq!(&items, commands);
-    let bash = String::from_utf8(ok(p, &["completions", "bash"]).stdout).unwrap();
+    let bash = String::from_utf8(ok(p, &["tools", "completions", "bash"]).stdout).unwrap();
     for s in [
-        "sparkles__subcmd__config__subcmd__commands",
+        "sparkles__subcmd__graph__subcmd__stored",
         "--non-interactive",
         "--plan-format",
         "--receipt",
@@ -486,10 +495,18 @@ fn noninteractive_validation_runs_before_network_input_and_mutation() {
     let p = d.path();
     let probe = HttpProbe::new(None);
     for args in [
-        &["--non-interactive", "settings", "edit", "demo", "index"][..],
+        &[
+            "--non-interactive",
+            "config",
+            "edit",
+            "--dataset",
+            "demo",
+            "index",
+        ][..],
         #[cfg(feature = "memory")]
         &[
             "--non-interactive",
+            "ai",
             "graphrag",
             "--dataset",
             "demo",
@@ -497,6 +514,7 @@ fn noninteractive_validation_runs_before_network_input_and_mutation() {
         ],
         #[cfg(feature = "memory")]
         &[
+            "ai",
             "graphrag",
             "--dataset",
             "demo",
@@ -507,8 +525,8 @@ fn noninteractive_validation_runs_before_network_input_and_mutation() {
         &["auth", "login", "--non-interactive", "--device"],
         #[cfg(feature = "auth")]
         &[
-            "rsparql",
-            "--service",
+            "query",
+            "--endpoint",
             &probe.url,
             "--user",
             "someone",
@@ -516,9 +534,9 @@ fn noninteractive_validation_runs_before_network_input_and_mutation() {
         ],
         #[cfg(feature = "auth")]
         &[
-            "rupdate",
+            "update",
             "--non-interactive",
-            "--service",
+            "--endpoint",
             &probe.url,
             "--user",
             "someone",
@@ -547,18 +565,18 @@ fn noninteractive_validation_runs_before_network_input_and_mutation() {
             "missing.rdfp",
         ],
         &[
-            "quota", "--loc", "db", "--max-mb", "20", "--format", "bogus",
+            "quota", "--store", "db", "--max-mb", "20", "--format", "bogus",
         ],
         &[
             "compaction",
-            "--loc",
+            "--store",
             "db",
             "--set",
             "enabled=false",
             "--format",
             "bogus",
         ],
-        &["log", "--loc", "db", "--format", "bogus"],
+        &["log", "--store", "db", "--format", "bogus"],
     ] {
         expect(&run(p, Some(&probe.url), args), 2);
     }
@@ -579,6 +597,7 @@ fn noninteractive_graphrag_accepts_explicit_confirmation_or_submission_only() {
                 Some(&probe.url),
                 &[
                     "--non-interactive",
+                    "ai",
                     "graphrag",
                     "--dataset",
                     "demo",
@@ -619,36 +638,48 @@ fn local_administration_and_legacy_backup_round_trip() {
             "--non-interactive",
             "update",
             "--create",
-            "--loc",
+            "--store",
             "db",
             INSERT,
         ],
     );
-    let local = |cmd, extra: &[&str]| {
-        let args = [&[cmd, "--loc", "db", "--format", "json"][..], extra].concat();
+    let local = |cmd: &[&str], extra: &[&str]| {
+        let args = [cmd, &["--store", "db", "--format", "json"][..], extra].concat();
         let output = run(p, Some("invalid://ignored"), &args);
         expect(&output, 0);
         let j = doc(&output);
         assert_eq!(j["version"], 1);
         j
     };
-    assert_eq!(local("quota", &["--max-mb", "256"])["maxBytes"], 256 << 20);
-    assert_eq!(local("quota", &["--default"])["source"], "default");
     assert_eq!(
-        local("compaction", &["--set", "enabled=false"])["state"],
+        local(&["config", "set", "quota"], &["--max-mb", "256"])["maxBytes"],
+        256 << 20
+    );
+    assert_eq!(
+        local(&["config", "reset", "quota"], &[])["source"],
+        "default"
+    );
+    assert_eq!(
+        local(
+            &["config", "set", "compaction"],
+            &["--set", "enabled=false"]
+        )["state"],
         "off"
     );
-    assert_eq!(local("compaction", &["--default"])["own"], json!({}));
-    assert_eq!(local("check", &["--quick"])["status"], "ok");
-    let dump = ok(p, &["dump", "--loc", "db"]).stdout;
+    assert_eq!(
+        local(&["config", "reset", "compaction"], &[])["own"],
+        json!({})
+    );
+    assert_eq!(local(&["dataset", "verify"], &["--quick"])["status"], "ok");
+    let dump = ok(p, &["dump", "--store", "db"]).stdout;
     assert!(String::from_utf8_lossy(&dump).contains("urn:a"));
     ok(
         p,
         &[
-            "backup",
-            "--loc",
+            "dump",
+            "--store",
             "db",
-            "--out",
+            "--output-dir",
             "backups",
             "--compress",
             "none",
@@ -665,12 +696,12 @@ fn local_administration_and_legacy_backup_round_trip() {
         &[
             "load",
             "--create",
-            "--loc",
+            "--store",
             "restored",
             file.to_str().unwrap(),
         ],
     );
-    assert_eq!(ok(p, &["dump", "--loc", "restored"]).stdout, dump);
+    assert_eq!(ok(p, &["dump", "--store", "restored"]).stdout, dump);
 }
 
 #[cfg(feature = "auth")]
@@ -680,7 +711,11 @@ fn health_probe_quiet_mode_preserves_status_and_path() {
     for (status, exit) in [("200 OK", 0), ("503 Service Unavailable", 1)] {
         let p = tempfile::tempdir().unwrap();
         let probe = HttpProbe::new(Some((status, "{}")));
-        let out = run(p.path(), None, &["ping", "--server", &probe.url, "--quiet"]);
+        let out = run(
+            p.path(),
+            None,
+            &["server", "ready", "--server", &probe.url, "--quiet"],
+        );
         assert!(expect(&out, exit).is_empty());
         assert!(out.stdout.is_empty());
         assert_eq!(
@@ -694,17 +729,24 @@ fn health_probe_quiet_mode_preserves_status_and_path() {
 fn diff_reports_stream_changes_and_keep_the_same_commit_range() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path();
-    ok(p, &["update", "--loc", "db", "--create", INSERT]);
+    ok(p, &["update", "--store", "db", "--create", INSERT]);
     ok(
         p,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "DELETE DATA { <urn:a> <urn:p> 1 }; INSERT DATA { <urn:b> <urn:p> 2 }",
         ],
     );
-    let diff = |format| ok(p, &["diff", "--loc", "db", "1", "2", "--format", format]);
+    let diff = |format| {
+        ok(
+            p,
+            &[
+                "diff", "--store", "db", "--from", "1", "--to", "2", "--format", format,
+            ],
+        )
+    };
     let whole = doc(&diff("json"));
     let streamed = lines(&diff("jsonl"));
     assert_eq!(whole["version"], 1);
@@ -726,15 +768,15 @@ fn diff_reports_stream_changes_and_keep_the_same_commit_range() {
 fn a_guard_refusal_never_emits_a_success_receipt() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path();
-    ok(p, &["update", "--loc", "db", "--create", INSERT]);
+    ok(p, &["update", "--store", "db", "--create", INSERT]);
     fs::write(p.join("shape.ttl"),"@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:shape> a sh:NodeShape ; sh:targetSubjectsOf <urn:blocked> ; sh:property [ sh:path <urn:required> ; sh:minCount 1 ] .").unwrap();
     ok(
         p,
         &[
-            "settings",
-            "validation",
+            "config",
             "set",
-            "--loc",
+            "validation",
+            "--store",
             "db",
             "--mode",
             "reject",
@@ -747,13 +789,13 @@ fn a_guard_refusal_never_emits_a_success_receipt() {
     for args in [
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "--receipt",
             "json",
             "INSERT DATA { <urn:s> <urn:blocked> 1 }",
         ][..],
-        &["patch", "--loc", "db", "--receipt", "jsonl", "bad.rdfp"],
+        &["patch", "--store", "db", "--receipt", "jsonl", "bad.rdfp"],
     ] {
         let out = run(p, None, args);
         assert!(expect(&out, 3).contains("SHACL"));
@@ -766,7 +808,7 @@ fn a_guard_refusal_never_emits_a_success_receipt() {
         None,
         &[
             "patch",
-            "--loc",
+            "--store",
             "db",
             "--receipt",
             "jsonl",
@@ -796,9 +838,9 @@ fn describe_limits_are_not_reported_as_complete() {
             None,
             &[
                 "query",
-                "--data",
+                "--input",
                 "data.ttl",
-                "--results",
+                "--format",
                 "jsonl",
                 "--execution",
                 mode,
@@ -832,7 +874,7 @@ fn closed_dump_pipe_is_quiet_but_a_lost_write_receipt_fails() {
     let out = closed(&[
         "update",
         "--create",
-        "--loc",
+        "--store",
         "db",
         "--receipt",
         "json",
@@ -840,41 +882,33 @@ fn closed_dump_pipe_is_quiet_but_a_lost_write_receipt_fails() {
     ]);
     assert!(expect(&out, 1).contains("check the commit log"));
     assert_eq!(head(p), 1);
-    let dump = closed(&["dump", "--loc", "db"]);
+    let dump = closed(&["dump", "--store", "db"]);
     assert!(!expect(&dump, 0).contains("Broken pipe"));
 }
 
 #[cfg(feature = "memory")]
 #[test]
-fn memory_query_recognizes_media_types_before_checking_explicit_flags() {
+fn query_recognizes_result_media_types() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path();
-    ok(p, &["update", "--loc", "db", "--create", INSERT]);
+    ok(p, &["update", "--store", "db", "--create", INSERT]);
     fs::write(p.join("ask.rq"), "ASK {}").unwrap();
     let query = |name| {
         run(
             p,
             None,
             &[
-                "memory",
-                "query",
-                "--loc",
-                "db",
-                "--sparql",
-                "ask.rq",
-                "--json",
-                "--results",
-                name,
+                "query", "--store", "db", "--file", "ask.rq", "--format", name,
             ],
         )
     };
     let accepted = query("application/sparql-results+json");
     expect(&accepted, 0);
     assert_eq!(doc(&accepted)["boolean"], true);
-    for name in ["text/csv", "bogus"] {
+    for name in ["bogus", "text/unknown"] {
         let refused = query(name);
         let diagnostic = expect(&refused, 2);
-        assert!(diagnostic.contains("--results"), "{diagnostic}");
+        assert!(diagnostic.contains("--format"), "{diagnostic}");
     }
 }
 
@@ -924,7 +958,7 @@ fn live_json_lines_separate_terminal_errors_and_partial_results() {
                 "--live",
                 "--dataset",
                 "demo",
-                "--results",
+                "--format",
                 "jsonl",
                 "ASK {}",
             ],

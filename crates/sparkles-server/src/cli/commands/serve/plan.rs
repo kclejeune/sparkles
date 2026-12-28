@@ -1689,7 +1689,7 @@ mod tests {
         };
         let tier = file.to_str().unwrap();
         let args = [
-            "--data",
+            "--data-dir",
             data.to_str().unwrap(),
             "--segment-tier-config",
             tier,
@@ -1818,7 +1818,7 @@ mod tests {
         let input = root.path().join("deployment.json");
         std::fs::write(&input, r#"{"version":2}"#).unwrap();
         assert!(plan(&["--deployment", input.to_str().unwrap()]).is_err());
-        assert!(plan(&["--loc", "one=shared", "--loc", "two=other/../shared"]).is_err());
+        assert!(plan(&["--mount", "one=shared", "--mount", "two=other/../shared"]).is_err());
         assert!(plan(&["--rate-limit-config", "missing-policy.json"]).is_err());
         assert!(plan(&["--require-all-datasets", "--ready-ignore-failed"]).is_err());
         assert!(plan(&["--validate", "ds=missing-guard.json"]).is_err());

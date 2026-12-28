@@ -34,7 +34,7 @@ fn text_index_completes_a_pending_reconfiguration() {
     )
     .unwrap();
 
-    let output = run(root, &["index", "text", "build", "--loc", "."]);
+    let output = run(root, &["index", "text", "build", "--store", "."]);
     assert!(output.status.success(), "{}", err(&output));
     assert!(!pending.exists());
     let active: sparkles::text::TextConfig = sparkles::formats::settings_from_slice(
@@ -78,7 +78,7 @@ fn convert_streams_between_syntaxes() {
     let d = setup();
     let dir = d.path();
     // N-Quads by default; gzip detected
-    let o = run(dir, &["convert", "a.ttl.gz"]);
+    let o = run(dir, &["tools", "convert", "a.ttl.gz"]);
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(out(&o).lines().count(), 3, "{}", out(&o));
     assert!(
@@ -88,7 +88,7 @@ fn convert_streams_between_syntaxes() {
     // Turtle keeps the input's prefixes; `riot` is an alias; standard input with --syntax
     let o = run_stdin(
         dir,
-        &["riot", "--syntax", "ttl", "--output", "turtle"],
+        &["tools", "convert", "--syntax", "ttl", "--output", "turtle"],
         TTL.as_bytes(),
     );
     assert!(o.status.success(), "{}", err(&o));
@@ -98,18 +98,21 @@ fn convert_streams_between_syntaxes() {
         out(&o)
     );
     // named graphs: dropped with a warning for a triple syntax, or merged
-    let o = run(dir, &["convert", "g.trig", "--out", "nt"]);
+    let o = run(dir, &["tools", "convert", "g.trig", "--output", "nt"]);
     assert_eq!(out(&o).lines().count(), 1);
     assert!(err(&o).contains("dropped 1 quad"), "{}", err(&o));
-    let o = run(dir, &["convert", "g.trig", "--out", "nt", "--merge"]);
+    let o = run(
+        dir,
+        &["tools", "convert", "g.trig", "--output", "nt", "--merge"],
+    );
     assert_eq!(out(&o).lines().count(), 2);
-    let o = run(dir, &["convert", "g.trig"]);
+    let o = run(dir, &["tools", "convert", "g.trig"]);
     assert!(out(&o).contains("<http://example.org/g> ."), "{}", out(&o));
     // compressed output
-    let o = run(dir, &["convert", "a.ttl", "--compress"]);
+    let o = run(dir, &["tools", "convert", "a.ttl", "--compress"]);
     assert_eq!(&o.stdout[..2], &[0x1f, 0x8b]);
     // unknown syntax
-    let o = run(dir, &["convert", "a.ttl", "--output", "csv"]);
+    let o = run(dir, &["tools", "convert", "a.ttl", "--output", "csv"]);
     assert!(!o.status.success());
 }
 
@@ -151,14 +154,17 @@ fn jsonld_forms_are_written_by_convert_dump_and_query() {
     let frame = ["--jsonld-mode", "frame", "--frame", "frame.jsonld"];
     let with = |args: &[&'static str], more: &[&'static str]| [args, more].concat();
 
-    assert_eq!(json(&with(&["convert", "lib.ttl"], &frame)), framed);
+    assert_eq!(
+        json(&with(&["tools", "convert", "lib.ttl"], &frame)),
+        framed
+    );
     // without a context, the prefixes of the input make one
-    let compacted = json(&["convert", "lib.ttl", "--jsonld-mode", "compact"]);
+    let compacted = json(&["tools", "convert", "lib.ttl", "--jsonld-mode", "compact"]);
     assert_eq!(compacted["@context"], json!({"ex": "http://example.org/"}));
     assert_eq!(compacted["@graph"][0]["@id"], "ex:book");
 
     // a document names a remote context: refused, unless the context is registered
-    let expand = ["convert", "doc.jsonld", "--jsonld-mode", "expand"];
+    let expand = ["tools", "convert", "doc.jsonld", "--jsonld-mode", "expand"];
     let o = run(dir, &expand);
     assert_eq!(o.status.code(), Some(1));
     assert!(o.stdout.is_empty(), "{}", out(&o));
@@ -188,10 +194,16 @@ fn jsonld_forms_are_written_by_convert_dump_and_query() {
     std::fs::copy(dir.join("doc.jsonld"), dir.join("in/context.jsonld")).unwrap();
     for output in [
         &["doc.jsonld", "-o", "context.jsonld"][..],
-        &["in/context.jsonld", "--out-dir", ".", "--overwrite"],
+        &[
+            "in/context.jsonld",
+            "--out-dir",
+            ".",
+            "--overwrite",
+            "--yes",
+        ],
     ] {
         let args = [
-            &["convert", "--jsonld-mode", "expand"][..],
+            &["tools", "convert", "--jsonld-mode", "expand"][..],
             &registered[..],
             output,
         ]
@@ -210,6 +222,7 @@ fn jsonld_forms_are_written_by_convert_dump_and_query() {
     let o = run(
         dir,
         &[
+            "tools",
             "convert",
             "lib.ttl",
             "--jsonld-mode",
@@ -221,27 +234,37 @@ fn jsonld_forms_are_written_by_convert_dump_and_query() {
     assert!(!o.status.success());
     let o = run(
         dir,
-        &["convert", "lib.ttl", "--jsonld-mode", "expand", "--count"],
+        &[
+            "tools",
+            "convert",
+            "lib.ttl",
+            "--jsonld-mode",
+            "expand",
+            "--count",
+        ],
     );
     assert_eq!(o.status.code(), Some(2));
 
-    let o = run(dir, &["load", "--create", "--loc", "db", "lib.ttl"]);
+    let o = run(dir, &["load", "--create", "--store", "db", "lib.ttl"]);
     assert!(o.status.success(), "{}", err(&o));
-    assert_eq!(json(&with(&["dump", "--loc", "db"], &frame)), framed);
+    assert_eq!(json(&with(&["dump", "--store", "db"], &frame)), framed);
     let o = run(
         dir,
-        &with(&["dump", "--loc", "db", "--out", "frame.jsonld"], &frame),
+        &with(
+            &["dump", "--store", "db", "--output", "frame.jsonld"],
+            &frame,
+        ),
     );
     assert!(!o.status.success());
     assert!(err(&o).contains("frame.jsonld is the input"), "{}", err(&o));
     let construct = "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }";
     assert_eq!(
-        json(&with(&["query", "--loc", "db", construct], &frame)),
+        json(&with(&["query", "--store", "db", construct], &frame)),
         framed
     );
     let flat = json(&[
         "query",
-        "--loc",
+        "--store",
         "db",
         construct,
         "--jsonld-mode",
@@ -252,7 +275,14 @@ fn jsonld_forms_are_written_by_convert_dump_and_query() {
     assert_eq!(flat["@graph"][0]["title"], "Emma");
     let o = run(
         dir,
-        &["query", "--loc", "db", "ASK {}", "--jsonld-mode", "expand"],
+        &[
+            "query",
+            "--store",
+            "db",
+            "ASK {}",
+            "--jsonld-mode",
+            "expand",
+        ],
     );
     assert!(!o.status.success());
     assert!(err(&o).contains("CONSTRUCT"), "{}", err(&o));
@@ -262,18 +292,18 @@ fn jsonld_forms_are_written_by_convert_dump_and_query() {
 fn convert_counts_and_validates() {
     let d = setup();
     let dir = d.path();
-    let o = run(dir, &["convert", "--count", "a.ttl", "g.trig"]);
+    let o = run(dir, &["tools", "convert", "--count", "a.ttl", "g.trig"]);
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(out(&o), "a.ttl: 3 triples\ng.trig: 2 quads\ntotal: 5\n");
     // a syntax error has its position and exit status 1
-    let o = run(dir, &["convert", "--validate", "bad.nt"]);
+    let o = run(dir, &["tools", "convert", "--validate", "bad.nt"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).contains("bad.nt:2:27: "), "{}", err(&o));
-    let o = run(dir, &["convert", "--count", "bad.nt"]);
+    let o = run(dir, &["tools", "convert", "--count", "bad.nt"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(out(&o).contains("bad.nt: 2 triples"), "{}", out(&o));
     // warnings: printed with --check, fatal with --strict and --validate
-    let o = run(dir, &["convert", "--check", "odd.ttl"]);
+    let o = run(dir, &["tools", "convert", "--check", "odd.ttl"]);
     assert!(o.status.success());
     assert!(
         err(&o).contains("[scheme-case]") && err(&o).contains("[extlang]"),
@@ -281,9 +311,9 @@ fn convert_counts_and_validates() {
         err(&o)
     );
     assert_eq!(out(&o).lines().count(), 1);
-    let o = run(dir, &["convert", "--validate", "odd.ttl"]);
+    let o = run(dir, &["tools", "convert", "--validate", "odd.ttl"]);
     assert_eq!(o.status.code(), Some(1));
-    let o = run(dir, &["convert", "--validate", "a.ttl"]);
+    let o = run(dir, &["tools", "convert", "--validate", "a.ttl"]);
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(out(&o), "");
 }
@@ -303,23 +333,24 @@ fn convert_never_destroys_its_input_or_an_existing_output() {
         assert_eq!(std::fs::read_to_string(dir.join("one.nt")).unwrap(), nt);
     };
     // the same path
-    refused(&["convert", "one.nt", "-o", "one.nt"]);
-    refused(&["convert", "a.ttl", "one.nt", "-o", "./one.nt"]);
+    refused(&["tools", "convert", "one.nt", "-o", "one.nt"]);
+    refused(&["tools", "convert", "a.ttl", "one.nt", "-o", "./one.nt"]);
     #[cfg(unix)]
     {
         // a symbolic link to the input, either way round
         std::os::unix::fs::symlink(dir.join("one.nt"), dir.join("link.nt")).unwrap();
-        refused(&["convert", "one.nt", "-o", "link.nt"]);
-        refused(&["convert", "link.nt", "-o", "one.nt"]);
+        refused(&["tools", "convert", "one.nt", "-o", "link.nt"]);
+        refused(&["tools", "convert", "link.nt", "-o", "one.nt"]);
         // a hard link
         std::fs::hard_link(dir.join("one.nt"), dir.join("hard.nt")).unwrap();
-        refused(&["convert", "one.nt", "-o", "hard.nt"]);
+        refused(&["tools", "convert", "one.nt", "-o", "hard.nt"]);
         // out-dir conversion refuses it too
         std::fs::create_dir(dir.join("o")).unwrap();
         std::fs::write(dir.join("o/same.nt"), nt).unwrap();
         let o = run(
             dir,
             &[
+                "tools",
                 "convert",
                 "o/same.nt",
                 "--out-dir",
@@ -327,6 +358,7 @@ fn convert_never_destroys_its_input_or_an_existing_output() {
                 "--output",
                 "nt",
                 "--overwrite",
+                "--yes",
             ],
         );
         assert_eq!(o.status.code(), Some(1), "{}", err(&o));
@@ -335,7 +367,7 @@ fn convert_never_destroys_its_input_or_an_existing_output() {
     }
     // a malformed source leaves an existing output untouched, and no temporary file
     std::fs::write(dir.join("kept.nt"), "kept\n").unwrap();
-    let o = run(dir, &["convert", "bad.nt", "-o", "kept.nt"]);
+    let o = run(dir, &["tools", "convert", "bad.nt", "-o", "kept.nt"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).contains("kept.nt left unchanged"), "{}", err(&o));
     assert_eq!(
@@ -353,7 +385,7 @@ fn convert_never_destroys_its_input_or_an_existing_output() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
     // a good source replaces it
-    let o = run(dir, &["convert", "a.ttl", "-o", "kept.nt"]);
+    let o = run(dir, &["tools", "convert", "a.ttl", "-o", "kept.nt"]);
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(
         std::fs::read_to_string(dir.join("kept.nt"))
@@ -384,7 +416,7 @@ fn convert_directories() {
     std::fs::write(tree.join("README.md"), "Some notes.\n").unwrap();
 
     // a directory needs --recursive
-    let o = run(dir, &["convert", "tree"]);
+    let o = run(dir, &["tools", "convert", "tree"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).contains("--recursive"), "{}", err(&o));
 
@@ -392,20 +424,25 @@ fn convert_directories() {
     let base = ["--base", "http://e/t/"];
     let o = run(
         dir,
-        &[&["convert", "-r", "tree", "-o", "all.nq.gz"][..], &base].concat(),
+        &[
+            &["tools", "convert", "-r", "tree", "-o", "all.nq.gz"][..],
+            &base,
+        ]
+        .concat(),
     );
     assert!(o.status.success(), "{}", err(&o));
     let e = err(&o);
     assert!(e.contains("warning: skipping tree/README.md"), "{e}");
     assert!(e.contains("tree/people.csv: 2 triples"), "{e}");
     assert!(e.contains("4 files, 8 statements"), "{e}");
-    let o = run(dir, &["convert", "--count", "all.nq.gz"]);
+    let o = run(dir, &["tools", "convert", "--count", "all.nq.gz"]);
     assert_eq!(out(&o), "all.nq.gz: 8 quads\n", "{}", err(&o));
 
     // --include and --exclude
     let o = run(
         dir,
         &[
+            "tools",
             "convert",
             "-r",
             "tree",
@@ -426,6 +463,7 @@ fn convert_directories() {
         dir,
         &[
             &[
+                "tools",
                 "convert",
                 "-r",
                 "tree",
@@ -446,6 +484,7 @@ fn convert_directories() {
         dir,
         &[
             &[
+                "tools",
                 "convert",
                 "-r",
                 "tree",
@@ -474,6 +513,7 @@ fn convert_directories() {
     assert_eq!(g.lines().count(), 2, "{g}");
     // existing files need --overwrite
     let only_ttl = [
+        "tools",
         "convert",
         "-r",
         "tree",
@@ -487,7 +527,7 @@ fn convert_directories() {
     let o = run(dir, &only_ttl);
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).contains("exists (use --overwrite)"), "{}", err(&o));
-    let o = run(dir, &[&only_ttl[..], &["--overwrite"]].concat());
+    let o = run(dir, &[&only_ttl[..], &["--overwrite", "--yes"]].concat());
     assert!(o.status.success(), "{}", err(&o));
     assert!(
         err(&o).contains("tree/a.ttl -> out/a.nt: 3 triples"),
@@ -500,6 +540,7 @@ fn convert_directories() {
     let o = run(
         dir,
         &[
+            "tools",
             "convert",
             "-r",
             "tree",
@@ -549,48 +590,55 @@ fn convert_sniffs_the_syntax() {
     ];
     for (name, body, want) in cases {
         std::fs::write(dir.join(name), body).unwrap();
-        let o = run(dir, &["convert", "--count", "--base", "http://e/t/", name]);
+        let o = run(
+            dir,
+            &["tools", "convert", "--count", "--base", "http://e/t/", name],
+        );
         assert_eq!(out(&o), format!("{name}: {want}\n"), "{name}: {}", err(&o));
-        let o = run_stdin(dir, &["convert", "--count", "--base", "http://e/t/"], body);
+        let o = run_stdin(
+            dir,
+            &["tools", "convert", "--count", "--base", "http://e/t/"],
+            body,
+        );
         assert_eq!(out(&o), format!("stdin: {want}\n"), "{name}: {}", err(&o));
     }
     // N-Triples on standard input reads as N-Quads, as it did before sniffing
     let o = run_stdin(
         dir,
-        &["convert", "--count"],
+        &["tools", "convert", "--count"],
         b"<http://e/s> <http://e/p> \"x\" .\n",
     );
     assert_eq!(out(&o), "stdin: 1 quads\n", "{}", err(&o));
     // TriX, RDF Thrift and RDF Protobuf written by convert, read back without --syntax
     for fmt in ["trix", "rt", "rpb"] {
-        let o = run(dir, &["convert", "g.trig", "--output", fmt]);
+        let o = run(dir, &["tools", "convert", "g.trig", "--output", fmt]);
         assert!(o.status.success(), "{}", err(&o));
-        let o = run_stdin(dir, &["convert", "--count"], &o.stdout);
+        let o = run_stdin(dir, &["tools", "convert", "--count"], &o.stdout);
         assert_eq!(out(&o), "stdin: 2 quads\n", "{fmt}: {}", err(&o));
     }
     // compressed standard input is decompressed before it is sniffed
-    let o = run(dir, &["convert", "a.ttl.gz", "--output", "ttl"]);
+    let o = run(dir, &["tools", "convert", "a.ttl.gz", "--output", "ttl"]);
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     gz.write_all(&o.stdout).unwrap();
-    let o = run_stdin(dir, &["convert", "--count"], &gz.finish().unwrap());
+    let o = run_stdin(dir, &["tools", "convert", "--count"], &gz.finish().unwrap());
     assert_eq!(out(&o), "stdin: 3 triples\n", "{}", err(&o));
     // an extension or --syntax wins over the content
     std::fs::write(dir.join("lies.nt"), TTL).unwrap();
-    let o = run(dir, &["convert", "--count", "lies.nt"]);
+    let o = run(dir, &["tools", "convert", "--count", "lies.nt"]);
     assert_eq!(o.status.code(), Some(1));
     let o = run_stdin(
         dir,
-        &["convert", "--count", "--syntax", "nt"],
+        &["tools", "convert", "--count", "--syntax", "nt"],
         TTL.as_bytes(),
     );
     assert_eq!(o.status.code(), Some(1));
     // ambiguous and unknown content
     std::fs::write(dir.join("empty"), "{}").unwrap();
-    let o = run(dir, &["convert", "empty"]);
+    let o = run(dir, &["tools", "convert", "empty"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).contains("JSON-LD or RDF/JSON"), "{}", err(&o));
     std::fs::write(dir.join("notes"), "hello world\n").unwrap();
-    let o = run(dir, &["convert", "notes"]);
+    let o = run(dir, &["tools", "convert", "notes"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).contains("unknown RDF syntax"), "{}", err(&o));
 }
@@ -601,7 +649,7 @@ fn convert_sniffs_the_syntax() {
 fn convert_and_load_take_jena_syntaxes() {
     let d = setup();
     let dir = d.path();
-    let o = run(dir, &["convert", "g.trig", "--output", "trix"]);
+    let o = run(dir, &["tools", "convert", "g.trig", "--output", "trix"]);
     assert!(o.status.success(), "{}", err(&o));
     let trix = out(&o);
     assert!(
@@ -609,28 +657,32 @@ fn convert_and_load_take_jena_syntaxes() {
         "{trix}"
     );
     std::fs::write(dir.join("g.trix"), &trix).unwrap();
-    let o = run(dir, &["compare", "g.trig", "g.trix"]);
+    let o = run(dir, &["tools", "compare", "g.trig", "g.trix"]);
     assert!(o.status.success(), "{}", err(&o));
-    let o = run(dir, &["convert", "g.trix", "--output", "rt"]);
+    let o = run(dir, &["tools", "convert", "g.trix", "--output", "rt"]);
     assert!(o.status.success(), "{}", err(&o));
     std::fs::write(dir.join("g.rt"), &o.stdout).unwrap();
-    let o = run(dir, &["compare", "g.rt", "g.trig"]);
+    let o = run(dir, &["tools", "compare", "g.rt", "g.trig"]);
     assert!(o.status.success(), "{}", err(&o));
     let o = run_stdin(
         dir,
-        &["convert", "--syntax", "trix", "--count"],
+        &["tools", "convert", "--syntax", "trix", "--count"],
         trix.as_bytes(),
     );
     assert_eq!(out(&o), "stdin: 2 quads\n", "{}", err(&o));
     // a broken document is an error with the reader's message
-    let o = run_stdin(dir, &["convert", "--syntax", "trix"], b"<trix><graph>");
+    let o = run_stdin(
+        dir,
+        &["tools", "convert", "--syntax", "trix"],
+        b"<trix><graph>",
+    );
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).contains("TriX:"), "{}", err(&o));
 
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     gz.write_all(trix.as_bytes()).unwrap();
     std::fs::write(dir.join("g.trix.gz"), gz.finish().unwrap()).unwrap();
-    let o = run(dir, &["load", "--create", "--loc", "db", "g.trix.gz"]);
+    let o = run(dir, &["load", "--create", "--store", "db", "g.trix.gz"]);
     assert!(o.status.success(), "{}", err(&o));
     assert!(err(&o).contains("loaded 2 quads"), "{}", err(&o));
     // CONSTRUCT results in TriX
@@ -638,9 +690,9 @@ fn convert_and_load_take_jena_syntaxes() {
         dir,
         &[
             "query",
-            "--loc",
+            "--store",
             "db",
-            "--results",
+            "--format",
             "trix",
             "CONSTRUCT WHERE { ?s ?p ?o }",
         ],
@@ -660,7 +712,7 @@ fn query_writes_construct_quads_in_jena_syntaxes() {
     use sparkles::jena_formats::{JenaFormat, transcode};
     let d = setup();
     let dir = d.path();
-    let o = run(dir, &["load", "--create", "--loc", "db", "a.ttl"]);
+    let o = run(dir, &["load", "--create", "--store", "db", "a.ttl"]);
     assert!(o.status.success(), "{}", err(&o));
     let q = "CONSTRUCT { <urn:s> <urn:p> <urn:o> . GRAPH <urn:g> { <urn:s> <urn:p> <urn:o2> } } WHERE {}";
     let triple = "<urn:s> <urn:p> <urn:o> .";
@@ -671,7 +723,7 @@ fn query_writes_construct_quads_in_jena_syntaxes() {
         ("rpb", JenaFormat::Protobuf),
         ("rj", JenaFormat::RdfJson),
     ] {
-        let o = run(dir, &["query", "--loc", "db", "--results", name, q]);
+        let o = run(dir, &["query", "--store", "db", "--format", name, q]);
         assert!(o.status.success(), "{name}: {}", err(&o));
         let mut nq = Vec::new();
         transcode(fmt, &o.stdout[..], true, &mut nq).unwrap();
@@ -697,7 +749,7 @@ fn load_check_uses_the_selected_parser_and_reports_duplicate_input() {
         &[
             "load",
             "--create",
-            "--loc",
+            "--store",
             "db",
             "--check",
             "--jsonld-streaming",
@@ -717,7 +769,7 @@ fn load_check_uses_the_selected_parser_and_reports_duplicate_input() {
             &[
                 "load",
                 "--create",
-                "--loc",
+                "--store",
                 "db",
                 "--check",
                 "--parse-mode",
@@ -744,7 +796,7 @@ fn load_checks_mixed_compressed_rdf_and_converted_tables() {
         let mut args = vec![
             "load",
             "--create",
-            "--loc",
+            "--store",
             db,
             "--compression",
             "gzip",
@@ -763,7 +815,7 @@ fn load_checks_mixed_compressed_rdf_and_converted_tables() {
             dir,
             &[
                 "query",
-                "--loc",
+                "--store",
                 db,
                 "ASK { <http://e/7> <http://e/name> \"Ann\" . <http://example.org/alice> ?p ?o }",
             ],
@@ -810,7 +862,7 @@ fn load_sends_explicit_brotli_without_a_compression_extension() {
     let (_child, port) = common::ServerProcess::start(
         common::serve()
             .args(["--mem", "ds"])
-            .arg("--data")
+            .arg("--data-dir")
             .arg(dir.join("data")),
         &dir.join("server.log"),
     );
@@ -851,7 +903,7 @@ fn load_check_reports_first_absolute_position_after_a_compressed_chunk() {
     let dir = d.path();
     let o = run(
         dir,
-        &["load", "--create", "--loc", "db", "--check", "bad.nt"],
+        &["load", "--create", "--store", "db", "--check", "bad.nt"],
     );
     assert!(!o.status.success());
     assert!(err(&o).contains("bad.nt:2:27: "), "{}", err(&o));
@@ -873,7 +925,7 @@ fn load_check_reports_first_absolute_position_after_a_compressed_chunk() {
         &[
             "load",
             "--create",
-            "--loc",
+            "--store",
             "db",
             "--check",
             "--compression",
@@ -897,7 +949,7 @@ fn load_checks_terms_first() {
     let o = run(
         dir,
         &[
-            "load", "--create", "--loc", "db", "--check", "--strict", "odd.ttl",
+            "load", "--create", "--store", "db", "--check", "--strict", "odd.ttl",
         ],
     );
     assert!(!o.status.success());
@@ -906,7 +958,7 @@ fn load_checks_terms_first() {
     let o = run(
         dir,
         &[
-            "load", "--create", "--loc", "db", "--check", "odd.ttl", "a.ttl",
+            "load", "--create", "--store", "db", "--check", "odd.ttl", "a.ttl",
         ],
     );
     assert!(o.status.success(), "{}", err(&o));
@@ -920,7 +972,7 @@ fn qparse_and_uparse() {
     let dir = d.path();
     let q =
         "PREFIX ex: <http://example.org/> SELECT ?s (COUNT(*) AS ?n) { ?s ex:p ?o } GROUP BY ?s";
-    let o = run(dir, &["qparse", q]);
+    let o = run(dir, &["tools", "parse-query", q]);
     assert!(o.status.success(), "{}", err(&o));
     // without the formatter the parser's own rendering replaces the original text
     #[cfg(feature = "fmt")]
@@ -929,38 +981,44 @@ fn qparse_and_uparse() {
         "{}",
         out(&o)
     );
-    let o = run(dir, &["qparse", "--print", "algebra", q]);
+    let o = run(dir, &["tools", "parse-query", "--print", "algebra", q]);
     assert!(out(&o).contains("(group (?s)"), "{}", out(&o));
     assert!(out(&o).contains("((count) ?.0)"), "{}", out(&o));
-    let o = run(dir, &["qparse", "--print", "op,plan", q]);
+    let o = run(dir, &["tools", "parse-query", "--print", "op,plan", q]);
     assert!(out(&o).contains("(bgp"), "{}", out(&o));
     assert!(out(&o).contains("GroupBy"), "{}", out(&o));
-    let o = run(dir, &["qparse", "SELECT * { ?s ?p }"]);
+    let o = run(dir, &["tools", "parse-query", "SELECT * { ?s ?p }"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).contains("1:"), "{}", err(&o));
     let o = run_stdin(
         dir,
-        &["uparse", "--print", "algebra"],
+        &["tools", "parse-update", "--print", "algebra"],
         b"INSERT DATA { <http://e/a> <http://e/b> 1 }",
     );
     assert!(out(&o).contains("(insertData"), "{}", out(&o));
-    let o = run(dir, &["uparse", "INSERT { ?s }"]);
+    let o = run(dir, &["tools", "parse-update", "INSERT { ?s }"]);
     assert_eq!(o.status.code(), Some(1));
     // Jena ARQ's syntax by default, strict SPARQL with --syntax sparql (spec G06)
     let arq = "SELECT * { ?s <http://e/p>{2} ?o LATERAL { ?o <http://e/q> ?x } }";
-    let o = run(dir, &["qparse", "--print", "algebra", arq]);
+    let o = run(dir, &["tools", "parse-query", "--print", "algebra", arq]);
     assert!(o.status.success(), "{}", err(&o));
     assert!(
         out(&o).contains("(pathN 2 ") && out(&o).contains("(lateral"),
         "{}",
         out(&o)
     );
-    let o = run(dir, &["qparse", "--syntax", "sparql", arq]);
+    let o = run(dir, &["tools", "parse-query", "--syntax", "sparql", arq]);
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).contains("1:"), "{}", err(&o));
     let o = run(
         dir,
-        &["qparse", "--syntax", "SPARQL_11", "SELECT * { ?s ?p ?o }"],
+        &[
+            "tools",
+            "parse-query",
+            "--syntax",
+            "SPARQL_11",
+            "SELECT * { ?s ?p ?o }",
+        ],
     );
     assert!(o.status.success(), "{}", err(&o));
 }
@@ -984,10 +1042,10 @@ fn compare_exit_statuses() {
         "_:x <http://e/p> _:y .\n_:y <http://e/q> \"2\" .\n",
     )
     .unwrap();
-    let o = run(dir, &["compare", "a.nt", "b.ttl"]);
+    let o = run(dir, &["tools", "compare", "a.nt", "b.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(err(&o).contains("isomorphic"));
-    let o = run(dir, &["rdfdiff", "a.nt", "c.nt"]);
+    let o = run(dir, &["tools", "compare", "a.nt", "c.nt"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(
         out(&o).contains("< _:c14n0 <http://e/q> \"1\" ."),
@@ -999,9 +1057,9 @@ fn compare_exit_statuses() {
         "{}",
         out(&o)
     );
-    let o = run(dir, &["rdfcompare", "-q", "a.nt", "c.nt"]);
+    let o = run(dir, &["tools", "compare", "-q", "a.nt", "c.nt"]);
     assert_eq!((o.status.code(), out(&o).as_str()), (Some(1), ""));
-    let o = run(dir, &["compare", "a.nt", "missing.nt"]);
+    let o = run(dir, &["tools", "compare", "a.nt", "missing.nt"]);
     assert_eq!(o.status.code(), Some(2));
 }
 
@@ -1009,7 +1067,7 @@ fn compare_exit_statuses() {
 fn iri_and_langtag() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
-    let o = run(dir, &["iri", "<http://Example.org:80/a/../b>"]);
+    let o = run(dir, &["tools", "iri", "<http://Example.org:80/a/../b>"]);
     assert!(o.status.success());
     assert!(
         out(&o).contains("normalized:   <http://example.org/b>"),
@@ -1017,13 +1075,14 @@ fn iri_and_langtag() {
         out(&o)
     );
     assert!(out(&o).contains("[default-port]"), "{}", out(&o));
-    let o = run(dir, &["iri", "--strict", "http://Example.org/"]);
+    let o = run(dir, &["tools", "iri", "--strict", "http://Example.org/"]);
     assert_eq!(o.status.code(), Some(1));
-    let o = run(dir, &["iri", "http://example.org/a b"]);
+    let o = run(dir, &["tools", "iri", "http://example.org/a b"]);
     assert_eq!(o.status.code(), Some(1));
     let o = run(
         dir,
         &[
+            "tools",
             "iri",
             "--format",
             "json",
@@ -1034,11 +1093,11 @@ fn iri_and_langtag() {
     );
     let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(j[0]["resolved"], "http://example.org/x");
-    let o = run(dir, &["langtag", "zh-yue-hk", "en--ltr"]);
+    let o = run(dir, &["tools", "langtag", "zh-yue-hk", "en--ltr"]);
     assert!(o.status.success(), "{}", out(&o));
     assert!(out(&o).contains("canonical:    zh-yue-HK"), "{}", out(&o));
     assert!(out(&o).contains("[extlang]"), "{}", out(&o));
-    let o = run(dir, &["langtag", "en-"]);
+    let o = run(dir, &["tools", "langtag", "en-"]);
     assert_eq!(o.status.code(), Some(1));
 }
 
@@ -1051,9 +1110,9 @@ fn rset_converts() {
         r#"{"head":{"vars":["s"]},"results":{"bindings":[{"s":{"type":"uri","value":"http://e/a"}}]}}"#,
     )
     .unwrap();
-    let o = run(dir, &["rset", "r.srj"]);
+    let o = run(dir, &["tools", "result-set", "r.srj"]);
     assert!(out(&o).contains("| <http://e/a> |"), "{}", out(&o));
-    let o = run(dir, &["rset", "r.srj", "--results", "tsv"]);
+    let o = run(dir, &["tools", "result-set", "r.srj", "--format", "tsv"]);
     assert_eq!(out(&o), "?s\n<http://e/a>\n");
 }
 
@@ -1065,7 +1124,7 @@ fn rsparql_and_rupdate_against_an_endpoint() {
     let (mut child, port) = common::ServerProcess::start(
         common::serve()
             .args(["--mem", "ds"])
-            .arg("--data")
+            .arg("--data-dir")
             .arg(dir.join("data")),
         &dir.join("server.log"),
     );
@@ -1076,8 +1135,8 @@ fn rsparql_and_rupdate_against_an_endpoint() {
     let o = run(
         dir,
         &[
-            "rupdate",
-            "--service",
+            "update",
+            "--endpoint",
             &up,
             "INSERT DATA { <http://e/a> <http://e/p> \"x\"@en }",
         ],
@@ -1085,7 +1144,7 @@ fn rsparql_and_rupdate_against_an_endpoint() {
     assert!(o.status.success(), "{}", err(&o));
     let o = run(
         dir,
-        &["rsparql", "--service", &q, "SELECT ?s ?o { ?s ?p ?o }"],
+        &["query", "--endpoint", &q, "SELECT ?s ?o { ?s ?p ?o }"],
     );
     assert!(o.status.success(), "{}", err(&o));
     assert!(
@@ -1096,10 +1155,10 @@ fn rsparql_and_rupdate_against_an_endpoint() {
     let o = run(
         dir,
         &[
-            "rsparql",
-            "--service",
+            "query",
+            "--endpoint",
             &q,
-            "--results",
+            "--format",
             "csv",
             "--post",
             "SELECT ?s { ?s ?p ?o }",
@@ -1108,20 +1167,20 @@ fn rsparql_and_rupdate_against_an_endpoint() {
     assert_eq!(out(&o), "s\r\nhttp://e/a\r\n");
     let o = run(
         dir,
-        &["rsparql", "--service", &q, "CONSTRUCT WHERE { ?s ?p ?o }"],
+        &["query", "--endpoint", &q, "CONSTRUCT WHERE { ?s ?p ?o }"],
     );
     assert!(out(&o).contains("<http://e/a>"), "{}", out(&o));
-    let o = run(dir, &["rsparql", "--service", &q, "ASK { ?s ?p 1 }"]);
+    let o = run(dir, &["query", "--endpoint", &q, "ASK { ?s ?p 1 }"]);
     assert_eq!(out(&o), "no\n");
-    let o = run(dir, &["rsparql", "--service", &q, "SELECT * { ?s ?p }"]);
+    let o = run(dir, &["query", "--endpoint", &q, "SELECT * { ?s ?p }"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).contains("400"), "{}", err(&o));
     // credentials are never sent over plain http to another host
     let o = run(
         dir,
         &[
-            "rsparql",
-            "--service",
+            "query",
+            "--endpoint",
             "http://example.org/sparql",
             "--user",
             "a:b",
@@ -1161,7 +1220,12 @@ fn format6_check_partial_generation_and_reused_member() {
     let labels = dir.join(partition.owner.stem("v")).with_extension("ids");
     drop(snap);
     drop(store);
-    let check = || run(temp.path(), &["check", "--loc", "db", "--format", "json"]);
+    let check = || {
+        run(
+            temp.path(),
+            &["dataset", "verify", "--store", "db", "--format", "json"],
+        )
+    };
     let ok = check();
     assert!(ok.status.success(), "{} {}", out(&ok), err(&ok));
     std::fs::remove_file(labels).unwrap();

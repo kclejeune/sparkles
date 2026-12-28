@@ -22,7 +22,7 @@ fn patch_applies_files_to_a_local_database() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("p.rdfp"), P).unwrap();
-    let o = run(dir, &["patch", "--create", "--loc", "db", "p.rdfp"]);
+    let o = run(dir, &["patch", "--create", "--store", "db", "p.rdfp"]);
     assert!(o.status.success(), "{}", err(&o));
     assert!(
         err(&o).starts_with("db @ main · inserted 2 · deleted 0 · commit 1"),
@@ -30,7 +30,7 @@ fn patch_applies_files_to_a_local_database() {
         err(&o)
     );
     // the same patch again changes nothing
-    let o = run(dir, &["patch", "--loc", "db", "p.rdfp"]);
+    let o = run(dir, &["patch", "--store", "db", "p.rdfp"]);
     assert!(err(&o).contains("no change · head 1"), "{}", err(&o));
     // the binary form by its extension, one commit per file, with a message
     std::fs::copy(jena("jena-1.trp"), dir.join("j.trp")).unwrap();
@@ -39,7 +39,7 @@ fn patch_applies_files_to_a_local_database() {
         dir,
         &[
             "patch",
-            "--loc",
+            "--store",
             "db",
             "--message",
             "two files",
@@ -58,19 +58,19 @@ fn patch_applies_files_to_a_local_database() {
         "{}",
         err(&o)
     );
-    let o = run(dir, &["log", "--loc", "db", "--format", "json"]);
+    let o = run(dir, &["log", "--store", "db", "--format", "json"]);
     assert!(out(&o).contains("\"kind\": \"patch\"") || out(&o).contains("\"kind\":\"patch\""));
     assert!(out(&o).contains("two files"), "{}", out(&o));
     // a syntax error names the file, the line and the column, and applies nothing
     std::fs::write(dir.join("bad.rdfp"), "A <urn:z> <urn:p> 1 .\nA <urn:z> .\n").unwrap();
-    let o = run(dir, &["patch", "--loc", "db", "bad.rdfp"]);
+    let o = run(dir, &["patch", "--store", "db", "bad.rdfp"]);
     assert!(!o.status.success());
     assert!(
         err(&o).contains("bad.rdfp: RDF Patch syntax error at line 2"),
         "{}",
         err(&o)
     );
-    let o = run(dir, &["query", "--loc", "db", "ASK { <urn:z> ?p ?o }"]);
+    let o = run(dir, &["query", "--store", "db", "ASK { <urn:z> ?p ?o }"]);
     assert!(
         out(&o).contains("no") || out(&o).contains("false"),
         "{}",
@@ -83,7 +83,7 @@ fn rdfpatch_prints_rows_and_counts() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("p.rdfp"), P).unwrap();
-    let o = run(dir, &["rdfpatch", "p.rdfp"]);
+    let o = run(dir, &["tools", "patch", "p.rdfp"]);
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(out(&o), P);
     assert!(
@@ -97,7 +97,10 @@ fn rdfpatch_prints_rows_and_counts() {
         err(&o)
     );
     // Jena's binary patch reads as its text form
-    let o = run(dir, &["rdfpatch", jena("jena-1.trp").to_str().unwrap()]);
+    let o = run(
+        dir,
+        &["tools", "patch", jena("jena-1.trp").to_str().unwrap()],
+    );
     assert!(o.status.success(), "{}", err(&o));
     assert!(
         out(&o).contains("PA \"foaf\" <http://xmlns.com/foaf/0.1/> ."),
@@ -109,7 +112,7 @@ fn rdfpatch_prints_rows_and_counts() {
         "{}",
         err(&o)
     );
-    let o = run(dir, &["rdfpatch", "--format", "binary", "p.rdfp"]);
+    let o = run(dir, &["tools", "patch", "--format", "binary", "p.rdfp"]);
     assert_eq!(o.status.code(), Some(1));
 }
 
@@ -122,7 +125,7 @@ fn patch_through_a_server() {
     let (mut child, port) = common::ServerProcess::start(
         common::serve()
             .args(["--mem", "ds"])
-            .arg("--data")
+            .arg("--data-dir")
             .arg(dir.join("data")),
         &dir.join("server.log"),
     );

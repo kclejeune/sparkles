@@ -40,7 +40,7 @@ impl<'a> Selectors<'a> {
                 return Err(usage(
                     "update",
                     ErrorKind::ArgumentConflict,
-                    "give either --loc PATH or --server URL --dataset NAME. --server, --dataset and --insecure-http cannot be used with --loc",
+                    "give either --store PATH or --server URL --dataset NAME. --server, --dataset and --insecure-http cannot be used with --store",
                 ));
             }
             if dry_run && commit_digests {
@@ -57,14 +57,14 @@ impl<'a> Selectors<'a> {
             return Err(usage(
                 "update",
                 ErrorKind::ArgumentConflict,
-                "--commit-digests requires --loc",
+                "--commit-digests requires --store",
             ));
         }
         let server = self.server_with("update", ambient)?.ok_or_else(|| {
             usage(
                 "update",
                 ErrorKind::MissingRequiredArgument,
-                "give either --loc PATH or --server URL --dataset NAME",
+                "give either --store PATH or --server URL --dataset NAME",
             )
         })?;
         let dataset = remote_dataset(self.dataset, branch, "update")?;
@@ -83,11 +83,11 @@ impl<'a> Selectors<'a> {
                 return Err(usage(
                     "query",
                     ErrorKind::ArgumentConflict,
-                    "choose one query target: --loc PATH, --data FILE, or --server URL --dataset NAME",
+                    "choose one query target: --store PATH, --input FILE, --data-dir DIR --dataset NAME, --endpoint URL or --server URL --dataset NAME",
                 ));
             }
             if live {
-                bail!("--live follows a query on --server, not on --loc or --data");
+                bail!("--live requires a query on --server");
             }
             if let Some(loc) = self.loc {
                 return Ok(Target::Local(QueryLocal::Store(loc)));
@@ -228,7 +228,7 @@ fn remote_target<L>(server: &str, dataset: String, insecure_http: bool) -> Resul
     }
 }
 
-fn usage(command: &str, kind: ErrorKind, message: &str) -> anyhow::Error {
+pub(super) fn usage(command: &str, kind: ErrorKind, message: &str) -> anyhow::Error {
     let mut cli = crate::Cli::command().name("sparkles");
     cli.build();
     cli.find_subcommand_mut(command)
@@ -425,7 +425,7 @@ impl clap::FromArgMatches for CheckTargets {
             {
                 return Err(clap::Error::raw(
                     ErrorKind::ArgumentConflict,
-                    format!("--{} requires --loc", flag.replace('_', "-")),
+                    format!("--{} requires --store", flag.replace('_', "-")),
                 ));
             }
         }

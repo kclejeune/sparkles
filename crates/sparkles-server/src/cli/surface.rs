@@ -57,7 +57,13 @@ fn leaf(source: &Command, (path, handler, experimental): Route) -> Option<Comman
     let mut inherited = Vec::new();
     for word in handler.split_whitespace() {
         if !std::ptr::eq(source, cmd) {
-            inherited.extend(cmd.get_arguments().filter(|a| a.is_global_set()).cloned());
+            inherited.extend(
+                cmd.get_arguments()
+                    .filter(|a| {
+                        a.is_global_set() || matches!(cmd.get_name(), "graphql" | "graphrag")
+                    })
+                    .cloned(),
+            );
         }
         cmd = cmd.find_subcommand(word)?;
     }
@@ -72,7 +78,17 @@ fn leaf(source: &Command, (path, handler, experimental): Route) -> Option<Comman
     let has_format = has("format");
     let has_output = has("output");
     let has_input = has("input");
-    let has_data_dir = has("data-dir");
+    // Some typed handlers already open an entire catalog. Preserve their
+    // dataset selections, including repeated names and whole-server backups.
+    let catalog_data = has("data")
+        && (matches!(
+            path,
+            "serve" | "config check" | "dataset migrate" | "dataset verify"
+        ) || path.starts_with("backup ")
+            || path.starts_with("ai models ")
+            || path.starts_with("server secrets ")
+            || path.starts_with("index text dict "));
+    let has_data_dir = has("data-dir") || catalog_data;
     let has_json = has("json");
     let has_yes = has("yes");
     let has_preview = has("dry-run");
@@ -81,6 +97,16 @@ fn leaf(source: &Command, (path, handler, experimental): Route) -> Option<Comman
     let has_dataset = has("dataset");
     let serve = matches!(path, "serve" | "config check");
     cmd = cmd.mut_args(|arg| match arg.get_long() {
+        None if handler.starts_with("settings ") && arg.get_id() == "dataset" => arg
+            .long("dataset")
+            .required(false)
+            .help("Dataset name on the server"),
+        Some("global") if handler.starts_with("settings ") => arg
+            .long("scope")
+            .action(ArgAction::Set)
+            .value_parser(["server"])
+            .help("Select server-wide settings"),
+        Some("json") if handler == "queries put" => arg.long("definition").value_name("FILE"),
         None if path == "diff" && arg.get_id() == "from" => arg.long("from"),
         None if path == "diff" && arg.get_id() == "to" => arg.long("to"),
         None if path == "dataset clone" && arg.get_id() == "source" => arg.long("dataset"),
@@ -91,7 +117,7 @@ fn leaf(source: &Command, (path, handler, experimental): Route) -> Option<Comman
             .required(false)
             .default_value("fuseki"),
         Some("loc") => arg.long(if serve { "mount" } else { "store" }),
-        Some("data") if serve && !has_data_dir => arg.long("data-dir"),
+        Some("data") if catalog_data => arg.long("data-dir"),
         Some("data") if !has_input => arg.long("input"),
         Some("results") if !has_format => arg.long("format"),
         Some("out") if !has_output => arg.long("output"),
@@ -132,7 +158,37 @@ fn leaf(source: &Command, (path, handler, experimental): Route) -> Option<Comman
                 .help("Stopped catalog containing --dataset"),
         );
     }
+    let options: &[(&str, &str, &str)] = match path {
+        "config show" => &[
+            ("store", "DIR", "Read local settings"),
+            ("config", "FILE", "Configuration file for --effective"),
+            ("data-dir", "DIR", "Catalog for --effective"),
+            ("mount", "NAME=PATH", "Database for --effective"),
+        ],
+        "config set" | "config reset" => &[("store", "DIR", "Change local settings")],
+        "dataset clone" => &[("store", "DIR", "Clone a local database to --to DIR")],
+        "dump" => &[(
+            "output-dir",
+            "DIR",
+            "Write an N-Quads backup in this directory",
+        )],
+        "tools convert" => &[("input-format", "FORMAT", "Read a CSV or TSV table")],
+        "graph validate shacl" | "graph validate shex" => {
+            &[("file", "FILE", "Schema file for --parse-only")]
+        }
+        "server secrets rekey" => &[("output", "FILE", "Destination for --recovery-kit")],
+        _ => &[],
+    };
+    for &(name, value, help) in options {
+        if !cmd
+            .get_arguments()
+            .any(|a| a.get_long() == Some(name) || a.get_id() == name)
+        {
+            cmd = cmd.arg(Arg::new(name).long(name).value_name(value).help(help));
+        }
+    }
     match path {
+        "server secrets rekey" => cmd = cmd.arg(flag("recovery-kit", "Write a recovery kit")),
         "query" | "update" => {
             cmd = cmd.arg(
                 Arg::new("endpoint")
@@ -210,7 +266,6 @@ pub(super) fn command(man: bool) -> Command {
     .mut_subcommands(|c| super::scope_global_args(c, &[]))
 }
 
-#[cfg(test)]
 pub(super) fn search(term: &str) -> impl Iterator<Item = String> {
     let term = term.to_lowercase();
     super::routes::HINTS

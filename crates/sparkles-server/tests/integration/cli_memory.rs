@@ -123,7 +123,7 @@ struct Server {
 fn gen_token(home: &Path, name: &str) -> (String, String) {
     let o = Command::new(BIN)
         .env("HOME", home)
-        .args(["auth", "gen-token", "--name", name])
+        .args(["auth", "token", "create", "--offline", "--name", name])
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", stderr(&o));
@@ -142,6 +142,7 @@ fn template(home: &Path, agent: &str) -> String {
         .env("HOME", home)
         .args([
             "auth",
+            "config",
             "grant",
             "--template",
             "agent",
@@ -194,7 +195,7 @@ fn start_server(extra: &[&str]) -> Server {
     let (child, port) = common::ServerProcess::start(
         common::serve()
             .args(extra)
-            .arg("--data")
+            .arg("--data-dir")
             .arg(dir.path().join("data"))
             .arg("--auth-config")
             .arg(&cfg),
@@ -288,7 +289,7 @@ fn mem(f: &Fixture, s: &Server, who: &str, args: &[&str]) -> Output {
         .env("SPARKLES_SERVER", &s.url)
         .env("SPARKLES_TOKEN", s.token(who))
         .env("SPARKLES_MEMORY_DATASET", DS)
-        .arg("memory")
+        .args(["ai", "memory"])
         .args(args)
         .output()
         .unwrap()
@@ -297,7 +298,7 @@ fn mem(f: &Fixture, s: &Server, who: &str, args: &[&str]) -> Output {
 /// The same, which must succeed with one JSON document.
 fn mem_json(f: &Fixture, s: &Server, who: &str, args: &[&str]) -> Value {
     let mut a = args.to_vec();
-    a.push("--json");
+    a.extend(["--format", "json"]);
     let o = mem(f, s, who, &a);
     assert!(o.status.success(), "{args:?}: {}{}", stdout(&o), stderr(&o));
     serde_json::from_slice(&o.stdout)
@@ -879,11 +880,13 @@ fn check_redacted_project_commands(flag: Option<&str>) {
         &s,
         "ana",
         &[
+            "dataset",
+            "archive",
             "export",
             "--sources",
             "--to",
             "claude-code",
-            "--out",
+            "--output",
             out.to_str().unwrap(),
             "--project",
             p,
@@ -963,11 +966,13 @@ fn directory_selectors_include_both_imported_project_keys() {
         &s,
         "ana",
         &[
+            "dataset",
+            "archive",
             "export",
             "--sources",
             "--to",
             "claude-code",
-            "--out",
+            "--output",
             out.to_str().unwrap(),
             "--project",
             p,
@@ -1168,11 +1173,13 @@ fn principal_scoped_commands_use_the_callers_project_identity() {
         &s,
         "ana",
         &[
+            "dataset",
+            "archive",
             "export",
             "--sources",
             "--to",
             "claude-code",
-            "--out",
+            "--output",
             out.to_str().unwrap(),
             "--project",
             p,
@@ -1621,7 +1628,7 @@ fn memory_import_sync_and_brief() {
             .env("SPARKLES_SERVER", &s.url)
             .env("SPARKLES_TOKEN", s.token("ana"))
             .env("SPARKLES_MEMORY_DATASET", DS)
-            .args(["memory", "brief", "--hook", h, "--if-reachable"])
+            .args(["ai", "memory", "brief", "--hook", h, "--if-reachable"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -1673,7 +1680,7 @@ fn memory_import_sync_and_brief() {
         &f,
         &s,
         "ana",
-        &["brief", "--project", p, "--write", o, "--json"],
+        &["brief", "--project", p, "--write", o, "--format", "json"],
     );
     assert_eq!(refused.status.code(), Some(1));
     let e: Value = serde_json::from_slice(&refused.stdout).unwrap();
@@ -1693,7 +1700,7 @@ fn memory_import_sync_and_brief() {
             &f,
             &s,
             "ana",
-            &["brief", "--project", p, "--write", o, "--json"],
+            &["brief", "--project", p, "--write", o, "--format", "json"],
         );
         assert_eq!(std::fs::read(&out).unwrap(), bytes);
         assert_eq!(refused.status.code(), Some(1));
@@ -1709,12 +1716,14 @@ fn memory_import_sync_and_brief() {
             .env("SPARKLES_TOKEN", s.token("ana"))
             .env("SPARKLES_MEMORY_DATASET", DS)
             .args([
+                "ai",
                 "memory",
                 "sync",
                 "--from-hook",
                 "claude-code",
                 "--quiet",
-                "--json",
+                "--format",
+                "json",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1857,14 +1866,15 @@ fn memory_import_sync_and_brief() {
             &format!("{G}/memory/oncall"),
             "--fact",
             &format!("<{m}> <http://schema.org/description> \"not mine\""),
-            "--json",
+            "--format",
+            "json",
         ],
     );
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
     let e: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(e["code"], "forbidden", "{e:#}");
 
-    // A77: every subcommand prints one JSON document with --json
+    // A77: each command prints one document with --format json
     for args in [
         vec!["sources"],
         vec!["status", "--project", p],
@@ -1872,16 +1882,20 @@ fn memory_import_sync_and_brief() {
         vec!["recall", "--seed", m.as_str()],
         vec!["setup", "claude-code"],
         vec!["setup", "codex"],
-        vec!["query", "--sparql", "-"],
+        vec!["query", "--dataset", DS, "--file", "-"],
     ] {
         let mut c = f
             .cmd()
             .env("SPARKLES_SERVER", &s.url)
             .env("SPARKLES_TOKEN", s.token("ana"))
             .env("SPARKLES_MEMORY_DATASET", DS)
-            .arg("memory")
+            .args(if args[0] == "query" {
+                &[][..]
+            } else {
+                &["ai", "memory"][..]
+            })
             .args(&args)
-            .arg("--json")
+            .args(["--format", "json"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -1897,7 +1911,12 @@ fn memory_import_sync_and_brief() {
             .unwrap_or_else(|e| panic!("{args:?}: {e}: {}", stdout(&o)));
     }
     // forget without --yes refuses with the list, and with it deletes
-    let o = mem(&f, &s, "ana", &["forget", "--harness", "generic", "--json"]);
+    let o = mem(
+        &f,
+        &s,
+        "ana",
+        &["forget", "--harness", "generic", "--format", "json"],
+    );
     assert_eq!(o.status.code(), Some(2));
     let e: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert!(
@@ -1914,7 +1933,7 @@ fn memory_import_sync_and_brief() {
         )));
     }
 
-    // sync --watch --json: one object per line, a sync after a change
+    // sync --watch --format json: one object per line, a sync after a change
     let mut w = f
         .cmd()
         .env("SPARKLES_SERVER", &s.url)
@@ -1922,13 +1941,15 @@ fn memory_import_sync_and_brief() {
         .env("SPARKLES_MEMORY_DATASET", DS)
         .env("SPARKLES_MEMORY_WATCH_EVENTS", "2")
         .args([
+            "ai",
             "memory",
             "sync",
             "claude-code",
             "--project",
             p,
             "--watch",
-            "--json",
+            "--format",
+            "json",
         ])
         .stdout(Stdio::piped())
         .spawn()
@@ -1985,7 +2006,14 @@ fn memory_import_sync_and_brief() {
         .env("SPARKLES_SERVER", &url)
         .env("SPARKLES_TOKEN", &token)
         .env("SPARKLES_MEMORY_DATASET", DS)
-        .args(["memory", "brief", "--hook", "claude-code", "--if-reachable"])
+        .args([
+            "ai",
+            "memory",
+            "brief",
+            "--hook",
+            "claude-code",
+            "--if-reachable",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -2008,12 +2036,12 @@ fn memory_import_sync_and_brief() {
             .env("SPARKLES_SERVER", &url)
             .env("SPARKLES_TOKEN", &token)
             .env("SPARKLES_MEMORY_DATASET", DS)
-            .args(["memory", "sync", "--project", p])
+            .args(["ai", "memory", "sync", "--project", p])
             .args(extra)
             .output()
             .unwrap()
     };
-    let o = sync(&["--json"]);
+    let o = sync(&["--format", "json"]);
     assert_eq!(o.status.code(), Some(75), "{}", stdout(&o));
     let e: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(e["code"], "unreachable");
@@ -2590,12 +2618,14 @@ fn memory_transcripts_review_and_export() {
         .env("SPARKLES_TOKEN", s.token("ana"))
         .env("SPARKLES_MEMORY_DATASET", DS)
         .args([
+            "ai",
             "memory",
             "sync",
             "--from-hook",
             "claude-code",
             "--transcripts",
-            "--json",
+            "--format",
+            "json",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2624,11 +2654,13 @@ fn memory_transcripts_review_and_export() {
         &s,
         "ana",
         &[
+            "dataset",
+            "archive",
             "export",
             "--sources",
             "--to",
             "claude-code",
-            "--out",
+            "--output",
             o2,
             "--project",
             p,
@@ -2650,15 +2682,18 @@ fn memory_transcripts_review_and_export() {
         &s,
         "ana",
         &[
+            "dataset",
+            "archive",
             "export",
             "--sources",
             "--to",
             "claude-code",
-            "--out",
+            "--output",
             o2,
             "--project",
             p,
-            "--json",
+            "--format",
+            "json",
         ],
     );
     assert_eq!(again.status.code(), Some(1));
@@ -2669,11 +2704,13 @@ fn memory_transcripts_review_and_export() {
         &s,
         "ana",
         &[
+            "dataset",
+            "archive",
             "export",
             "--sources",
             "--to",
             "claude-code",
-            "--out",
+            "--output",
             o2,
             "--project",
             p,
@@ -2689,11 +2726,13 @@ fn memory_transcripts_review_and_export() {
         &s,
         "ana",
         &[
+            "dataset",
+            "archive",
             "export",
             "--sources",
             "--to",
             "codex",
-            "--out",
+            "--output",
             o3,
             "--project",
             p,
@@ -2741,7 +2780,12 @@ fn memory_transcripts_review_and_export() {
         .unwrap_or_else(|| panic!("{inbox:#}"))
         .clone();
     let id = item["id"].as_str().unwrap();
-    let o = mem(&f, &s, "agent-7", &["promote", id, "--merge", "--json"]);
+    let o = mem(
+        &f,
+        &s,
+        "agent-7",
+        &["promote", id, "--merge", "--format", "json"],
+    );
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
     let e: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(e["code"], "forbidden", "{e:#}");
@@ -2797,7 +2841,9 @@ fn memory_transcripts_review_and_export() {
         .env("SPARKLES_SERVER", &s.url)
         .env("SPARKLES_TOKEN", s.token("ana"))
         .env("SPARKLES_MEMORY_DATASET", DS)
-        .args(["memory", "review", "--kind", "import", "--json"])
+        .args([
+            "ai", "memory", "review", "--kind", "import", "--format", "json",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2819,7 +2865,7 @@ fn memory_loc() {
     let db = f.dir.path().join("db");
     let o = f
         .cmd()
-        .args(["update", "--create", "--loc"])
+        .args(["update", "--create", "--store"])
         .arg(&db)
         .arg("INSERT DATA { <urn:a> <urn:b> <urn:c> }")
         .output()
@@ -2830,11 +2876,11 @@ fn memory_loc() {
     let local = |args: &[&str]| {
         let o = f
             .cmd()
-            .arg("memory")
+            .args(["ai", "memory"])
             .args(args)
-            .arg("--loc")
+            .arg("--store")
             .arg(&db)
-            .args(["--dataset", "org", "--json"])
+            .args(["--dataset", "org", "--format", "json"])
             .output()
             .unwrap();
         (
@@ -2890,9 +2936,9 @@ fn memory_loc() {
     // a server holds it now
     let (mut child, port) = common::ServerProcess::start(
         common::serve()
-            .arg("--loc")
+            .arg("--mount")
             .arg(format!("org={}", db.display()))
-            .arg("--data")
+            .arg("--data-dir")
             .arg(f.dir.path().join("data")),
         &f.dir.path().join("server.log"),
     );
@@ -2938,12 +2984,12 @@ fn memory_loc_sync_isolates_branches_and_checks_extraction_before_writing() {
         &[
             "update",
             "--create",
-            "--loc",
+            "--store",
             "db",
             "INSERT DATA { <urn:a> <urn:b> 1 }",
         ][..],
-        &["memory", "--loc", "db", "init"],
-        &["branch", "create", "--loc", "db", "review"],
+        &["ai", "memory", "--store", "db", "init"],
+        &["branch", "create", "--store", "db", "review"],
     ] {
         let out = cli(args);
         assert!(out.status.success(), "{args:?} {out:?}");
@@ -2951,10 +2997,12 @@ fn memory_loc_sync_isolates_branches_and_checks_extraction_before_writing() {
 
     let memory = |command: &str, branch: &str, extra: &[&str], code: i32| {
         let mut args = vec![
+            "ai",
             "memory",
-            "--loc",
+            "--store",
             "db",
-            "--json",
+            "--format",
+            "json",
             "--branch",
             branch,
             command,
@@ -2974,14 +3022,7 @@ fn memory_loc_sync_isolates_branches_and_checks_extraction_before_writing() {
     let on_review = || {
         let ask = format!("ASK {{ GRAPH <{graph}> {{ ?s ?p ?o }} }}");
         let out = cli(&[
-            "query",
-            "--loc",
-            "db",
-            "--branch",
-            "review",
-            "--results",
-            "json",
-            &ask,
+            "query", "--store", "db", "--branch", "review", "--format", "json", &ask,
         ]);
         assert!(out.status.success(), "{out:?}");
         serde_json::from_slice::<Value>(&out.stdout).unwrap()["boolean"]
@@ -3032,7 +3073,7 @@ fn memory_setup_distinguishes_absent_unreadable_and_invalid_settings() {
     let setup = || {
         let out = f
             .cmd()
-            .args(["memory", "setup", "codex", "--json"])
+            .args(["ai", "memory", "setup", "codex", "--format", "json"])
             .output()
             .unwrap();
         let v: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -3044,7 +3085,14 @@ fn memory_setup_distinguishes_absent_unreadable_and_invalid_settings() {
     assert!(v["connection"]["args"].is_null());
     let diagnostic = || {
         f.cmd()
-            .args(["memory", "brief", "--hook", "claude-code", "--diagnose"])
+            .args([
+                "ai",
+                "memory",
+                "brief",
+                "--hook",
+                "claude-code",
+                "--diagnose",
+            ])
             .output()
             .unwrap()
     };
@@ -3079,7 +3127,7 @@ fn memory_setup_distinguishes_absent_unreadable_and_invalid_settings() {
     let out = f
         .cmd()
         .env("SPARKLES_MEMORY_DATASET", "override")
-        .args(["memory", "setup", "codex", "--json"])
+        .args(["ai", "memory", "setup", "codex", "--format", "json"])
         .output()
         .unwrap();
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -3101,6 +3149,7 @@ fn memory_hook_diagnoses_an_unavailable_server_within_one_deadline() {
         f.cmd()
             .env("SPARKLES_SERVER", &url)
             .args([
+                "ai",
                 "memory",
                 "brief",
                 "--dataset",
@@ -3234,7 +3283,7 @@ fn create_setup_database(f: &Fixture) {
         .args([
             "update",
             "--create",
-            "--loc",
+            "--store",
             "db",
             "INSERT DATA { <urn:a> <urn:b> <urn:c> }",
         ])
@@ -3250,7 +3299,7 @@ fn memory_setup_refuses_competing_local_owners_before_writing() {
     let out = f
         .cmd()
         .args([
-            "memory", "setup", "codex", "--loc", "db", "--write", "--json",
+            "ai", "memory", "setup", "codex", "--store", "db", "--write", "--format", "json",
         ])
         .output()
         .unwrap();
@@ -3281,7 +3330,7 @@ fn memory_setup_refuses_competing_local_owners_before_writing() {
     let out = f
         .cmd()
         .args([
-            "memory", "setup", "codex", "--loc", "db", "--brief", "--write",
+            "ai", "memory", "setup", "codex", "--store", "db", "--brief", "--write",
         ])
         .output()
         .unwrap();
@@ -3306,11 +3355,13 @@ fn memory_setup_replaces_one_destination_and_preserves_other_settings() {
             let out = f
                 .cmd()
                 .args([
+                    "ai",
                     "memory",
                     "setup",
                     harness,
                     "--write",
-                    "--json",
+                    "--format",
+                    "json",
                     "--server",
                     url,
                     "--dataset",
@@ -3361,6 +3412,7 @@ fn memory_setup_checks_custom_mcp_entries_before_installing_hooks() {
     let out = f
         .cmd()
         .args([
+            "ai",
             "memory",
             "setup",
             "codex",
@@ -3369,7 +3421,8 @@ fn memory_setup_checks_custom_mcp_entries_before_installing_hooks() {
             "https://second.example.org",
             "--dataset",
             DS,
-            "--json",
+            "--format",
+            "json",
         ])
         .output()
         .unwrap();
@@ -3385,11 +3438,13 @@ fn memory_setup_rejects_a_second_destination_in_another_scope() {
     let install = |scope: &str, ds: &str| {
         f.cmd()
             .args([
+                "ai",
                 "memory",
                 "setup",
                 "codex",
                 "--write",
-                "--json",
+                "--format",
+                "json",
                 "--server",
                 "https://example.org",
                 "--scope",
@@ -3411,7 +3466,7 @@ fn memory_setup_rejects_a_second_destination_in_another_scope() {
 fn local_brief_install(f: &Fixture, harness: &str) -> Output {
     f.cmd()
         .args([
-            "memory", "setup", harness, "--brief", "--loc", "db", "--write",
+            "ai", "memory", "setup", harness, "--brief", "--store", "db", "--write",
         ])
         .output()
         .unwrap()
@@ -3498,11 +3553,12 @@ fn memory_setup_checks_claude_cwd_even_with_an_empty_repo_entry() {
         .cmd()
         .current_dir(cwd)
         .args([
+            "ai",
             "memory",
             "setup",
             "claude-code",
             "--brief",
-            "--loc",
+            "--store",
             "../db",
             "--write",
         ])
@@ -3528,12 +3584,14 @@ fn memory_setup_keeps_each_projects_codex_bridge_with_its_hooks() {
     let preview = f
         .cmd()
         .args([
+            "ai",
             "memory",
             "setup",
             "codex",
             "--scope",
             "project",
-            "--json",
+            "--format",
+            "json",
             "--server",
             "https://first.example.org",
             "--dataset",
@@ -3549,6 +3607,7 @@ fn memory_setup_keeps_each_projects_codex_bridge_with_its_hooks() {
             .cmd()
             .current_dir(dir)
             .args([
+                "ai",
                 "memory",
                 "setup",
                 "codex",
@@ -3605,7 +3664,7 @@ fn demo21_e4_memory_local_replay() {
         .args([
             "update",
             "--create",
-            "--loc",
+            "--store",
             "db",
             pack["setup"].as_str().unwrap(),
         ])
@@ -3614,7 +3673,8 @@ fn demo21_e4_memory_local_replay() {
     assert!(init.status.success(), "{}", stderr(&init));
     let run = |args: &[&str], input: &Value| {
         let mut cmd = f.cmd();
-        cmd.args(["memory", "--loc", "db", "--json"]).args(args);
+        cmd.args(["ai", "memory", "--store", "db", "--format", "json"])
+            .args(args);
         if !input.is_null() {
             std::fs::write(f.project().join("request.json"), input.to_string()).unwrap();
             cmd.args(["--file", "request.json"]);

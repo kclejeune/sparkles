@@ -105,13 +105,13 @@ fn data() -> String {
 
 fn graphrag(db: &Path, cfg: &Path, args: &[&str]) -> Output {
     Command::new(BIN)
-        .arg("graphrag")
+        .args(["ai", "graphrag"])
+        .args(args)
         .arg("--model-config")
         .arg(cfg)
-        .arg("--loc")
+        .arg("--store")
         .arg(db)
-        .args(["--dataset", "org", "--json"])
-        .args(args)
+        .args(["--dataset", "org", "--format", "json"])
         .stdin(Stdio::null())
         .output()
         .unwrap()
@@ -134,7 +134,7 @@ fn a_local_build_writes_reports_that_status_and_reports_read() {
     let trig = dir.path().join("data.trig");
     std::fs::write(&trig, data()).unwrap();
     let o = Command::new(BIN)
-        .args(["load", "--create", "--loc"])
+        .args(["load", "--create", "--store"])
         .arg(&db)
         .arg(&trig)
         .output()
@@ -207,7 +207,7 @@ fn a_local_build_writes_reports_that_status_and_reports_read() {
     assert_eq!(requests.load(Ordering::SeqCst), 2);
 
     // named configurations: the migrated one keeps its reports, and --config chooses
-    let m = json_of(&graphrag(&db, &cfg, &["migrate"]));
+    let m = json_of(&graphrag(&db, &cfg, &["dataset", "migrate"]));
     assert_eq!(m["migrated"], true, "{m:#}");
     let path = db.join("graphrag.json");
     let mut s: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -271,8 +271,13 @@ fn stub(answer: Value) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
 fn remote(port: u16, args: &[&str]) -> Output {
     let home = tempfile::tempdir().unwrap();
     Command::new(BIN)
-        .args(["graphrag", "--server", &format!("http://127.0.0.1:{port}")])
-        .args(["--dataset", "org", "--json"])
+        .args([
+            "ai",
+            "graphrag",
+            "--server",
+            &format!("http://127.0.0.1:{port}"),
+        ])
+        .args(["--dataset", "org", "--format", "json"])
         .args(args)
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path())

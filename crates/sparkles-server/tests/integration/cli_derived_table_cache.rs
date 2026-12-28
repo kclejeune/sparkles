@@ -25,7 +25,7 @@ impl Server {
                     "--result-cache-mb",
                     "0",
                 ])
-                .arg("--data")
+                .arg("--data-dir")
                 .arg(dir.path().join("data"))
                 .args(extra)
                 .env_remove("SPARKLES_AUTH_CONFIG")

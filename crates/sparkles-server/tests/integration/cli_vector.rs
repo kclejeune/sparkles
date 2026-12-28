@@ -40,17 +40,17 @@ fn vector_index_lifecycle() {
     std::fs::write(&data, fixture(500)).unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
     expect(
-        &["load", "--create", "--loc", &db, data.to_str().unwrap()],
+        &["load", "--create", "--store", &db, data.to_str().unwrap()],
         0,
     );
-    let o = expect(&["index", "vector", "list", "--loc", &db], 0);
+    let o = expect(&["index", "vector", "list", "--store", &db], 0);
     assert!(String::from_utf8_lossy(&o.stderr).contains("no vector indexes"));
     let o = expect(
         &[
             "index",
             "vector",
             "create",
-            "--loc",
+            "--store",
             &db,
             "--name",
             "emb",
@@ -73,7 +73,7 @@ fn vector_index_lifecycle() {
     assert!(config.contains("\"f16\""), "{config}");
     // a fresh process maps the index from its file
     let o = expect(
-        &["index", "vector", "status", "--loc", &db, "--name", "emb"],
+        &["index", "vector", "status", "--store", &db, "--name", "emb"],
         0,
     );
     let s: J = serde_json::from_slice(&o.stdout).unwrap();
@@ -82,12 +82,14 @@ fn vector_index_lifecycle() {
     assert_eq!(s["skipped"]["wrongDimension"], 1);
     assert_eq!(s["files"]["opened"], true);
     assert_eq!(s["hnsw"]["efSearch"], 40);
-    let o = expect(&["index", "vector", "list", "--loc", &db], 0);
+    let o = expect(&["index", "vector", "list", "--store", &db], 0);
     let table = String::from_utf8_lossy(&o.stdout);
     assert!(table.contains("emb") && table.contains("M=8"), "{table}");
     // errors: an unknown index, a bad metric, a second index on the predicate
     expect(
-        &["index", "vector", "rebuild", "--loc", &db, "--name", "nope"],
+        &[
+            "index", "vector", "rebuild", "--store", &db, "--name", "nope",
+        ],
         1,
     );
     let o = expect(
@@ -95,7 +97,7 @@ fn vector_index_lifecycle() {
             "index",
             "vector",
             "create",
-            "--loc",
+            "--store",
             &db,
             "--name",
             "x",
@@ -114,7 +116,7 @@ fn vector_index_lifecycle() {
             "index",
             "vector",
             "create",
-            "--loc",
+            "--store",
             &db,
             "--name",
             "x",
@@ -127,7 +129,9 @@ fn vector_index_lifecycle() {
     );
     assert!(String::from_utf8_lossy(&o.stderr).contains("already indexed"));
     let o = expect(
-        &["index", "vector", "rebuild", "--loc", &db, "--name", "emb"],
+        &[
+            "index", "vector", "rebuild", "--store", &db, "--name", "emb",
+        ],
         0,
     );
     assert!(String::from_utf8_lossy(&o.stderr).contains("rebuilt"));
@@ -135,9 +139,9 @@ fn vector_index_lifecycle() {
     let o = expect(
         &[
             "query",
-            "--loc",
+            "--store",
             &db,
-            "--results",
+            "--format",
             "tsv",
             "SELECT ?s { ?s <urn:x-sparkles:vectorSearch> (<urn:emb> <urn:v3> 1) }",
         ],
@@ -146,7 +150,10 @@ fn vector_index_lifecycle() {
     assert!(String::from_utf8_lossy(&o.stdout).contains("<urn:v3>"));
     // check validates vector.json and the index file
     let check = |code: i32| {
-        let o = expect(&["check", "--loc", &db, "--format", "json"], code);
+        let o = expect(
+            &["dataset", "verify", "--store", &db, "--format", "json"],
+            code,
+        );
         let report: J = serde_json::from_slice(&o.stdout).unwrap();
         report["checks"]
             .as_array()
@@ -168,14 +175,26 @@ fn vector_index_lifecycle() {
     std::fs::write(&cfg, saved).unwrap();
     // clone copies the configuration
     let copy = dir.path().join("copy");
-    expect(&["clone", "--loc", &db, "--to", copy.to_str().unwrap()], 0);
+    expect(
+        &[
+            "dataset",
+            "clone",
+            "--store",
+            &db,
+            "--to",
+            copy.to_str().unwrap(),
+        ],
+        0,
+    );
     assert!(copy.join("vector.json").exists());
     expect(
-        &["index", "vector", "drop", "--loc", &db, "--name", "emb"],
+        &[
+            "index", "vector", "drop", "--yes", "--store", &db, "--name", "emb",
+        ],
         0,
     );
     assert!(!Path::new(&db).join("vector.json").exists());
-    let o = expect(&["index", "vector", "status", "--loc", &db], 0);
+    let o = expect(&["index", "vector", "status", "--store", &db], 0);
     assert_eq!(
         serde_json::from_slice::<J>(&o.stdout).unwrap(),
         serde_json::json!([])
@@ -192,7 +211,7 @@ fn vector_create_infers_the_dimension() {
     std::fs::write(&data, fixture(50)).unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
     expect(
-        &["load", "--create", "--loc", &db, data.to_str().unwrap()],
+        &["load", "--create", "--store", &db, data.to_str().unwrap()],
         0,
     );
     let create = |loc: &str, name: &str, predicate: &str, code: i32| {
@@ -201,7 +220,7 @@ fn vector_create_infers_the_dimension() {
                 "index",
                 "vector",
                 "create",
-                "--loc",
+                "--store",
                 loc,
                 "--name",
                 name,
@@ -217,7 +236,7 @@ fn vector_create_infers_the_dimension() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("created") && err.contains("50 rows"), "{err}");
     let o = expect(
-        &["index", "vector", "status", "--loc", &db, "--name", "emb"],
+        &["index", "vector", "status", "--store", &db, "--name", "emb"],
         0,
     );
     let s: J = serde_json::from_slice(&o.stdout).unwrap();
@@ -240,7 +259,7 @@ fn vector_index_on_a_server() {
     let dir = tempfile::tempdir().unwrap();
     let (_server, port) = common::ServerProcess::start(
         common::serve()
-            .args(["--mem", "ds", "--data"])
+            .args(["--mem", "ds", "--data-dir"])
             .arg(dir.path().join("data"))
             .env_remove("SPARKLES_SERVER"),
         &dir.path().join("server.log"),
@@ -295,8 +314,8 @@ fn vector_index_on_a_server() {
     let o = remote(&["index", "vector", "list"], 0);
     assert!(String::from_utf8_lossy(&o.stdout).contains("urn:emb"));
     remote(&["index", "vector", "rebuild", "--name", "emb"], 0);
-    remote(&["index", "vector", "drop", "--name", "emb"], 0);
-    remote(&["index", "vector", "drop", "--name", "emb"], 1);
+    remote(&["index", "vector", "drop", "--yes", "--name", "emb"], 0);
+    remote(&["index", "vector", "drop", "--yes", "--name", "emb"], 1);
     let o = remote(&["index", "vector", "status"], 0);
     assert_eq!(
         serde_json::from_slice::<J>(&o.stdout).unwrap(),
@@ -351,7 +370,7 @@ fn embeddings_from_the_command_line() {
     .unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
     expect(
-        &["load", "--create", "--loc", &db, data.to_str().unwrap()],
+        &["load", "--create", "--store", &db, data.to_str().unwrap()],
         0,
     );
     let url = mock.url();
@@ -376,7 +395,7 @@ fn embeddings_from_the_command_line() {
             "index",
             "vector",
             "create",
-            "--loc",
+            "--store",
             &db,
             "--name",
             "names",
@@ -397,7 +416,7 @@ fn embeddings_from_the_command_line() {
     );
     // creating an index sends nothing; `vector embed` does
     assert_eq!(mock.state().requests, 0);
-    let err = run(&["index", "vector", "embed", "--loc", &db], 0);
+    let err = run(&["index", "vector", "embed", "--store", &db], 0);
     assert!(
         err.contains("2 vectors written, 0 failed, 0 waiting"),
         "{err}"
@@ -406,23 +425,25 @@ fn embeddings_from_the_command_line() {
         mock.state().auth.last().unwrap().as_deref(),
         Some("Bearer sk-cli")
     );
-    let o = expect(&["index", "vector", "list", "--loc", &db], 0);
+    let o = expect(&["index", "vector", "list", "--store", &db], 0);
     let out = String::from_utf8_lossy(&o.stdout);
     // a store opened without a worker owes a pass: the list says nobody embeds here
     assert!(out.contains("paused (0 waiting)"), "{out}");
     let o = expect(
-        &["index", "vector", "status", "--loc", &db, "--name", "names"],
+        &[
+            "index", "vector", "status", "--store", &db, "--name", "names",
+        ],
         0,
     );
     let j: J = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(j["embedding"]["model"], "mock-model");
     assert_eq!(j["overlay"]["inserts"], 2, "{j}");
     // again: nothing is sent
-    run(&["index", "vector", "embed", "--loc", &db], 0);
+    run(&["index", "vector", "embed", "--store", &db], 0);
     assert_eq!(mock.state().inputs.len(), 2);
     let err = run(
         &[
-            "index", "vector", "reembed", "--loc", &db, "--name", "names",
+            "index", "vector", "reembed", "--store", &db, "--name", "names",
         ],
         0,
     );
@@ -435,7 +456,7 @@ fn embeddings_from_the_command_line() {
             "index",
             "vector",
             "reembed",
-            "--loc",
+            "--store",
             &db,
             "--name",
             "names",
@@ -454,7 +475,7 @@ fn embeddings_from_the_command_line() {
             "index",
             "vector",
             "create",
-            "--loc",
+            "--store",
             &db,
             "--name",
             "filed",
@@ -478,7 +499,7 @@ fn embeddings_from_the_command_line() {
             "index",
             "vector",
             "embed",
-            "--loc",
+            "--store",
             &db,
             "--name",
             "filed",

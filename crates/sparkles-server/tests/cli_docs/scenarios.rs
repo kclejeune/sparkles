@@ -187,12 +187,12 @@ impl Fixture {
     }
 
     fn seed(&self) {
-        self.expect(&["load", "--create", "--loc", "db", "data.ttl"], 0, "");
+        self.expect(&["load", "--create", "--store", "db", "data.ttl"], 0, "");
     }
 
     fn local_ask(&self, query: &str, expected: bool) {
         self.payload(
-            &["query", "--loc", "db", "--results", "json", query],
+            &["query", "--store", "db", "--format", "json", query],
             &format!("{{\"head\":{{}},\"boolean\":{expected}}}\n"),
         );
     }
@@ -221,7 +221,7 @@ fn assert_diagnostic(output: &Output, marker: &str) {
 }
 
 fn file_query<'a>(options: &[&'a str], text: &'a str) -> Vec<&'a str> {
-    let mut args = vec!["query", "--data", "data.ttl"];
+    let mut args = vec!["query", "--input", "data.ttl"];
     args.extend_from_slice(options);
     args.push(text);
     args
@@ -240,36 +240,36 @@ fn query_machine_payloads_and_status() {
             ("xml", XML),
         ] {
             f.payload(
-                &file_query(&["--results", format, "--execution", execution], SELECT),
+                &file_query(&["--format", format, "--execution", execution], SELECT),
                 expected,
             );
         }
     }
     f.payload(&file_query(&["--execution", "streaming"], SELECT), TSV);
-    f.payload(&file_query(&["--results", "json"], ASK_ABSENT), FALSE_JSON);
+    f.payload(&file_query(&["--format", "json"], ASK_ABSENT), FALSE_JSON);
     f.payload(
         &file_query(
-            &["--results", "json"],
+            &["--format", "json"],
             "SELECT ?s WHERE { ?s <urn:absent> ?o }",
         ),
         "{\"head\":{\"vars\":[\"s\"]},\"results\":{\"bindings\":[]}}\n",
     );
     f.payload(
         &file_query(
-            &["--results", "nt"],
+            &["--format", "nt"],
             "CONSTRUCT { <urn:a> <urn:p> ?o } WHERE { <urn:a> <urn:p> ?o }",
         ),
         "<urn:a> <urn:p> \"\" .\n",
     );
 
     let timed = f.expect(
-        &file_query(&["--results", "json", "--time"], SELECT),
+        &file_query(&["--format", "json", "--time"], SELECT),
         0,
         SELECT_JSON,
     );
     assert_diagnostic(&timed, " ms · plan ");
     f.failure(
-        &file_query(&["--results", "json"], "bad"),
+        &file_query(&["--format", "json"], "bad"),
         1,
         "SPARQL syntax error",
     );
@@ -285,9 +285,9 @@ fn query_native_json_records_rows_and_metadata() {
     let f = Fixture::new();
     let args = [
         "query",
-        "--data",
+        "--input",
         "data.ttl",
-        "--results",
+        "--format",
         "sparkles",
         "--execution",
         "streaming",
@@ -326,20 +326,27 @@ fn local_update_receipt_and_no_change_stay_on_stderr() {
     f.write("change.ru", UPDATE);
     for (args, receipt) in [
         (
-            &["update", "--loc", "db", "--update", "change.ru"][..],
+            &["update", "--store", "db", "--file", "change.ru"][..],
             "commit 2",
         ),
-        (&["update", "--loc", "db", UPDATE][..], "no change · head 2"),
+        (
+            &["update", "--store", "db", UPDATE][..],
+            "no change · head 2",
+        ),
     ] {
         let output = f.expect(args, 0, "");
         assert_diagnostic(&output, receipt);
         f.local_ask(r#"ASK { <urn:c> <urn:p> "new" }"#, true);
     }
-    f.failure(&["update", "--loc", "db", "bad"], 1, "SPARQL syntax error");
+    f.failure(
+        &["update", "--store", "db", "bad"],
+        1,
+        "SPARQL syntax error",
+    );
     f.failure(
         &["update", UPDATE],
         2,
-        "error: give either --loc PATH or --server URL --dataset NAME",
+        "error: give either --store PATH or --server URL --dataset NAME",
     );
 }
 
@@ -357,8 +364,10 @@ fn local_update_validation_refusal_is_status_three() {
         ),
     );
     let args = [
+        "config",
+        "set",
         "validation",
-        "--loc",
+        "--store",
         "db",
         "--mode",
         "reject",
@@ -369,7 +378,7 @@ fn local_update_validation_refusal_is_status_three() {
     f.failure(
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "INSERT DATA { <urn:d> <urn:blocked> 1 }",
         ],
@@ -380,7 +389,9 @@ fn local_update_validation_refusal_is_status_three() {
     assert_eq!(
         check_json(
             &f,
-            &["check", "--loc", "db", "--format", "json", "--quick"],
+            &[
+                "dataset", "verify", "--store", "db", "--format", "json", "--quick"
+            ],
             0
         )["head"],
         1
@@ -426,8 +437,10 @@ fn assert_report(report: &Value, root: &Path, status: &str, errors: u64, warning
 fn check_json_distinguishes_clean_warnings_errors_and_usage() {
     let f = Fixture::new();
     f.seed();
-    f.expect(&["compact", "--loc", "db"], 0, "");
-    let args = ["check", "--loc", "db", "--format", "json", "--quick"];
+    f.expect(&["dataset", "compact", "--store", "db"], 0, "");
+    let args = [
+        "dataset", "verify", "--store", "db", "--format", "json", "--quick",
+    ];
     let clean = check_json(&f, &args, 0);
     assert_report(&clean, Path::new("db"), "ok", 0, 0);
     assert!(clean["datasetId"].as_str().is_some_and(|id| !id.is_empty()));
@@ -456,7 +469,9 @@ fn check_json_distinguishes_clean_warnings_errors_and_usage() {
     fs::rename(f.dir().join("db"), f.dir().join(&good)).unwrap();
     let catalog = check_json(
         &f,
-        &["check", "--data", "catalog", "--format", "json", "--quick"],
+        &[
+            "dataset", "verify", "--input", "catalog", "--format", "json", "--quick",
+        ],
         1,
     );
     assert_eq!(catalog["status"], "error");
@@ -471,11 +486,17 @@ fn check_json_distinguishes_clean_warnings_errors_and_usage() {
     assert_eq!(datasets[1]["name"], "z-warning");
     assert_report(&datasets[1]["report"], &good, "warning", 0, 1);
     f.failure(
-        &["check", "--loc", "missing", "--format", "json"],
+        &[
+            "dataset", "verify", "--store", "missing", "--format", "json",
+        ],
         1,
         "checking missing",
     );
-    f.failure(&["check", "--format", "json"], 2, "required arguments");
+    f.failure(
+        &["dataset", "verify", "--format", "json"],
+        2,
+        "required arguments",
+    );
 }
 
 const MAPPING: &str = r#"prefixes:
@@ -497,7 +518,7 @@ const MAPPED_TURTLE: &str = concat!(
 );
 
 #[test]
-fn map_file_output_and_stored_write_on_both_spellings() {
+fn map_file_output_and_stored_write() {
     let f = Fixture::new();
     f.write("people.csv", "id,name\n1,Ann\n");
     f.write("map.yml", MAPPING);
@@ -505,14 +526,20 @@ fn map_file_output_and_stored_write_on_both_spellings() {
         "missing-source.yml",
         &MAPPING.replace("people.csv", "absent.csv"),
     );
-    for verb in ["render", "run"] {
+    {
         for (format, expected) in [("nq", MAPPED), ("nt", MAPPED), ("ttl", MAPPED_TURTLE)] {
-            let out = f.expect(&["map", verb, "map.yml", "--format", format], 0, expected);
+            let out = f.expect(
+                &["tools", "map", "render", "map.yml", "--format", format],
+                0,
+                expected,
+            );
             assert_diagnostic(&out, "1 rows, 1 quads");
         }
         f.write("out.ttl", "keep until a successful render\n");
         let out = f.expect(
-            &["map", verb, "map.yml", "--format", "ttl", "-o", "out.ttl"],
+            &[
+                "tools", "map", "render", "map.yml", "--format", "ttl", "-o", "out.ttl",
+            ],
             0,
             "",
         );
@@ -530,7 +557,14 @@ fn map_file_output_and_stored_write_on_both_spellings() {
             names
         };
         let before = entries();
-        let args = ["map", verb, "missing-source.yml", "-o", "out.ttl"];
+        let args = [
+            "tools",
+            "map",
+            "render",
+            "missing-source.yml",
+            "-o",
+            "out.ttl",
+        ];
         f.failure(&args, 1, "absent.csv");
         assert_eq!(
             fs::read(f.dir().join("out.ttl")).unwrap(),
@@ -540,28 +574,45 @@ fn map_file_output_and_stored_write_on_both_spellings() {
     }
 
     let mapped = r#"ASK { <http://ex.org/person/1> <http://ex.org/name> "Ann" }"#;
-    for verb in ["apply", "run"] {
+    {
         f.seed();
         assert_status(
-            &f.run(&["map", "put", "people", "map.yml", "--loc", "db"]),
+            &f.run(&[
+                "graph", "mapping", "put", "people", "map.yml", "--store", "db",
+            ]),
             0,
-            &["map", "put"],
+            &["graph", "mapping", "put"],
         );
-        f.payload(&["map", "get", "people", "--loc", "db"], MAPPING);
-        let preview = ["map", verb, "people", "--loc", "db", "--dry-run"];
+        f.payload(
+            &["graph", "mapping", "get", "people", "--store", "db"],
+            MAPPING,
+        );
+        let preview = [
+            "graph",
+            "mapping",
+            "apply",
+            "people",
+            "--store",
+            "db",
+            "--dry-run",
+        ];
         assert_receipt(&f, &preview, "nothing committed (dry run)");
         f.local_ask(mapped, false);
-        let apply = ["map", verb, "people", "--loc", "db"];
+        let apply = ["graph", "mapping", "apply", "people", "--store", "db"];
         assert_receipt(&f, &apply, "commit 2");
         f.local_ask(mapped, true);
         assert_receipt(&f, &apply, "nothing changed");
         fs::remove_dir_all(f.dir().join("db")).unwrap();
     }
-    f.failure(&["map", "apply", "people"], 2, "required arguments");
     f.failure(
-        &["map", "run", "people", "--dry-run"],
-        1,
-        "run a stored mapping",
+        &["graph", "mapping", "apply", "people"],
+        2,
+        "required arguments",
+    );
+    f.failure(
+        &["graph", "mapping", "apply", "people", "--dry-run"],
+        2,
+        "required arguments",
     );
 }
 

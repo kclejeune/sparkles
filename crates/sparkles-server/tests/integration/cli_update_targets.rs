@@ -15,19 +15,19 @@ fn dual_targets_refuse_before_reading_a_file_or_connecting() {
         None,
         &[
             "update",
-            "--loc",
+            "--store",
             "missing-db",
             "--server",
             &server.url,
             "--dataset",
             "ds",
-            "--update",
+            "--file",
             "missing.rq",
         ],
     );
     let stderr = expect(&output, 2);
     assert!(
-        stderr.contains("--loc") && stderr.contains("--server"),
+        stderr.contains("--store") && stderr.contains("--server"),
         "{stderr}"
     );
     assert!(output.stdout.is_empty());
@@ -50,10 +50,10 @@ fn saved_login_is_not_an_update_target() {
     )
     .unwrap();
 
-    let output = run(dir.path(), None, &["update", "--update", "missing.rq"]);
+    let output = run(dir.path(), None, &["update", "--file", "missing.rq"]);
     let stderr = expect(&output, 2);
     assert!(
-        stderr.contains("--loc") && stderr.contains("--server"),
+        stderr.contains("--store") && stderr.contains("--server"),
         "{stderr}"
     );
     assert!(!stderr.contains("credentials.toml"), "{stderr}");
@@ -68,7 +68,7 @@ fn remote_missing_dataset_has_the_ordinary_error_status() {
     let output = run(
         dir.path(),
         Some(&server.url),
-        &["update", "--update", "missing.rq"],
+        &["update", "--file", "missing.rq"],
     );
     assert!(expect(&output, 1).contains("--dataset NAME is required with --server"));
     assert!(output.stdout.is_empty());
@@ -81,7 +81,7 @@ fn ordinary_local_update_keeps_its_stderr_receipt() {
     let output = run(
         dir.path(),
         None,
-        &["update", "--create", "--loc", "db", INSERT],
+        &["update", "--create", "--store", "db", INSERT],
     );
     let stderr = expect(&output, 0);
     assert!(output.stdout.is_empty());
@@ -174,7 +174,7 @@ fn remote_branch_qualifiers_select_one_branch() {
             "ds@review",
             "--branch",
             "other",
-            "--update",
+            "--file",
             "missing.rq",
         ],
     );
@@ -221,7 +221,7 @@ fn remote_feature_refusal_precedes_reading_the_update_file() {
     let output = run(
         dir.path(),
         Some(&server.url),
-        &["update", "--dataset", "ds", "--update", "missing.rq"],
+        &["update", "--dataset", "ds", "--file", "missing.rq"],
     );
     assert!(expect(&output, 1).contains("built without the remote client"));
     assert!(output.stdout.is_empty());

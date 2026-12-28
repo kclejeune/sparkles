@@ -110,27 +110,8 @@ pub unsafe fn main() -> Result<ExitCode> {
 ///
 /// No other thread may exist, see [`main`].
 unsafe fn run() -> Result<ExitCode> {
-    let mut command = cli::command();
-    // Only retry a real clap version request. Nested commands such as
-    // queries get have their own --version argument, which consumes a number.
-    let mut args: Vec<_> = std::env::args_os().collect();
-    let mut matches = command
-        .try_get_matches_from_mut(&args)
-        .unwrap_or_else(|err| {
-            if err.kind() == clap::error::ErrorKind::DisplayVersion
-                && let Some(i) = args
-                    .iter()
-                    .position(|arg| arg == "--version" || arg == "-V")
-                && i + 1 < args.len()
-            {
-                args[i] = "version".into();
-                command = cli::command();
-                return command
-                    .try_get_matches_from_mut(args)
-                    .unwrap_or_else(|err| err.exit());
-            }
-            err.exit()
-        });
+    let (mut command, mut matches, _catalog) =
+        cli::target::exit_on_usage(cli::parse(std::env::args_os().collect()))?;
     #[cfg(any(feature = "shacl", feature = "shex"))]
     let settings_server_explicit = {
         use clap::parser::ValueSource;
@@ -155,7 +136,7 @@ unsafe fn run() -> Result<ExitCode> {
         .and_then(|m| m.subcommand())
         .map(|(_, m)| m.clone());
     let mut cli = Cli::from_arg_matches_mut(&mut matches)
-        .unwrap_or_else(|err| err.format(&mut command).exit());
+        .unwrap_or_else(|err| cli::usage(err.format(&mut command)));
     if let Some(m) = config_matches {
         commands::config::inspect(cli, &m)?;
         return Ok(ExitCode::SUCCESS);
@@ -194,7 +175,7 @@ unsafe fn run() -> Result<ExitCode> {
         if let Cmd::Reason { cmd } = cli.cmd {
             cli.cmd = cmd
                 .route()
-                .unwrap_or_else(|err| err.format(&mut command).exit());
+                .unwrap_or_else(|err| cli::usage(err.format(&mut command)));
         }
         cli
     };

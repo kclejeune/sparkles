@@ -37,21 +37,27 @@ fn load_reads_each_jena_syntax_in_place_and_names_a_broken_file() {
         let file = file.to_str().unwrap();
         expect(
             dir.path(),
-            &["convert", nt.to_str().unwrap(), "--output-file", file],
+            &[
+                "tools",
+                "convert",
+                nt.to_str().unwrap(),
+                "--output-file",
+                file,
+            ],
             0,
         );
         let db = dir.path().join(format!("db-{ext}"));
         let db = db.to_str().unwrap();
-        let o = expect(dir.path(), &["load", "--create", "--loc", db, file], 0);
+        let o = expect(dir.path(), &["load", "--create", "--store", db, file], 0);
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(err.contains("loaded 3 quads"), "{ext}: {err}");
         let o = expect(
             dir.path(),
             &[
                 "query",
-                "--loc",
+                "--store",
                 db,
-                "--results",
+                "--format",
                 "csv",
                 "SELECT ?o WHERE { <http://ex.org/b> ?p ?o }",
             ],
@@ -72,7 +78,7 @@ fn load_reads_each_jena_syntax_in_place_and_names_a_broken_file() {
         &[
             "load",
             "--create",
-            "--loc",
+            "--store",
             db.to_str().unwrap(),
             bad.to_str().unwrap(),
         ],

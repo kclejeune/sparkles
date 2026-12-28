@@ -74,7 +74,7 @@ fn reason_writes_the_ontology_with_the_inferred_axioms() {
     let o = sparkles(
         dir,
         &[
-            "ontology", "reason", "--input", "o.ofn", "--output", "r.ofn",
+            "graph", "ontology", "reason", "--input", "o.ofn", "--output", "r.ofn",
         ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
@@ -92,7 +92,7 @@ fn reason_writes_the_ontology_with_the_inferred_axioms() {
     let o = sparkles(
         dir,
         &[
-            "ontology", "reason", "-i", "o.ofn", "-x", "true", "-a", "true", "-o", "x.ofn",
+            "graph", "ontology", "reason", "-i", "o.ofn", "-x", "true", "-a", "true", "-o", "x.ofn",
         ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
@@ -112,6 +112,7 @@ fn a_chain_equals_its_commands_through_files() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "reason",
             "--input",
@@ -128,7 +129,10 @@ fn a_chain_equals_its_commands_through_files() {
         ("relax", "1.ofn", "2.ofn"),
         ("reduce", "2.ofn", "3.ofn"),
     ] {
-        let o = sparkles(dir, &["ontology", cmd, "--input", from, "--output", to]);
+        let o = sparkles(
+            dir,
+            &["graph", "ontology", cmd, "--input", from, "--output", to],
+        );
         assert_eq!(o.status.code(), Some(0), "{cmd}: {}", err(&o));
     }
     let chain = axioms(&dir.join("chain.ofn"));
@@ -141,15 +145,18 @@ fn a_chain_equals_its_commands_through_files() {
     let o = sparkles(
         dir,
         &[
-            "ontology", "reason", "-i", "o.ofn", "-o", "a.ofn", "relax", "-o", "b.ttl", "reduce",
-            "-o", "c.ofn.gz",
+            "graph", "ontology", "reason", "-i", "o.ofn", "-o", "a.ofn", "relax", "-o", "b.ttl",
+            "reduce", "-o", "c.ofn.gz",
         ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert_eq!(axioms(&dir.join("a.ofn")), axioms(&dir.join("1.ofn")));
     assert!(dir.join("b.ttl").exists() && dir.join("c.ofn.gz").exists());
     // the Turtle output reads back
-    let o = sparkles(dir, &["ontology", "classify", "b.ttl", "--format", "text"]);
+    let o = sparkles(
+        dir,
+        &["graph", "reason", "classify", "b.ttl", "--format", "text"],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(out(&o).starts_with("consistent"), "{}", out(&o));
 }
@@ -161,6 +168,7 @@ fn classify_and_check_in_a_chain() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "reason",
             "--input",
@@ -185,7 +193,7 @@ fn classify_and_check_in_a_chain() {
     let o = sparkles(
         dir,
         &[
-            "ontology", "classify", "o.ofn", "--format", "text", "relax", "-o", "z.ofn",
+            "graph", "reason", "classify", "o.ofn", "--format", "text", "relax", "-o", "z.ofn",
         ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
@@ -199,6 +207,7 @@ fn classify_and_check_in_a_chain() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "check",
             "o.ofn",
@@ -210,11 +219,17 @@ fn classify_and_check_in_a_chain() {
         ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
-    let alone = sparkles(dir, &["ontology", "check", "o.ofn", "--profile", "el"]);
+    let alone = sparkles(
+        dir,
+        &["graph", "ontology", "check", "o.ofn", "--profile", "el"],
+    );
     assert_eq!(out(&o), out(&alone));
     assert_eq!(axioms(&dir.join("c.ofn")), axioms(&dir.join("o.ofn")));
     // a chain from a database starts with reason, reduce, relax or materialize
-    let o = sparkles(dir, &["ontology", "classify", "--loc", "db", "relax"]);
+    let o = sparkles(
+        dir,
+        &["graph", "reason", "classify", "--store", "db", "relax"],
+    );
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
     assert!(
         err(&o).contains("starts with reason, reduce, relax or materialize"),
@@ -224,7 +239,14 @@ fn classify_and_check_in_a_chain() {
     // a classify later in a chain classifies the assertions unless --no-assertions, as
     // classify alone does: the assertions of abox.ofn are inconsistent
     let first = |args: &[&str]| {
-        let mut a = vec!["ontology"];
+        let mut a = vec![
+            "graph",
+            if args[0] == "classify" {
+                "reason"
+            } else {
+                "ontology"
+            },
+        ];
         a.extend_from_slice(args);
         let o = sparkles(dir, &a);
         let s = out(&o);
@@ -275,7 +297,8 @@ fn classify_and_check_in_a_chain() {
     let o = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "classify",
             "abox.ofn",
             "--assertions",
@@ -287,6 +310,7 @@ fn classify_and_check_in_a_chain() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "relax",
             "--input",
@@ -308,8 +332,8 @@ fn robot_errors_and_exit_statuses() {
     let o = sparkles(
         dir,
         &[
-            "ontology", "reason", "--input", "o.ofn", "relax", "--input", "o.ofn", "--output",
-            "y.ofn",
+            "graph", "ontology", "reason", "--input", "o.ofn", "relax", "--input", "o.ofn",
+            "--output", "y.ofn",
         ],
     );
     assert_eq!(o.status.code(), Some(1));
@@ -317,6 +341,7 @@ fn robot_errors_and_exit_statuses() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "reason",
             "--input",
@@ -340,7 +365,15 @@ fn robot_errors_and_exit_statuses() {
     // reduce and relax do not refuse an incoherent ontology
     let o = sparkles(
         dir,
-        &["ontology", "reduce", "-i", "unsat.ofn", "-o", "y.ofn"],
+        &[
+            "graph",
+            "ontology",
+            "reduce",
+            "-i",
+            "unsat.ofn",
+            "-o",
+            "y.ofn",
+        ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let cases: &[(&[&str], &str)] = &[
@@ -375,7 +408,7 @@ fn robot_errors_and_exit_statuses() {
         (&["reason", "-o", "y.ofn"], "--input FILE"),
     ];
     for (args, message) in cases {
-        let mut a = vec!["ontology"];
+        let mut a = vec!["graph", "ontology"];
         a.extend_from_slice(args);
         let o = sparkles(dir, &a);
         assert_eq!(o.status.code(), Some(1), "{args:?}: {}", err(&o));
@@ -384,7 +417,7 @@ fn robot_errors_and_exit_statuses() {
     let o = sparkles(
         dir,
         &[
-            "ontology", "reason", "-i", "o.ofn", "-r", "HermiT", "-o", "h.ofn",
+            "graph", "ontology", "reason", "-i", "o.ofn", "-r", "HermiT", "-o", "h.ofn",
         ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
@@ -399,9 +432,15 @@ fn robot_errors_and_exit_statuses() {
 fn reason_from_rdf_xml_and_a_database() {
     let d = setup();
     let dir = d.path();
-    let o = sparkles(dir, &["ontology", "reason", "-i", "o.ofn", "-o", "r.owl"]);
+    let o = sparkles(
+        dir,
+        &["graph", "ontology", "reason", "-i", "o.ofn", "-o", "r.owl"],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
-    let o = sparkles(dir, &["ontology", "reduce", "-i", "r.owl", "-o", "r2.ofn"]);
+    let o = sparkles(
+        dir,
+        &["graph", "ontology", "reduce", "-i", "r.owl", "-o", "r2.ofn"],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     // RDF/XML keeps no empty prefix, so the IRIs are written in full
     assert!(
@@ -409,9 +448,14 @@ fn reason_from_rdf_xml_and_a_database() {
             "SubClassOf(<http://ex.org/CerebellarNeuron> <http://ex.org/HindbrainNeuron>)"
         )
     );
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "r.owl"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "r.owl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
-    let o = sparkles(dir, &["ontology", "relax", "--loc", "db", "-o", "r3.ofn"]);
+    let o = sparkles(
+        dir,
+        &[
+            "graph", "ontology", "relax", "--store", "db", "-o", "r3.ofn",
+        ],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(
         axioms(&dir.join("r3.ofn"))
@@ -432,7 +476,10 @@ fn reason_names_the_triples_that_map_to_no_axiom() {
          :A a owl:Class . :B a owl:Class . :B rdfs:subClassOf :A . :p rdfs:domain :A .",
     )
     .unwrap();
-    let o = sparkles(dir, &["ontology", "reason", "-i", "u.ttl", "-o", "r.ofn"]);
+    let o = sparkles(
+        dir,
+        &["graph", "ontology", "reason", "-i", "u.ttl", "-o", "r.ofn"],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let e = err(&o);
     assert!(e.contains("1 triples of the input map to no axiom"), "{e}");
@@ -445,6 +492,7 @@ fn reason_names_the_triples_that_map_to_no_axiom() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "reason",
             "--reasoner",
@@ -462,7 +510,8 @@ fn reason_names_the_triples_that_map_to_no_axiom() {
     let direct = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "classify",
             "u.ttl",
             "--assertions",
@@ -473,7 +522,7 @@ fn reason_names_the_triples_that_map_to_no_axiom() {
     assert_eq!(direct.status.code(), Some(0), "{}", err(&direct));
     let direct: serde_json::Value = serde_json::from_str(&out(&direct)).unwrap();
     for chain in ["relax", "reason", "reduce"] {
-        let mut args = vec!["ontology", chain, "-i", "u.ttl"];
+        let mut args = vec!["graph", "ontology", chain, "-i", "u.ttl"];
         args.extend(["classify", "--assertions", "--format", "json"]);
         let o = sparkles(dir, &args);
         assert_eq!(o.status.code(), Some(0), "{chain:?}: {}", err(&o));
@@ -511,11 +560,18 @@ SubClassOf(Annotation(rdfs:comment "x") :A :D)
     )
     .unwrap();
     // through a gzipped functional-style file and back
-    let o = sparkles(dir, &["ontology", "relax", "-i", "n.ofn", "-o", "n.ofn.gz"]);
+    let o = sparkles(
+        dir,
+        &[
+            "graph", "ontology", "relax", "-i", "n.ofn", "-o", "n.ofn.gz",
+        ],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let o = sparkles(
         dir,
-        &["ontology", "reduce", "-i", "n.ofn.gz", "-o", "m.ofn"],
+        &[
+            "graph", "ontology", "reduce", "-i", "n.ofn.gz", "-o", "m.ofn",
+        ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let a = axioms(&dir.join("m.ofn"));
@@ -530,6 +586,7 @@ SubClassOf(Annotation(rdfs:comment "x") :A :D)
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "relax",
             "-i",
@@ -585,17 +642,22 @@ fn reasoner_elk_runs_the_el_rules_and_the_default_the_horn_rules() {
         let elk = format!("{out_name}.elk.ofn");
         let o = sparkles(
             dir,
-            &["ontology", cmd, "-i", "go.ofn", "-r", "ELK", "-o", &elk],
+            &[
+                "graph", "ontology", cmd, "-i", "go.ofn", "-r", "ELK", "-o", &elk,
+            ],
         );
         assert_eq!(o.status.code(), Some(0), "{}", err(&o));
         let base = format!("{out_name}.el.ofn");
-        let o = sparkles(dir, &["ontology", cmd, "-i", "el.ofn", "-o", &base]);
+        let o = sparkles(
+            dir,
+            &["graph", "ontology", cmd, "-i", "el.ofn", "-o", &base],
+        );
         assert_eq!(o.status.code(), Some(0), "{}", err(&o));
         let mut elk_axioms = axioms(&dir.join(&elk));
         elk_axioms.retain(|l| !l.starts_with("InverseObjectProperties("));
         assert_eq!(elk_axioms, axioms(&dir.join(&base)), "{cmd}");
         let def = format!("{out_name}.default.ofn");
-        let o = sparkles(dir, &["ontology", cmd, "-i", "go.ofn", "-o", &def]);
+        let o = sparkles(dir, &["graph", "ontology", cmd, "-i", "go.ofn", "-o", &def]);
         assert_eq!(o.status.code(), Some(0), "{}", err(&o));
         if cmd == "reason" {
             assert!(!axioms(&dir.join(&elk)).contains(inferred));
@@ -603,7 +665,7 @@ fn reasoner_elk_runs_the_el_rules_and_the_default_the_horn_rules() {
             let o = sparkles(
                 dir,
                 &[
-                    "ontology", cmd, "-i", "go.ofn", "-r", "hermit", "-o", "h.ofn",
+                    "graph", "ontology", cmd, "-i", "go.ofn", "-r", "hermit", "-o", "h.ofn",
                 ],
             );
             assert_eq!(o.status.code(), Some(0), "{}", err(&o));
@@ -624,7 +686,7 @@ fn materialize_takes_elk_by_default_and_runs_the_el_rules() {
         .collect();
     std::fs::write(dir.join("el.ofn"), el).unwrap();
     let run = |args: &[&str]| {
-        let mut a = vec!["ontology", "materialize"];
+        let mut a = vec!["graph", "ontology", "materialize"];
         a.extend_from_slice(args);
         let o = sparkles(dir, &a);
         assert_eq!(o.status.code(), Some(0), "{args:?}: {}", err(&o));
@@ -670,6 +732,7 @@ fn materialize_by_term_term_file_and_every_property() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "materialize",
             "--input",
@@ -690,6 +753,7 @@ fn materialize_by_term_term_file_and_every_property() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "materialize",
             "-i",
@@ -705,13 +769,22 @@ fn materialize_by_term_term_file_and_every_property() {
     // no term, or none that is an IRI, takes every object property, as ROBOT does
     let o = sparkles(
         dir,
-        &["ontology", "materialize", "-i", "o.ofn", "-o", "a.ofn"],
+        &[
+            "graph",
+            "ontology",
+            "materialize",
+            "-i",
+            "o.ofn",
+            "-o",
+            "a.ofn",
+        ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert_eq!(added("a.ofn"), want);
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "materialize",
             "-i",
@@ -734,6 +807,7 @@ fn materialize_by_term_term_file_and_every_property() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "materialize",
             "-i",
@@ -755,6 +829,7 @@ fn materialize_by_term_term_file_and_every_property() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "materialize",
             "-i",
@@ -788,6 +863,7 @@ fn materialize_by_term_term_file_and_every_property() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "materialize",
             "-i",
@@ -809,6 +885,7 @@ fn materialize_in_a_chain_from_a_file_and_a_database() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "reason",
             "--input",
@@ -827,7 +904,7 @@ fn materialize_in_a_chain_from_a_file_and_a_database() {
         ("materialize", "1.ofn", "2.ofn"),
         ("reduce", "2.ofn", "3.ofn"),
     ] {
-        let mut args = vec!["ontology", cmd, "--input", from, "--output", to];
+        let mut args = vec!["graph", "ontology", cmd, "--input", from, "--output", to];
         if cmd == "materialize" {
             args.extend(["--term", "http://ex.org/partOf"]);
         }
@@ -841,14 +918,15 @@ fn materialize_in_a_chain_from_a_file_and_a_database() {
         "{chain:?}"
     );
     // from a database
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "o.ofn"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "o.ofn"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "materialize",
-            "--loc",
+            "--store",
             "db",
             "-t",
             "http://ex.org/partOf",
@@ -894,7 +972,7 @@ fn materialize_errors_and_exit_statuses() {
         ),
     ];
     for (args, message) in cases {
-        let mut a = vec!["ontology"];
+        let mut a = vec!["graph", "ontology"];
         a.extend_from_slice(args);
         let o = sparkles(dir, &a);
         assert_eq!(o.status.code(), Some(1), "{args:?}: {}", err(&o));
@@ -912,7 +990,7 @@ fn server_chain_pages_assertions_and_writes_only_the_final_delta() {
     let (_server, port) = ServerProcess::start(
         serve()
             .current_dir(dir)
-            .args(["--data", "data", "--git-sync-dataset-root", "onto=."]),
+            .args(["--data-dir", "data", "--git-sync-dataset-root", "onto=."]),
         &dir.join("server.log"),
     );
     wait_ready(port);
@@ -940,6 +1018,7 @@ fn server_chain_pages_assertions_and_writes_only_the_final_delta() {
     ok(&["load", "--server", &url, "--dataset", "onto", "input.ttl"]);
     let summary = || -> serde_json::Value {
         serde_json::from_str(&ok(&[
+            "graph",
             "ontology",
             "summary",
             "--server",
@@ -953,6 +1032,7 @@ fn server_chain_pages_assertions_and_writes_only_the_final_delta() {
     };
     let before = summary();
     ok(&[
+        "graph",
         "ontology",
         "reduce",
         "--server",
@@ -969,6 +1049,7 @@ fn server_chain_pages_assertions_and_writes_only_the_final_delta() {
     let failed = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "reduce",
             "--server",
@@ -984,6 +1065,7 @@ fn server_chain_pages_assertions_and_writes_only_the_final_delta() {
     assert!(!failed.status.success());
     assert_eq!(summary()["commit"], before["commit"]);
     ok(&[
+        "graph",
         "ontology",
         "reason",
         "--server",
@@ -1005,6 +1087,7 @@ fn server_chain_pages_assertions_and_writes_only_the_final_delta() {
     );
     assert_eq!(after["axioms"]["SubClassOf"], 2);
     ok(&[
+        "graph",
         "ontology",
         "relax",
         "--server",
@@ -1015,6 +1098,7 @@ fn server_chain_pages_assertions_and_writes_only_the_final_delta() {
     ]);
     assert_eq!(summary()["commit"], after["commit"]);
     ok(&[
+        "graph",
         "ontology",
         "reason",
         "--server",
@@ -1046,6 +1130,7 @@ fn server_chain_pages_assertions_and_writes_only_the_final_delta() {
     let strict = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "reason",
             "--server",

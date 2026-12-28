@@ -110,7 +110,7 @@ fn hub(port: u16) -> (Arc<Hub>, String) {
 
 fn models(dir: &Path, endpoint: &str, args: &[&str]) -> Output {
     Command::new(BIN)
-        .arg("models")
+        .args(["ai", "models"])
         .args(args)
         .arg("--dir")
         .arg(dir)
@@ -152,12 +152,16 @@ fn pull_list_verify_rm() {
     assert_eq!(first, 3, "one listing and two files");
 
     // the snapshot is present, so no request
-    let out = ok(&models(&dir, &url, &["pull", &reference, "--json"]));
+    let out = ok(&models(
+        &dir,
+        &url,
+        &["pull", &reference, "--format", "json"],
+    ));
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v[0]["pulled"], false);
     assert_eq!(h.requests.load(Ordering::SeqCst), first);
 
-    let out = ok(&models(&dir, &url, &["list", "--json"]));
+    let out = ok(&models(&dir, &url, &["list", "--format", "json"]));
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v[0]["repo"], "org/mini");
     assert_eq!(v[0]["revision"], REV);
@@ -170,13 +174,13 @@ fn pull_list_verify_rm() {
             .all(|f| f["sha256"].as_str().unwrap().len() == 64)
     );
 
-    let out = ok(&models(&dir, &url, &["verify", "--json"]));
+    let out = ok(&models(&dir, &url, &["verify", "--format", "json"]));
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v[0]["ok"], true);
 
     // corruption fails verification with a non-zero exit
     std::fs::write(snap.join("config.json"), br#"{"model_type":"BERT"}"#).unwrap();
-    let o = models(&dir, &url, &["verify", "--json"]);
+    let o = models(&dir, &url, &["verify", "--format", "json"]);
     assert!(!o.status.success());
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v[0]["ok"], false);
@@ -186,7 +190,7 @@ fn pull_list_verify_rm() {
     assert!(!snap.exists());
     let o = models(&dir, &url, &["rm", &reference]);
     assert!(!o.status.success(), "removing a missing snapshot fails");
-    let out = ok(&models(&dir, &url, &["list", "--json"]));
+    let out = ok(&models(&dir, &url, &["list", "--format", "json"]));
     assert_eq!(out.trim(), "[]");
 }
 
@@ -206,7 +210,13 @@ fn unpinned_and_manifest() {
     let out = ok(&models(
         &dir,
         &url,
-        &["pull", "org/mini@main", "--allow-unpinned", "--json"],
+        &[
+            "pull",
+            "org/mini@main",
+            "--allow-unpinned",
+            "--format",
+            "json",
+        ],
     ));
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v[0]["revision"], REV, "the branch resolves to its commit");

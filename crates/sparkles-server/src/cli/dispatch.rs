@@ -21,7 +21,11 @@ fn take(args: &mut Args, flag: &str) -> Result<Option<OsString>> {
     let Some(i) = option(args, flag) else {
         return Ok(None);
     };
-    ensure!(i + 1 < args.len(), "missing value after {flag}");
+    ensure!(
+        args.get(i + 1)
+            .is_some_and(|v| !v.as_encoded_bytes().starts_with(b"--")),
+        "missing value after {flag}"
+    );
     args.remove(i);
     let value = args.remove(i);
     ensure!(option(args, flag).is_none(), "duplicate option {flag}");
@@ -39,6 +43,7 @@ fn switch(args: &mut Args, flag: &str) -> bool {
 
 fn resolve(
     path: &str,
+    catalog_target: bool,
     handler: &mut &'static str,
     args: &mut Args,
 ) -> Result<Option<sparkles::Catalog>> {
@@ -54,32 +59,53 @@ fn resolve(
         path,
         "load" | "query" | "update" | "patch" | "dump" | "log" | "diff"
     );
-    if everyday {
-        ensure!(
-            [store, dir, input, endpoint, has("--server")]
-                .into_iter()
-                .filter(|b| *b)
-                .count()
-                <= 1
-                && !(has("--dataset") && (store || input || endpoint)),
-            "multiple targets selected, choose one target mode"
+    if path == "serve" && store {
+        return Err(
+            clap::Error::raw(ErrorKind::UnknownArgument, "serve uses --mount NAME=PATH\n").into(),
         );
-        if dir {
-            let dir = PathBuf::from(take(args, "--data-dir")?.unwrap());
-            let name = take(args, "--dataset")?.context("--data-dir needs --dataset NAME")?;
-            let name = name.to_str().context("invalid --dataset")?;
-            ensure!(dir.is_dir(), "no such catalog {}", dir.display());
-            if path != "log" && option(args, "--dry-run").is_none() {
-                let (guard, _) = sparkles::Catalog::open_deferred(&dir, Default::default())?;
-                catalog = Some(guard);
-            }
-            let db = sparkles::Catalog::inspect(dir)?
-                .into_iter()
-                .find(|d| d.name == name)
-                .and_then(|d| d.path)
-                .context("no such persistent dataset")?;
-            args.extend(["--store".into(), db.into_os_string()]);
+    }
+    if path == "graph reason run" && store && has("--server") {
+        return Err(clap::Error::raw(
+            ErrorKind::ArgumentConflict,
+            "--store conflicts with --server\n",
+        )
+        .into());
+    }
+    if everyday
+        && ([store, dir, input, endpoint, has("--server")]
+            .into_iter()
+            .filter(|b| *b)
+            .count()
+            > 1
+            || has("--dataset") && (store || input || endpoint))
+    {
+        return Err(super::target::usage(
+            path,
+            ErrorKind::ArgumentConflict,
+            &format!(
+                "choose one {path} target: --store PATH, --input FILE, --data-dir DIR --dataset NAME, --endpoint URL or --server URL --dataset NAME"
+            ),
+        ));
+    }
+    if dir && (everyday || catalog_target) {
+        ensure!(
+            !store && !has("--server"),
+            "--data-dir conflicts with --store and --server"
+        );
+        let dir = PathBuf::from(take(args, "--data-dir")?.unwrap());
+        let name = take(args, "--dataset")?.context("--data-dir needs --dataset NAME")?;
+        let name = name.to_str().context("invalid --dataset")?;
+        ensure!(dir.is_dir(), "no such catalog {}", dir.display());
+        if path != "log" && option(args, "--dry-run").is_none() {
+            let (guard, _) = sparkles::Catalog::open_deferred(&dir, Default::default())?;
+            catalog = Some(guard);
         }
+        let db = sparkles::Catalog::inspect(dir)?
+            .into_iter()
+            .find(|d| d.name == name)
+            .and_then(|d| d.path)
+            .context("no such persistent dataset")?;
+        args.extend(["--store".into(), db.into_os_string()]);
     }
     let remote = !local
         && (option(args, "--server").is_some() || std::env::var_os("SPARKLES_SERVER").is_some());
@@ -106,6 +132,71 @@ fn resolve(
         };
     }
     match path {
+        "dump" if option(args, "--output-dir").is_some() => {
+            *handler = "backup";
+            if let Some(format) = take(args, "--format")? {
+                ensure!(format == "nq", "--output-dir requires N-Quads");
+            }
+            let dir = take(args, "--output-dir")?.unwrap();
+            args.extend(["--out".into(), dir]);
+        }
+        "tools convert" if option(args, "--input-format").is_some() => {
+            let format = take(args, "--input-format")?.unwrap();
+            ensure!(format == "csv" || format == "tsv", "expected csv or tsv");
+            *handler = "csv convert";
+        }
+        "graph reason run"
+            if option(args, "--server").is_some()
+                && !option(args, "--profile")
+                    .and_then(|i| args.get(i + 1))
+                    .is_some_and(|v| {
+                        matches!(
+                            v.to_str(),
+                            Some("el" | "dl" | "ql" | "owl-el" | "owl-dl" | "owl-ql")
+                        )
+                    }) =>
+        {
+            *handler = "infer"
+        }
+        "query"
+            if option(args, "--reasoning")
+                .and_then(|i| args.get(i + 1))
+                .is_some_and(|v| v == "rdfs" || v == "auto") =>
+        {
+            *handler = "reason query"
+        }
+        "server secrets rekey" if switch(args, "--recovery-kit") => {
+            *handler = "secrets recovery-kit"
+        }
+        "config set" if args.first().is_some_and(|v| v == "reason-query") => {
+            args.remove(0);
+            ensure!(
+                store && option(args, "--query-default").is_some(),
+                "reason-query requires --store and --query-default"
+            );
+            args.push("--query-only".into());
+            *handler = "infer";
+        }
+        "config show" | "config set" | "config reset"
+            if args
+                .first()
+                .is_some_and(|v| v == "quota" || v == "compaction" || v == "describe")
+                && store =>
+        {
+            *handler = match args.remove(0).to_str() {
+                Some("quota") => "quota",
+                Some("compaction") => "compaction",
+                _ => "describe-settings",
+            };
+            let changes = option(args, "--max-mb").is_some() || option(args, "--set").is_some();
+            ensure!(
+                changes == (path == "config set") && option(args, "--default").is_none(),
+                "choose config show, set or reset for this operation"
+            );
+            if path == "config reset" {
+                args.push("--default".into());
+            }
+        }
         "diff" => {
             let from = take(args, "--from")?.context("diff requires --from")?;
             let to = take(args, "--to")?.unwrap_or_else(|| "head".into());
@@ -130,11 +221,38 @@ fn resolve(
             let to = take(args, "--to")?.context("dataset clone needs --to NAME")?;
             args.extend([name, to]);
         }
+        "config check" if args.first().is_some_and(|v| v == "fuseki") => {
+            return Err(clap::Error::raw(
+                ErrorKind::InvalidSubcommand,
+                "use sparkles config import fuseki FILE --check\n",
+            )
+            .into());
+        }
+        "config check"
+            if args
+                .first()
+                .is_some_and(|v| !v.as_encoded_bytes().starts_with(b"-")) =>
+        {
+            *handler = "settings check"
+        }
+        "config show" | "config set" | "config reset"
+            if args.first().is_some_and(|v| v == "validation") && store =>
+        {
+            args.remove(0);
+            *handler = match path {
+                "config show" => "settings validation status",
+                "config set" => "settings validation set",
+                _ => "settings validation disable",
+            };
+        }
         "config import fuseki" => {
-            ensure!(
-                option(args, "--check").is_some(),
-                "config import fuseki requires --check"
-            );
+            if option(args, "--check").is_none() {
+                return Err(clap::Error::raw(
+                    ErrorKind::MissingRequiredArgument,
+                    "config import fuseki requires --check\n",
+                )
+                .into());
+            }
             args.insert(0, "fuseki".into());
         }
         "config show" if option(args, "--effective").is_some() => *handler = "config show",
@@ -147,11 +265,12 @@ fn resolve(
                 args.push("--global".into());
             } else if let Some(ds) = take(args, "--dataset")? {
                 args.insert(0, ds);
-            } else {
-                ensure!(
-                    path == "config diff",
-                    "use --dataset NAME or --scope server"
-                );
+            } else if path != "config diff" {
+                return Err(clap::Error::raw(
+                    ErrorKind::MissingRequiredArgument,
+                    "use --dataset NAME or --scope server\n",
+                )
+                .into());
             }
         }
         _ => {}
@@ -191,10 +310,10 @@ fn controls(
             | "reseed"
             | "gc"
             | "revoke"
-            | "forget"
             | "clear"
             | "break-lock"
     ) || option(args, "--overwrite").is_some();
+    // Memory forget owns its confirmation so it can list the affected graphs.
     if destructive && !preview && !yes {
         ensure!(
             !non_interactive && std::io::stdin().is_terminal(),
@@ -222,7 +341,7 @@ fn flags(path: &str, handler: &str, args: &mut Args, cmd: &Command) -> Result<()
         if path == "load" && option(args, "--quiet").is_none() {
             args.push("--quiet".into());
         }
-    } else if (handler.starts_with("settings ")
+    } else if (handler.starts_with("settings ") && !handler.starts_with("settings validation ")
         || supports("json") && !supports("format") && !supports("results"))
         && let Some(format) = take(args, "--format")?
     {
@@ -232,6 +351,7 @@ fn flags(path: &str, handler: &str, args: &mut Args, cmd: &Command) -> Result<()
     for arg in args.iter_mut().take_while(|a| *a != "--") {
         let Some(word) = arg.to_str() else { continue };
         let new = match word {
+            "--definition" if handler == "queries put" => "--json",
             "--store" => "--loc",
             "--mount" if matches!(path, "serve" | "config check" | "config show") => "--loc",
             "--data-dir" if supports("data") && !supports("data-dir") => "--data",
@@ -256,6 +376,9 @@ fn root_index(cmd: &Command, args: &[OsString]) -> usize {
         .and_then(|w| w.to_str())
         .and_then(|w| w.strip_prefix("--"))
     {
+        if word == "version" || word == "help" {
+            break;
+        }
         let Some(arg) = cmd
             .get_arguments()
             .find(|a| a.get_long() == Some(word.split('=').next().unwrap()))
@@ -294,6 +417,10 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
                         | "--to"
                         | "--output"
                         | "--mount"
+                        | "--output-dir"
+                        | "--definition"
+                        | "--reasoning"
+                        | "--profile"
                 )
             {
                 return vec![OsString::from(key), OsString::from(value)];
@@ -301,28 +428,48 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
             vec![arg]
         })
         .collect();
-    let first = root_index(&public, &args);
+    let first = root_index(&public, &args).min(args.len());
+    if first + 1 < args.len() && (args[first] == "--version" || args[first] == "-V") {
+        args.splice(first..=first, ["tools".into(), "version".into()]);
+    }
     let at = |n: usize| args.get(first + n).and_then(|s| s.to_str());
     if at(0) == Some("help") && at(1) == Some("--search") {
         let term = at(2).context("help --search needs a term")?;
-        for line in surface::search(term) {
-            println!("{line}");
-        }
+        ensure!(args.len() == first + 3, "help --search takes one term");
+        report::read_stdout(|out| {
+            for line in surface::search(term) {
+                writeln!(out, "{line}")?;
+            }
+            Ok(())
+        })?;
         std::process::exit(0);
     }
     if at(0) == Some("help") && at(1) == Some("--all") {
-        if option(&args, "--format").is_some() {
-            super::discovery::run(false)?;
+        if option(&args[first + 2..], "--format").is_some() {
+            let mut flags = args[first + 2..].to_vec();
+            let format = take(&mut flags, "--format")?.unwrap();
+            ensure!(
+                flags.is_empty() && (format == "json" || format == "jsonl"),
+                "expected --format json or jsonl"
+            );
+            super::discovery::run(format == "jsonl")?;
         } else {
-            for (path, _, _) in ROUTES {
-                if path
-                    .split_whitespace()
-                    .try_fold(&public, |c, w| c.find_subcommand(w))
-                    .is_some()
-                {
-                    println!("{path}");
+            ensure!(
+                args.len() == first + 2,
+                "unexpected argument after help --all"
+            );
+            report::read_stdout(|out| {
+                for (path, _, _) in ROUTES {
+                    if path
+                        .split_whitespace()
+                        .try_fold(&public, |c, w| c.find_subcommand(w))
+                        .is_some()
+                    {
+                        writeln!(out, "{path}")?;
+                    }
                 }
-            }
+                Ok(())
+            })?;
         }
         std::process::exit(0);
     }
@@ -337,14 +484,32 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
     }
     let mut cmd = &public;
     let mut end = first;
-    while let Some(next) = args
-        .get(end)
-        .and_then(|s| s.to_str())
-        .and_then(|s| cmd.find_subcommand(s))
-    {
-        cmd = next;
-        end += 1;
-        if !cmd.has_subcommands() {
+    let mut inherited = Vec::new();
+    while let Some(word) = args.get(end).and_then(|s| s.to_str()) {
+        if let Some(next) = cmd.find_subcommand(word) {
+            cmd = next;
+            end += 1;
+            if !cmd.has_subcommands() {
+                break;
+            }
+        } else if let Some(flag) = word.strip_prefix("--").filter(|_| end > first) {
+            // Options inherited from the group may precede its operation.
+            let Some(arg) = cmd
+                .get_subcommands()
+                .flat_map(|child| child.get_arguments())
+                .find(|a| {
+                    a.get_long() == Some(flag.split('=').next().unwrap())
+                        && (a.is_global_set() || flag == "format")
+                })
+            else {
+                break;
+            };
+            let count = 1 + usize::from(arg.get_action().takes_values() && !flag.contains('='));
+            if end + count > args.len() {
+                break;
+            }
+            inherited.extend(args.drain(end..end + count));
+        } else {
             break;
         }
     }
@@ -354,46 +519,79 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
         .collect::<Vec<_>>()
         .join(" ");
     let Some(&(_, mut handler, _)) = ROUTES.iter().find(|(p, _, _)| *p == path) else {
-        let term = at(0).unwrap_or_default();
-        let hint = surface::search(term).next().unwrap_or_default();
+        let term = args.get(first).and_then(|s| s.to_str()).unwrap_or_default();
+        let hint = super::routes::HINTS
+            .iter()
+            .find(|(old, _)| *old == term)
+            .map_or("", |(_, hint)| *hint);
         report::usage(clap::Error::raw(
             ErrorKind::InvalidSubcommand,
             format!("unknown or incomplete command {term:?}. {hint}\nRun sparkles help --all.\n"),
         ))
     };
-    let mut tail = args.split_off(end);
+    let mut tail = inherited;
+    tail.extend(args.split_off(end));
     args.truncate(first);
     let non_interactive = option(&args, "--non-interactive").is_some()
         || option(&tail, "--non-interactive").is_some();
-    ensure!(
-        !tail.iter().take_while(|a| *a != "--").any(|a| matches!(
+    if tail.iter().take_while(|a| *a != "--").any(|a| {
+        matches!(
             a.to_str().and_then(|s| s.split('=').next()),
-            Some("--loc" | "--data" | "--results" | "--json" | "--out")
-        )),
-        "retired option, see sparkles help {path}"
-    );
+            Some("--loc" | "--data" | "--results" | "--json" | "--out" | "--global")
+        )
+    }) {
+        return Err(clap::Error::raw(
+            ErrorKind::UnknownArgument,
+            format!("retired option, see sparkles help {path}\n"),
+        )
+        .into());
+    }
     ensure!(
         super::routes::MUTATIONS.contains(&path.as_str()) || option(&tail, "--yes").is_none(),
         "--yes is only valid for mutations"
     );
-    let catalog = resolve(&path, &mut handler, &mut tail)?;
+    let operands = tail
+        .iter()
+        .position(|v| v == "--")
+        .map(|i| tail.split_off(i))
+        .unwrap_or_default();
+    let catalog_target = cmd.get_arguments().any(|a| a.get_id() == "catalog-dir");
+    let catalog = resolve(&path, catalog_target, &mut handler, &mut tail)?;
     let mut typed = Cli::command();
+    typed.build();
     let leaf = handler
         .split_whitespace()
         .try_fold(&typed, |c, w| c.find_subcommand(w))
         .context("command unavailable in this build")?;
     controls(&path, handler, &mut tail, leaf, non_interactive)?;
     flags(&path, handler, &mut tail, leaf)?;
-    args.extend(
-        handler
-            .split_whitespace()
-            .map(OsStr::new)
-            .map(OsString::from),
-    );
+    for word in handler.split_whitespace() {
+        args.push(OsStr::new(word).to_owned());
+        // These typed groups own non-global options that the public tree
+        // exposes at each leaf. Keep their values with the owning group.
+        if matches!(word, "graphql" | "graphrag") {
+            let parent = typed.find_subcommand(word).unwrap();
+            let mut i = 0;
+            while i < tail.len() && tail[i] != "--" {
+                let Some(flag) = tail[i].to_str().and_then(|v| v.strip_prefix("--")) else {
+                    i += 1;
+                    continue;
+                };
+                let Some(arg) = parent.get_arguments().find(|a| {
+                    !a.is_global_set() && a.get_long() == Some(flag.split('=').next().unwrap())
+                }) else {
+                    i += 1;
+                    continue;
+                };
+                let n = 1 + usize::from(arg.get_action().takes_values() && !flag.contains('='));
+                ensure!(i + n <= tail.len(), "missing value after --{flag}");
+                args.extend(tail.drain(i..i + n));
+            }
+        }
+    }
     args.extend(tail);
-    let matches = typed
-        .try_get_matches_from_mut(args)
-        .unwrap_or_else(|e| report::usage(e));
+    args.extend(operands);
+    let matches = typed.try_get_matches_from_mut(args)?;
     Ok((typed, matches, catalog))
 }
 

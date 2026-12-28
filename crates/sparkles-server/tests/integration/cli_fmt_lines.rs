@@ -283,7 +283,7 @@ struct Server {
 impl Server {
     fn start(data: &Path) -> Server {
         let mut command = common::serve();
-        command.arg("--data").arg(data.join("data"));
+        command.arg("--data-dir").arg(data.join("data"));
         let (child, port) = common::ServerProcess::start(&mut command, &data.join("server.log"));
         let s = Server {
             _child: child,

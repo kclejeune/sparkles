@@ -19,7 +19,7 @@ fn expect(dir: &Path, args: &[&str], code: i32) -> std::process::Output {
 /// Run `analysis` with JSON output against `at`, the flags that choose the dataset.
 #[track_caller]
 fn analysis(dir: &Path, at: &[&str], args: &[&str]) -> J {
-    let args = [&["analysis"][..], args, at, &["--format", "json"]].concat();
+    let args = [&["graph", "analysis"][..], args, at, &["--format", "json"]].concat();
     serde_json::from_slice(&expect(dir, &args, 0).stdout).unwrap()
 }
 
@@ -32,16 +32,28 @@ fn local_analysis_lifecycle() {
         "<urn:a> <urn:p> \"1\" <urn:g> .\n<urn:a> <urn:q> \"2\" <urn:g> .\n",
     )
     .unwrap();
-    expect(dir, &["load", "--create", "--loc", "db", "data.nq"], 0);
-    let at = ["--loc", "db"];
-    expect(dir, &["analysis", "run", "facts", "--loc", "db"], 1);
-    expect(dir, &["analysis", "define", "facts", "--loc", "db"], 2);
+    expect(dir, &["load", "--create", "--store", "db", "data.nq"], 0);
+    let at = ["--store", "db"];
+    expect(
+        dir,
+        &["graph", "analysis", "run", "facts", "--store", "db"],
+        1,
+    );
+    expect(
+        dir,
+        &["graph", "analysis", "define", "facts", "--store", "db"],
+        2,
+    );
 
     let defined = analysis(dir, &at, &["define", "facts", "--graph", "urn:g"]);
     assert_eq!(defined["changed"], true);
     let status = analysis(dir, &at, &["status", "facts"]);
     assert!(status["run"].is_null(), "{status}");
-    expect(dir, &["analysis", "results", "facts", "--loc", "db"], 1);
+    expect(
+        dir,
+        &["graph", "analysis", "results", "facts", "--store", "db"],
+        1,
+    );
 
     std::fs::write(
         dir.join("plan.json"),
@@ -55,7 +67,7 @@ fn local_analysis_lifecycle() {
         1
     );
     let update = "INSERT DATA { GRAPH <urn:g> { <urn:b> <urn:p> 1 } }";
-    expect(dir, &["update", "--loc", "db", update], 0);
+    expect(dir, &["update", "--store", "db", update], 0);
     assert_eq!(
         analysis(dir, &at, &["results", "facts"])["freshness"],
         "stale"
@@ -68,7 +80,7 @@ fn local_analysis_lifecycle() {
     assert_eq!(results["job"]["run"], again["run"]["id"]);
     let text = common::stdout(&expect(
         dir,
-        &["analysis", "results", "facts", "--loc", "db"],
+        &["graph", "analysis", "results", "facts", "--store", "db"],
         0,
     ));
     assert!(
@@ -78,10 +90,11 @@ fn local_analysis_lifecycle() {
 
     // a plan file already says what the plan's flags say
     let both = [
+        "graph",
         "analysis",
         "run",
         "facts",
-        "--loc",
+        "--store",
         "db",
         "--plan",
         "plan.json",
@@ -89,17 +102,22 @@ fn local_analysis_lifecycle() {
     ];
     expect(dir, &both, 2);
     let targets = [
+        "graph",
         "analysis",
         "status",
         "facts",
-        "--loc",
+        "--store",
         "db",
         "--server",
         "http://127.0.0.1:1",
     ];
     expect(dir, &targets, 2);
     assert!(!dir.join("nowhere").exists());
-    expect(dir, &["analysis", "status", "facts", "--loc", "nowhere"], 1);
+    expect(
+        dir,
+        &["graph", "analysis", "status", "facts", "--store", "nowhere"],
+        1,
+    );
     assert!(!dir.join("nowhere").exists());
 }
 
@@ -111,7 +129,7 @@ fn a_server_evaluates_analyses_and_links_their_jobs() {
     let (_server, port) = common::ServerProcess::start(
         common::serve()
             .current_dir(dir)
-            .args(["--data", "data"])
+            .args(["--data-dir", "data"])
             .env_remove("SPARKLES_AUTH_CONFIG")
             .env_remove("SPARKLES_BACKUP_CONFIG"),
         &dir.join("server.log"),
@@ -128,7 +146,11 @@ fn a_server_evaluates_analyses_and_links_their_jobs() {
 
     let defined = analysis(dir, &at, &["define", "facts", "--graph", "urn:g"]);
     // an invalid wait is refused before anything is submitted
-    let bad = [&["analysis", "run", "facts", "--wait", "NaN"][..], &at].concat();
+    let bad = [
+        &["graph", "analysis", "run", "facts", "--wait", "NaN"][..],
+        &at,
+    ]
+    .concat();
     expect(dir, &bad, 2);
     assert!(analysis(dir, &at, &["status", "facts"])["run"].is_null());
     assert_eq!(

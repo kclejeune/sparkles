@@ -105,7 +105,7 @@ pub fn run_fmt_env<V: AsRef<OsStr>>(
     env: &[(&str, V)],
 ) -> Output {
     let mut cmd = cli_isolated_in(dir);
-    cmd.arg("fmt").args(args);
+    cmd.args(["tools", "fmt"]).args(args);
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -122,7 +122,7 @@ pub fn run_fmt_env_allow_broken_pipe<V: AsRef<OsStr>>(
     env: &[(&str, V)],
 ) -> Output {
     let mut cmd = cli_isolated_in(dir);
-    cmd.arg("fmt").args(args);
+    cmd.args(["tools", "fmt"]).args(args);
     for (k, v) in env {
         cmd.env(k, v);
     }

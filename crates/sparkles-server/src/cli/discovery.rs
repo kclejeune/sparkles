@@ -18,12 +18,17 @@ pub(super) enum Prompt {
 
 pub(super) fn prompt(path: &[&str]) -> Option<Prompt> {
     match path {
-        ["settings", "edit"] => Some(Prompt::Editor),
+        ["settings" | "config", "edit"] => Some(Prompt::Editor),
         ["auth", "login"] => Some(Prompt::Login),
-        ["auth", "hash"] | ["secrets", "set"] => Some(Prompt::Secret),
+        ["auth", "hash"]
+        | ["auth", "config", "hash"]
+        | ["server", "secrets", "set"]
+        | ["secrets", "set"] => Some(Prompt::Secret),
         ["rsparql" | "rupdate"] => Some(Prompt::Basic),
-        ["memory", "forget"] => Some(Prompt::Confirm),
-        ["graphrag", "build" | "refresh"] => Some(Prompt::GraphRag),
+        ["ai", "memory", "forget"] | ["memory", "forget"] => Some(Prompt::Confirm),
+        ["ai", "graphrag", "build" | "refresh"] | ["graphrag", "build" | "refresh"] => {
+            Some(Prompt::GraphRag)
+        }
         _ => None,
     }
 }
@@ -32,7 +37,7 @@ impl Prompt {
     pub(super) fn help(self) -> &'static str {
         match self {
             Self::Editor => {
-                "--non-interactive refuses to launch an editor. Use settings set or apply."
+                "--non-interactive refuses to launch an editor. Use config set or apply."
             }
             Self::Login => "--non-interactive requires an existing token with --token.",
             Self::Secret => "--non-interactive requires redirected standard input.",
@@ -168,18 +173,16 @@ mod tests {
             .join()
             .unwrap();
         for path in [
-            &["settings", "edit"][..],
-            &["secrets", "set"],
+            &["config", "edit"][..],
+            &["server", "secrets", "set"],
             #[cfg(feature = "auth")]
             &["auth", "login"],
-            #[cfg(feature = "auth")]
-            &["rsparql"],
             #[cfg(feature = "memory")]
-            &["memory", "forget"],
+            &["ai", "memory", "forget"],
             #[cfg(feature = "memory")]
-            &["graphrag", "build"],
+            &["ai", "graphrag", "build"],
             #[cfg(feature = "memory")]
-            &["graphrag", "refresh"],
+            &["ai", "graphrag", "refresh"],
         ] {
             let child = path.iter().fold(&cmd, |c, n| c.find_subcommand(n).unwrap());
             assert_eq!(

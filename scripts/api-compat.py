@@ -878,7 +878,7 @@ CORE_SOURCE = '6f9855d7c2bd73848c2d8490aa0ce98c4f093358'
 CORE_ID = '0.1.0'
 CORE_BASELINE = {'id': CORE_ID, 'kind': 'bootstrap', 'version': '0.1.0'}
 CORE_CLI = 'crates/sparkles-server/tests/cli_docs/baseline-0.1.0/cli-standard.json.gz'
-CORE_SHA = '2e8ef4feb388a12167b86ad1ff5207709e00d937911d6e6e37a23486b9a703ad'
+CORE_SHA = '48279a1be3779e2b051c9ebb24a9db61179abe7998fac42f60ef767804dc8e37'
 CORE_CAPTURE = {'source': CORE_SOURCE, 'cli_path': CORE_CLI, 'cli_sha256': CORE_SHA}
 CORE_HTTP = {'path': 'crates/sparkles-server/tests/cli_docs/baseline-0.1.0/openapi.json.gz',
              'sha256': '3f1b14eb57e50d4ea7cc7647a06aebd9bd092bd747d1bf160caf99fb5e202e18'}

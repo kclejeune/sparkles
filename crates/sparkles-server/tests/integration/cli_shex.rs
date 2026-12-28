@@ -23,7 +23,11 @@ ex:Person { foaf:name xsd:string ; foaf:knows @ex:Person * }
 ";
 
 fn shex(dir: &Path, args: &[&str]) -> Output {
-    common::cli_in(dir).arg("shex").args(args).output().unwrap()
+    common::cli_in(dir)
+        .args(["graph", "validate", "shex"])
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 fn setup() -> tempfile::TempDir {
@@ -41,7 +45,6 @@ fn exit_statuses() {
     let o = shex(
         dir,
         &[
-            "validate",
             "-s",
             "person.shex",
             "-d",
@@ -56,7 +59,6 @@ fn exit_statuses() {
     let o = shex(
         dir,
         &[
-            "v",
             "--shapes",
             "person.shex",
             "--datafile",
@@ -75,7 +77,6 @@ fn exit_statuses() {
     let o = shex(
         dir,
         &[
-            "validate",
             "-s",
             "person.shex",
             "-d",
@@ -94,7 +95,6 @@ fn exit_statuses() {
     let o = shex(
         dir,
         &[
-            "validate",
             "-s",
             "person.shex",
             "-d",
@@ -119,15 +119,7 @@ fn exit_statuses() {
     .unwrap();
     let o = shex(
         dir,
-        &[
-            "validate",
-            "-s",
-            "person.shex",
-            "-d",
-            "data.ttl",
-            "-m",
-            "map.json",
-        ],
+        &["-s", "person.shex", "-d", "data.ttl", "-m", "map.json"],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 }
@@ -145,36 +137,19 @@ fn usage_and_schema_errors_exit_2() {
     std::fs::write(dir.join("missing.shex"), "start = @<http://ex.org/Missing>").unwrap();
     for (args, needle) in [
         (
-            vec!["validate", "-s", "bad.shex", "-d", "data.ttl", "-n", "<x>"],
+            vec!["-s", "bad.shex", "-d", "data.ttl", "-n", "<x>"],
             "line 2",
         ),
         (
-            vec![
-                "validate",
-                "-s",
-                "nostart.shex",
-                "-d",
-                "data.ttl",
-                "-n",
-                "<x>",
-            ],
+            vec!["-s", "nostart.shex", "-d", "data.ttl", "-n", "<x>"],
             "the schema has no start shape; give --shape",
         ),
         (
-            vec![
-                "validate",
-                "-s",
-                "missing.shex",
-                "-d",
-                "data.ttl",
-                "-n",
-                "<x>",
-            ],
+            vec!["-s", "missing.shex", "-d", "data.ttl", "-n", "<x>"],
             "Missing",
         ),
         (
             vec![
-                "validate",
                 "-s",
                 "person.shex",
                 "-d",
@@ -188,7 +163,6 @@ fn usage_and_schema_errors_exit_2() {
         ),
         (
             vec![
-                "validate",
                 "-s",
                 "person.shex",
                 "-d",
@@ -200,7 +174,6 @@ fn usage_and_schema_errors_exit_2() {
         ),
         (
             vec![
-                "validate",
                 "-s",
                 "person.shex",
                 "-d",
@@ -212,7 +185,7 @@ fn usage_and_schema_errors_exit_2() {
             ],
             "no such graph",
         ),
-        (vec!["validate", "-s", "person.shex", "-d", "data.ttl"], ""),
+        (vec!["-s", "person.shex", "-d", "data.ttl"], ""),
     ] {
         let o = shex(dir, &args);
         assert_eq!(o.status.code(), Some(2), "{args:?}: {}", err(&o));
@@ -238,7 +211,6 @@ fn imports_resolve_against_the_schema_directory() {
     let o = shex(
         dir,
         &[
-            "validate",
             "-s",
             "schemas/knower.shex",
             "-d",
@@ -255,17 +227,20 @@ fn imports_resolve_against_the_schema_directory() {
 #[test]
 fn parse_prints_a_structural_dump() {
     let d = setup();
-    let o = shex(d.path(), &["parse", "person.shex", "--out", "text"]);
+    let o = shex(
+        d.path(),
+        &["--parse-only", "person.shex", "--output", "text"],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(out(&o).contains("http://ex.org/Person"), "{}", out(&o));
-    let o = shex(d.path(), &["p", "nowhere.shex"]);
+    let o = shex(d.path(), &["--parse-only", "nowhere.shex"]);
     assert_eq!(o.status.code(), Some(2));
 }
 
 /// `parse -` with `input` on stdin.
 fn shex_stdin(dir: &Path, args: &[&str], input: &str) -> Output {
     let mut c = Command::new(BIN)
-        .arg("shex")
+        .args(["graph", "validate", "shex"])
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::piped())
@@ -280,11 +255,11 @@ fn shex_stdin(dir: &Path, args: &[&str], input: &str) -> Output {
 /// ShExC → ShExJ → ShExC → ShExJ through the command line: the two ShExJ documents are
 /// the same, and so is the ShExC written from each.
 fn round_trip(dir: &Path, file: &str) {
-    let j1 = shex(dir, &["parse", file, "--out", "shexj"]);
+    let j1 = shex(dir, &["--parse-only", file, "--output", "shexj"]);
     assert_eq!(j1.status.code(), Some(0), "{}", err(&j1));
     let j1: serde_json::Value = serde_json::from_slice(&j1.stdout).unwrap();
     assert_eq!(j1["type"], "Schema");
-    let c = shex(dir, &["parse", file, "--out", "shexc"]);
+    let c = shex(dir, &["--parse-only", file, "--output", "shexc"]);
     assert_eq!(c.status.code(), Some(0), "{}", err(&c));
     let base = format!(
         "file://{}",
@@ -293,14 +268,14 @@ fn round_trip(dir: &Path, file: &str) {
     // ShExJ on stdin (sniffed), out as ShExC
     let c2 = shex_stdin(
         dir,
-        &["parse", "-", "--out", "shexc", "--base", &base],
+        &["--parse-only", "-", "--output", "shexc", "--base", &base],
         &j1.to_string(),
     );
     assert_eq!(c2.status.code(), Some(0), "{}", err(&c2));
     // that ShExC on stdin, out as ShExJ again
     let j2 = shex_stdin(
         dir,
-        &["parse", "-", "--out", "shexj", "--base", &base],
+        &["--parse-only", "-", "--output", "shexj", "--base", &base],
         &out(&c2),
     );
     assert_eq!(j2.status.code(), Some(0), "{}\n{}", err(&j2), out(&c2));
@@ -311,7 +286,7 @@ fn round_trip(dir: &Path, file: &str) {
 #[test]
 fn parse_writes_shexc_and_shexj() {
     let d = setup();
-    let o = shex(d.path(), &["parse", "person.shex"]);
+    let o = shex(d.path(), &["--parse-only", "person.shex"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let c = out(&o);
     assert!(
@@ -377,7 +352,10 @@ fn parse_refuses_a_bound_that_shexj_changes() {
         "<http://ex.org/S> MAXINCLUSIVE 5.5E0",
     )
     .unwrap();
-    let o = shex(d.path(), &["parse", "double.shex", "--out", "shexj"]);
+    let o = shex(
+        d.path(),
+        &["--parse-only", "double.shex", "--output", "shexj"],
+    );
     assert_eq!(o.status.code(), Some(2), "{}", err(&o));
     assert!(o.stdout.is_empty(), "{}", out(&o));
     let e = err(&o);
@@ -385,7 +363,10 @@ fn parse_refuses_a_bound_that_shexj_changes() {
         assert!(e.contains(part), "{part}: {e}");
     }
     for syntax in ["shexc", "shexr"] {
-        let o = shex(d.path(), &["parse", "double.shex", "--out", syntax]);
+        let o = shex(
+            d.path(),
+            &["--parse-only", "double.shex", "--output", syntax],
+        );
         assert_eq!(o.status.code(), Some(0), "{syntax}: {}", err(&o));
         assert!(out(&o).contains("5.5E0"), "{syntax}: {}", out(&o));
     }
@@ -412,16 +393,16 @@ fn parse_writes_and_reads_shexr() {
     )
     .unwrap();
     for file in ["person.shex", "rich.shex"] {
-        let j = shex(dir, &["parse", file, "--out", "shexj"]);
+        let j = shex(dir, &["--parse-only", file, "--output", "shexj"]);
         assert_eq!(j.status.code(), Some(0), "{}", err(&j));
         let j: serde_json::Value = serde_json::from_slice(&j.stdout).unwrap();
-        let r = shex(dir, &["parse", file, "--out", "shexr"]);
+        let r = shex(dir, &["--parse-only", file, "--output", "shexr"]);
         assert_eq!(r.status.code(), Some(0), "{}", err(&r));
         let turtle = out(&r);
         assert!(turtle.contains("a sx:Schema"), "{turtle}");
         let j2 = shex_stdin(
             dir,
-            &["parse", "-", "--in", "shexr", "--out", "shexj"],
+            &["--parse-only", "-", "--in", "shexr", "--output", "shexj"],
             &turtle,
         );
         assert_eq!(j2.status.code(), Some(0), "{}\n{turtle}", err(&j2));
@@ -429,14 +410,14 @@ fn parse_writes_and_reads_shexr() {
         assert_eq!(j, j2, "\n{turtle}");
         let ttl = file.replace(".shex", ".ttl");
         std::fs::write(dir.join(&ttl), &turtle).unwrap();
-        let j3 = shex(dir, &["parse", &ttl, "--out", "shexj"]);
+        let j3 = shex(dir, &["--parse-only", &ttl, "--output", "shexj"]);
         assert_eq!(j3.status.code(), Some(0), "{}", err(&j3));
         let j3: serde_json::Value = serde_json::from_slice(&j3.stdout).unwrap();
         assert_eq!(j, j3);
     }
     // ShExR stdin without --in is not ShExR
-    let r = shex(dir, &["parse", "person.ttl", "--out", "shexr"]);
-    let o = shex_stdin(dir, &["parse", "-"], &out(&r));
+    let r = shex(dir, &["--parse-only", "person.ttl", "--output", "shexr"]);
+    let o = shex_stdin(dir, &["--parse-only", "-"], &out(&r));
     assert_eq!(o.status.code(), Some(2), "{}", out(&o));
 }
 
@@ -444,14 +425,14 @@ fn parse_writes_and_reads_shexr() {
 fn validates_with_a_shexr_schema() {
     let d = setup();
     let dir = d.path();
-    let r = shex(dir, &["parse", "person.shex", "--out", "shexr"]);
+    let r = shex(dir, &["--parse-only", "person.shex", "--output", "shexr"]);
     std::fs::write(dir.join("person.ttl"), out(&r)).unwrap();
     std::fs::write(dir.join("person.txt"), out(&r)).unwrap();
     for args in [
         &["-s", "person.ttl"][..],
         &["-s", "person.txt", "--schema-format", "shexr"],
     ] {
-        let mut a = vec!["validate"];
+        let mut a = Vec::new();
         a.extend_from_slice(args);
         a.extend(["-d", "data.ttl", "-n", "<http://ex.org/alice>"]);
         let o = shex(dir, &a);
@@ -469,15 +450,7 @@ fn validates_with_a_shexr_schema() {
     .unwrap();
     let o = shex(
         dir,
-        &[
-            "validate",
-            "-s",
-            "bad.ttl",
-            "-d",
-            "data.ttl",
-            "-n",
-            "<http://ex.org/a>",
-        ],
+        &["-s", "bad.ttl", "-d", "data.ttl", "-n", "<http://ex.org/a>"],
     );
     assert_eq!(o.status.code(), Some(2), "{}", err(&o));
     assert!(
@@ -489,7 +462,6 @@ fn validates_with_a_shexr_schema() {
     let o = shex(
         dir,
         &[
-            "validate",
             "-s",
             "person.ttl",
             "-d",

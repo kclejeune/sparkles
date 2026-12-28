@@ -1664,7 +1664,7 @@ fn local(at: &Target) -> Result<Option<&Path>> {
         (Some(l), _) => Ok(Some(l.as_path())),
         (None, Some(_)) => Ok(None),
         (None, None) => {
-            bail!("name a database directory (--loc) or a server (--server with --dataset)")
+            bail!("name a database directory (--store) or a server (--server with --dataset)")
         }
     }
 }

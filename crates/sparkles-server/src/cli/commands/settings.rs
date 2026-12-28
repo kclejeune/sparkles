@@ -158,7 +158,7 @@ pub fn run(
         SettingsCmd::Validation { cmd } => {
             if explicit_server || args.conn.insecure_http {
                 bail!(
-                    "settings validation takes a local --loc DIR; --server and --insecure-http are only for remote settings"
+                    "config validation takes a local --store DIR; --server and --insecure-http are only for remote settings"
                 );
             }
             if args.conn.json {
@@ -339,7 +339,7 @@ mod remote {
                 (404, Some("unknown-kind"), _) => msg,
                 (404, _, Owner::Dataset(ds)) if crate::settings::server_kind(ds).is_some() => {
                     format!(
-                        "no such dataset: /{ds} (or no access). For the server-wide {ds} settings, add --global"
+                        "no such dataset: /{ds} (or no access). For the server-wide {ds} settings, add --scope server"
                     )
                 }
                 (404, _, Owner::Dataset(_)) => {

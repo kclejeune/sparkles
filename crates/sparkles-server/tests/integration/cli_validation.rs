@@ -33,8 +33,10 @@ fn sparkles(dir: &Path, args: &[&str]) -> Output {
 
 fn enable(dir: &Path, extra: &[&str]) -> Output {
     let mut args = vec![
+        "config",
+        "set",
         "validation",
-        "--loc",
+        "--store",
         "db",
         "--schema",
         "s.shex",
@@ -53,7 +55,7 @@ fn shex_validation_from_the_command_line() {
     let dir = d.path();
     std::fs::write(dir.join("data.ttl"), DATA).unwrap();
     std::fs::write(dir.join("s.shex"), SCHEMA).unwrap();
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "data.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "data.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
     // carol does not conform: exit 1, the summary on stdout
@@ -68,7 +70,7 @@ fn shex_validation_from_the_command_line() {
 
     let fix = "PREFIX ex: <http://ex.org/> PREFIX foaf: <http://xmlns.com/foaf/0.1/> \
                DELETE DATA { ex:carol foaf:age 200 } ; INSERT DATA { ex:carol foaf:name \"Carol\" }";
-    let o = sparkles(dir, &["update", "--loc", "db", fix]);
+    let o = sparkles(dir, &["update", "--store", "db", fix]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     // --schema implies --lang shex
     let o = enable(dir, &[]);
@@ -84,7 +86,7 @@ fn shex_validation_from_the_command_line() {
         dir,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "INSERT DATA { <http://ex.org/dave> a <http://ex.org/Person> }",
         ],
@@ -100,20 +102,28 @@ fn shex_validation_from_the_command_line() {
         "{e}"
     );
 
-    let o = sparkles(dir, &["validation", "--loc", "db", "--status"]);
+    let o = sparkles(dir, &["config", "show", "validation", "--store", "db"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let s = out(&o);
     assert!(s.contains("validation reject\nlanguage   shex\n"), "{s}");
     assert!(s.contains("shapes     1 shapes"), "{s}");
     let o = sparkles(
         dir,
-        &["validation", "--loc", "db", "--status", "--format", "json"],
+        &[
+            "config",
+            "show",
+            "validation",
+            "--store",
+            "db",
+            "--format",
+            "json",
+        ],
     );
     let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(j["language"], "shex");
     assert_eq!(j["config"]["schema"]["file"], "validation-schema.shex");
 
-    let o = sparkles(dir, &["stats", "--loc", "db"]);
+    let o = sparkles(dir, &["dataset", "stats", "--store", "db"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(
         out(&o).contains("validation      reject · ShEx · 1 shapes"),
@@ -122,14 +132,14 @@ fn shex_validation_from_the_command_line() {
     );
 
     // off: writes are no longer validated
-    let o = sparkles(dir, &["validation", "--loc", "db", "--off"]);
+    let o = sparkles(dir, &["config", "reset", "validation", "--store", "db"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(!dir.join("db/validation-schema.shex").exists());
     let o = sparkles(
         dir,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "INSERT DATA { <http://ex.org/dave> a <http://ex.org/Person> }",
         ],
@@ -163,18 +173,20 @@ fn schema_in_a_graph_from_the_command_line() {
         .unwrap()
         .to_shexr_turtle();
     std::fs::write(dir.join("s.ttl"), shexr).unwrap();
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "data.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "data.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let o = sparkles(
         dir,
-        &["load", "--loc", "db", "--graph", "urn:x:schema", "s.ttl"],
+        &["load", "--store", "db", "--graph", "urn:x:schema", "s.ttl"],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let o = sparkles(
         dir,
         &[
+            "config",
+            "set",
             "validation",
-            "--loc",
+            "--store",
             "db",
             "--schema-graph",
             "urn:x:schema",
@@ -194,20 +206,33 @@ fn schema_in_a_graph_from_the_command_line() {
     );
     let o = sparkles(
         dir,
-        &["validation", "--loc", "db", "--status", "--format", "json"],
+        &[
+            "config",
+            "show",
+            "validation",
+            "--store",
+            "db",
+            "--format",
+            "json",
+        ],
     );
     let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(j["config"]["schema"]["graphs"][0], "urn:x:schema", "{j}");
     assert!(!dir.join("db/validation-schema.shex").exists());
     // a write that empties the schema graph is refused
-    let o = sparkles(dir, &["update", "--loc", "db", "DROP GRAPH <urn:x:schema>"]);
+    let o = sparkles(
+        dir,
+        &["update", "--store", "db", "DROP GRAPH <urn:x:schema>"],
+    );
     assert_eq!(o.status.code(), Some(3), "{}{}", out(&o), err(&o));
     // --schema-graph is ShEx, and goes without --schema
     let o = sparkles(
         dir,
         &[
+            "config",
+            "set",
             "validation",
-            "--loc",
+            "--store",
             "db",
             "--lang",
             "shacl",
@@ -223,7 +248,10 @@ fn schema_in_a_graph_from_the_command_line() {
 #[cfg(feature = "shacl")]
 #[test]
 fn cli_combines_guards_and_schema_sources() {
-    for prefix in [&["validation"][..], &["settings", "validation", "set"][..]] {
+    for prefix in [
+        &["config", "set", "validation"][..],
+        &["config", "set", "validation"][..],
+    ] {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path();
         std::fs::write(
@@ -242,14 +270,21 @@ fn cli_combines_guards_and_schema_sources() {
         std::fs::write(dir.join("shapes.ttl"), "@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:S> a sh:NodeShape ; sh:targetClass <urn:C> ; sh:property [ sh:path <urn:p> ; sh:minCount 1 ] .").unwrap();
 
         for args in [
-            &["load", "--create", "--loc", "db", "data.ttl"][..],
-            &["load", "--loc", "db", "--graph", "urn:schema", "graph.ttl"][..],
+            &["load", "--create", "--store", "db", "data.ttl"][..],
+            &[
+                "load",
+                "--store",
+                "db",
+                "--graph",
+                "urn:schema",
+                "graph.ttl",
+            ][..],
         ] {
             let o = sparkles(dir, args);
             assert!(o.status.success(), "{args:?}: {}", err(&o));
         }
         let args = [
-            "--loc",
+            "--store",
             "db",
             "--mode",
             "reject",
@@ -268,7 +303,15 @@ fn cli_combines_guards_and_schema_sources() {
         assert!(o.status.success(), "{prefix:?}: {}", err(&o));
         let status = sparkles(
             dir,
-            &["validation", "--loc", "db", "--status", "--format", "json"],
+            &[
+                "config",
+                "show",
+                "validation",
+                "--store",
+                "db",
+                "--format",
+                "json",
+            ],
         );
         let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
         assert_eq!(status["config"]["format"], 4);
@@ -281,7 +324,7 @@ fn cli_combines_guards_and_schema_sources() {
             &["--shapes", "guard"][..],
             &["--shapes", "none"][..],
         ] {
-            let mut args = vec!["schema", "--loc", "db", "--format", "json"];
+            let mut args = vec!["graph", "schema", "--store", "db", "--format", "json"];
             args.extend_from_slice(extra);
             let o = sparkles(dir, &args);
             assert!(o.status.success(), "{args:?}: {}", err(&o));
@@ -299,7 +342,7 @@ fn cli_combines_guards_and_schema_sources() {
             dir,
             &[
                 "update",
-                "--loc",
+                "--store",
                 "db",
                 "INSERT DATA { <urn:bob> a <urn:C> }",
             ],

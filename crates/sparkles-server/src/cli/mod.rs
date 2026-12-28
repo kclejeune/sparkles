@@ -10,8 +10,9 @@ pub(crate) mod common;
 ))]
 mod diagnostic;
 mod discovery;
-#[cfg(test)]
 mod dispatch;
+pub(crate) use dispatch::parse;
+pub(crate) use report::usage;
 pub(crate) mod progress;
 mod report;
 mod routes;
@@ -31,7 +32,7 @@ use crate::{fmt, lsp};
 #[cfg(feature = "memory")]
 use crate::{graphrag, memory_cmd};
 use crate::{openapi, replication, server_memory, tools};
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 /// The store and engine flags of [`Cli`]. They are global, so that `sparkles --cache-mb
@@ -76,96 +77,33 @@ const STORE_HEADING: &str = "Store and engine options";
 const TLS_HEADING: &str = "TLS options";
 
 /// Commands that connect to a server although they have no `--server` flag at their level.
-const CONNECTING_COMMANDS: &[&str] = &["auth", "memory", "mcp", "ping", "rsparql", "rupdate"];
+const CONNECTING_COMMANDS: &[&str] = &["auth", "ai", "server"];
 
 fn is_tls_flag(id: &str) -> bool {
     id == tls::PROFILE_FLAG || tls::IDENTITY_FLAGS.contains(&id)
 }
 
-/// Command paths that open no database of their own and so ignore [`STORE_FLAGS`] and
-/// `--branch`, with every command below them. `log` takes `--branch`. The file tools
-/// that [`tools::ToolCmd`] flattens into the top level are listed by their own names,
-/// except `qparse`, whose physical plan reads the store options.
+/// Public command groups that do not open a database of their own.
 const NO_STORE_COMMANDS: &[&[&str]] = &[
     &["auth"],
     &["backup", "repo"],
-    &["check"],
-    &["compare"],
-    &["completions"],
+    &["tools"],
+    &["server"],
+    &["dataset", "verify"],
+    &["dataset", "migrate"],
+    &["dataset", "catalog"],
+    &["ai", "models"],
     &["config"],
-    &["convert"],
-    &["csv"],
-    &["fmt"],
-    &["iri"],
-    &["langtag"],
-    &["lint"],
     &["log"],
-    &["lsp"],
-    &["man"],
-    &["migrate"],
-    &["models"],
-    &["notify"],
-    &["openapi"],
-    &["ping"],
-    &["rdfpatch"],
-    &["replication"],
-    &["repo"],
-    &["rset"],
-    &["rsparql"],
-    &["running"],
-    &["rupdate"],
-    &["secrets"],
-    &["source"],
-    &["tasks"],
-    &["uparse"],
-    &["version"],
 ];
 
-/// The command line definition as `sparkles` parses it and prints its help: [`Cli`]
-/// built, with the store and engine flags hidden from the root and from the commands
-/// that ignore them, and grouped under their own heading on the others. A hidden flag
-/// still parses, so no command line that passes one stops working.
+/// Public command tree for documentation, completions and API comparison.
 pub(crate) fn command() -> clap::Command {
-    scoped(Cli::command())
+    surface::command(false)
 }
 
-/// [`command`] without the `help` subcommand, for the man pages, which have no page for
-/// it.
 pub(crate) fn man_command() -> clap::Command {
     surface::command(true)
-}
-
-fn scoped(mut cmd: clap::Command) -> clap::Command {
-    // Global arguments reach the subcommands as the command is built, so the copies are
-    // changed afterwards. Building also runs the root's deferred help layout. The
-    // changes map in place (`mut_args`, `mut_subcommands`), which keeps the lookup
-    // tables that building made valid.
-    cmd.build();
-    cmd.mut_args(|a| {
-        let id = a.get_id().as_str();
-        if STORE_FLAGS.contains(&id) || is_tls_flag(id) {
-            a.hide(true)
-        } else {
-            a
-        }
-    })
-    .mut_subcommands(|c| {
-        let name = c.get_name().to_string();
-        // A server refuses private destinations already, so `--outbound-block-private`
-        // changes nothing on `serve` and `mcp`. It still parses there.
-        let c = if matches!(name.as_str(), "serve" | "mcp") {
-            c.mut_args(|a| {
-                if a.get_id() == "outbound_block_private" {
-                    a.hide(true)
-                } else {
-                    a
-                }
-            })
-        } else {
-            c
-        };
-        scope_global_args(c, &[])
-    })
 }
 
 /// Hide the store flags of `cmd`, whose parent commands are `parents`, and of the
@@ -190,10 +128,13 @@ fn scope_global_args(cmd: clap::Command, parents: &[String]) -> clap::Command {
             .get_arguments()
             .any(|a| a.get_id() == "server" || a.get_id() == "service");
     cmd.mut_args(|a| {
+        let id = a.get_id().as_str();
+        if (serves || names == ["ai", "mcp"]) && id == "outbound_block_private" {
+            return a.hide(true);
+        }
         if !a.is_global_set() {
             return a;
         }
-        let id = a.get_id().as_str();
         if is_tls_flag(id) {
             let read = connects || serves && id == tls::PROFILE_FLAG;
             return if read {
@@ -248,7 +189,7 @@ pub(crate) struct Cli {
     #[command(flatten)]
     _targets: target::CheckTargets,
     /// Refuse commands that would prompt, open an editor or start interactive login.
-    /// See `config commands` for the installed commands and their requirements.
+    /// See `help --all --format json` for the installed commands and their requirements.
     #[arg(long, global = true)]
     pub(crate) non_interactive: bool,
     #[command(flatten)]

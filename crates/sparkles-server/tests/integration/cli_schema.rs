@@ -20,11 +20,14 @@ fn subject_classes_and_constraints() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("data.trig"), DATA).unwrap();
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "data.trig"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "data.trig"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
     // no write-time validation: no constraints layer
-    let o = sparkles(dir, &["schema", "--loc", "db", "--format", "json"]);
+    let o = sparkles(
+        dir,
+        &["graph", "schema", "--store", "db", "--format", "json"],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert!(j.get("constraints").is_none(), "{j}");
@@ -32,8 +35,9 @@ fn subject_classes_and_constraints() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "schema",
-            "--loc",
+            "--store",
             "db",
             "--subject-classes",
             "--shapes",
@@ -61,8 +65,10 @@ fn subject_classes_and_constraints() {
     let o = sparkles(
         dir,
         &[
+            "config",
+            "set",
             "validation",
-            "--loc",
+            "--store",
             "db",
             "--mode",
             "reject",
@@ -71,7 +77,10 @@ fn subject_classes_and_constraints() {
         ],
     );
     assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
-    let o = sparkles(dir, &["schema", "--loc", "db", "--format", "json"]);
+    let o = sparkles(
+        dir,
+        &["graph", "schema", "--store", "db", "--format", "json"],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     let src = &j["constraints"]["sources"][0];
@@ -80,7 +89,10 @@ fn subject_classes_and_constraints() {
         src["classes"][0]["properties"][0]["enforcement"],
         "reject-on-write"
     );
-    let o = sparkles(dir, &["schema", "--loc", "db", "--shapes", "none"]);
+    let o = sparkles(
+        dir,
+        &["graph", "schema", "--store", "db", "--shapes", "none"],
+    );
     assert!(!out(&o).contains("constraints from"), "{}", out(&o));
 
     for bad in [
@@ -88,7 +100,7 @@ fn subject_classes_and_constraints() {
         &["--shapes", "http://ex.org/missing"],
         &["--shapes", "none", "--shapes", "guard"],
     ] {
-        let mut args = vec!["schema", "--loc", "db"];
+        let mut args = vec!["graph", "schema", "--store", "db"];
         args.extend_from_slice(bad);
         let o = sparkles(dir, &args);
         assert_eq!(o.status.code(), Some(1), "{bad:?}: {}", out(&o));
@@ -100,20 +112,20 @@ fn profiles_and_diffs() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("data.trig"), DATA).unwrap();
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "data.trig"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "data.trig"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let o = sparkles(
         dir,
         &[
             "update",
-            "--loc",
+            "--store",
             "db",
             "PREFIX ex: <http://ex.org/> INSERT DATA { ex:b a ex:Person ; ex:name \"B\", \"Bee\" ; ex:worksFor ex:o }",
         ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
-    let o = sparkles(dir, &["schema", "--loc", "db", "--profiles"]);
+    let o = sparkles(dir, &["graph", "schema", "--store", "db", "--profiles"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let text = out(&o);
     assert!(
@@ -136,8 +148,9 @@ fn profiles_and_diffs() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "schema",
-            "--loc",
+            "--store",
             "db",
             "--profiles",
             "--class",
@@ -152,7 +165,7 @@ fn profiles_and_diffs() {
     assert_eq!(j["classes"][0]["class"], "http://ex.org/Org");
 
     // the load is commit 1, the update commit 2
-    let o = sparkles(dir, &["schema", "--loc", "db", "--diff", "1"]);
+    let o = sparkles(dir, &["graph", "schema", "--store", "db", "--diff", "1"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let text = out(&o);
     assert!(
@@ -170,7 +183,8 @@ fn profiles_and_diffs() {
     let o = sparkles(
         dir,
         &[
-            "schema", "--loc", "db", "--diff", "commit:2", "--to", "2", "--format", "json",
+            "graph", "schema", "--store", "db", "--diff", "commit:2", "--to", "2", "--format",
+            "json",
         ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
@@ -179,7 +193,14 @@ fn profiles_and_diffs() {
     // --class needs --profiles or --draft-shapes
     let o = sparkles(
         dir,
-        &["schema", "--loc", "db", "--class", "http://ex.org/Org"],
+        &[
+            "graph",
+            "schema",
+            "--store",
+            "db",
+            "--class",
+            "http://ex.org/Org",
+        ],
     );
     assert_ne!(o.status.code(), Some(0));
 }

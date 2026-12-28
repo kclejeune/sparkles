@@ -285,7 +285,6 @@ pub(super) const ROUTES: &[(&str, &str, bool)] = &[
 ];
 
 // Search terms are never registered as clap aliases.
-#[cfg(test)]
 pub(super) const HINTS: &[(&str, &str)] = &[
     ("algo", "Use sparkles graph algo."),
     ("algo export", "Use sparkles graph algo export."),

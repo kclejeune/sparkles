@@ -607,7 +607,7 @@ fn refused_output_is_never_written() {
     write(dir, "x.rq", &unformatted);
     let run = |args: &[&str]| {
         common::cli_in(dir)
-            .arg("fmt")
+            .args(["tools", "fmt"])
             .args(args)
             .env("SPARKLES_FMT_FAULT", "drop-token")
             .output()
@@ -674,7 +674,7 @@ struct Server {
 impl Server {
     fn start(data: &Path, env: &[(&str, &str)]) -> Server {
         let mut command = common::serve();
-        command.arg("--data").arg(data.join("data"));
+        command.arg("--data-dir").arg(data.join("data"));
         for (k, v) in env {
             command.env(k, v);
         }

@@ -13,7 +13,7 @@ fn run(args: &[&str]) -> String {
 
 #[track_caller]
 fn ask(db: &str) -> bool {
-    let out = run(&["query", "--loc", db, "--results", "json", ASK]);
+    let out = run(&["query", "--store", db, "--format", "json", ASK]);
     let j: serde_json::Value = serde_json::from_str(&out).unwrap();
     j["boolean"].as_bool().unwrap()
 }
@@ -28,7 +28,7 @@ fn database() -> (tempfile::TempDir, String) {
     )
     .unwrap();
     let db = dir.path().join("db").to_str().unwrap().to_string();
-    run(&["load", "--create", "--loc", &db, data.to_str().unwrap()]);
+    run(&["load", "--create", "--store", &db, data.to_str().unwrap()]);
     (dir, db)
 }
 
@@ -48,7 +48,9 @@ fn query_reads_the_configured_rdfs() {
 #[cfg(feature = "reasoning")]
 #[track_caller]
 fn stored_ask(db: &str) -> bool {
-    let out = run(&["queries", "run", "--loc", db, "parent", "--results", "json"]);
+    let out = run(&[
+        "graph", "stored", "run", "--store", db, "parent", "--format", "json",
+    ]);
     let j: serde_json::Value = serde_json::from_str(&out).unwrap();
     j["boolean"].as_bool().unwrap()
 }
@@ -58,9 +60,10 @@ fn store_query(dir: &std::path::Path, db: &str) {
     let q = dir.join("parent.rq");
     std::fs::write(&q, ASK).unwrap();
     run(&[
-        "queries",
+        "graph",
+        "stored",
         "put",
-        "--loc",
+        "--store",
         db,
         "parent",
         "--query",
@@ -75,7 +78,15 @@ fn query_reads_the_materialized_inferences() {
     store_query(dir.path(), &db);
     assert!(!ask(&db));
     assert!(!stored_ask(&db));
-    run(&["infer", "--loc", &db, "--profile", "rdfs"]);
+    run(&[
+        "graph",
+        "reason",
+        "run",
+        "--store",
+        &db,
+        "--profile",
+        "rdfs",
+    ]);
     assert!(ask(&db));
     assert!(stored_ask(&db));
 }
@@ -84,7 +95,7 @@ fn query_reads_the_materialized_inferences() {
 #[cfg(feature = "reasoning")]
 #[track_caller]
 fn ask_with(db: &str, extra: &[&str]) -> Result<bool, String> {
-    let mut args = vec!["query", "--loc", db, "--results", "json"];
+    let mut args = vec!["query", "--store", db, "--format", "json"];
     args.extend_from_slice(extra);
     args.push(ASK);
     let o = common::cli().args(&args).output().unwrap();

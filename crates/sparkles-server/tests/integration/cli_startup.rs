@@ -19,7 +19,7 @@ struct Server {
 fn start(data: &Path, extra: &[&str], log: &Path) -> Server {
     let (child, port) = common::ServerProcess::start(
         common::serve()
-            .arg("--data")
+            .arg("--data-dir")
             .arg(data)
             .args(extra)
             .env_remove("SPARKLES_AUTH_CONFIG")
@@ -148,7 +148,7 @@ fn a_dataset_that_does_not_open_leaves_the_others_serving() {
     let log = dir.path().join("require.log");
     let status = common::ServerProcess::spawn(
         common::serve()
-            .arg("--data")
+            .arg("--data-dir")
             .arg(&data)
             .arg("--require-all-datasets")
             .env_remove("SPARKLES_AUTH_CONFIG")
@@ -226,7 +226,7 @@ fn an_explicit_port_in_use_fails_to_bind() {
                 "--port",
                 &addr.port().to_string(),
             ])
-            .arg("--data")
+            .arg("--data-dir")
             .arg(dir.path().join("data"))
             .env_remove("SPARKLES_AUTH_CONFIG")
             .env_remove("SPARKLES_BACKUP_CONFIG"),
@@ -248,7 +248,7 @@ fn ignores_unrelated_startup_diagnostics() {
             .args(["-c", "printf '%s\\n' \"$1\" >&2; shift; exec \"$@\"", "sh"])
             .arg(format!("2026-01-01T00:00:00Z  INFO wrapper: Sparkles test listening on http://{addr}/ (UI at /ui/), opening 0 datasets"))
             .args([BIN, "serve", "--host", "127.0.0.1", "--port", "0"])
-            .arg("--data")
+            .arg("--data-dir")
             .arg(dir.path().join("data"))
             .env("RUST_LOG", "info")
             .env_remove("SPARKLES_AUTH_CONFIG")
@@ -282,7 +282,7 @@ fn port_zero_works_on_ipv6_loopback() {
         let (child, port) = common::ServerProcess::start(
             Command::new(BIN)
                 .args(["serve", "--host", host, "--port", "0"])
-                .arg("--data")
+                .arg("--data-dir")
                 .arg(dir.path().join(index.to_string()))
                 .env("RUST_LOG", "info")
                 .env_remove("SPARKLES_AUTH_CONFIG")
@@ -379,7 +379,7 @@ fn startup_readiness_event_keeps_sparkles_startup_json_target() {
                 "--port",
                 "0",
             ])
-            .arg("--data")
+            .arg("--data-dir")
             .arg(dir.path().join("data"))
             .env("RUST_LOG", "warn,sparkles::startup=info")
             .env_remove("SPARKLES_AUTH_CONFIG")
@@ -614,7 +614,7 @@ fn serve_and_ping_without_system_roots() {
     let dir = tempfile::tempdir().unwrap();
     let mut serve = common::serve();
     serve
-        .arg("--data")
+        .arg("--data-dir")
         .arg(dir.path().join("data"))
         .env_remove("SSL_CERT_FILE")
         .env_remove("SSL_CERT_DIR");
@@ -628,9 +628,14 @@ fn serve_and_ping_without_system_roots() {
     common::wait_ready(port);
     let ping = || {
         let mut cmd = common::cli();
-        cmd.args(["ping", "--server", &format!("http://127.0.0.1:{port}")])
-            .env_remove("SSL_CERT_FILE")
-            .env_remove("SSL_CERT_DIR");
+        cmd.args([
+            "server",
+            "ready",
+            "--server",
+            &format!("http://127.0.0.1:{port}"),
+        ])
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("SSL_CERT_DIR");
         cmd
     };
     let ready = ping().output().unwrap();
@@ -691,7 +696,7 @@ fn a_segment_tier_opens_with_the_server() {
 
     std::fs::write(&config, "version = 1\n").unwrap();
     let out = common::serve()
-        .arg("--data")
+        .arg("--data-dir")
         .arg(&data)
         .args(flag)
         .output()
@@ -714,9 +719,9 @@ fn unsafe_source_roots_stop_the_server() {
     std::fs::create_dir(&attached).unwrap();
     for root in [Path::new("/"), &base, &data, &inside, &attached] {
         let out = Command::new(BIN)
-            .args(["serve", "--port", "0", "--data"])
+            .args(["serve", "--port", "0", "--data-dir"])
             .arg(&data)
-            .arg("--loc")
+            .arg("--mount")
             .arg(format!("ds={}", attached.join("db").display()))
             .arg("--source-file-root")
             .arg(root)

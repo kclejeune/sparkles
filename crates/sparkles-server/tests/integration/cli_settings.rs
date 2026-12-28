@@ -24,7 +24,7 @@ impl Server {
         let log = data.with_extension("server.log");
         let (child, port) = common::ServerProcess::start(
             common::serve()
-                .arg("--data")
+                .arg("--data-dir")
                 .arg(data)
                 .args(extra)
                 .env_remove("SPARKLES_BACKUP_CONFIG"),
@@ -107,7 +107,7 @@ fn settings_file_restart_reload_and_declared_datasets() {
     )
     .unwrap();
     let out = Command::new(BIN)
-        .args(["settings", "check", &f_arg])
+        .args(["config", "check", &f_arg])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -122,7 +122,7 @@ fn settings_file_restart_reload_and_declared_datasets() {
             "--settings",
             &f_arg,
         ])
-        .arg("--data")
+        .arg("--data-dir")
         .arg(&data)
         .output()
         .unwrap();
@@ -138,7 +138,7 @@ fn settings_file_restart_reload_and_declared_datasets() {
     )
     .unwrap();
     let out = Command::new(BIN)
-        .args(["settings", "check", &f_arg])
+        .args(["config", "check", &f_arg])
         .output()
         .unwrap();
     assert!(
@@ -150,7 +150,7 @@ fn settings_file_restart_reload_and_declared_datasets() {
         "--watch-config=false",
         "--settings",
         f_arg.as_str(),
-        "--loc",
+        "--mount",
         loc_arg.as_str(),
     ];
     {
@@ -349,7 +349,7 @@ fn editor(dir: &Path) -> String {
         "#!/bin/sh\n\
          if [ -n \"$EDIT_RACE\" ] && [ ! -e \"$EDIT_RACE\" ]; then\n\
            touch \"$EDIT_RACE\"\n\
-           \"$SPARKLES_BIN\" settings set demo assistant.historyDays=$(basename \"$EDIT_RACE\" | tr -dc 0-9)1 >/dev/null || exit 1\n\
+           \"$SPARKLES_BIN\" config set --dataset demo assistant.historyDays=$(basename \"$EDIT_RACE\" | tr -dc 0-9)1 >/dev/null || exit 1\n\
          fi\n\
          printf '%s' \"$EDIT_CONTENT\" > \"$1\"\n",
     )
@@ -377,7 +377,7 @@ fn check_editor(s: &Server, home: &Path, dir: &Path) {
         cli(
             s,
             home,
-            &["settings", "edit", "demo", "assistant"],
+            &["config", "edit", "--dataset", "demo", "assistant"],
             stdin,
             &env,
         )
@@ -436,7 +436,7 @@ fn settings_commands() {
     let run = |args: &[&str]| cli(&s, &home, args, "", &[]);
 
     // get: each field with its source
-    let o = run(&["settings", "get", "demo", "assistant"]).ok();
+    let o = run(&["config", "show", "--dataset", "demo", "assistant"]).ok();
     let line = |field: &str| {
         o.stdout
             .lines()
@@ -447,14 +447,17 @@ fn settings_commands() {
     assert!(line("send").contains("locked"), "{}", o.stdout);
     assert!(line("historyDays").contains("declared"), "{}", o.stdout);
     assert!(line("ask").contains("default"), "{}", o.stdout);
-    let j = run(&["settings", "get", "demo", "--json"]).ok().json();
+    let j = run(&["config", "show", "--dataset", "demo", "--format", "json"])
+        .ok()
+        .json();
     assert_eq!(j["kinds"]["assistant"]["effective"]["historyDays"], 30);
     assert!(j["kinds"]["memory"].is_object());
 
     // set: values read as JSON or as strings, one PATCH per kind
     let o = run(&[
-        "settings",
+        "config",
         "set",
+        "--dataset",
         "demo",
         "assistant.historyDays=7",
         "memory.consolidatedGraph=urn:x:consolidated",
@@ -467,33 +470,49 @@ fn settings_commands() {
         o.stdout
     );
     let j = run(&[
-        "settings",
-        "get",
+        "config",
+        "show",
+        "--dataset",
         "demo",
         "assistant",
         "--layer",
         "runtime",
-        "--json",
+        "--format",
+        "json",
     ])
     .ok()
     .json();
     assert_eq!(j, json!({"historyDays": 7, "explain": true}));
-    let j = run(&["settings", "get", "demo", "memory", "--json"])
-        .ok()
-        .json();
+    let j = run(&[
+        "config",
+        "show",
+        "--dataset",
+        "demo",
+        "memory",
+        "--format",
+        "json",
+    ])
+    .ok()
+    .json();
     assert_eq!(j["effective"]["consolidatedGraph"], "urn:x:consolidated");
     assert_eq!(j["sources"]["consolidatedGraph"], "runtime");
     // a locked field is refused, and the message says why
-    let o = run(&["settings", "set", "demo", "assistant.send=documents"]);
+    let o = run(&[
+        "config",
+        "set",
+        "--dataset",
+        "demo",
+        "assistant.send=documents",
+    ]);
     assert_eq!(o.code, Some(1));
     assert!(o.stderr.contains("locks send"), "{}", o.stderr);
     assert!(o.stderr.contains("settings file"), "{}", o.stderr);
-    let o = run(&["settings", "set", "demo", "nosuch.x=1"]);
+    let o = run(&["config", "set", "--dataset", "demo", "nosuch.x=1"]);
     assert_eq!(o.code, Some(1));
     assert!(o.stderr.contains("unknown settings kind"), "{}", o.stderr);
 
     // diff: the runtime values against the declared values and defaults
-    let o = run(&["settings", "diff"]).ok();
+    let o = run(&["config", "diff"]).ok();
     assert!(
         o.stdout
             .contains("/demo assistant.historyDays: runtime 7, declared 30"),
@@ -506,7 +525,9 @@ fn settings_commands() {
         "{}",
         o.stdout
     );
-    let j = run(&["settings", "diff", "other", "--json"]).ok().json();
+    let j = run(&["config", "diff", "--dataset", "other", "--format", "json"])
+        .ok()
+        .json();
     assert_eq!(j["differences"], json!([]));
 
     #[cfg(unix)]
@@ -514,12 +535,19 @@ fn settings_commands() {
     #[cfg(not(unix))]
     {
         // Set the same runtime layer without a POSIX shell editor.
-        run(&["settings", "reset", "demo", "assistant.explain"]).ok();
-        run(&["settings", "set", "demo", "assistant.historyDays=12"]).ok();
+        run(&["config", "reset", "--dataset", "demo", "assistant.explain"]).ok();
+        run(&[
+            "config",
+            "set",
+            "--dataset",
+            "demo",
+            "assistant.historyDays=12",
+        ])
+        .ok();
     }
 
     // get names the declared value that a runtime value overrides
-    let o = run(&["settings", "get", "demo", "assistant"]).ok();
+    let o = run(&["config", "show", "--dataset", "demo", "assistant"]).ok();
     let history = o
         .stdout
         .lines()
@@ -530,23 +558,38 @@ fn settings_commands() {
         "{}",
         o.stdout
     );
-    let j = run(&["settings", "get", "demo", "assistant", "--json"])
-        .ok()
-        .json();
+    let j = run(&[
+        "config",
+        "show",
+        "--dataset",
+        "demo",
+        "assistant",
+        "--format",
+        "json",
+    ])
+    .ok()
+    .json();
     assert_eq!(
         j["overrides"],
         json!([{"path": "historyDays", "declared": 30, "runtime": 12}])
     );
 
     // reset: one field, then a whole kind, each saying which value applies now
-    let o = run(&["settings", "reset", "demo", "assistant.historyDays"]).ok();
+    let o = run(&[
+        "config",
+        "reset",
+        "--dataset",
+        "demo",
+        "assistant.historyDays",
+    ])
+    .ok();
     assert!(
         o.stdout
             .contains("assistant.historyDays on /demo = 30, the declared value applies"),
         "{}",
         o.stdout
     );
-    let o = run(&["settings", "reset", "demo", "memory"]).ok();
+    let o = run(&["config", "reset", "--dataset", "demo", "memory"]).ok();
     assert!(
         o.stdout.contains("memory on /demo: runtime layer cleared"),
         "{}",
@@ -574,7 +617,7 @@ fn settings_commands() {
         .to_string(),
     )
     .unwrap();
-    let o = run(&["settings", "apply", file.to_str().unwrap()]).ok();
+    let o = run(&["config", "apply", file.to_str().unwrap()]).ok();
     assert!(
         o.stdout.contains("/other assistant: explain, historyDays"),
         "{}",
@@ -599,7 +642,7 @@ fn settings_commands() {
         .to_string(),
     )
     .unwrap();
-    run(&["settings", "apply", file.to_str().unwrap()]).ok();
+    run(&["config", "apply", file.to_str().unwrap()]).ok();
     let (_, v) = s.call("GET", "/api/v1/datasets/other/settings/assistant", None);
     assert_eq!(v["runtime"], json!({"explain": true}));
     // a patch that a lock refuses fails that dataset only
@@ -612,7 +655,13 @@ fn settings_commands() {
         .to_string(),
     )
     .unwrap();
-    let o = run(&["settings", "apply", file.to_str().unwrap(), "--json"]);
+    let o = run(&[
+        "config",
+        "apply",
+        file.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
     assert_eq!(o.code, Some(1));
     let j = o.json();
     assert_eq!(j["failed"][0]["dataset"], "demo");
@@ -626,7 +675,7 @@ fn settings_commands() {
     )
     .unwrap();
     assert_eq!(
-        run(&["settings", "apply", file.to_str().unwrap()]).code,
+        run(&["config", "apply", file.to_str().unwrap()]).code,
         Some(1)
     );
 }
@@ -673,12 +722,12 @@ fn memory_init_and_maintenance() {
         ],
     );
     let mem = |ds: &str, args: &[&str]| {
-        let mut a = vec!["memory", "--dataset", ds];
+        let mut a = vec!["ai", "memory", "--dataset", ds];
         a.extend_from_slice(args);
         cli(&s, &home, &a, "", &[])
     };
 
-    let j = mem("fresh", &["init", "--json"]).ok().json();
+    let j = mem("fresh", &["init", "--format", "json"]).ok().json();
     let a = &j["assistant"];
     assert_eq!(a["status"], "changed", "{j:#}");
     let fields: Vec<&str> = a["changed"]
@@ -695,7 +744,7 @@ fn memory_init_and_maintenance() {
     assert_eq!(v["effective"]["send"], "documents");
     assert_eq!(v["sources"]["ingest"], "runtime");
     // a second init leaves the runtime values alone
-    let j = mem("fresh", &["init", "--json"]).ok().json();
+    let j = mem("fresh", &["init", "--format", "json"]).ok().json();
     assert_eq!(j["assistant"]["status"], "unchanged");
     assert_eq!(j["assistant"]["unchanged"][2]["source"], "runtime");
 
@@ -723,7 +772,9 @@ fn memory_init_and_maintenance() {
     assert_eq!(v["effective"]["send"], "schema");
 
     // --no-ingest
-    let j = mem("plain", &["init", "--no-ingest", "--json"]).ok().json();
+    let j = mem("plain", &["init", "--no-ingest", "--format", "json"])
+        .ok()
+        .json();
     assert_eq!(j["assistant"]["status"], "skipped");
     let (_, v) = s.call("GET", "/api/v1/datasets/plain/settings/assistant", None);
     assert_eq!(v["runtime"], json!({}));
@@ -763,8 +814,9 @@ fn memory_init_and_maintenance() {
         &s,
         &home,
         &[
-            "settings",
+            "config",
             "set",
+            "--dataset",
             "plain",
             "memory.consolidatedGraph=urn:x:consolidated",
             "memory.consolidation.every=1h",
@@ -773,7 +825,7 @@ fn memory_init_and_maintenance() {
         &[],
     )
     .ok();
-    let j = mem("plain", &["consolidate", "--dry-run", "--json"])
+    let j = mem("plain", &["consolidate", "--dry-run", "--format", "json"])
         .ok()
         .json();
     assert_eq!(j["status"], "done", "{j:#}");
@@ -787,7 +839,7 @@ fn memory_init_and_maintenance() {
     );
     let j = mem(
         "plain",
-        &["consolidate", "--dry-run", "--no-wait", "--json"],
+        &["consolidate", "--dry-run", "--no-wait", "--format", "json"],
     )
     .ok()
     .json();
@@ -819,7 +871,9 @@ fn memory_init_and_maintenance() {
         "{}",
         o.stdout
     );
-    let j = mem("plain", &["maintenance", "--json"]).ok().json();
+    let j = mem("plain", &["maintenance", "--format", "json"])
+        .ok()
+        .json();
     assert_eq!(j["consolidation"]["nextRun"], "due", "{j:#}");
     assert_eq!(j["review"]["kinds"]["consolidation"]["open"], 1, "{j:#}");
 }
@@ -850,7 +904,7 @@ fn declared_prefixes() {
     let f_arg = f.to_str().unwrap().to_string();
     let check = |args: &[&str]| {
         Command::new(BIN)
-            .args(["settings", "check"])
+            .args(["config", "check"])
             .args(args)
             .output()
             .unwrap()
@@ -880,7 +934,7 @@ fn declared_prefixes() {
 
     let data = dir.path().join("data");
     let loc_arg = format!("slurp={}", dir.path().join("slurp").display());
-    let args = ["--settings", f_arg.as_str(), "--loc", loc_arg.as_str()];
+    let args = ["--settings", f_arg.as_str(), "--mount", loc_arg.as_str()];
     let run = |s: &Server, a: &[&str]| cli(s, &home, a, "", &[]);
     {
         let s = Server::start(&data, &args);
@@ -890,8 +944,9 @@ fn declared_prefixes() {
         let o = run(
             &s,
             &[
-                "settings",
+                "config",
                 "set",
+                "--dataset",
                 "slurp",
                 "prefixes.ex=http://ex.org/",
                 "prefixes.notes=null",
@@ -901,11 +956,17 @@ fn declared_prefixes() {
         assert!(o.stdout.contains("prefixes.ex"), "{}", o.stdout);
         let o = run(
             &s,
-            &["settings", "set", "slurp", "prefixes.kclj=https://other/"],
+            &[
+                "config",
+                "set",
+                "--dataset",
+                "slurp",
+                "prefixes.kclj=https://other/",
+            ],
         );
         assert_ne!(o.code, Some(0));
         assert!(o.stderr.contains("lock"), "{}", o.stderr);
-        let o = run(&s, &["settings", "diff", "slurp"]).ok();
+        let o = run(&s, &["config", "diff", "--dataset", "slurp"]).ok();
         assert!(o.stdout.contains("prefixes.notes"), "{}", o.stdout);
     }
     // the removal outlives a restart, and a reset brings the declared value back
@@ -913,12 +974,27 @@ fn declared_prefixes() {
     let (_, v) = s.call("GET", "/api/v1/datasets/slurp/settings/prefixes", None);
     assert!(v["prefixes"].get("notes").is_none(), "{v}");
     assert_eq!(v["prefixes"]["ex"], "http://ex.org/");
-    run(&s, &["settings", "reset", "slurp", "prefixes.notes"]).ok();
+    run(
+        &s,
+        &["config", "reset", "--dataset", "slurp", "prefixes.notes"],
+    )
+    .ok();
     let (_, v) = s.call("GET", "/api/v1/datasets/slurp/settings/prefixes", None);
     assert_eq!(v["prefixes"]["notes"], NOTES);
-    let j = run(&s, &["settings", "get", "slurp", "prefixes", "--json"])
-        .ok()
-        .json();
+    let j = run(
+        &s,
+        &[
+            "config",
+            "show",
+            "--dataset",
+            "slurp",
+            "prefixes",
+            "--format",
+            "json",
+        ],
+    )
+    .ok()
+    .json();
     assert_eq!(j["sources"]["kclj"], "locked");
     assert_eq!(j["warnings"][0]["prefix"], "mem");
 }
@@ -950,9 +1026,9 @@ fn index_settings_resolve_per_dataset_and_survive_server_restart() {
         "--no-patterns",
         "--settings",
         settings.to_str().unwrap(),
-        "--loc",
+        "--mount",
         &one_loc,
-        "--loc",
+        "--mount",
         &two_loc,
     ];
     let one_index = "/api/v1/datasets/one/settings/index";
@@ -995,8 +1071,9 @@ fn index_settings_resolve_per_dataset_and_survive_server_restart() {
                 &server,
                 temp.path(),
                 &[
-                    "settings",
+                    "config",
                     "set",
+                    "--dataset",
                     "one",
                     "index.vocabCodec=front",
                     "index.patterns=false",
@@ -1028,7 +1105,7 @@ fn index_settings_resolve_per_dataset_and_survive_server_restart() {
 
     let stats = |loc: &Path| {
         let output = Command::new(BIN)
-            .args(["stats", "--patterns", "--loc"])
+            .args(["dataset", "stats", "--patterns", "--store"])
             .arg(loc)
             .output()
             .unwrap();
@@ -1042,7 +1119,7 @@ fn index_settings_resolve_per_dataset_and_survive_server_restart() {
     assert!(stats(&one).contains("vocabulary fsst"));
     assert!(stats(&two).contains("vocabulary front"));
     let output = Command::new(BIN)
-        .args(["compact", "--vocab-codec", "fsst", "--loc"])
+        .args(["dataset", "compact", "--vocab-codec", "fsst", "--store"])
         .arg(&one)
         .output()
         .unwrap();
@@ -1101,7 +1178,7 @@ fn index_settings_resolve_per_dataset_and_survive_server_restart() {
 
     std::fs::write(&settings, r#"{"defaults":{"index":{"blockCodec":"lz4"}}}"#).unwrap();
     let invalid = Command::new(BIN)
-        .args(["settings", "check"])
+        .args(["config", "check"])
         .arg(&settings)
         .output()
         .unwrap();
@@ -1248,7 +1325,7 @@ fn index_settings_put_omitting_codec_keeps_inherited_fsst() {
     let db = temp.path().join("db");
     fsst_store(&db);
     let loc = format!("demo={}", db.display());
-    let server = Server::start(&temp.path().join("data"), &["--loc", &loc]);
+    let server = Server::start(&temp.path().join("data"), &["--mount", &loc]);
     let (status, response) = server.call(
         "PUT",
         "/api/v1/datasets/demo/settings/index",
@@ -1292,7 +1369,7 @@ fn index_settings_put_explicit_inherited_codec_keeps_a_durable_pin() {
     fsst_store(&db);
     let loc = format!("demo={}", db.display());
     {
-        let server = Server::start(&data, &["--loc", &loc]);
+        let server = Server::start(&data, &["--mount", &loc]);
         let (status, response) = server.call(
             "PUT",
             "/api/v1/datasets/demo/settings/index",
@@ -1302,7 +1379,7 @@ fn index_settings_put_explicit_inherited_codec_keeps_a_durable_pin() {
         assert_eq!(response["runtime"], json!({"vocabCodec": "fsst"}));
         assert_eq!(response["sources"]["vocabCodec"], "runtime");
     }
-    let server = Server::start(&data, &["--vocab-codec", "front", "--loc", &loc]);
+    let server = Server::start(&data, &["--vocab-codec", "front", "--mount", &loc]);
     let (_, response) = server.call("GET", "/api/v1/datasets/demo/settings/index", None);
     assert_eq!(response["effective"]["vocabCodec"], "fsst");
     assert_eq!(response["sources"]["vocabCodec"], "runtime");
@@ -1322,14 +1399,14 @@ fn index_settings_diff_uses_the_servers_base() {
     fsst_store(&db);
     let loc = format!("demo={}", db.display());
     for codec_flags in [vec![], vec!["--vocab-codec", "fsst"]] {
-        let mut flags = vec!["--loc", &loc, "--no-patterns"];
+        let mut flags = vec!["--mount", &loc, "--no-patterns"];
         flags.extend(codec_flags);
         let server = Server::start(&temp.path().join("data"), &flags);
         let run_diff = || {
             cli(
                 &server,
                 temp.path(),
-                &["settings", "diff", "demo", "--json"],
+                &["config", "diff", "--dataset", "demo", "--format", "json"],
                 "",
                 &[],
             )
@@ -1444,13 +1521,16 @@ fn index_settings_override_notices_cover_standalone_build_flags() {
     }
     for subcommand in ["load", "compact"] {
         let mut command = Command::new(BIN);
+        if subcommand == "compact" {
+            command.arg("dataset");
+        }
         command
             .args([
                 subcommand,
                 "--vocab-codec",
                 "front",
                 "--no-patterns",
-                "--loc",
+                "--store",
             ])
             .arg(&db);
         if subcommand == "load" {

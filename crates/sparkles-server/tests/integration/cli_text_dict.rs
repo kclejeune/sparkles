@@ -38,6 +38,7 @@ fn text_dict_install_list_and_search() {
     expect(
         &[
             "index",
+            "text",
             "dict",
             "install",
             "ja-dict",
@@ -52,6 +53,7 @@ fn text_dict_install_list_and_search() {
     expect(
         &[
             "index",
+            "text",
             "dict",
             "install",
             "zh-dict",
@@ -66,7 +68,9 @@ fn text_dict_install_list_and_search() {
         0,
     );
     let o = expect(
-        &["index", "dict", "list", "--json", "--dir", dicts],
+        &[
+            "index", "text", "dict", "list", "--format", "json", "--dir", dicts,
+        ],
         dicts,
         0,
     );
@@ -85,7 +89,7 @@ fn text_dict_install_list_and_search() {
     let db = dir.path().join("db");
     let db = db.to_str().unwrap();
     expect(
-        &["load", "--create", "--loc", db, data.to_str().unwrap()],
+        &["load", "--create", "--store", db, data.to_str().unwrap()],
         dicts,
         0,
     );
@@ -94,7 +98,7 @@ fn text_dict_install_list_and_search() {
             "index",
             "text",
             "build",
-            "--loc",
+            "--store",
             db,
             "--predicate",
             "http://www.w3.org/2000/01/rdf-schema#label",
@@ -109,7 +113,7 @@ fn text_dict_install_list_and_search() {
     let q = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> \
              PREFIX text: <http://jena.apache.org/text#> \
              SELECT ?s WHERE { ?s text:query (rdfs:label '研究' 'lang:zh') }";
-    let o = expect(&["query", "--loc", db, "--results", "tsv", q], dicts, 0);
+    let o = expect(&["query", "--store", db, "--format", "tsv", q], dicts, 0);
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("<http://example.org/a>"), "{out}");
     assert!(!out.contains("<http://example.org/b>"), "{out}");
@@ -127,7 +131,7 @@ fn smartcn_directory_and_atomic_user_dictionary_install() {
     .unwrap();
     std::fs::write(path.join("bigramdict.txt"), "研究@生命 800\n").unwrap();
     expect(
-        &["index", "dict", "install", "zh-dict", "--from", dir],
+        &["index", "text", "dict", "install", "zh-dict", "--from", dir],
         dir,
         0,
     );
@@ -142,6 +146,7 @@ fn smartcn_directory_and_atomic_user_dictionary_install() {
         std::fs::write(&source, line).unwrap();
         let args = [
             "index",
+            "text",
             "dict",
             "install-user",
             name,
@@ -170,6 +175,7 @@ fn smartcn_sidecars_are_replaced_without_truncation_and_failure_keeps_old_dictio
     let dictionary = path.join("zh-dict.sdict");
     let args = [
         "index",
+        "text",
         "dict",
         "install",
         "zh-dict",

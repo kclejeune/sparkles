@@ -82,7 +82,7 @@ fn the_listener_is_off_and_guarded_by_default() {
     let log = dir.path().join("server.log");
     let (server, port) = common::ServerProcess::start(
         common::serve()
-            .arg("--data")
+            .arg("--data-dir")
             .arg(dir.path().join("data"))
             .env_remove("SPARKLES_AUTH_CONFIG"),
         &log,
@@ -93,7 +93,7 @@ fn the_listener_is_off_and_guarded_by_default() {
 
     let start = |args: &[&str]| {
         let mut c = common::serve();
-        c.arg("--data").arg(dir.path().join("data"));
+        c.arg("--data-dir").arg(dir.path().join("data"));
         c.args(args).env_remove("SPARKLES_AUTH_CONFIG");
         c.output().unwrap()
     };
@@ -136,7 +136,7 @@ fn a_driver_queries_a_dataset_until_the_server_stops() {
             .args(["--bolt-bind", "127.0.0.1:0"])
             .args(["--bolt-default-dataset", "t"])
             .args(["--bolt-advertised-address", "db.example.org:7687"])
-            .arg("--data")
+            .arg("--data-dir")
             .arg(dir.path().join("data"))
             .env_remove("SPARKLES_AUTH_CONFIG"),
         &log,
@@ -192,7 +192,7 @@ fn tls_applies_to_both_listeners() {
             .arg(data("server.pem"))
             .arg("--tls-key")
             .arg(data("server-key.pem"))
-            .arg("--data")
+            .arg("--data-dir")
             .arg(dir.path().join("data"))
             .env_remove("SPARKLES_AUTH_CONFIG"),
         &log,

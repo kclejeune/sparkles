@@ -20,11 +20,19 @@ fn export_writes_both_tables() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("data.trig"), DATA).unwrap();
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "data.trig"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "data.trig"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
     let export = |args: &[&str]| {
-        let mut all = vec!["algo", "export", "--loc", "db", "--out", "out/graph"];
+        let mut all = vec![
+            "graph",
+            "algo",
+            "export",
+            "--store",
+            "db",
+            "--output",
+            "out/graph",
+        ];
         all.extend(args);
         sparkles(dir, &all)
     };
@@ -74,7 +82,7 @@ fn export_writes_both_tables() {
 /// A database in `dir` with one commit.
 fn load(dir: &std::path::Path) {
     std::fs::write(dir.join("data.trig"), DATA).unwrap();
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "data.trig"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "data.trig"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 }
 
@@ -88,7 +96,14 @@ fn export_keeps_the_other_files_of_its_directory() {
     for name in ["nodes.tmp", "edges.tmp", "nodes.arrows.tmp"] {
         std::fs::write(out.join(name), "mine").unwrap();
     }
-    let export = || sparkles(dir, &["algo", "export", "--loc", "db", "--out", "out"]);
+    let export = || {
+        sparkles(
+            dir,
+            &[
+                "graph", "algo", "export", "--store", "db", "--output", "out",
+            ],
+        )
+    };
     let names = || {
         let mut names: Vec<String> = std::fs::read_dir(&out)
             .unwrap()
@@ -135,16 +150,16 @@ fn export_refuses_a_timeout_that_is_no_duration() {
     load(dir);
     // a commit after the one that is read as a past state
     let insert = "INSERT DATA { <http://ex.org/c> <http://ex.org/p> <http://ex.org/d> }";
-    let o = sparkles(dir, &["update", "--loc", "db", insert]);
+    let o = sparkles(dir, &["update", "--store", "db", insert]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let run = |command: &[&str], timeout: &str| {
         let timeout = format!("--timeout={timeout}");
-        let mut args = vec!["algo"];
+        let mut args = vec!["graph", "algo"];
         args.extend(command);
-        args.extend(["--loc", "db", &timeout]);
+        args.extend(["--store", "db", &timeout]);
         sparkles(dir, &args)
     };
-    let export = ["export", "--out", "out"];
+    let export = ["export", "--output", "out"];
     for timeout in ["nan", "inf", "-1", "1e300", "1e19", "soon"] {
         for command in [&export[..], &["run", "wcc"]] {
             let o = run(command, timeout);
@@ -154,8 +169,8 @@ fn export_refuses_a_timeout_that_is_no_duration() {
     }
     // the timeout covers the head and the reading of a past state
     for at in [
-        &["export", "--out", "out"][..],
-        &["export", "--out", "out", "--at", "1"],
+        &["export", "--output", "out"][..],
+        &["export", "--output", "out", "--at", "1"],
     ] {
         let o = run(at, "0");
         assert_ne!(o.status.code(), Some(0));

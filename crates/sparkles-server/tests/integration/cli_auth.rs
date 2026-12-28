@@ -29,7 +29,7 @@ fn run(c: &mut Command) -> Output {
 
 fn hash_password(home: &Path, pw: &str) -> String {
     let mut child = sparkles(home)
-        .args(["auth", "hash"])
+        .args(["auth", "config", "hash"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -67,7 +67,7 @@ fn start() -> Server {
     let (child, port) = common::ServerProcess::start(
         common::serve()
             .args(["--mem", "wiki", "--mem", "secret"])
-            .arg("--data")
+            .arg("--data-dir")
             .arg(home.path().join("data"))
             .arg("--auth-config")
             .arg(&cfg),
@@ -142,7 +142,8 @@ fn offline_commands() {
     .unwrap();
     assert!(re.is_match(&h), "{h}");
 
-    let o = run(sparkles(home.path()).args(["auth", "gen-token", "--name", "x"]));
+    let o =
+        run(sparkles(home.path()).args(["auth", "token", "create", "--offline", "--name", "x"]));
     assert!(o.status.success());
     let token = stdout(&o).trim().to_string();
     assert!(
@@ -151,7 +152,7 @@ fn offline_commands() {
             .is_match(&token)
     );
     let mut child = sparkles(home.path())
-        .args(["auth", "hash", "--token"])
+        .args(["auth", "config", "hash", "--token"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -169,7 +170,7 @@ fn offline_commands() {
     let bad = home.path().join("bad.toml");
     std::fs::write(&bad, "version = 1\n[[users]]\nname = \"a\"\ndataset = {}\n").unwrap();
     let o = run(sparkles(home.path())
-        .args(["auth", "check", "--config"])
+        .args(["auth", "config", "check", "--config"])
         .arg(&bad));
     assert_eq!(o.status.code(), Some(1));
     let e = stderr(&o);
@@ -181,7 +182,7 @@ fn offline_commands() {
     let o = run(sparkles(home.path())
         .args(["serve", "--port", "0", "--auth-config"])
         .arg(home.path().join("missing.toml"))
-        .arg("--data")
+        .arg("--data-dir")
         .arg(home.path().join("data")));
     assert_eq!(o.status.code(), Some(1));
     assert!(stderr(&o).contains("missing.toml"), "{}", stderr(&o));
@@ -240,14 +241,15 @@ fn device_login_status_tokens_and_logout() {
     let saved = |args: &[&str]| {
         let o = run(sparkles(s.home.path())
             .current_dir(s.home.path())
-            .args(["queries", "--server", &s.url, "--dataset", "wiki"])
-            .args(args));
+            .args(["graph", "stored"])
+            .args(args)
+            .args(["--server", &s.url, "--dataset", "wiki"]));
         assert!(o.status.success(), "{args:?}: {}", stderr(&o));
         serde_json::from_str::<serde_json::Value>(&stdout(&o)).unwrap()
     };
     let write = |text: &str| std::fs::write(s.home.path().join("definition.json"), text).unwrap();
     write(r#"{"query":"ASK {}","visibility":"private"}"#);
-    let initial = saved(&["put", "secret", "--json", "definition.json"]);
+    let initial = saved(&["put", "secret", "--definition", "definition.json"]);
     assert_eq!(initial["visibility"], "private");
     let owner = initial["owner"].as_str().unwrap();
     std::fs::write(s.home.path().join("q.rq"), "SELECT * WHERE {}").unwrap();
@@ -255,14 +257,14 @@ fn device_login_status_tokens_and_logout() {
     assert_eq!(edit["visibility"], "private");
     assert_eq!(edit["owner"], owner);
     write(r#"{"query":"ASK { ?s ?p ?o }"}"#);
-    let implicit = saved(&["put", "secret", "--json", "definition.json"]);
+    let implicit = saved(&["put", "secret", "--definition", "definition.json"]);
     assert_eq!(implicit["visibility"], "private");
     let named = saved(&[
         "put",
         "secret",
         "--owner",
         owner,
-        "--json",
+        "--definition",
         "definition.json",
     ]);
     assert_eq!(named["visibility"], "private");
@@ -272,7 +274,7 @@ fn device_login_status_tokens_and_logout() {
         "secret",
         "--owner",
         owner,
-        "--json",
+        "--definition",
         "definition.json",
     ]);
     assert!(published.get("owner").is_none());
@@ -284,7 +286,7 @@ fn device_login_status_tokens_and_logout() {
         &s.url,
         "--dataset",
         "wiki",
-        "--results",
+        "--format",
         "json",
         "ASK { ?s ?p ?o }",
     ]));
@@ -305,7 +307,7 @@ fn device_login_status_tokens_and_logout() {
         &s.url,
         "--dataset",
         "wiki",
-        "--results",
+        "--format",
         "json",
         "ASK { ?s ?p ?o }",
     ]));
@@ -327,7 +329,7 @@ fn device_login_status_tokens_and_logout() {
             &s.url,
             "--dataset",
             "wiki",
-            "--results",
+            "--format",
             "nt",
         ];
         args.extend_from_slice(extra);
@@ -421,7 +423,7 @@ fn device_login_status_tokens_and_logout() {
         "{}",
         stdout(&l)
     );
-    let r = run(sparkles(s.home.path()).args(["auth", "token", "revoke", &id]));
+    let r = run(sparkles(s.home.path()).args(["auth", "token", "revoke", "--yes", &id]));
     assert!(r.status.success(), "{}", stderr(&r));
     let gone = run(sparkles(s.home.path()).env("SPARKLES_TOKEN", &ci).args([
         "query",
@@ -611,7 +613,14 @@ fn mcp_bridge() {
     use std::sync::mpsc;
     let home = tempfile::tempdir().unwrap();
     // an API token that reads wiki
-    let o = run(sparkles(home.path()).args(["auth", "gen-token", "--name", "agent"]));
+    let o = run(sparkles(home.path()).args([
+        "auth",
+        "token",
+        "create",
+        "--offline",
+        "--name",
+        "agent",
+    ]));
     assert!(o.status.success());
     let token = stdout(&o).trim().to_string();
     let hash = regex::Regex::new(r#"hash = "([^"]+)""#)
@@ -635,7 +644,7 @@ fn mcp_bridge() {
     let (_child, port) = common::ServerProcess::start(
         common::serve()
             .args(["--mem", "wiki", "--mem", "secret", "--mcp"])
-            .arg("--data")
+            .arg("--data-dir")
             .arg(home.path().join("data"))
             .arg("--auth-config")
             .arg(&cfg),
@@ -659,7 +668,7 @@ fn mcp_bridge() {
     // run the bridge with `args`, send `messages`, and collect the answers to the requests
     let bridge = |args: &[&str], messages: Vec<serde_json::Value>| -> Vec<serde_json::Value> {
         let mut child = sparkles(home.path())
-            .args(["mcp", "--url", &url])
+            .args(["ai", "mcp", "--url", &url])
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -766,7 +775,7 @@ fn a_client_certificate_without_a_token() {
     let (_child, port) = common::ServerProcess::start(
         common::serve()
             .args(["--mem", "wiki", "--tls-client-auth", "required"])
-            .arg("--data")
+            .arg("--data-dir")
             .arg(home.path().join("data"))
             .arg("--auth-config")
             .arg(&cfg)
@@ -788,8 +797,10 @@ fn a_client_certificate_without_a_token() {
     let addr = format!("127.0.0.1:{port}");
     let t0 = Instant::now();
     loop {
-        let o =
-            run(client(&["ping", "--server", &addr, "--tls-identity"]).arg(data("software.pem")));
+        let o = run(
+            client(&["server", "ready", "--server", &addr, "--tls-identity"])
+                .arg(data("software.pem")),
+        );
         if o.status.success() {
             assert!(stdout(&o).contains("https://"), "{}", stdout(&o));
             break;
@@ -802,7 +813,7 @@ fn a_client_certificate_without_a_token() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(
-        !run(&mut client(&["ping", "--server", &addr]))
+        !run(&mut client(&["server", "ready", "--server", &addr]))
             .status
             .success()
     );

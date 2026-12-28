@@ -60,7 +60,7 @@ fn database(data: &str) -> tempfile::TempDir {
     fs::write(dir.path().join("seed.nt"), data).unwrap();
     run(
         dir.path(),
-        &["load", "--create", "--loc", "db", "seed.nt"],
+        &["load", "--create", "--store", "db", "seed.nt"],
         None,
         0,
     );
@@ -91,7 +91,7 @@ fn failed_load(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Output {
 
 #[track_caller]
 fn assert_original(dir: &Path) {
-    let out = run(dir, &["dump", "--loc", "db"], None, 0);
+    let out = run(dir, &["dump", "--store", "db"], None, 0);
     assert_eq!(common::stdout(&out), OLD);
 }
 
@@ -118,7 +118,7 @@ fn broken_compressed_loads_do_not_commit_or_issue_receipts() {
         fs::write(dir.join(&name), &bytes[..bytes.len() - 1]).unwrap();
         failed_load(
             dir,
-            &["load", "--loc", "db", "--receipt", "json", &name],
+            &["load", "--store", "db", "--receipt", "json", &name],
             None,
         );
 
@@ -131,11 +131,11 @@ fn broken_compressed_loads_do_not_commit_or_issue_receipts() {
             dir,
             &[
                 "load",
-                "--loc",
+                "--store",
                 "db",
                 "--receipt",
                 "json",
-                "--format",
+                "--input-format",
                 "nt",
                 "-",
             ],
@@ -150,8 +150,8 @@ fn empty_input_and_failed_pipes_preserve_the_previous_commit_contents() {
     let tmp = database(OLD);
     let dir = tmp.path();
     fs::write(dir.join("empty.nt"), []).unwrap();
-    run(dir, &["load", "--loc", "db", "empty.nt"], None, 0);
-    let args = ["load", "--loc", "db", "--format", "nt", "-"];
+    run(dir, &["load", "--store", "db", "empty.nt"], None, 0);
+    let args = ["load", "--store", "db", "--input-format", "nt", "-"];
     run(dir, &args, Some(b""), 0);
     let bad = format!("{NEW}<urn:bad> <urn:p> .\n");
     failed_load(dir, &args, Some(bad.as_bytes()));
@@ -181,7 +181,15 @@ fn dump_never_publishes_a_prefix_or_replaces_an_existing_file_on_error() {
     for dest in ["out/old.nq", "out/new.nq"] {
         let result = run(
             dir,
-            &["dump", "--loc", "db", "--out", dest, "--max-bytes", "65536"],
+            &[
+                "dump",
+                "--store",
+                "db",
+                "--output",
+                dest,
+                "--max-bytes",
+                "65536",
+            ],
             None,
             1,
         );
@@ -201,15 +209,15 @@ fn missing_and_unusable_directories_are_reported_without_clobbering_files() {
     fs::write(dir.join("blocked"), OLD).unwrap();
     // A regular file in the parent path fails even for a privileged test runner.
     for args in [
-        ["dump", "--loc", "db", "--out", "missing/data.nq"],
-        ["dump", "--loc", "db", "--out", "blocked/data.nq"],
-        ["backup", "--loc", "db", "--out", "blocked/backups"],
-        ["clone", "--loc", "db", "--to", "blocked/copy"],
+        &["dump", "--store", "db", "--output", "missing/data.nq"][..],
+        &["dump", "--store", "db", "--output", "blocked/data.nq"],
+        &["dump", "--store", "db", "--output-dir", "blocked/backups"],
+        &["dataset", "clone", "--store", "db", "--to", "blocked/copy"],
     ] {
-        run(dir, &args, None, 1);
+        run(dir, args, None, 1);
         assert_eq!(fs::read(dir.join("blocked")).unwrap(), OLD.as_bytes());
     }
-    run(dir, &["compact", "--loc", "missing"], None, 1);
+    run(dir, &["dataset", "compact", "--store", "missing"], None, 1);
     assert!(!dir.join("missing").exists());
     assert_original(dir);
 }
@@ -225,7 +233,7 @@ fn dump_cannot_replace_a_file_in_a_read_only_directory() {
     fs::write(dest.join("keep.nq"), NEW).unwrap();
     fs::set_permissions(&dest, fs::Permissions::from_mode(0o555)).unwrap();
     // Privileged runners can still create files here.
-    let args = ["dump", "--loc", "db", "--out", "out/keep.nq"];
+    let args = ["dump", "--store", "db", "--output", "out/keep.nq"];
     let result = fs::File::create_new(dest.join("probe"))
         .err()
         .map(|_| command(dir, &args).output());
@@ -252,7 +260,7 @@ fn format_in_place_preserves_the_input_on_late_parse_and_memory_errors() {
         fs::write(dir.join(name), &text).unwrap();
         let out = run(
             dir,
-            &["fmt", "--write", "--max-bytes", limit, name],
+            &["tools", "fmt", "--write", "--max-bytes", limit, name],
             None,
             2,
         );
@@ -272,7 +280,15 @@ fn clone_rejects_a_bad_trailer_before_publication_and_protects_nonempty_targets(
     fs::create_dir(&out).unwrap();
     run(
         dir,
-        &["export", "--loc", "db", "--out", "copy.spkx"],
+        &[
+            "dataset",
+            "archive",
+            "export",
+            "--store",
+            "db",
+            "--output",
+            "copy.spkx",
+        ],
         None,
         0,
     );
@@ -280,7 +296,15 @@ fn clone_rejects_a_bad_trailer_before_publication_and_protects_nonempty_targets(
     let mut archive = fs::read(&path).unwrap();
     *archive.last_mut().unwrap() ^= 1;
     fs::write(path, archive).unwrap();
-    let clone = ["clone", "--from-archive", "copy.spkx", "--to", "out/copy"];
+    let clone = [
+        "dataset",
+        "archive",
+        "import",
+        "--input",
+        "copy.spkx",
+        "--to",
+        "out/copy",
+    ];
     let result = run(dir, &clone, None, 1);
     assert!(stderr(&result).contains("digest"), "{}", stderr(&result));
     assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
@@ -290,7 +314,12 @@ fn clone_rejects_a_bad_trailer_before_publication_and_protects_nonempty_targets(
     assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
 
     fs::write(out.join("keep"), OLD).unwrap();
-    run(dir, &["clone", "--loc", "db", "--to", "out"], None, 1);
+    run(
+        dir,
+        &["dataset", "clone", "--store", "db", "--to", "out"],
+        None,
+        1,
+    );
     only_file(&out, "keep", OLD.as_bytes());
 }
 
@@ -305,7 +334,7 @@ fn missing_backup_blob_reports_json_and_prevents_restore_even_with_replace() {
     run(
         dir,
         &[
-            "backup", "create", "--repo", repo_url, "--name", "copy", "--loc", "db",
+            "backup", "create", "--repo", repo_url, "--name", "copy", "--store", "db",
         ],
         None,
         0,
@@ -313,7 +342,9 @@ fn missing_backup_blob_reports_json_and_prevents_restore_even_with_replace() {
     fs::remove_file(super::cli_backup::first_file(&repo.join("blobs"))).unwrap();
     let out = run(
         dir,
-        &["backup", "verify", "--repo", repo_url, "copy", "--json"],
+        &[
+            "backup", "verify", "--repo", repo_url, "copy", "--format", "json",
+        ],
         None,
         1,
     );
@@ -327,7 +358,8 @@ fn missing_backup_blob_reports_json_and_prevents_restore_even_with_replace() {
     let dest = dir.join("out");
     fs::create_dir(&dest).unwrap();
     let restore = [
-        "backup", "restore", "--repo", repo_url, "copy", "--to", "out/db", "--json",
+        "backup", "restore", "--yes", "--repo", repo_url, "copy", "--to", "out/db", "--format",
+        "json",
     ];
     let failed = run(dir, &restore, None, 1);
     assert!(failed.stdout.is_empty());
@@ -336,7 +368,15 @@ fn missing_backup_blob_reports_json_and_prevents_restore_even_with_replace() {
 
     run(
         &dest,
-        &["load", "--create", "--loc", "db", "--format", "nt", "-"],
+        &[
+            "load",
+            "--create",
+            "--store",
+            "db",
+            "--input-format",
+            "nt",
+            "-",
+        ],
         Some(NEW.as_bytes()),
         0,
     );
@@ -348,10 +388,10 @@ fn missing_backup_blob_reports_json_and_prevents_restore_even_with_replace() {
     assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
     assert_eq!(fs::read(dest.join("db/CURRENT")).unwrap(), current);
     assert_eq!(
-        run(&dest, &["dump", "--loc", "db"], None, 0).stdout,
+        run(&dest, &["dump", "--store", "db"], None, 0).stdout,
         NEW.as_bytes()
     );
-    let locks = run(dir, &["repo", "locks", repo_url], None, 0);
+    let locks = run(dir, &["backup", "repo", "locks", repo_url], None, 0);
     assert_eq!(common::stdout(&locks).trim(), "no locks");
 }
 
@@ -365,10 +405,10 @@ fn backup_discards_the_stage_after_a_short_write() {
     fs::create_dir(&dest).unwrap();
     fs::write(dest.join("previous.nq"), OLD).unwrap();
     let args = [
-        "backup",
-        "--loc",
+        "dump",
+        "--store",
         "db",
-        "--out",
+        "--output-dir",
         "backups",
         "--compress",
         "none",
@@ -403,7 +443,7 @@ fn interrupted_load_releases_the_lock_and_leaves_the_old_generation_readable() {
     let current = fs::read(dir.join("db/CURRENT")).unwrap();
     let before = head(dir);
     let log = dir.join("load.log");
-    let mut cmd = command(dir, &["load", "--loc", "db", "--format", "nt", "-"]);
+    let mut cmd = command(dir, &["load", "--store", "db", "--input-format", "nt", "-"]);
     cmd.stdin(Stdio::piped());
     // The guard kills and reaps the child on any assertion failure. Keep the
     // pipe open until after wait so the load cannot reach EOF and commit.
@@ -423,8 +463,9 @@ fn interrupted_load_releases_the_lock_and_leaves_the_old_generation_readable() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let args = [
+        "dataset",
         "compact",
-        "--loc",
+        "--store",
         "db",
         "--cache-mb",
         "1",

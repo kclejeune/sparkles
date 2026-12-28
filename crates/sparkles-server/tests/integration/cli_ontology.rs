@@ -21,10 +21,10 @@ fn summary_axioms_edit_and_check_a_database() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("onto.ttl"), DATA).unwrap();
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "onto.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "onto.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
-    let o = sparkles(dir, &["ontology", "summary", "--loc", "db"]);
+    let o = sparkles(dir, &["graph", "ontology", "summary", "--store", "db"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let s = out(&o);
     assert!(s.contains("ontology:  http://ex.org/o"), "{s}");
@@ -32,7 +32,15 @@ fn summary_axioms_edit_and_check_a_database() {
 
     let o = sparkles(
         dir,
-        &["ontology", "axioms", "--loc", "db", "--type", "SubClassOf"],
+        &[
+            "graph",
+            "ontology",
+            "axioms",
+            "--store",
+            "db",
+            "--type",
+            "SubClassOf",
+        ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(
@@ -44,7 +52,15 @@ fn summary_axioms_edit_and_check_a_database() {
     // RL forbids the existential superclass: exit status 1
     let o = sparkles(
         dir,
-        &["ontology", "check", "--loc", "db", "--profile", "el,rl"],
+        &[
+            "graph",
+            "ontology",
+            "check",
+            "--store",
+            "db",
+            "--profile",
+            "el,rl",
+        ],
     );
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
     let s = out(&o);
@@ -58,9 +74,10 @@ fn summary_axioms_edit_and_check_a_database() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "edit",
-            "--loc",
+            "--store",
             "db",
             "--remove",
             "remove.json",
@@ -75,9 +92,10 @@ fn summary_axioms_edit_and_check_a_database() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "check",
-            "--loc",
+            "--store",
             "db",
             "--profile",
             "rl",
@@ -95,7 +113,10 @@ fn check_a_file_offline() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("onto.ttl"), DATA).unwrap();
-    let o = sparkles(dir, &["ontology", "check", "onto.ttl", "--profile", "all"]);
+    let o = sparkles(
+        dir,
+        &["graph", "ontology", "check", "onto.ttl", "--profile", "all"],
+    );
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
     let s = out(&o);
     assert!(s.contains("OWL 2 DL: conforms"), "{s}");
@@ -106,7 +127,7 @@ fn check_a_file_offline() {
         DATA.replace(":o a owl:Ontology .", ""),
     )
     .unwrap();
-    let o = sparkles(dir, &["ontology", "check", "bare.ttl"]);
+    let o = sparkles(dir, &["graph", "ontology", "check", "bare.ttl"]);
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
     assert!(out(&o).contains("§3.1.2"), "{}", out(&o));
     // a strict read leaves the axioms of an undeclared property unmapped
@@ -115,17 +136,27 @@ fn check_a_file_offline() {
         DATA.replace(":teaches a owl:ObjectProperty .", ""),
     )
     .unwrap();
-    let o = sparkles(dir, &["ontology", "check", "loose.ttl", "--mode", "strict"]);
+    let o = sparkles(
+        dir,
+        &[
+            "graph",
+            "ontology",
+            "check",
+            "loose.ttl",
+            "--mode",
+            "strict",
+        ],
+    );
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
     assert!(out(&o).contains("maps to no axiom"), "{}", out(&o));
     // a lenient read takes it, and the DL check reports the missing declaration
-    let o = sparkles(dir, &["ontology", "check", "loose.ttl"]);
+    let o = sparkles(dir, &["graph", "ontology", "check", "loose.ttl"]);
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
     assert!(out(&o).contains("§5.8.1"), "{}", out(&o));
     // a missing target is an error, not a check
-    let o = sparkles(dir, &["ontology", "summary"]);
+    let o = sparkles(dir, &["graph", "ontology", "summary"]);
     assert_ne!(o.status.code(), Some(0));
-    assert!(err(&o).contains("--loc"), "{}", err(&o));
+    assert!(err(&o).contains("--store"), "{}", err(&o));
 }
 
 const OFN: &str = "Prefix(:=<http://ex.org/>)
@@ -144,16 +175,31 @@ fn functional_syntax_files_check_and_load() {
     std::fs::write(dir.join("onto.ofn"), OFN).unwrap();
     let o = sparkles(
         dir,
-        &["ontology", "check", "onto.ofn", "--profile", "el,dl"],
+        &[
+            "graph",
+            "ontology",
+            "check",
+            "onto.ofn",
+            "--profile",
+            "el,dl",
+        ],
     );
     assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
     assert!(out(&o).contains("OWL 2 EL: conforms"), "{}", out(&o));
     // the file loads as the triples of its axioms, which read back as the same axioms
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "onto.ofn"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "onto.ofn"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let o = sparkles(
         dir,
-        &["ontology", "axioms", "--loc", "db", "--type", "SubClassOf"],
+        &[
+            "graph",
+            "ontology",
+            "axioms",
+            "--store",
+            "db",
+            "--type",
+            "SubClassOf",
+        ],
     );
     assert!(
         out(&o).contains("SubClassOf(:Professor ObjectSomeValuesFrom(:teaches :Course))"),
@@ -162,7 +208,7 @@ fn functional_syntax_files_check_and_load() {
     );
     // a syntax error names the file and the position
     std::fs::write(dir.join("bad.ofn"), "Ontology(\n  SubClassOf(:A))").unwrap();
-    let o = sparkles(dir, &["ontology", "check", "bad.ofn"]);
+    let o = sparkles(dir, &["graph", "ontology", "check", "bad.ofn"]);
     assert_ne!(o.status.code(), Some(0));
     assert!(
         err(&o).contains("bad.ofn") && err(&o).contains("line 2"),
@@ -191,13 +237,22 @@ fn classify_a_file_and_a_database() {
     let dir = d.path();
     std::fs::write(dir.join("el.ofn"), EL).unwrap();
     // an unsatisfiable class: exit status 1, unless allowed
-    let o = sparkles(dir, &["ontology", "classify", "el.ofn", "--format", "text"]);
+    let o = sparkles(
+        dir,
+        &["graph", "reason", "classify", "el.ofn", "--format", "text"],
+    );
     assert_eq!(o.status.code(), Some(1), "{}", err(&o));
     let s = out(&o);
     assert!(s.contains("error[unsatisfiable]\n  --> ns1:Rock"), "{s}");
     let o = sparkles(
         dir,
-        &["ontology", "classify", "el.ofn", "--allow-unsatisfiable"],
+        &[
+            "graph",
+            "reason",
+            "classify",
+            "el.ofn",
+            "--allow-unsatisfiable",
+        ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let s = out(&o);
@@ -205,7 +260,8 @@ fn classify_a_file_and_a_database() {
     let o = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "classify",
             "el.ofn",
             "--allow-unsatisfiable",
@@ -229,7 +285,8 @@ fn classify_a_file_and_a_database() {
     let o = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "classify",
             "el.ofn",
             "--target",
@@ -238,14 +295,15 @@ fn classify_a_file_and_a_database() {
     );
     assert_ne!(o.status.code(), Some(0));
     // a database: classify, then write the taxonomy to a named graph
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "el.ofn"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "el.ofn"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let o = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "classify",
-            "--loc",
+            "--store",
             "db",
             "--allow-unsatisfiable",
             "--target",
@@ -262,9 +320,10 @@ fn classify_a_file_and_a_database() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "axioms",
-            "--loc",
+            "--store",
             "db",
             "--graph",
             "http://ex.org/taxonomy",
@@ -321,7 +380,8 @@ fn partial_on_the_command_line(inconsistent: bool) -> Vec<String> {
     let dir = d.path();
     std::fs::write(dir.join("dl.ofn"), cases(300, inconsistent)).unwrap();
     let args = [
-        "ontology",
+        "graph",
+        "reason",
         "classify",
         "dl.ofn",
         "--threads",
@@ -447,20 +507,32 @@ fn classify_answers_in_part_under_a_deadline() {
     ] {
         let o = sparkles(
             dir,
-            &[&["ontology", "classify", "dl.ofn", "--partial"][..], extra].concat(),
+            &[
+                &["graph", "reason", "classify", "dl.ofn", "--partial"][..],
+                extra,
+            ]
+            .concat(),
         );
         assert_ne!(o.status.code(), Some(0), "{extra:?}");
     }
     let o = sparkles(
         dir,
-        &["ontology", "classify", "dl.ofn", "--expansion", "greedy"],
+        &[
+            "graph",
+            "reason",
+            "classify",
+            "dl.ofn",
+            "--expansion",
+            "greedy",
+        ],
     );
     assert_ne!(o.status.code(), Some(0));
     // a run that finishes is complete, with either strategy, and its text says so
     let o = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "classify",
             "dl.ofn",
             "--partial",
@@ -485,7 +557,8 @@ fn classify_answers_in_part_under_a_deadline() {
     let full = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "classify",
             "dl-big.ofn",
             "--threads",
@@ -509,7 +582,8 @@ fn classify_answers_in_part_under_a_deadline() {
         let o = sparkles(
             dir,
             &[
-                "ontology",
+                "graph",
+                "reason",
                 "classify",
                 "dl-big.ofn",
                 "--partial",
@@ -968,7 +1042,8 @@ fn classify_el_and_horn_partial_under_deadline() {
     for (tier, file, src) in [("el", "el.ofn", el_ofn), ("horn", "horn.ofn", horn_ofn)] {
         std::fs::write(dir.join(file), src).unwrap();
         let args = [
-            "ontology",
+            "graph",
+            "reason",
             "classify",
             file,
             "--threads",
@@ -1069,7 +1144,8 @@ fn a_classification_that_leaves_an_axiom_out_is_incomplete_or_refused() {
     let o = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "classify",
             "irl1.ofn",
             "--assertions",
@@ -1093,7 +1169,8 @@ fn a_classification_that_leaves_an_axiom_out_is_incomplete_or_refused() {
     let o = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "classify",
             "irl1.ofn",
             "--assertions",
@@ -1118,7 +1195,8 @@ fn a_classification_that_leaves_an_axiom_out_is_incomplete_or_refused() {
     let o = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "classify",
             "irl1.ofn",
             "--assertions",
@@ -1135,7 +1213,8 @@ fn a_classification_that_leaves_an_axiom_out_is_incomplete_or_refused() {
     let o = sparkles(
         dir,
         &[
-            "ontology", "reason", "--input", "irl1.ofn", "--strict", "true", "--output", "out.ofn",
+            "graph", "ontology", "reason", "--input", "irl1.ofn", "--strict", "true", "--output",
+            "out.ofn",
         ],
     );
     assert_ne!(o.status.code(), Some(0), "{}", err(&o));
@@ -1148,7 +1227,7 @@ fn a_classification_that_leaves_an_axiom_out_is_incomplete_or_refused() {
     let o = sparkles(
         dir,
         &[
-            "ontology", "reason", "--input", "irl1.ofn", "--output", "out.ofn",
+            "graph", "ontology", "reason", "--input", "irl1.ofn", "--output", "out.ofn",
         ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
@@ -1164,6 +1243,7 @@ fn a_classification_that_leaves_an_axiom_out_is_incomplete_or_refused() {
         let o = sparkles(
             dir,
             &[
+                "graph",
                 "ontology",
                 cmd,
                 "--input",
@@ -1184,6 +1264,7 @@ fn a_classification_that_leaves_an_axiom_out_is_incomplete_or_refused() {
         let o = sparkles(
             dir,
             &[
+                "graph",
                 "ontology",
                 cmd,
                 "--input",
@@ -1208,6 +1289,7 @@ fn a_classification_that_leaves_an_axiom_out_is_incomplete_or_refused() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "reason",
             "--input",
@@ -1229,7 +1311,7 @@ fn a_classification_that_leaves_an_axiom_out_is_incomplete_or_refused() {
     let o = sparkles(
         dir,
         &[
-            "ontology", "classify", "el.ofn", "--strict", "--format", "json",
+            "graph", "reason", "classify", "el.ofn", "--strict", "--format", "json",
         ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
@@ -1264,6 +1346,7 @@ fn dl663_transform(
     extra: &[&str],
 ) -> Vec<sparkles::owl::Axiom> {
     let mut args = vec![
+        "graph",
         "ontology",
         command,
         "--input",
@@ -1293,7 +1376,8 @@ fn dl663_cli_file_classify_uses_the_default_reasoner() {
     let o = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "classify",
             "chain.ofn",
             "--about",
@@ -1421,7 +1505,8 @@ Ontology(<http://ex.org/horn>
     let full = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "classify",
             "horn.ofn",
             "--about",
@@ -1445,7 +1530,8 @@ Ontology(<http://ex.org/horn>
     let elk = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "classify",
             "horn.ofn",
             "--el-only",
@@ -1474,7 +1560,8 @@ Ontology(<http://ex.org/horn>
     let dl663_elk = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "classify",
             "chain.ofn",
             "--el-only",
@@ -1495,14 +1582,15 @@ Ontology(<http://ex.org/horn>
     );
 
     // Database classification with --loc and --el-only.
-    let load = sparkles(dir, &["load", "--create", "--loc", "db", "horn.ofn"]);
+    let load = sparkles(dir, &["load", "--create", "--store", "db", "horn.ofn"]);
     assert_eq!(load.status.code(), Some(0), "{}", err(&load));
     let db_elk = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "classify",
-            "--loc",
+            "--store",
             "db",
             "--el-only",
             "--about",
@@ -1528,6 +1616,7 @@ Ontology(<http://ex.org/horn>
     let chained = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "relax",
             "--input",
@@ -1619,6 +1708,7 @@ fn ontology_writers_owx_omn_obo_and_obographs_cli() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "reason",
             "--input",
@@ -1746,6 +1836,7 @@ fn ontology_writers_owx_omn_obo_and_obographs_cli() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "materialize",
             "-i",
@@ -1772,7 +1863,10 @@ fn ontology_writers_owx_omn_obo_and_obographs_cli() {
 
     // Explicit --format flags on `classify` and `axioms`
     for fmt in ["owx", "omn", "obo", "obographs"] {
-        let o = sparkles(dir, &["ontology", "classify", "demo.ofn", "--format", fmt]);
+        let o = sparkles(
+            dir,
+            &["graph", "reason", "classify", "demo.ofn", "--format", fmt],
+        );
         assert_eq!(o.status.code(), Some(0), "{fmt}: {}", err(&o));
         let body = out(&o);
         parse_and_assert_writer_onto_stdout("local classify", fmt, &body);
@@ -1780,7 +1874,8 @@ fn ontology_writers_owx_omn_obo_and_obographs_cli() {
         let p = sparkles(
             dir,
             &[
-                "ontology",
+                "graph",
+                "reason",
                 "classify",
                 "demo.ofn",
                 "--partial",
@@ -1793,10 +1888,15 @@ fn ontology_writers_owx_omn_obo_and_obographs_cli() {
     }
 
     // Load into a local database and test `sparkles ontology axioms --format owx|omn|obo|obographs`
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "demo.ofn"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "demo.ofn"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     for fmt in ["owx", "omn", "obo", "obographs"] {
-        let o = sparkles(dir, &["ontology", "axioms", "--loc", "db", "--format", fmt]);
+        let o = sparkles(
+            dir,
+            &[
+                "graph", "ontology", "axioms", "--store", "db", "--format", fmt,
+            ],
+        );
         assert_eq!(o.status.code(), Some(0), "{fmt}: {}", err(&o));
         let body = out(&o);
         parse_and_assert_writer_onto_stdout("local axioms", fmt, &body);
@@ -1815,6 +1915,7 @@ fn ontology_writers_atomic_error_omn_gz_chained_classify_and_header_loss_cli() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "reason",
             "-i",
@@ -1838,7 +1939,7 @@ fn ontology_writers_atomic_error_omn_gz_chained_classify_and_header_loss_cli() {
         let o = sparkles(
             dir,
             &[
-                "ontology", "reason", "-i", "demo.ofn", "classify", "--format", fmt,
+                "graph", "ontology", "reason", "-i", "demo.ofn", "classify", "--format", fmt,
             ],
         );
         assert_eq!(o.status.code(), Some(0), "{fmt}: {}", err(&o));
@@ -1850,6 +1951,7 @@ fn ontology_writers_atomic_error_omn_gz_chained_classify_and_header_loss_cli() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "reason",
             "-i",
@@ -1874,7 +1976,15 @@ fn ontology_writers_atomic_error_omn_gz_chained_classify_and_header_loss_cli() {
     std::fs::write(&existing, "SENTINEL_KEEP_ME").unwrap();
     let o = sparkles(
         dir,
-        &["ontology", "relax", "-i", "bad.ofn", "-o", "existing.owx"],
+        &[
+            "graph",
+            "ontology",
+            "relax",
+            "-i",
+            "bad.ofn",
+            "-o",
+            "existing.owx",
+        ],
     );
     assert_ne!(o.status.code(), Some(0), "NUL in OWL/XML must fail");
     let owx_err = err(&o);
@@ -1916,6 +2026,7 @@ fn ontology_writers_atomic_error_omn_gz_chained_classify_and_header_loss_cli() {
         let o = sparkles(
             dir,
             &[
+                "graph",
                 "ontology",
                 "relax",
                 "-i",
@@ -1950,6 +2061,7 @@ fn ontology_writers_atomic_error_omn_gz_chained_classify_and_header_loss_cli() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "relax",
             "-i",
@@ -2003,7 +2115,7 @@ fn ontology_writers_remote_server_stdout_formats() {
                 "127.0.0.1",
                 "--port",
                 &port.to_string(),
-                "--data",
+                "--input",
                 "data",
             ])
             .env_remove("SPARKLES_AUTH_CONFIG")
@@ -2044,7 +2156,9 @@ fn ontology_writers_remote_server_stdout_formats() {
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let o = sparkles(
         dir,
-        &["ontology", "relax", "-i", "demo.ofn", "-o", "demo.ttl"],
+        &[
+            "graph", "ontology", "relax", "-i", "demo.ofn", "-o", "demo.ttl",
+        ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let o = sparkles(
@@ -2058,7 +2172,12 @@ fn ontology_writers_remote_server_stdout_formats() {
             let o = sparkles(
                 dir,
                 &[
-                    "ontology",
+                    "graph",
+                    if cmd == "classify" {
+                        "reason"
+                    } else {
+                        "ontology"
+                    },
                     cmd,
                     "--server",
                     &url,
@@ -2078,6 +2197,7 @@ fn ontology_writers_remote_server_stdout_formats() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "parse",
             "GO_0000001",
@@ -2100,7 +2220,8 @@ fn ontology_writers_remote_server_stdout_formats() {
     let o = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "dl-query",
             "GO_0000003",
             "--server",
@@ -2142,11 +2263,14 @@ fn guards_print_shapes_that_validate_data() {
 "#,
     )
     .unwrap();
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "o.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "o.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let mut printed = Vec::new();
-    for source in [["--loc", "db"], ["--file", "o.ttl"]] {
-        let o = sparkles(dir, &[&["ontology", "guards"][..], &source[..]].concat());
+    for source in [["--store", "db"], ["--file", "o.ttl"]] {
+        let o = sparkles(
+            dir,
+            &[&["graph", "ontology", "guards"][..], &source[..]].concat(),
+        );
         assert_eq!(o.status.code(), Some(0), "{}", err(&o));
         // the values of an object property that are individuals are counted
         assert!(
@@ -2163,11 +2287,13 @@ fn guards_print_shapes_that_validate_data() {
     }
     // a shape is named after its axiom, wherever the axiom is read
     assert_eq!(printed[0], printed[1]);
-    let args = ["ontology", "guards", "--loc", "db", "--format", "json"];
+    let args = [
+        "graph", "ontology", "guards", "--store", "db", "--format", "json",
+    ];
     let o = sparkles(dir, &args);
     let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(j["shapeCount"], 1, "{j}");
-    let o = sparkles(dir, &[&args[..4], &["--severity", "fatal"][..]].concat());
+    let o = sparkles(dir, &[&args[..5], &["--severity", "fatal"][..]].concat());
     assert_ne!(o.status.code(), Some(0));
     assert!(err(&o).contains("severity"), "{}", err(&o));
 }
@@ -2192,16 +2318,16 @@ fn a_module_is_extracted_and_slices_are_evaluated() {
         "<http://ex.org/Nucleus> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://ex.org/Part> .",
     )
     .unwrap();
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "chain.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "chain.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let seed = ["--seed", "http://ex.org/Nucleus"];
     let run = |more: &[&str]| {
-        let args = [&["ontology", "module"][..], &seed[..], more].concat();
+        let args = [&["graph", "ontology", "module"][..], &seed[..], more].concat();
         sparkles(dir, &args)
     };
 
     // the functional-style document of a database and of a file, with the counts beside it
-    for source in [["--loc", "db"], ["--file", "chain.ttl"]] {
+    for source in [["--store", "db"], ["--file", "chain.ttl"]] {
         let o = run(&[&source[..], &["--kind", "bot"][..]].concat());
         assert_eq!(o.status.code(), Some(0), "{}", err(&o));
         let s = out(&o);
@@ -2209,16 +2335,16 @@ fn a_module_is_extracted_and_slices_are_evaluated() {
         assert!(!s.contains("Leaf"), "{s}");
         assert!(err(&o).contains("3 of 4 logical axioms"), "{}", err(&o));
     }
-    let o = run(&["--loc", "db", "--kind", "bot", "--format", "json"]);
+    let o = run(&["--store", "db", "--kind", "bot", "--format", "json"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(j["logicalAxioms"], 3, "{j}");
 
     // a module is refused and never cut, and an unknown kind is an error
-    let o = run(&["--loc", "db", "--kind", "bot", "--max-axioms", "1"]);
+    let o = run(&["--store", "db", "--kind", "bot", "--max-axioms", "1"]);
     assert_ne!(o.status.code(), Some(0));
     assert!(out(&o).is_empty(), "{}", out(&o));
-    let o = run(&["--loc", "db", "--kind", "left"]);
+    let o = run(&["--store", "db", "--kind", "left"]);
     assert_ne!(o.status.code(), Some(0));
     assert!(err(&o).contains("star, bot or top"), "{}", err(&o));
 
@@ -2262,17 +2388,18 @@ fn dl_query_and_parse_local_and_file() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("onto.ttl"), DATA).unwrap();
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "onto.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "onto.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
     // parse class expression against local database
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "parse",
             "teaches some Course",
-            "--loc",
+            "--store",
             "db",
             "--format",
             "json",
@@ -2288,6 +2415,7 @@ fn dl_query_and_parse_local_and_file() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "parse",
             "Professor SubClassOf teaches some Course",
@@ -2306,7 +2434,10 @@ fn dl_query_and_parse_local_and_file() {
     );
 
     // invalid Manchester fails with non-zero status and prints reason and span
-    let o = sparkles(dir, &["ontology", "parse", "NoSuchClass", "--loc", "db"]);
+    let o = sparkles(
+        dir,
+        &["graph", "ontology", "parse", "NoSuchClass", "--store", "db"],
+    );
     assert_ne!(o.status.code(), Some(0));
     let e = err(&o);
     assert!(e.contains("NoSuchClass"), "{e}");
@@ -2317,10 +2448,11 @@ fn dl_query_and_parse_local_and_file() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "parse",
             "NoSuchClass",
-            "--loc",
+            "--store",
             "db",
             "--format",
             "json",
@@ -2338,6 +2470,7 @@ fn dl_query_and_parse_local_and_file() {
     // --file works even when SPARKLES_SERVER is set in the environment
     let o = Command::new(BIN)
         .args([
+            "graph",
             "ontology",
             "parse",
             "teaches some Course",
@@ -2357,10 +2490,11 @@ fn dl_query_and_parse_local_and_file() {
     let o = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "dl-query",
             "teaches some Course",
-            "--loc",
+            "--store",
             "db",
             "--timeout",
             "1e30",
@@ -2373,10 +2507,11 @@ fn dl_query_and_parse_local_and_file() {
     let o = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "dl-query",
             "Professor",
-            "--loc",
+            "--store",
             "db",
             "--reasoning",
             "rl",
@@ -2390,7 +2525,17 @@ fn dl_query_and_parse_local_and_file() {
     );
 
     // unsatisfiable class expression reports unsatisfiable, consistent
-    let o = sparkles(dir, &["ontology", "dl-query", "owl:Nothing", "--loc", "db"]);
+    let o = sparkles(
+        dir,
+        &[
+            "graph",
+            "reason",
+            "dl-query",
+            "owl:Nothing",
+            "--store",
+            "db",
+        ],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let s = out(&o);
     assert!(s.contains("status:     unsatisfiable, consistent"), "{s}");
@@ -2399,10 +2544,11 @@ fn dl_query_and_parse_local_and_file() {
     let o = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "dl-query",
             "teaches some Course",
-            "--loc",
+            "--store",
             "db",
             "--answers",
             "subclasses",
@@ -2425,10 +2571,11 @@ fn dl_query_and_parse_local_and_file() {
     let o = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "dl-query",
             "teaches some Course",
-            "--loc",
+            "--store",
             "db",
             "--answers",
             "subclasses",
@@ -2443,7 +2590,8 @@ fn dl_query_and_parse_local_and_file() {
     let o = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "dl-query",
             "ObjectSomeValuesFrom(:teaches :Course)",
             "--file",
@@ -2466,10 +2614,11 @@ fn dl_query_and_parse_local_and_file() {
     let o = sparkles(
         dir,
         &[
-            "ontology",
+            "graph",
+            "reason",
             "dl-query",
             r#"{"type":"ObjectSomeValuesFrom","property":"http://ex.org/teaches","class":"http://ex.org/Course"}"#,
-            "--loc",
+            "--store",
             "db",
             "--syntax",
             "json",
@@ -2504,13 +2653,15 @@ fn entities_entity_and_inferences_over_cli() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("onto.ttl"), INFER_DATA).unwrap();
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "onto.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "onto.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
     // Entities listing (text & json, kind filter, pagination)
     let o = sparkles(
         dir,
-        &["ontology", "entities", "--loc", "db", "--kind", "Class"],
+        &[
+            "graph", "ontology", "entities", "--store", "db", "--kind", "Class",
+        ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let s = out(&o);
@@ -2523,8 +2674,8 @@ fn entities_entity_and_inferences_over_cli() {
     let o = sparkles(
         dir,
         &[
-            "ontology", "entities", "--loc", "db", "--kind", "Class", "--limit", "2", "--offset",
-            "0", "--format", "json",
+            "graph", "ontology", "entities", "--store", "db", "--kind", "Class", "--limit", "2",
+            "--offset", "0", "--format", "json",
         ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
@@ -2537,10 +2688,11 @@ fn entities_entity_and_inferences_over_cli() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "entity",
             "http://ex.org/Professor",
-            "--loc",
+            "--store",
             "db",
             "--assertions",
         ],
@@ -2557,10 +2709,11 @@ fn entities_entity_and_inferences_over_cli() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "entity",
             "http://ex.org/Professor",
-            "--loc",
+            "--store",
             "db",
             "--assertions",
             "--format",
@@ -2576,22 +2729,52 @@ fn entities_entity_and_inferences_over_cli() {
     // Missing entity fails
     let o = sparkles(
         dir,
-        &["ontology", "entity", "http://ex.org/Missing", "--loc", "db"],
+        &[
+            "graph",
+            "ontology",
+            "entity",
+            "http://ex.org/Missing",
+            "--store",
+            "db",
+        ],
     );
     assert_ne!(o.status.code(), Some(0));
 
     // Offline file check refuses --inferences
-    let o = sparkles(dir, &["ontology", "check", "onto.ttl", "--inferences"]);
+    let o = sparkles(
+        dir,
+        &["graph", "ontology", "check", "onto.ttl", "--inferences"],
+    );
     assert_ne!(o.status.code(), Some(0));
     assert!(err(&o).contains("--inferences"), "{}", err(&o));
 
     // Before materialization: --inferences reports included=false
-    let o = sparkles(dir, &["ontology", "summary", "--loc", "db", "--inferences"]);
+    let o = sparkles(
+        dir,
+        &[
+            "graph",
+            "ontology",
+            "summary",
+            "--store",
+            "db",
+            "--inferences",
+        ],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(out(&o).contains("inferences: none included"), "{}", out(&o));
 
     // Default OFN axioms with --inferences reports freshness on stderr and keeps stdout parseable OFN
-    let o = sparkles(dir, &["ontology", "axioms", "--loc", "db", "--inferences"]);
+    let o = sparkles(
+        dir,
+        &[
+            "graph",
+            "ontology",
+            "axioms",
+            "--store",
+            "db",
+            "--inferences",
+        ],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     assert!(err(&o).contains("inferences: none included"), "{}", err(&o));
     sparkles::owl::ofn_read::parse(&out(&o)).expect("parseable OFN stdout");
@@ -2599,9 +2782,10 @@ fn entities_entity_and_inferences_over_cli() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "summary",
-            "--loc",
+            "--store",
             "db",
             "--inferences",
             "--format",
@@ -2613,11 +2797,32 @@ fn entities_entity_and_inferences_over_cli() {
     assert_eq!(j["inferences"]["included"], false, "{j}");
 
     // Materialize RDFS inferences via `sparkles infer`
-    let o = sparkles(dir, &["infer", "--loc", "db", "--profile", "rdfs"]);
+    let o = sparkles(
+        dir,
+        &[
+            "graph",
+            "reason",
+            "run",
+            "--store",
+            "db",
+            "--profile",
+            "rdfs",
+        ],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
     // Fresh inferences in summary, axioms (OFN & JSON), entities, entity, and check
-    let o = sparkles(dir, &["ontology", "summary", "--loc", "db", "--inferences"]);
+    let o = sparkles(
+        dir,
+        &[
+            "graph",
+            "ontology",
+            "summary",
+            "--store",
+            "db",
+            "--inferences",
+        ],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
     let s = out(&o);
     assert!(s.contains("inferences: rdfs (fresh,"), "{s}");
@@ -2625,9 +2830,10 @@ fn entities_entity_and_inferences_over_cli() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "axioms",
-            "--loc",
+            "--store",
             "db",
             "--inferences",
             "--type",
@@ -2647,9 +2853,10 @@ fn entities_entity_and_inferences_over_cli() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "axioms",
-            "--loc",
+            "--store",
             "db",
             "--inferences",
             "--type",
@@ -2674,10 +2881,11 @@ fn entities_entity_and_inferences_over_cli() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "entity",
             "http://ex.org/Professor",
-            "--loc",
+            "--store",
             "db",
             "--inferences",
             "--format",
@@ -2703,9 +2911,10 @@ fn entities_entity_and_inferences_over_cli() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "check",
-            "--loc",
+            "--store",
             "db",
             "--inferences",
             "--profile",
@@ -2732,9 +2941,10 @@ fn entities_entity_and_inferences_over_cli() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "check",
-            "--loc",
+            "--store",
             "db",
             "--inferences",
             "--profile",
@@ -2750,15 +2960,16 @@ fn entities_entity_and_inferences_over_cli() {
         "@prefix : <http://ex.org/> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\n:Extra a owl:Class .\n",
     )
     .unwrap();
-    let o = sparkles(dir, &["load", "--create", "--loc", "db", "extra.ttl"]);
+    let o = sparkles(dir, &["load", "--create", "--store", "db", "extra.ttl"]);
     assert_eq!(o.status.code(), Some(0), "{}", err(&o));
 
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "axioms",
-            "--loc",
+            "--store",
             "db",
             "--inferences",
             "--type",
@@ -2772,10 +2983,11 @@ fn entities_entity_and_inferences_over_cli() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "entity",
             "http://ex.org/Professor",
-            "--loc",
+            "--store",
             "db",
             "--inferences",
         ],
@@ -2824,7 +3036,7 @@ fn entities_entity_and_inferences_over_remote_server() {
                 "127.0.0.1",
                 "--port",
                 &port.to_string(),
-                "--data",
+                "--input",
                 "data",
             ])
             .env_remove("SPARKLES_AUTH_CONFIG")
@@ -2873,6 +3085,7 @@ fn entities_entity_and_inferences_over_remote_server() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "entities",
             "--server",
@@ -2912,6 +3125,7 @@ fn entities_entity_and_inferences_over_remote_server() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "entity",
             "<urn:item:Professor>",
@@ -2936,6 +3150,7 @@ fn entities_entity_and_inferences_over_remote_server() {
         let o = sparkles(
             dir,
             &[
+                "graph",
                 "ontology",
                 "entity",
                 target_iri,
@@ -2958,6 +3173,7 @@ fn entities_entity_and_inferences_over_remote_server() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "axioms",
             "--server",
@@ -3012,6 +3228,7 @@ fn entities_entity_and_inferences_over_remote_server() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "axioms",
             "--server",
@@ -3035,6 +3252,7 @@ fn entities_entity_and_inferences_over_remote_server() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "entity",
             "ex:Professor",
@@ -3064,6 +3282,7 @@ fn entities_entity_and_inferences_over_remote_server() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "summary",
             "--server",
@@ -3083,6 +3302,7 @@ fn entities_entity_and_inferences_over_remote_server() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "entities",
             "--server",
@@ -3102,6 +3322,7 @@ fn entities_entity_and_inferences_over_remote_server() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "check",
             "--server",
@@ -3144,6 +3365,7 @@ fn entities_entity_and_inferences_over_remote_server() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "axioms",
             "--server",
@@ -3166,6 +3388,7 @@ fn entities_entity_and_inferences_over_remote_server() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "entity",
             "ex:Professor",
@@ -3204,6 +3427,7 @@ fn entities_entity_and_inferences_headerless_remote_ofn() {
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "axioms",
             "--server",
@@ -3276,6 +3500,7 @@ fn entities_entity_and_inferences_remote_prefix_failure_does_not_fall_through() 
     let o = sparkles(
         dir,
         &[
+            "graph",
             "ontology",
             "entity",
             "ex:Professor",
@@ -3338,7 +3563,8 @@ fn classify_counts_by_default() {
     let classify = |set_retired_switch: bool| {
         let mut c = Command::new(BIN);
         c.args([
-            "ontology",
+            "graph",
+            "reason",
             "classify",
             "count.ofn",
             "--allow-unsatisfiable",
@@ -3368,7 +3594,8 @@ fn classify_is_rooted_by_default() {
     let classify = |set_retired_switch: bool| {
         let mut c = Command::new(BIN);
         c.args([
-            "ontology",
+            "graph",
+            "reason",
             "classify",
             "irl1.ofn",
             "--assertions",
@@ -3417,7 +3644,17 @@ fn iri_mode_controls_owl_file_reads() {
         if let Some(mode) = mode {
             cmd.env("SPARKLES_IRI_MODE", mode);
         }
-        cmd.arg("ontology").args(args).output().unwrap()
+        cmd.args([
+            "graph",
+            if args[0] == "classify" {
+                "reason"
+            } else {
+                "ontology"
+            },
+        ])
+        .args(args)
+        .output()
+        .unwrap()
     };
     for path in ["x.ofn", "x.owx"] {
         for mode in [None, Some("strict"), Some("STRICT")] {
