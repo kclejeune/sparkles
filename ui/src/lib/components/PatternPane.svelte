@@ -1,4 +1,5 @@
 <script lang="ts" module>
+  import { formatShortcut, isPlainKey, keymap, matches } from '$lib/keymap';
   import { LayoutStore } from '$lib/pattern-layout';
 
   /** The layout maps of every editor tab, shared by the pane and the result's tab. */
@@ -1168,13 +1169,12 @@
       return;
     }
     if (inField) return;
-    if (mod && !e.altKey && (e.key === 'z' || e.key === 'Z')) {
-      e.preventDefault();
-      if (e.shiftKey) onredo?.();
-      else onundo?.();
-    } else if (mod && !e.altKey && (e.key === 'y' || e.key === 'Y')) {
+    if (matches(e, 'query.redo') || matches(e, 'query.redoAlt')) {
       e.preventDefault();
       onredo?.();
+    } else if (matches(e, 'query.undo')) {
+      e.preventDefault();
+      onundo?.();
     } else if (e.key === 'Escape' && !mod) {
       e.preventDefault();
       if (tapEdge || edgeOpen || nodeOpen || optionsOpen) {
@@ -1190,24 +1190,16 @@
 
   /** The canvas's own keys on the focused element; the pane's keys bubble to `paneKey`. */
   function key(e: KeyboardEvent, el: Focusable | null) {
-    if (
-      planMatch &&
-      planExecuted &&
-      !e.ctrlKey &&
-      !e.metaKey &&
-      !e.altKey &&
-      (e.key === 't' || e.key === 'T')
-    ) {
+    if (planMatch && planExecuted && matches(e, 'query.patternTime')) {
       e.preventDefault();
       planTime = !planTime;
       live = planTime ? 'Showing each operator’s own time' : 'Showing rows';
       return;
     }
-    if (e.ctrlKey || e.metaKey || e.altKey || !canEdit) return;
+    if (!canEdit) return;
     const edge = el && 'edge' in el && el.edge.triple ? el.edge.id : undefined;
     const node = el && 'node' in el ? el.node : undefined;
-    const k = e.key.toLowerCase();
-    if (e.key === 'Delete' || e.key === 'Backspace') {
+    if (isPlainKey(e, 'Delete') || isPlainKey(e, 'Backspace')) {
       if (edge) {
         e.preventDefault();
         apply({ kind: 'delete', edge });
@@ -1238,17 +1230,22 @@
         e.preventDefault();
         apply({ kind: 'delete-node', node: node.id });
       }
-    } else if (k === 'o' && edge) {
+    } else if (matches(e, 'query.patternOptional') && edge) {
       e.preventDefault();
       apply({ kind: 'optional', edge });
-    } else if (k === 'n') {
+    } else if (matches(e, 'query.patternNode')) {
       e.preventDefault();
       void openNode();
-    } else if (k === 'e') {
+    } else if (matches(e, 'query.patternEdge')) {
       e.preventDefault();
       if (node?.kind === 'group') openEdgeIn(node.id, false);
       else void openEdge(node && ends.some((x) => x.id === node.id) ? node.id : undefined);
-    } else if (k === 'f' && node?.kind === 'var' && !node.fromLocked && !node.waiting) {
+    } else if (
+      matches(e, 'query.patternFilter') &&
+      node?.kind === 'var' &&
+      !node.fromLocked &&
+      !node.waiting
+    ) {
       e.preventDefault();
       selected = { node };
       intent = 'filter';
@@ -1416,7 +1413,7 @@
           phone
             ? startTapEdge()
             : openEdge(selected && 'node' in selected ? selected.node.id : undefined)}
-        title="Add an edge (E)"
+        title="Add an edge ({formatShortcut(keymap['query.patternEdge'])})"
       >
         <Icon name="plus" size={13} /> Edge
       </button>

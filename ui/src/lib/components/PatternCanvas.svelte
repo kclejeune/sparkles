@@ -27,6 +27,7 @@
   // every known node fixed, seeded next to their first placed neighbour. The canvas is one
   // focus stop; inside it the keyboard moves through the elements in text order (§2.5).
   import { onDestroy, onMount } from 'svelte';
+  import { matches } from '$lib/keymap';
   import type { Drawing, PEdge, PNode } from '$lib/pattern';
   import { describe, textOrder } from '$lib/pattern';
   import type { Layout } from '$lib/pattern-layout';
@@ -877,14 +878,8 @@
       onselect?.(el);
       return;
     }
-    // J moves through the join badges in the order the plan runs them
-    if (
-      (e.key === 'j' || e.key === 'J') &&
-      overlay?.joins.length &&
-      !e.ctrlKey &&
-      !e.metaKey &&
-      !e.altKey
-    ) {
+    // J / Shift+J moves through the join badges in the order the plan runs them
+    if (overlay?.joins.length && matches(e, 'query.patternJoin', { ignoreShift: true })) {
       e.preventDefault();
       const list = overlay.joins;
       const id = el && 'node' in el ? el.node.id : null;

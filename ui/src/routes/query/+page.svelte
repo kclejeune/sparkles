@@ -7,7 +7,8 @@
   import { onDestroy, onMount, tick, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
-  import { keymap, matches } from '$lib/keymap';
+  import { hasOpenModal, isMacPlatform, keymap, matches } from '$lib/keymap';
+  import { Kbd } from '$components/ui/kbd';
   import { launcher, useCommands, useProvider } from '$lib/launcher.svelte';
   import { askThread, useAskContext } from '$lib/ask-thread.svelte';
   import { branchProvider } from '$lib/palette.svelte';
@@ -3788,10 +3789,21 @@
     if (navigation?.link) openLink(navigation.link);
     const onKey = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement | null;
-      if (e.defaultPrevented || el?.closest?.('dialog')) return;
+      if (e.defaultPrevented || launcher.open || hasOpenModal() || el?.closest?.('dialog')) return;
       if (e.key === 'Escape' && (savedOpen || optionsOpen || formatMenuOpen)) {
         e.preventDefault();
         savedOpen = optionsOpen = formatMenuOpen = false;
+        return;
+      }
+      // Mod+Enter runs the active query from anywhere on the Query page (outside other inputs/dialogs)
+      if (
+        matches(e, 'query.run') &&
+        !el?.closest?.('input, textarea, select, [contenteditable], .cm-editor')
+      ) {
+        if (!e.repeat && canRun('editor')) {
+          e.preventDefault();
+          void runCommand('editor');
+        }
         return;
       }
       // Alt+P outside the editor (whose own keymap has it): the pane, or back to the editor
@@ -3829,7 +3841,7 @@
     };
   });
 
-  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
+  const isMac = isMacPlatform();
   let qtabsEl: HTMLDivElement | undefined = $state();
   // Keep the active query tab scrolled into view when switching or adding tabs.
   $effect(() => {
@@ -4385,7 +4397,7 @@
           >
             <Icon name="play" size={12} />
             {kind === 'UPDATE' ? 'Run update' : 'Run'}
-            <span class="kbd">{isMac ? '⌘' : 'Ctrl'}↵</span>
+            <Kbd binding="query.run" variant="on-primary" size="xs" hideOnTouch class="kbd" />
           </button>
         {/if}
       </div>
@@ -4668,7 +4680,7 @@
           {/if}
         {/if}
         <p class="faint">
-          {isMac ? '⌘' : 'Ctrl'}+Enter in the editor runs its text. Type a prefix like
+          <Kbd binding="query.run" size="xs" /> runs the active query. Type a prefix like
           <span class="mono">foaf:</span> for completions; missing PREFIX lines are added for you.
         </p>
       </div>

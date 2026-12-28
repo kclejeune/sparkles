@@ -5,6 +5,7 @@
   // the top of the page, sticky under the top bar, and on a phone at the bottom of the
   // screen in thumb reach (`variant="bottom"`). A protected branch asks for a session.
   import Icon from '$components/Icon.svelte';
+  import { formatShortcut, keymap } from '$lib/keymap';
 
   let {
     variant,
@@ -43,9 +44,8 @@
     ondone: () => void;
   } = $props();
 
-  const mod = typeof navigator !== 'undefined' && /Mac|iP(hone|ad)/.test(navigator.platform);
-  const undoKey = mod ? '⌘Z' : 'Ctrl+Z';
-  const redoKey = mod ? '⇧⌘Z' : 'Ctrl+Shift+Z';
+  const undoKey = formatShortcut(keymap['browse.undo']);
+  const redoKey = formatShortcut(keymap['browse.redo']);
   const hint = $derived(
     error ??
       notice ??

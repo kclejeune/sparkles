@@ -17,6 +17,7 @@
   import { errorMessage } from '$lib/api';
   import { auth } from '$lib/auth.svelte';
   import { entityProvider } from '$lib/entity-search';
+  import { formatShortcut, hasOpenModal, isMacPlatform, keymap, shortcutTokens } from '$lib/keymap';
   import {
     commandWrites,
     defaultActiveIndex,
@@ -26,7 +27,6 @@
     launcher,
     MODES,
     parseMode,
-    shortcutKeys,
     type LauncherGroup,
     type LauncherItem,
     type LauncherMode,
@@ -43,6 +43,7 @@
   import { loadRecent, recentKey, recordRecent } from '$lib/recents';
   import DatasetMenu from './DatasetMenu.svelte';
   import Icon from './Icon.svelte';
+  import { Kbd } from './ui/kbd';
 
   const uid = $props.id();
   const listId = `launcher-list-${uid}`;
@@ -77,7 +78,8 @@
   let pendingKey: string | null = null;
   /** Where the focus was before the keys opened the launcher. */
   let returnTo: HTMLElement | null = null;
-  const mac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
+  const mac = isMacPlatform();
+  const paletteHint = formatShortcut(keymap['global.palette'], mac);
 
   const base = resolve('/').replace(/\/$/, '');
   const ds = $derived(app.current);
@@ -129,7 +131,14 @@
     launcher.bindFocus(() => void focusField());
     const onKey = (e: KeyboardEvent) => {
       if (!isLauncherKey(e)) return;
-      if (document.querySelector('dialog[open]')) return;
+      if (hasOpenModal()) {
+        // Prevent browser default on Ctrl/Cmd+K inside a dialog without opening the launcher.
+        if (isPaletteKey(e)) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+        return;
+      }
       const a = document.activeElement;
       const inside = a instanceof HTMLElement && !!root?.contains(a);
       // `/` on a page with a search of its own focuses that one
@@ -616,7 +625,7 @@
     class="btn ghost icon opener"
     aria-label="Open search"
     aria-expanded={launcher.open}
-    title="Search ({mac ? '⌘' : 'Ctrl+'}K)"
+    title="Search ({paletteHint})"
     onclick={() => {
       returnTo = opener ?? null;
       void focusField();
@@ -648,7 +657,7 @@
         {onkeydown}
       />
       {#if busy}<span class="spinner"></span>{/if}
-      <kbd class="hint" aria-hidden="true">{mac ? '⌘' : 'Ctrl'} K</kbd>
+      <span class="hint" aria-hidden="true"><Kbd binding="global.palette" {mac} size="xs" /></span>
     </label>
   </div>
 
@@ -706,10 +715,10 @@
                     {#if it.writes}
                       <span class="badge danger">{it.tag ?? 'write'}</span>
                     {/if}
-                    {#if it.shortcut}{@const keys = shortcutKeys(it.shortcut, mac)}<span
+                    {#if it.shortcut}{@const keys = shortcutTokens(it.shortcut, mac)}<span
                         class="sr-only">, shortcut {keys.join(' ')}</span
                       ><span class="keys" aria-hidden="true"
-                        >{#each keys as k, ki (ki)}<kbd>{k}</kbd>{/each}</span
+                        ><Kbd chord={it.shortcut} {mac} size="xs" /></span
                       >{:else if it.tag && !it.writes}<span class="count-badge tag">{it.tag}</span
                       >{/if}
                   </span>

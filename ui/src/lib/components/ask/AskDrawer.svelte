@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { keymap, matches } from '$lib/keymap';
+  import { hasOpenModal, keymap, matches } from '$lib/keymap';
   // The Ask drawer (C18 §6.2): the app's one thread docked beside any page. At 1200 px and
   // wider it is a column of the shell and the page narrows; at medium widths it lies over
   // the page's right side, and the page stays usable; on a phone it is a bottom sheet over
@@ -35,7 +35,7 @@
         matches(e, 'ask.open') &&
         !el?.closest?.('input, textarea, select, [contenteditable], .cm-editor')
       ) {
-        if (!askThread.canAsk || e.defaultPrevented || el?.closest?.('dialog')) return;
+        if (!askThread.canAsk || e.defaultPrevented || launcher.open || hasOpenModal()) return;
         e.preventDefault();
         if (onAskPage) askThread.focus();
         else askThread.show();

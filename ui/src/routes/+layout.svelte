@@ -18,6 +18,7 @@
   import Toasts from '$components/Toasts.svelte';
   import TopBar from '$components/TopBar.svelte';
   import AskDrawer from '$components/ask/AskDrawer.svelte';
+  import KeyboardShortcutsDialog from '$components/KeyboardShortcutsDialog.svelte';
 
   let { children } = $props();
   provideUploadDrafts();
@@ -84,6 +85,7 @@
       {@render children()}
     </main>
     <AskDrawer />
+    <KeyboardShortcutsDialog />
   </div>
 {/if}
 

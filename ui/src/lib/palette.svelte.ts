@@ -1,4 +1,5 @@
 import { keymap } from './keymap';
+import { shortcutsSheet } from './shortcuts.svelte';
 // The command palette's own sources (ROADMAP item 631, docs/visualization/README.md, "App
 // shell"): the commands pages register, the pages of the shell, the datasets, the open
 // dataset's saved queries and a page's branches. Each is a launcher provider
@@ -309,38 +310,67 @@ export function shellCommands(
     active: () => app.theme !== t,
     run: () => app.setTheme(t),
   });
+  const density = (d: 'comfortable' | 'compact', label: string): LauncherCommand => ({
+    id: `density.${d}`,
+    label: `Density: ${label}`,
+    group: 'global',
+    icon: 'sliders',
+    keywords: ['spacing', 'layout', 'display', d],
+    active: () => app.density !== d,
+    run: () => app.setDensity(d),
+  });
   return [
+    {
+      id: 'global.shortcuts',
+      label: 'Keyboard shortcuts',
+      group: 'global',
+      icon: 'info',
+      shortcut: keymap['global.shortcuts'],
+      keywords: ['shortcuts', 'keyboard', 'help', 'hotkeys', 'keys', 'bindings'],
+      run: () => shortcutsSheet.show(),
+    },
     {
       id: 'dataset.switch',
       label: 'Switch dataset or branch…',
+      subtitle: 'Type # in search',
       group: 'global',
       icon: 'swap',
-      shortcut: keymap['dataset.switch'],
       keywords: ['open dataset', 'change'],
       active: () => app.datasets.length > 0,
-      run: { query: keymap['dataset.switch'] },
+      run: { query: '#' },
     },
     {
       id: 'saved.open',
       label: 'Open saved query…',
+      subtitle: 'Type ? in search',
       group: 'global',
       icon: 'code',
-      shortcut: keymap['saved.open'],
       keywords: ['stored queries'],
       active: () => !!ds(),
-      run: { query: keymap['saved.open'] },
+      run: { query: '?' },
     },
     theme('light', 'light'),
     theme('dark', 'dark'),
     theme('system', 'follow the system'),
+    density('comfortable', 'comfortable'),
+    density('compact', 'compact'),
+    {
+      id: 'iris.label',
+      label: 'Show entity labels',
+      group: 'global',
+      icon: 'code',
+      keywords: ['iri', 'labels', 'names', 'display'],
+      active: () => iriForm.mode !== 'label',
+      run: () => iriForm.update('label'),
+    },
     {
       id: 'iris.full',
       label: 'Show full IRIs',
       group: 'global',
       icon: 'code',
       keywords: ['iri', 'prefixed names', 'curie', 'namespace'],
-      active: () => !iriForm.full,
-      run: () => iriForm.set(true),
+      active: () => iriForm.mode !== 'iri',
+      run: () => iriForm.update('iri'),
     },
     {
       id: 'iris.prefixed',
@@ -348,8 +378,8 @@ export function shellCommands(
       group: 'global',
       icon: 'code',
       keywords: ['iri', 'prefixed names', 'curie', 'namespace'],
-      active: () => iriForm.full,
-      run: () => iriForm.set(false),
+      active: () => iriForm.mode !== 'prefixed',
+      run: () => iriForm.update('prefixed'),
     },
     {
       id: 'go.settings',

@@ -17,6 +17,7 @@
   import { previewMutation } from '$lib/graphql-api';
   import { GraphqlConfigState } from '$lib/graphql-config.svelte';
   import { GraphqlPageState, type GraphqlReasoning } from '$lib/graphql-page.svelte';
+  import { formatShortcut, keymap } from '$lib/keymap';
   import { REASONING_CHOICES } from '$lib/reasoning-choice';
   import { reasoningPref } from '$lib/reasoning-pref.svelte';
   import type { Revision } from '$lib/reviewed-revision';
@@ -206,7 +207,7 @@
               <button
                 class="btn sm primary"
                 disabled={!!denied || !!ctrl.problem}
-                title={denied ?? ctrl.problem ?? 'Ctrl+Enter'}
+                title={denied ?? ctrl.problem ?? formatShortcut(keymap['query.run'])}
                 onclick={() => run()}
                 ><Icon name="play" size={12} /> {mutation ? 'Run mutation' : 'Run'}</button
               >

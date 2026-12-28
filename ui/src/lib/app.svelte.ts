@@ -7,12 +7,17 @@ import type { TabQuestion } from './ask';
 import { WELL_KNOWN, type PrefixMap } from './rdf';
 import { loadRaw, saveRaw } from './storage';
 
-type Theme = 'system' | 'light' | 'dark';
+export type Theme = 'system' | 'light' | 'dark';
+export type Density = 'comfortable' | 'compact';
 
 function savedTheme(): Theme {
   // Match the pre-paint script, including an old 'auto' value or corrupt storage.
   const value = loadRaw('sparkles.theme');
   return value === 'light' || value === 'dark' ? value : 'system';
+}
+
+function savedDensity(): Density {
+  return loadRaw('sparkles.density') === 'compact' ? 'compact' : 'comfortable';
 }
 
 type PendingQuery = {
@@ -71,6 +76,7 @@ class AppState {
   checkedAt = $state<number | null>(null);
   lastPingMs = $state<number | null>(null);
   theme = $state<Theme>(savedTheme());
+  density = $state<Density>(savedDensity());
   /** Prefix maps per dataset (well-known ∪ server-provided). */
   prefixMaps = $state<Record<string, PrefixMap>>({});
   /** Local names of predicates and classes per dataset, for autocomplete. */
@@ -141,8 +147,19 @@ class AppState {
   setTheme(t: Theme) {
     this.theme = t;
     saveRaw('sparkles.theme', t === 'system' ? null : t);
-    if (t === 'system') delete document.documentElement.dataset.theme;
-    else document.documentElement.dataset.theme = t;
+    if (typeof document !== 'undefined') {
+      if (t === 'system') delete document.documentElement.dataset.theme;
+      else document.documentElement.dataset.theme = t;
+    }
+  }
+
+  setDensity(d: Density) {
+    this.density = d;
+    saveRaw('sparkles.density', d === 'comfortable' ? null : d);
+    if (typeof document !== 'undefined') {
+      if (d === 'comfortable') delete document.documentElement.dataset.density;
+      else document.documentElement.dataset.density = d;
+    }
   }
 
   #datasetsJson = '';

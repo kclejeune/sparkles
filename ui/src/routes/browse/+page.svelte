@@ -22,6 +22,7 @@
   import * as api from '$lib/api';
   import { app, toasts } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
+  import { hasOpenModal, isPlainKey, matches } from '$lib/keymap';
   import { branchAccess } from '$lib/workbench/access.svelte';
   import { branchParam, branchPath, MAIN, onBranch } from '$lib/branches';
   import {
@@ -1190,35 +1191,36 @@
     );
   };
   /** A dialog or the palette has the keyboard. */
-  const covered = () => launcher.open || !!document.querySelector('dialog[open]');
+  const covered = () => launcher.open || hasOpenModal();
   onMount(() => {
     const key = (e: KeyboardEvent) => {
       if (e.defaultPrevented || covered()) return;
-      const mod = e.ctrlKey || e.metaKey;
-      if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's') {
+      if (matches(e, 'browse.save')) {
         if (!editing) return;
         e.preventDefault();
         previewForm();
         return;
       }
-      if (mod || e.altKey || inText(e.target)) return;
-      if (e.key === 'Escape' && editing) {
+      if (inText(e.target)) return;
+      if (isPlainKey(e, 'Escape') && editing) {
         e.preventDefault();
         leaveEdit();
         return;
       }
-      if (e.shiftKey || !term || !canEdit) return;
-      const k = e.key.toLowerCase();
-      if (k === 'e' && !editing) {
+      if (!term || !canEdit) return;
+      if (matches(e, 'browse.edit') && !editing) {
         e.preventDefault();
         setEdit(true);
-      } else if (k === 's') {
+      } else if (matches(e, 'browse.synonym')) {
         e.preventDefault();
         void focusAdd('synonym');
-      } else if (k === 'p' && (isSkos ? treeKind === 'concept' : parentsEditable(treeKind))) {
+      } else if (
+        matches(e, 'browse.parent') &&
+        (isSkos ? treeKind === 'concept' : parentsEditable(treeKind))
+      ) {
         e.preventDefault();
         void focusAdd('parent');
-      } else if (k === 'a' && !isSkos) {
+      } else if (matches(e, 'browse.axiom') && !isSkos) {
         e.preventDefault();
         void focusAdd('axiom');
       }

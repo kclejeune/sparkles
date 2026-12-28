@@ -253,6 +253,17 @@
   --scrim: rgba(0, 0, 0, 0.5);
 }
 
+/* Compact density tightens control, toolbar, and row heights on fine-pointer desktops. */
+:root[data-density='compact'] {
+  --ctl-h: 26px;
+  --ctl-h-sm: 22px;
+  --gutter: 16px;
+  --gap: 12px;
+  --toolbar-h: 38px;
+  --panel-head-h: 38px;
+  --row-h: 22px;
+}
+
 @media (max-width: 1199px) {
   :root {
     --rail-w: 56px;

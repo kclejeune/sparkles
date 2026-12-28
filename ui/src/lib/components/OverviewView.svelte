@@ -32,6 +32,7 @@
   import { ApiError, type ClassProfile, type GroupsAnswer, type GroupsBy } from '$lib/api';
   import { fmtCompact, fmtInt } from '$lib/format';
   import { shortLabel } from '$lib/graph';
+  import { formatShortcut, hasOpenModal, isPlainKey, keymap, matches } from '$lib/keymap';
   import * as gr from '$lib/graphrag';
   import type { PrefixMap } from '$lib/rdf';
   import { countsText, markOf, seqOf } from '$lib/diff-graph';
@@ -742,10 +743,10 @@
   });
 
   function onKey(e: KeyboardEvent) {
+    if (hasOpenModal()) return;
     if ((e.target as HTMLElement)?.closest?.('input, textarea, select, [contenteditable]')) return;
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
     // Shift+H: the overview through time
-    if ((e.key === 'H' || e.key === 'h') && e.shiftKey) {
+    if (matches(e, 'explore.graphHistory')) {
       if (communities) return;
       e.preventDefault();
       if (timeOpen) closeTime();
@@ -755,10 +756,10 @@
       }
       return;
     }
-    if (e.key === 'l' || e.key === 'L') {
+    if (matches(e, 'explore.overviewList')) {
       e.preventDefault();
       listView = !listView;
-    } else if (e.key === 'Backspace' && path.length) {
+    } else if (isPlainKey(e, 'Backspace') && path.length) {
       e.preventDefault();
       closeTo(path.length - 1);
     }
@@ -922,7 +923,9 @@
           class="btn sm"
           aria-pressed={timeOpen}
           aria-label="Overview history"
-          title="Move the overview through the commits (Shift+H)"
+          title="Move the overview through the commits ({formatShortcut(
+            keymap['explore.graphHistory'],
+          )})"
           onclick={() => (timeOpen ? closeTime() : ((timeKey = '|'), (timeOpen = true)))}
           ><Icon name="clock" size={13} /><span class="lbl">History</span></button
         >
@@ -931,7 +934,7 @@
         class="btn sm"
         aria-pressed={listView}
         onclick={() => (listView = !listView)}
-        title="List view (L)"
+        title="List view ({formatShortcut(keymap['explore.overviewList'])})"
         aria-label="List"><Icon name="table" size={13} /><span class="lbl">List</span></button
       >
       {#if !listView && webgl && !failReason}

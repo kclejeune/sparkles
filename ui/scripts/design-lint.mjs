@@ -53,7 +53,16 @@ const SPACING_PROPS = new Set([
   'column-gap',
 ]);
 
-const GLOBAL_KEYMAP_SCOPES = new Set(['search', 'dataset', 'saved', 'ask', 'lens', 'validation']);
+const GLOBAL_KEYMAP_SCOPES = new Set([
+  'global',
+  'nav',
+  'search',
+  'dataset',
+  'saved',
+  'ask',
+  'lens',
+  'validation',
+]);
 
 const SHORTCUT_EXEMPT_FILES = new Set([
   'src/lib/keymap.ts',

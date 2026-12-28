@@ -5,6 +5,8 @@
 // An edit is previewed as a dry run and committed with `If-Match` by OntoPreview, and an
 // undo or a redo is a revert of the commit it takes back.
 import * as api from './api';
+import { hasOpenModal, matches } from './keymap';
+import { isTypingTarget, launcher } from './launcher.svelte';
 import { toasts } from './app.svelte';
 import { MAIN, validBranchName } from './branches';
 import { followCommits } from './changes-feed';
@@ -181,16 +183,17 @@ export class EditSession {
     };
   }
 
-  /** Ctrl+Z and Ctrl+Shift+Z outside text fields, unless `readonly()`. Returns the removal. */
+  /** Mod+Z and Mod+Shift+Z outside text fields and modals, unless `readonly()`. Returns the removal. */
   keys(readonly: () => boolean): () => void {
     const key = (e: KeyboardEvent) => {
-      const el = e.target as HTMLElement | null;
-      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable))
-        return;
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !readonly()) {
+      if (e.defaultPrevented || launcher.open || hasOpenModal() || isTypingTarget(e.target)) return;
+      if (readonly()) return;
+      if (matches(e, 'ontology.redo')) {
         e.preventDefault();
-        if (e.shiftKey) this.redoLast();
-        else this.undoLast();
+        this.redoLast();
+      } else if (matches(e, 'ontology.undo')) {
+        e.preventDefault();
+        this.undoLast();
       }
     };
     window.addEventListener('keydown', key);

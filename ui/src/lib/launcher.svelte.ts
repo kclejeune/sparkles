@@ -9,7 +9,7 @@
 // sources and commands (lib/palette.svelte.ts).
 
 import { onMount, tick } from 'svelte';
-import { keymap, matches, type Binding } from './keymap';
+import { hasOpenModal, keymap, matches, shortcutTokens, type Binding } from './keymap';
 
 /** One row of the launcher's list. */
 export interface LauncherItem {
@@ -300,20 +300,9 @@ export function usePageSearch(focus: () => boolean | void) {
   onMount(() => launcher.pageSearch(focus));
 }
 
-const KEY_NAMES: Record<string, [mac: string, other: string]> = {
-  mod: ['⌘', 'Ctrl'],
-  ctrl: ['⌃', 'Ctrl'],
-  alt: ['⌥', 'Alt'],
-  shift: ['⇧', 'Shift'],
-  enter: ['↵', 'Enter'],
-};
-
 /** The keys of a shortcut such as `Shift+Alt+F` as the platform names them. */
 export function shortcutKeys(shortcut: string, mac: boolean): string[] {
-  return shortcut.split('+').map((k) => {
-    const n = KEY_NAMES[k.toLowerCase()];
-    return n ? n[mac ? 0 : 1] : k.length === 1 ? k.toUpperCase() : k;
-  });
+  return shortcutTokens(shortcut, mac);
 }
 
 /** Whether `e` happened in a place where `/` types a character. */
@@ -387,13 +376,7 @@ export function useKeymap(
   useCommands(() => commands.map((c) => ({ ...c, shortcut: keymap[c.id] })));
   onMount(() => {
     function keydown(e: KeyboardEvent) {
-      if (
-        e.repeat ||
-        launcher.open ||
-        document.querySelector('dialog[open]') ||
-        isTypingTarget(e.target)
-      )
-        return;
+      if (e.repeat || launcher.open || hasOpenModal() || isTypingTarget(e.target)) return;
       const command = commands.find(
         (c) => matches(e, c.id) && (!c.active || c.active()) && (!c.accepts || c.accepts(e)),
       );
