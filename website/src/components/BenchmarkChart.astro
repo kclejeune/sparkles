@@ -10,7 +10,7 @@
  * caveats stay readable.
  */
 import { withBase } from "@cloudflare/nimbus-docs/runtime";
-import { barWidthPercent, type BenchmarkChart as ChartData } from "@/lib/benchmark-charts";
+import { barWidthPercent, isTrailingBadge, type BenchmarkChart as ChartData } from "@/lib/benchmark-charts";
 
 interface Props {
   chart: ChartData;
@@ -28,8 +28,18 @@ const barHeight = 9;
 const barY = (svgRowHeight - barHeight) / 2;
 const gradPrefix = `sp-bar-grad-${chart.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
 const titleId = `sp-chart-title-${chart.id}`;
-const tied = chart.badge?.startsWith("Tie with ");
-const badgeTone = tied ? "neutral" : (chart.badgeTone ?? "brand");
+const tied = Boolean(chart.badge?.startsWith("Tie with "));
+const trailing = !tied && isTrailingBadge(chart.badge);
+const badgeTone = tied ? "neutral" : trailing ? "caution" : (chart.badgeTone ?? "brand");
+const leaderIdx = trailing
+  ? chart.bars.reduce((bestIdx, bar, idx) => {
+      if (bar.missing || bar.highlight || bar.value <= 0) return bestIdx;
+      if (bestIdx === -1) return idx;
+      const best = chart.bars[bestIdx]!;
+      const better = chart.direction === "lower" ? bar.value < best.value : bar.value > best.value;
+      return better ? idx : bestIdx;
+    }, -1)
+  : -1;
 const isWide = wide || chart.bars.length >= 7;
 const hasDetails = chart.bars.some((b) => Boolean(b.detail));
 const listAriaLabel = `${chart.title} (${chart.subtitle}, ${scale === "log" ? "logarithmic" : "linear"} scale)`;
@@ -43,6 +53,7 @@ const listAriaLabel = `${chart.title} (${chart.subtitle}, ${scale === "log" ? "l
   data-chart-id={chart.id}
   data-chart-scale={scale}
   data-chart-direction={chart.direction}
+  data-chart-trailing={trailing ? "true" : undefined}
   aria-labelledby={titleId}
 >
   <div class="flex flex-wrap items-start justify-between gap-3">
@@ -64,7 +75,7 @@ const listAriaLabel = `${chart.title} (${chart.subtitle}, ${scale === "log" ? "l
             "inline-flex items-center rounded-full px-2 py-0.5 font-mono text-[0.6875rem] font-medium leading-4",
             badgeTone === "brand" && "sp-badge-brand",
             badgeTone === "neutral" && "sp-badge-neutral",
-            badgeTone === "caution" && "sp-badge-caution",
+            badgeTone === "caution" && (trailing ? "sp-badge-trailing" : "sp-badge-caution"),
           ]}
         >
           {chart.badge}
@@ -77,12 +88,16 @@ const listAriaLabel = `${chart.title} (${chart.subtitle}, ${scale === "log" ? "l
     {chart.bars.map((bar, idx) => {
       const state = bar.missing ? "missing" : bar.value === 0 ? "zero" : "value";
       const pct = state === "value" ? barWidthPercent(bar.value, values, scale, chart.maxValue) : 0;
-      const featured = !tied && !bar.missing && Boolean(bar.highlight);
+      const isTrailingBar = trailing && !bar.missing && Boolean(bar.highlight);
+      const isLeaderBar = trailing && idx === leaderIdx;
+      const featured = !tied && !trailing && !bar.missing && Boolean(bar.highlight);
       const gradId = `${gradPrefix}-${idx}`;
       return (
         <li
           class="sp-bar-row"
           data-bar-featured={featured ? "true" : undefined}
+          data-bar-trailing={isTrailingBar ? "true" : undefined}
+          data-bar-leader={isLeaderBar ? "true" : undefined}
           data-bar-state={state}
         >
           <div
@@ -97,7 +112,11 @@ const listAriaLabel = `${chart.title} (${chart.subtitle}, ${scale === "log" ? "l
               <span
                 class:list={[
                   "sp-bar-name text-xs leading-snug",
-                  featured ? "font-semibold text-foreground" : "text-muted-foreground",
+                  featured || isLeaderBar
+                    ? "font-semibold text-foreground"
+                    : isTrailingBar
+                      ? "font-medium sp-bar-trailing-text"
+                      : "text-muted-foreground",
                 ]}
               >
                 {bar.label}
@@ -163,7 +182,16 @@ const listAriaLabel = `${chart.title} (${chart.subtitle}, ${scale === "log" ? "l
                   rx={barHeight / 2}
                   ry={barHeight / 2}
                   fill={featured ? `url(#${gradId})` : undefined}
-                  class:list={["sp-bar-fill", featured ? "sp-bar-featured" : "sp-bar-peer"]}
+                  class:list={[
+                    "sp-bar-fill",
+                    featured
+                      ? "sp-bar-featured"
+                      : isTrailingBar
+                        ? "sp-bar-trailing"
+                        : isLeaderBar
+                          ? "sp-bar-leader"
+                          : "sp-bar-peer",
+                  ]}
                 />
               )}
             </svg>
@@ -172,7 +200,11 @@ const listAriaLabel = `${chart.title} (${chart.subtitle}, ${scale === "log" ? "l
           <div
             class:list={[
               "sp-bar-value font-mono text-xs tabular-nums whitespace-nowrap",
-              featured ? "font-semibold text-foreground" : "text-muted-foreground",
+              featured || isLeaderBar
+                ? "font-semibold text-foreground"
+                : isTrailingBar
+                  ? "font-medium sp-bar-trailing-text"
+                  : "text-muted-foreground",
             ]}
           >
             {bar.display}
@@ -322,6 +354,16 @@ const listAriaLabel = `${chart.title} (${chart.subtitle}, ${scale === "log" ? "l
   .sp-bar-peer {
     fill: color-mix(in oklch, var(--nb-muted-foreground) 45%, var(--nb-border-strong));
   }
+  .sp-bar-leader {
+    fill: color-mix(in oklch, var(--nb-foreground) 72%, var(--nb-muted-foreground));
+  }
+  .sp-bar-trailing {
+    fill: color-mix(in oklch, var(--nb-danger) 58%, var(--nb-warning));
+    opacity: 0.78;
+  }
+  .sp-bar-trailing-text {
+    color: color-mix(in oklch, var(--nb-danger-foreground) 65%, var(--nb-foreground));
+  }
   .sp-bar-zero {
     fill: var(--nb-muted-foreground);
   }
@@ -351,8 +393,13 @@ const listAriaLabel = `${chart.title} (${chart.subtitle}, ${scale === "log" ? "l
     border: 1px solid var(--nb-border);
   }
   .sp-badge-caution {
-    background: var(--nb-warning-muted);
-    color: var(--nb-warning-foreground);
-    border: 1px solid color-mix(in oklch, var(--nb-warning) 28%, transparent);
+    background: color-mix(in oklch, var(--nb-danger) 10%, var(--nb-warning-muted));
+    color: color-mix(in oklch, var(--nb-danger-foreground) 45%, var(--nb-warning-foreground));
+    border: 1px solid color-mix(in oklch, var(--nb-danger) 28%, var(--nb-warning));
+  }
+  .sp-badge-trailing {
+    background: var(--nb-danger-muted);
+    color: var(--nb-danger-foreground);
+    border: 1px solid color-mix(in oklch, var(--nb-danger) 32%, transparent);
   }
 </style>

@@ -19,6 +19,7 @@ import {
   getInlineChart,
   inlineChartMarkdown,
   invalidateBenchmarkCharts,
+  isTrailingBadge,
   logDotPositionPercent,
   parseLeadingNumber,
   parsePositivePlainDecimal,
@@ -474,7 +475,61 @@ describe("benchmark-charts extraction", () => {
     assert.match(source, /barWidthPercent\(bar\.value,\s*values,\s*scale,\s*chart\.maxValue\)/);
     assert.match(source, /scale === "linear"/, "linear quarter gridlines must be omitted on log charts");
     assert.match(source, /var\(--nb-brand\)/);
+    assert.match(source, /var\(--nb-danger\)/);
+    assert.match(source, /isTrailingBadge/);
+    assert.match(source, /data-chart-trailing/);
+    assert.match(source, /data-bar-leader/);
+    assert.match(source, /data-bar-trailing/);
+    assert.match(source, /sp-badge-trailing/);
+    assert.match(source, /sp-bar-trailing/);
+    assert.match(source, /sp-bar-leader/);
     assert.match(source, /\[data-mode="dark"\]/);
+  });
+
+  test("every trailing benchmark chart uses caution tone and writes-churn-10m reflects durability difference", () => {
+    assert.equal(isTrailingBadge("2.0× above QLever"), true);
+    assert.equal(isTrailingBadge("1.7× below Oxigraph"), true);
+    assert.equal(isTrailingBadge("1.4× vs QLever"), false);
+    assert.equal(isTrailingBadge("Tie with QLever"), false);
+    assert.equal(isTrailingBadge(undefined), false);
+
+    let trailingCount = 0;
+    for (const pageId of BENCHMARK_CHART_PAGE_IDS) {
+      const section = getBenchmarkCharts(pageId)!;
+      const charts = section.tabs ? section.tabs.flatMap((t) => t.charts) : (section.charts ?? []);
+      for (const chart of charts) {
+        if (!isTrailingBadge(chart.badge)) continue;
+        trailingCount += 1;
+        assert.equal(
+          chart.badgeTone,
+          "caution",
+          `${pageId}/${chart.id} (${chart.badge}) must set badgeTone: "caution"`,
+        );
+      }
+    }
+    assert.ok(trailingCount >= 30, `expected all trailing charts covered, got ${trailingCount}`);
+
+    for (const [pageId, id] of [
+      ["benchmarks/bsbm", "bsbm-bi-q3"],
+      ["benchmarks/bsbm", "bsbm-bi-q4"],
+      ["benchmarks/bsbm", "bsbm-bi-q6"],
+      ["benchmarks/owl-rl-ql", "reas-lubm-q9"],
+      ["benchmarks/full-text", "ft-10m-common-count"],
+      ["benchmarks/full-text", "ft-10m-highlight"],
+      ["benchmarks/full-text", "ft-1m-highlight"],
+      ["benchmarks/writes", "writes-churn-1m"],
+      ["benchmarks/writes", "writes-churn-10m"],
+    ] as const) {
+      const section = getBenchmarkCharts(pageId)!;
+      const charts = section.tabs ? section.tabs.flatMap((t) => t.charts) : (section.charts ?? []);
+      const chart = charts.find((c) => c.id === id)!;
+      assert.equal(chart.badgeTone, "caution", `${id} must have badgeTone "caution"`);
+    }
+
+    const writesCharts = getBenchmarkCharts("benchmarks/writes")!.tabs!.flatMap((t) => t.charts);
+    const churn10m = writesCharts.find((c) => c.id === "writes-churn-10m")!;
+    assert.equal(churn10m.subtitle, "Higher is better · commits/s (durability differs)");
+    assert.doesNotMatch(churn10m.subtitle, /tie with/i);
   });
 
   test("spatial, graph, memory and natural-language headlines and highlights match named plotted cases", () => {

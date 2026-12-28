@@ -636,8 +636,8 @@ function laneOffset(seriesId: string, index: number): number {
     border: 1px solid var(--nb-border);
   }
   .sp-badge-caution {
-    background: var(--nb-warning-muted);
-    color: var(--nb-warning-foreground);
-    border: 1px solid color-mix(in oklch, var(--nb-warning) 28%, transparent);
+    background: color-mix(in oklch, var(--nb-danger) 10%, var(--nb-warning-muted));
+    color: color-mix(in oklch, var(--nb-danger-foreground) 45%, var(--nb-warning-foreground));
+    border: 1px solid color-mix(in oklch, var(--nb-danger) 28%, var(--nb-warning));
   }
 </style>

@@ -521,6 +521,11 @@ export function peerBadge(
   return `${fmtRatio(firstRatio)} vs ${first.name}`;
 }
 
+/** True when a comparison badge reports Sparkles trailing a peer (e.g. "2.0× above QLever", "1.7× below Oxigraph"). */
+export function isTrailingBadge(badge?: string): boolean {
+  return Boolean(badge && /\b(?:above|below)\b/i.test(badge));
+}
+
 /** Choose logarithmic scale automatically when bars span >18× so winners remain legible. */
 function autoScale(bars: readonly BenchmarkBar[]): ChartScale {
   const positives = bars.filter((b) => !b.missing).map((b) => b.value).filter((v) => v > 0);
@@ -2505,6 +2510,7 @@ function buildBsbmCharts(docsDir: string): BenchmarkChartSection {
       scale,
       headline: sp.display,
       ...(badge ? { badge } : {}),
+      ...(isTrailingBadge(badge) ? { badgeTone: "caution" as const } : {}),
       bars: sorted,
       ...(excludedPeers.length > 0 ? { caption: `Excludes unranked † answers from ${formatList(excludedPeers)}.` } : {}),
     };
@@ -2671,6 +2677,7 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
     const bars = engineBarsFromRow(lubmTable, row, FIVE_ENGINES, parsePositivePlainDecimal, fmtMs, "lower");
     const sp = bars.find((b) => b.highlight)!;
     const scale = autoScale(bars);
+    const badge = peerBadge(bars, "lower");
     return {
       id,
       title,
@@ -2678,7 +2685,8 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
       direction: "lower",
       scale,
       headline: sp.display,
-      badge: peerBadge(bars, "lower"),
+      badge,
+      ...(isTrailingBadge(badge) ? { badgeTone: "caution" as const } : {}),
       bars,
     };
   };
@@ -3968,6 +3976,7 @@ function buildFullTextCharts(docsDir: string): BenchmarkChartSection {
       const bars = engineBarsFromRow(ft, row, cols, parsePositivePlainDecimal, fmtMs, "lower");
       const sp = bars.find((b) => b.highlight)!;
       const barScale = autoScale(bars);
+      const badge = peerBadge(bars, "lower");
       return {
         id: `${prefix}-${q}`,
         title,
@@ -3975,7 +3984,8 @@ function buildFullTextCharts(docsDir: string): BenchmarkChartSection {
         direction: "lower",
         scale: barScale,
         headline: sp.display,
-        badge: peerBadge(bars, "lower"),
+        badge,
+        ...(isTrailingBadge(badge) ? { badgeTone: "caution" as const } : {}),
         bars,
       };
     });
@@ -5247,15 +5257,17 @@ function buildWritesCharts(docsDir: string): BenchmarkChartSection {
             direction: "higher",
             headline: churn1mBars.find((b) => b.highlight)!.display,
             badge: peerBadge(churn1mBars, "higher"),
+            ...(isTrailingBadge(peerBadge(churn1mBars, "higher")) ? { badgeTone: "caution" as const } : {}),
             bars: churn1mBars,
           },
           {
             id: "writes-churn-10m",
             title: "5,000-commit churn · 10.5M triples",
-            subtitle: "Higher is better · commits/s (tie with unsynced Oxigraph)",
+            subtitle: "Higher is better · commits/s (durability differs)",
             direction: "higher",
             headline: churn10mBars.find((b) => b.highlight)!.display,
             badge: peerBadge(churn10mBars, "higher"),
+            ...(isTrailingBadge(peerBadge(churn10mBars, "higher")) ? { badgeTone: "caution" as const } : {}),
             bars: churn10mBars,
           },
           {
