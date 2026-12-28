@@ -13,7 +13,21 @@ A binary relation `(subject, predicate, object)` has three slots and no fourth s
 - **Attaching metadata to the subject:** adding `ops:billing-api ops:verifiedOn "2026-09-15"^^xsd:date` fails as soon as `ops:billing-api` has two outgoing dependencies verified on different dates. There is no link connecting the date to the specific edge `ops:dependsOn ops:ledger-db`.
 - **One named graph per triple:** wrapping every individual edge in its own singleton named graph works in theory, yet named graphs are already needed to partition ingestion feeds, security boundaries, and bulk replacements. Minting millions of one-triple graphs fragments graph management and mixes feed provenance with per-claim audit metadata.
 
-RDF needs a direct representation for **statements about statements** inside a graph.
+When `ops:billing-api` depends on both `ops:ledger-db` and `ops:auth-svc`, attaching verification dates directly to the subject leaves no structural tie between each date and the dependency it verified:
+
+```mermaid
+flowchart TD
+    billing["ops:billing-api"] -->|"ops:dependsOn"| ledger["ops:ledger-db"]
+    billing -->|"ops:dependsOn"| auth["ops:auth-svc"]
+    billing -->|"ops:verifiedOn"| d1["2026-09-15 (xsd:date)"]
+    billing -->|"ops:verifiedOn"| d2["2026-10-01 (xsd:date)"]
+    ledger -.- ambig(["No edge link: which date verified which dependency?"])
+    auth -.- ambig
+    d1 -.- ambig
+    d2 -.- ambig
+```
+
+Because every outgoing edge shares the same subject node, a query cannot tell whether `2026-09-15` verified `ops:ledger-db` or `ops:auth-svc`. RDF therefore needs a direct representation for **statements about statements** inside a graph.
 
 ## Classic RDF reification
 
@@ -35,6 +49,19 @@ ops:review-42 a rdf:Statement ;
     ops:verifiedOn "2026-09-15"^^xsd:date .
 ```
 
+Before attaching a single provenance attribute, classic reification fans out into four structural edges on top of the asserted dependency:
+
+```mermaid
+flowchart TD
+    review["ops:review-42"] -->|"rdf:type"| stmt["rdf:Statement"]
+    review -->|"rdf:predicate"| pred["ops:dependsOn"]
+    review -->|"rdf:subject"| subj["ops:billing-api"]
+    review -->|"rdf:object"| obj["ops:ledger-db"]
+    subgraph base["Asserted triple"]
+        subj -->|"ops:dependsOn"| obj
+    end
+```
+
 Classic reification carries structural and query costs:
 
 - **Four-triple structural overhead:** reifying one statement requires four structural triples (`rdf:type`, `rdf:subject`, `rdf:predicate`, and `rdf:object`) on top of the asserted base triple (five triples total when asserted, or four for the reification quad alone) before attaching a single provenance attribute.
@@ -51,14 +78,7 @@ A **triple term**, written `<<( s p o )>>`, promotes an entire triple into an at
 
 ### Reifiers and `rdf:reifies`
 
-A **reifier** is a resource (an IRI or blank node) representing a particular claim, occurrence, review, or citation. The built-in predicate `rdf:reifies` links a reifier to the triple term it describes:
-
-```mermaid
-flowchart TD
-    reifier["Reifier<br/>(ops:review-42)"] -->|"rdf:reifies"| term["<<( ops:billing-api<br/>ops:dependsOn<br/>ops:ledger-db )>>"]
-    reifier -->|"prov:wasDerivedFrom"| doc["ops:arch-doc-42"]
-    reifier -->|"ops:verifiedOn"| dt["2026-09-15<br/>(xsd:date)"]
-```
+A **reifier** is a resource (an IRI or blank node) representing a particular claim, occurrence, review, or citation. The built-in predicate `rdf:reifies` links a reifier to the triple term it describes, replacing classic reification's four structural triples with one edge:
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -73,7 +93,23 @@ ops:review-42 rdf:reifies <<( ops:billing-api ops:dependsOn ops:ledger-db )>> ;
     ops:verifiedOn "2026-09-15"^^xsd:date .
 ```
 
-Separating the **reifier** from the **triple term** prevents metadata conflation. Suppose a second audit (`ops:review-57`) verifies the same dependency edge a month later from a different ticket. If metadata were attached directly to the triple term itself, both sources and both verification dates would pool on one node, making it impossible to tell which ticket corresponded to which date. With distinct reifiers pointing to the same triple term, `ops:review-42` and `ops:review-57` keep the two provenance records separate.
+Separating the **reifier** from the **triple term** prevents metadata conflation. Suppose a second audit (`ops:review-57`) verifies the same dependency edge a month later from a separate ticket (`ops:ticket-903`). Each reifier links to the shared triple term through one `rdf:reifies` edge while holding its own source and verification date:
+
+```mermaid
+flowchart TD
+    subgraph review1["First review"]
+        r1["ops:review-42 (reifier)"] -->|"prov:wasDerivedFrom"| doc1["ops:arch-doc-42"]
+        r1 -->|"ops:verifiedOn"| dt1["2026-09-15 (xsd:date)"]
+    end
+    subgraph review2["Second review"]
+        r2["ops:review-57 (reifier)"] -->|"prov:wasDerivedFrom"| doc2["ops:ticket-903"]
+        r2 -->|"ops:verifiedOn"| dt2["2026-10-15 (xsd:date)"]
+    end
+    r1 -->|"rdf:reifies"| term["<<( ops:billing-api ops:dependsOn ops:ledger-db )>>"]
+    r2 -->|"rdf:reifies"| term
+```
+
+If metadata were attached directly to the triple term itself, both sources and both verification dates would pool on one node, making it impossible to tell which document corresponded to which date. Distinct reifiers keep the two audit records separate while referring to the same statement.
 
 ### Asserted vs. unasserted claims
 
