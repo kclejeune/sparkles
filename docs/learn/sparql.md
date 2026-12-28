@@ -254,6 +254,71 @@ WHERE {
 }
 ```
 
+## Query planning and practical idioms
+
+Writing clear SPARQL relies on knowing which structural choices a cost-based query planner handles automatically and which patterns inherently multiply work.
+
+### Neighborhood extraction
+
+A compact idiom retrieves every outgoing triple for every resource matching a selective path or class:
+
+```sparql
+PREFIX ops: <https://ops.example/>
+
+SELECT ?s ?p ?o {
+  ?s ?p ?o ;
+     ops:dependsOn+ ops:ledger-db .
+}
+```
+
+The same structure extracts complete subgraphs from large ontologies, such as every triple describing every subclass of cellular component (`GO:0005575`) in the Gene Ontology:
+
+```sparql
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX GO:   <http://purl.obolibrary.org/obo/GO_>
+
+SELECT ?s ?p ?o {
+  ?s ?p ?o ;
+     rdfs:subClassOf+ GO:0005575 .
+}
+```
+
+Three syntactic features make this pattern concise, and one planner rule makes it fast:
+
+- **Variable predicate (`?p`):** matches every outgoing predicate of `?s` without listing property IRIs individually.
+- **Shared-subject semicolon (`;`):** joins both triple patterns on `?s` without repeating the subject variable.
+- **Optional `WHERE`:** SPARQL grammar allows omitting the `WHERE` keyword immediately before the outer `{ ... }` block.
+- **Selective-first evaluation:** writing `?s ?p ?o` first does not trigger a full-graph scan. A cost-based planner evaluates the selective path first to produce a small set of matching subjects, then looks up each subject's outgoing triples via a prefix scan in the `SPO` index instead of scanning every triple in the store.
+
+### Automatic query optimization
+
+Modern SPARQL engines perform five classes of optimization without manual query hints:
+
+- **Join reordering:** statistics on predicate cardinality and distinct values let the planner evaluate the most selective triple patterns first regardless of written order.
+- **Filter pushdown and range scans:** selective `FILTER` conditions push down toward base scans, turning anchored string prefixes and numeric or calendar bounds into sorted index range lookups.
+- **Directed paths and early stopping:** property paths traverse from the more selective endpoint (or meet from both ends when both are constrained), while `ASK` and bounded `LIMIT` pipelines stop as soon as enough answers arrive.
+- **Correlated `EXISTS` and subquery decorrelation:** eligible `FILTER [NOT] EXISTS` blocks and subqueries rewrite into semi-joins, anti-joins, or batched probes instead of nested per-row loops.
+- **Top-k heaps:** `ORDER BY ... LIMIT k` maintains a bounded heap of `k` rows instead of sorting the entire intermediate multiset.
+
+### Optimizer limits
+
+Four query shapes create structural work that a planner cannot eliminate by reordering alone:
+
+- **Disconnected Cartesian products:** two graph patterns sharing no variable multiply their row counts (`|A| × |B|`), most often triggered accidentally by a misspelled variable name.
+- **Leading-wildcard regular expressions:** expressions such as `REGEX(?label, ".*vault")` defeat sorted vocabulary prefix scans and force inspecting every candidate literal.
+- **Deep `OPTIONAL` chains:** stacking many optional patterns over multi-valued predicates multiplies intermediate rows and restricts reordering because left-outer joins are non-associative.
+- **Fully open transitive closures:** unbounded paths such as `?x :p* ?y` with both endpoints free can enumerate quadratic reachability pairs across dense connected components.
+
+### Query hygiene
+
+Five habits keep queries readable and predictable across engines:
+
+- **Anchor with constants or classes:** supply concrete IRIs, literals, or `rdf:type` constraints so the planner starts from tight cardinality estimates.
+- **Bind at least one path endpoint:** constrain either the subject or object of `+` and `*` paths whenever the question targets a specific subtree or neighborhood.
+- **Prefer explicit negation:** use `FILTER NOT EXISTS` or `MINUS` for exclusion instead of an `OPTIONAL` block paired with `!BOUND`, which obscures anti-join intent and risks extra outer-join rows.
+- **Use `VALUES` for finite lists:** replace long disjunction chains inside `FILTER` with an inline `VALUES` table that engines probe directly against indexes.
+- **Inspect the executed plan:** read the engine's `EXPLAIN` output before rewriting syntax by intuition, verifying actual join order, index selection, and intermediate row counts.
+
 ## Atomic mutations with SPARQL Update
 
 Reading a graph and writing back changes in two separate steps creates race conditions and half-migrated states. **SPARQL Update** expresses graph mutations declaratively on the server. The W3C specification mandates atomicity for individual operations such as `DELETE ... INSERT ... WHERE` and leaves request-wide atomicity and isolation to each engine; transactional stores such as Sparkles execute an entire update request atomically under snapshot isolation.
