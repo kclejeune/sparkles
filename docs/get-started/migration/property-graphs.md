@@ -55,7 +55,7 @@ sparkles cypher --sparql \
   'MATCH (p:Person)-[:WORKS_AT]->(o:Organization) WHERE o.country = "DE" RETURN p.name, o.name LIMIT 20'
 ```
 
-Hand-written SPARQL expresses the same query:
+A hand-written SPARQL adaptation against mapped RDF predicates and required name triples:
 
 ```sparql
 PREFIX ex: <https://example.org/>

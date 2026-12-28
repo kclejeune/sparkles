@@ -20,7 +20,7 @@ For example, an OWL axiom classifies a newly ingested service through an indirec
 
 ## Tradeoffs in existing engines
 
-Existing graph databases each omit at least one part of a versioned, validated RDF workflow:
+Each of the engine categories below omits at least one part of a versioned, validated RDF workflow:
 
 - **JVM and commercial RDF servers:** Apache Jena Fuseki, Ontotext GraphDB, and Stardog implement broad W3C standards, while requiring JVM heap tuning, slower offline loads, or commercial licenses for workbenches, high-availability clusters, and virtual graph features.
 - **Read-focused analytical engines:** QLever serves multi-billion-triple SPARQL endpoints at low latency, while leaving out durable synchronized writes, online history, OWL reasoning, and SHACL validation.

@@ -65,7 +65,7 @@ Ontology entity search powers interactive typeahead over OWL, RDFS, and SKOS cla
 
 GeoSPARQL 1.1 and Jena spatial functions run over a checksummed Hilbert R-tree with a live memory overlay (indexing `wgs84_pos:lat` and `long` by default alongside WKT, GeoJSON, GML 3.2, and KML 2.2 literals). Supported coordinate reference systems cover CRS84, CRS84h, EPSG:4326 and 4979, Web Mercator, 120 UTM zones, custom proj4 definitions, and operator-supplied NTv2 or NADCON shift grids.
 
-Sparkles indexes all 24 DE-9IM topological relations, geodesic WGS 84 distance calculations, spatial joins, bounding-box HTTP reads via the geo features route, and nearest-neighbour sorting:
+The R-tree indexes geometry bounds and accelerates exact evaluation of all 24 DE-9IM topological relations, geodesic WGS 84 distance calculations, spatial joins, bounding-box HTTP reads via the geo features route, and nearest-neighbour sorting:
 
 ```sparql
 PREFIX geo: <http://www.opengis.net/ont/geosparql#>
