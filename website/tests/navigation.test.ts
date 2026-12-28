@@ -105,7 +105,7 @@ test("homepage and benchmark overview select one published WatDiv measurement", 
   const selected = overview.find((chart) => chart.id === "overview-watdiv")!;
   assert.equal(featured.href, selected.href);
   assert.equal(featured.value, selected.headline);
-  assert.equal(featured.value, "4.63 ms");
+  assert.equal(featured.value, "4.46 ms");
 
   const indexSource = fs.readFileSync(
     path.resolve(path.dirname(new URL(import.meta.url).pathname), "../src/pages/index.astro"),

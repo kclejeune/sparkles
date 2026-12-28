@@ -111,15 +111,15 @@ describe("benchmark-charts extraction", () => {
     const allOverview = overview.tabs!.flatMap((t) => t.charts);
 
     const load10m = allOverview.find((c) => c.id === "overview-load-10m")!;
-    assert.equal(load10m.bars.find((b) => b.label === "Sparkles")!.value, 3.67);
+    assert.equal(load10m.bars.find((b) => b.label === "Sparkles")!.value, 2.71);
     assert.equal(load10m.bars.find((b) => b.label === "QLever")!.value, 9.35);
 
     const watdiv = allOverview.find((c) => c.id === "overview-watdiv")!;
-    assert.equal(watdiv.bars.find((b) => b.label === "Sparkles")!.value, 4.63);
+    assert.equal(watdiv.bars.find((b) => b.label === "Sparkles")!.value, 4.46);
     assert.equal(watdiv.bars.find((b) => b.label === "Fluree")!.value, 6.97);
 
     const dbpediaLoad = allOverview.find((c) => c.id === "overview-load-dbpedia")!;
-    assert.equal(dbpediaLoad.bars.find((b) => b.label === "Sparkles")!.value, 480);
+    assert.equal(dbpediaLoad.bars.find((b) => b.label === "Sparkles")!.value, 439);
     assert.equal(dbpediaLoad.bars.find((b) => b.label === "QLever")!.value, 1674);
 
     const nemo = allOverview.find((c) => c.id === "overview-nemo-lubm100")!;
@@ -168,9 +168,9 @@ describe("benchmark-charts extraction", () => {
     const spatial = getBenchmarkCharts("benchmarks/spatial")!;
     const allSpatial = spatial.tabs!.flatMap((t) => t.charts);
     const knn = allSpatial.find((c) => c.id === "geo-knn")!;
-    assert.equal(knn.bars.find((b) => b.label === "With spatial index")!.value, 7.2);
-    assert.equal(knn.bars.find((b) => b.label === "Rewrites off")!.value, 304.2);
-    assert.equal(knn.bars.find((b) => b.label === "Without index")!.value, 492.5);
+    assert.equal(knn.bars.find((b) => b.label === "With spatial index")!.value, 7.9);
+    assert.equal(knn.bars.find((b) => b.label === "Rewrites off")!.value, 248.6);
+    assert.equal(knn.bars.find((b) => b.label === "Without index")!.value, 982.5);
 
     assert.ok(getBenchmarkCharts("benchmarks/engine"));
     assert.equal(getBenchmarkCharts("benchmarks/web-ui-scale"), undefined);
@@ -373,11 +373,11 @@ describe("benchmark-charts extraction", () => {
 
     const ftCharts = getBenchmarkCharts("benchmarks/full-text")!.tabs!.flatMap((t) => t.charts);
     const ftRare = ftCharts.find((c) => c.id === "ft-10m-rare-top10")!;
-    assert.equal(ftRare.bars.find((b) => b.label === "Sparkles")!.value, 5.8);
+    assert.equal(ftRare.bars.find((b) => b.label === "Sparkles")!.value, 5.2);
     assert.equal(ftRare.bars.find((b) => b.label === "QLever")!.value, 7.8);
     assert.equal(ftRare.bars.find((b) => b.label === "Fuseki (Lucene)")!.value, 15);
     const ftCommon = ftCharts.find((c) => c.id === "ft-10m-common-count")!;
-    assert.equal(ftCommon.badge, "Tie with QLever");
+    assert.equal(ftCommon.badge, "2.5× above QLever");
 
     const bindCharts = getBenchmarkCharts("benchmarks/bindings")!.tabs!.flatMap((t) => t.charts);
     const jvmStar = bindCharts.find((c) => c.id === "bind-jvm-star")!;
@@ -407,9 +407,9 @@ describe("benchmark-charts extraction", () => {
     const qlTab = reasoningTabs.find((t) => t.label === "OWL 2 QL vs Ontop")!;
     assert.ok(qlTab, "expected OWL 2 QL vs Ontop tab on benchmarks/owl-rl-ql");
     const qlNpd = qlTab.charts.find((c) => c.id === "reas-ql-npd")!;
-    assert.equal(qlNpd.bars.find((b) => b.label === "Sparkles QL")!.value, 1.67);
+    assert.equal(qlNpd.bars.find((b) => b.label === "Sparkles QL")!.value, 1.72);
     assert.equal(qlNpd.bars.find((b) => b.label === "Ontop 5.5.0")!.value, 119.43);
-    assert.match(qlNpd.caption!, /71\.35× geomean/);
+    assert.match(qlNpd.caption!, /68\.78× geomean/);
 
     const incrTab = reasoningTabs.find((t) => t.label === "Incremental Updates")!;
     assert.ok(incrTab, "expected Incremental Updates tab on benchmarks/owl-rl-ql");
@@ -479,10 +479,10 @@ describe("benchmark-charts extraction", () => {
 
   test("spatial, graph, memory and natural-language headlines and highlights match named plotted cases", () => {
     const spatial = getBenchmarkCharts("benchmarks/spatial")!.tabs!.flatMap((t) => t.charts);
-    assert.equal(spatial.find((c) => c.id === "geo-knn")!.badge, "68.0× speedup");
-    assert.equal(spatial.find((c) => c.id === "geo-within")!.badge, "36.3× speedup");
-    assert.equal(spatial.find((c) => c.id === "geo-star")!.badge, "34.6× speedup");
-    assert.equal(spatial.find((c) => c.id === "geo-dist")!.badge, "26.2× speedup");
+    assert.equal(spatial.find((c) => c.id === "geo-knn")!.badge, "124.1× speedup");
+    assert.equal(spatial.find((c) => c.id === "geo-within")!.badge, "39.2× speedup");
+    assert.equal(spatial.find((c) => c.id === "geo-star")!.badge, "35.0× speedup");
+    assert.equal(spatial.find((c) => c.id === "geo-dist")!.badge, "89.3× speedup");
 
     const graphCharts = getBenchmarkCharts("benchmarks/graph")!.tabs!.flatMap((t) => t.charts);
     const unweighted = graphCharts.find((c) => c.id === "graph-unweighted")!;
@@ -539,10 +539,10 @@ describe("benchmark-charts extraction", () => {
       ],
     );
     assert.equal(dbpLoad.bars.at(-1)!.missing, true);
-    assert.equal(dbpLoad.badge, "3.5× vs QLever");
+    assert.equal(dbpLoad.badge, "3.8× vs QLever");
 
     const loadCompressed = loadCharts.find((c) => c.id === "load-compressed")!;
-    assert.equal(loadCompressed.badge, "zstd-3 · +0.23 s vs raw");
+    assert.equal(loadCompressed.badge, "zstd-3 · +0.16 s vs raw");
 
     const writesCharts = getBenchmarkCharts("benchmarks/writes")!.tabs!.flatMap((t) => t.charts);
     const mixedReads10m = writesCharts.find((c) => c.id === "writes-mixed-reads-10m")!;
@@ -779,7 +779,7 @@ describe("benchmark-charts extraction", () => {
     const overviewSpatial = getBenchmarkCharts("benchmarks/index")!
       .tabs!.flatMap((t) => t.charts)
       .find((c) => c.id === "overview-spatial-knn")!;
-    assert.equal(overviewSpatial.badge, "68.0× speedup");
+    assert.equal(overviewSpatial.badge, "124.1× speedup");
 
     const graph = getBenchmarkCharts("benchmarks/graph")!;
     const pathCharts = graph.tabs![0]!.charts;
@@ -1086,7 +1086,7 @@ describe("benchmark-charts parsing and scaling helpers", () => {
         ["-Infinity", /non-finite/i],
         ["6.4.5", /invalid plain-decimal/i],
       ] as const) {
-        fs.writeFileSync(sp2bPath, origSp2b.replace("**771.6 ± 11.2**", bad));
+        fs.writeFileSync(sp2bPath, origSp2b.replace("**339.7 ± 21.8**", bad));
         invalidateBenchmarkCharts();
         assert.throws(() => getBenchmarkCharts("benchmarks/sp2bench", tmpDocs), pattern);
       }
@@ -1100,7 +1100,7 @@ describe("benchmark-charts parsing and scaling helpers", () => {
         ["1.e-3", /scientific notation/i],
         ["6.4.5", /invalid plain-decimal/i],
       ] as const) {
-        fs.writeFileSync(spatialPath, origSpatial.replace("304.2 ± 43.1", bad));
+        fs.writeFileSync(spatialPath, origSpatial.replace("248.6 ± 22.7", bad));
         invalidateBenchmarkCharts();
         assert.throws(() => getBenchmarkCharts("benchmarks/spatial", tmpDocs), pattern);
       }

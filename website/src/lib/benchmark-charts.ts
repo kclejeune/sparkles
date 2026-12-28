@@ -2911,9 +2911,9 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
       {
         label: "OWL 2 QL vs Ontop",
         charts: [
-          makeQl("reas-ql-lubm", /^LUBM$/i, "LUBM · 14/14 agreeing queries", "25.58× geomean · 14/14 exact bag match"),
-          makeQl("reas-ql-npd", /^NPD/i, "NPD · 26 exact bag-match queries", "71.35× geomean · 26/31 exact bag agreement in npd.record.json"),
-          makeQl("reas-ql-o2b1", /^OWL2Bench\(1\)/i, "OWL2Bench(1) · 9 agreeing queries (excl. q20)", "39.16× geomean · q20 excluded (known extra reflexive rows)"),
+          makeQl("reas-ql-lubm", /^LUBM$/i, "LUBM · 14/14 agreeing queries", "33.17× geomean · 14/14 exact bag match"),
+          makeQl("reas-ql-npd", /^NPD/i, "NPD · 26 exact bag-match queries", "68.78× geomean · 26/31 exact bag agreement in npd.ql-record.json"),
+          makeQl("reas-ql-o2b1", /^OWL2Bench\(1\)/i, "OWL2Bench(1) · 9 agreeing queries (excl. q20)", "31.39× geomean · q20 excluded (known extra reflexive rows)"),
           makeQl("reas-ql-o2b5", /^OWL2Bench\(5\)/i, "OWL2Bench(5) · 9 agreeing queries (excl. q20)", "20.16× geomean · q20 excluded (known extra reflexive rows)"),
           makeQlMedian("reas-ql-lubm-med", /^LUBM$/i, "LUBM · median query latency", "14/14 exact bag match"),
           makeQlMedian("reas-ql-npd-med", /^NPD/i, "NPD · median query latency", "26 exact bag-match queries"),
@@ -6562,12 +6562,12 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
           },
           {
             id: "mem-peak-10m",
-            title: "Peak RSS under 16 readers · 10.5M (tradeoff)",
-            subtitle: "Lower is better · MiB (QLever leads by 1.43×)",
+            title: "Peak RSS under 16 readers · 10.5M",
+            subtitle: "Lower is better · MiB (within 3% of QLever)",
             direction: "lower",
             headline: spPeak.display,
             badge: peerBadge(peakBars, "lower"),
-            badgeTone: "caution",
+            badgeTone: "neutral",
             bars: peakBars,
           },
           {
@@ -6676,7 +6676,7 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
             subtitle: "Lower is better · 1.12 GB raw payload (zstd matches raw wall time)",
             direction: "lower",
             headline: nquadsCompBars.find((b) => b.highlight)!.display,
-            badge: "13.5× smaller · 0 s overhead",
+            badge: "13.8× smaller · 0 s overhead",
             bars: sortBars(nquadsCompBars, "lower"),
           },
           {
