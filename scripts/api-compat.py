@@ -873,8 +873,14 @@ def git_run(root, *args, **kwargs):
                           env={**os.environ, 'GIT_NO_LAZY_FETCH': '1'}, **kwargs)
 
 
-# The immutable source for Rust, default features and language bindings.
+# The inventory records the capture before the rebase. Read source files from
+# the corresponding commit on main, even in clones that retain the old object.
 CORE_SOURCE = '2383d2d1404dbf5ace7daa4336a818fadf257fe5'
+CORE_COMMIT = '5c3e749f4c315c7899eaa9e8024982f66bae2bf8'
+CUTOVER_TIP = 'cc955dc25032e0e1a6c32f9202e62730678f7dbf'
+# SHA-256 of the canonical inventories at 25049b59af4d and CUTOVER_TIP.
+CUTOVER_BEFORE = 'b99beec9c5170a616d91580157bd8bb2b2e5ce8dd315ebfe3cbf1dc1f6b34397'
+CUTOVER_AFTER = 'a1ac69db62f838bed552904d47a4d167ab3a4aef9ab91fff84d204368417fbad'
 CORE_ID = '0.1.0'
 CORE_BASELINE = {'id': CORE_ID, 'kind': 'bootstrap', 'version': '0.1.0'}
 CORE_CLI = 'crates/sparkles-server/tests/cli_docs/baseline-0.1.0/cli-standard.json.gz'
@@ -896,9 +902,9 @@ def core_cli(root=ROOT):
 
 
 def core_source(path, root=ROOT):
-    result = git_run(root, 'show', CORE_SOURCE + ':' + path)
+    result = git_run(root, 'show', CORE_COMMIT + ':' + path)
     if result.returncode:
-        raise InputError(f'v1 source unavailable: {CORE_SOURCE}:{path}; fetch its history explicitly')
+        raise InputError(f'v1 source unavailable: {CORE_COMMIT}:{path}; fetch its history explicitly')
     return result.stdout.decode()
 
 
@@ -1184,9 +1190,9 @@ def compare_core(doc, root=ROOT):
     after = python_signatures((root / stub).read_text(), shipped(new))
     diagnostics.extend(python_changes(before, after))
     for language, (directory, suffix) in binding_sources.SOURCES.items():
-        listing = git_run(root, 'ls-tree', '-r', '--name-only', CORE_SOURCE, '--', directory)
+        listing = git_run(root, 'ls-tree', '-r', '--name-only', CORE_COMMIT, '--', directory)
         if listing.returncode:
-            raise InputError(f'cannot read {language} source tree at {CORE_SOURCE}')
+            raise InputError(f'cannot read {language} source tree at {CORE_COMMIT}')
         sources = [core_source(path, root) for path in listing.stdout.decode().splitlines()
                    if path.endswith(suffix)]
         previous = binding_sources.contract(language, sources, old)
@@ -1201,8 +1207,11 @@ def compare_core(doc, root=ROOT):
 
 def check_pinned_source(data, root=ROOT):
     b = data['baseline']
+    commit = b['source']
+    if b['id'] == CORE_ID and b['kind'] == 'bootstrap' and commit == CORE_SOURCE:
+        commit = CORE_COMMIT
     # Verify HTTP bytes against the claimed commit, not just a PR-editable digest.
-    result = git_run(root, 'show', b['source'] + ':docs/openapi.json')
+    result = git_run(root, 'show', commit + ':docs/openapi.json')
     if result.returncode:
         raise InputError('baseline source commit unavailable; fetch its history explicitly')
     expected = result.stdout
@@ -1220,10 +1229,10 @@ def check_pinned_source(data, root=ROOT):
             actual = path.read_bytes()
     if expected != actual:
         raise InputError('HTTP bootstrap bytes do not match baseline source')
-    source = git_run(root, 'show', b['source'] + ':Cargo.toml')
+    source = git_run(root, 'show', commit + ':Cargo.toml')
     if source.returncode or tomllib.loads(source.stdout.decode())['workspace']['package']['version'] != b['version']:
         raise InputError('baseline package version does not match source')
-    features = git_run(root, 'show', b['source'] + ':crates/sparkles-server/Cargo.toml')
+    features = git_run(root, 'show', commit + ':crates/sparkles-server/Cargo.toml')
     if features.returncode or sorted(tomllib.loads(features.stdout.decode())['features']['default']) != sorted(b['features']):
         raise InputError('baseline feature inventory does not match its source')
 
@@ -1244,13 +1253,13 @@ def check_base_inventory(data, base_ref, root=ROOT):
         if previous.returncode:
             raise InputError('trusted base inventory unavailable; initial trust cannot replace missing proof')
         prior = tomllib.loads(previous.stdout.decode())
-        # The one pre-release cutover replaces both unpublished floors. Check the
-        # exact captures, source and ancestry before enrolling them together.
-        if (prior['baseline']['source'] == LEGACY_RENAME_SOURCE
-                and prior.get('core', {}).get('source') == '513dc1c377067b6dead335db34b4037f1c0ae22a'
-                and data['baseline']['id'] == CORE_ID and data['baseline']['source'] == CORE_SOURCE
-                and data['http'] == CORE_HTTP and data['cli'] == {'path': CORE_CLI, 'sha256': CORE_SHA}
-                and git_run(root, 'merge-base', '--is-ancestor', CORE_SOURCE, 'HEAD').returncode == 0):
+        # Only the two complete inventories on either side of the unpublished
+        # cutover qualify. A branch with the same files must prove ancestry too.
+        if (hashlib.sha256(canonical(prior).encode()).hexdigest() == CUTOVER_BEFORE
+                and hashlib.sha256(canonical(data).encode()).hexdigest() == CUTOVER_AFTER
+                and git_run(root, 'merge-base', '--is-ancestor', base_ref, CORE_COMMIT).returncode == 0
+                and git_run(root, 'merge-base', '--is-ancestor', CORE_COMMIT, CUTOVER_TIP).returncode == 0
+                and git_run(root, 'merge-base', '--is-ancestor', CUTOVER_TIP, 'HEAD').returncode == 0):
             check_pinned_source(data, root)
             return
         for key in ('baseline', 'http', 'cli'):
@@ -1333,7 +1342,7 @@ def main(argv=None):
             print(diagnostic)
         if diagnostics:
             return 1
-        print(f"API compatibility passed against {data['baseline']['id']} ({CORE_SOURCE[:12]})")
+        print(f"API compatibility passed against {data['baseline']['id']} ({CORE_COMMIT[:12]})")
         return 0
     except (InputError, OSError, ValueError, KeyError, TypeError, SyntaxError, EOFError) as error:
         print('API compatibility input error: ' + str(error), file=sys.stderr)
