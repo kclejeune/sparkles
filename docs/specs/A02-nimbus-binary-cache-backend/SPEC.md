@@ -268,18 +268,21 @@ Workers and the Sparkles adapter for self-hosted deployments.
 Graph storage expresses nimbus closure maintenance and reverse-dependency inspection as
 declarative SPARQL queries without `ref_sync` watermarks or recursive SQLite CTEs.
 The retention cutoff is computed identically to `nimbus` (`now - retentionDays * 86400s
-- 2 * TOUCH_GRANULARITY_MS`) and passed as a bound C16 parameter `?retentionCutoff`,
-or left unbound (`UNDEF`) when expiry is disabled (`retentionDays` is `0` or `null`):
+- 2 * TOUCH_GRANULARITY_MS`) and passed as an optional [C16](../C16-stored-queries.md)
+`dateTime` scalar parameter (`retentionCutoff`, `required: false`, no default). C16
+substitutes supplied bindings across the query algebra via
+`QueryOptions::initial_bindings` and leaves `?retentionCutoff` unbound when expiry is
+disabled (`retentionDays` is `0` or `null`):
 
 ```sparql
 PREFIX nimbus: <urn:nimbus:schema:>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 
 # Reachable closure retained by pins and fresh non-detached objects in one cache.
-# C16 binds ?retentionCutoff, or leaves it UNDEF when retentionDays is 0 or null.
+# C16 binds ?retentionCutoff as an optional dateTime parameter (required: false),
+# leaving it unbound when retentionDays is 0 or null.
 SELECT DISTINCT ?reachable
 WHERE {
-  VALUES (?retentionCutoff) { ("2026-11-28T15:00:00Z"^^xsd:dateTime) }
   GRAPH <urn:nimbus:cache:main> {
     {
       ?root a nimbus:GcRoot ;
@@ -309,15 +312,20 @@ WHERE {
   to the candidate subgraph of detached and expired-attached objects (mirroring
   `gc.ts`'s `UNREACHABLE_SQL`) rather than scanning the entire live graph. Because
   reachability scans run against an MVCC read snapshot while uploads, download touches,
-  re-pushes and pin creations continue, each bounded deletion commit rechecks every
-  candidate page against live graph state before deleting: verifying that `createdAt`,
-  `lastAccessedAt` and `detachedAt` still match the snapshot and that neither the
-  candidate nor any transitive ancestor acquired a `nimbus:GcRoot` pin, fresh access
-  timestamp, re-attachment or new live referrer (and for size eviction, rechecking the
-  full selected closure). Any concurrently protected object and its transitive
-  descendants are excluded, multi-page eviction stops to recompute on protection
-  changes, and a replay-safe `nimbus:PathPurge` receipt is journaled in the same commit
-  before orphan NAR reclamation, orphan chunk claims and S3 or R2 deletion.
+  re-pushes, pin creations and cache retention-policy edits continue, each bounded
+  deletion commit rechecks every candidate page against live graph state before
+  deleting. The recheck verifies that the cache's live retention policy still matches
+  the sweep's policy so increasing or disabling retention during a paginated sweep
+  invalidates the previous cutoff and saved progress (matching `gc.ts`'s
+  policy-guarded sweep resumption), that `createdAt`, `lastAccessedAt` and `detachedAt`
+  still match the snapshot, and that neither the candidate nor any transitive ancestor
+  acquired a `nimbus:GcRoot` pin, fresh access timestamp, re-attachment or new live
+  referrer (and for size eviction, rechecking the full selected closure). Any
+  concurrently protected object and its transitive descendants are excluded, multi-page
+  sweeps and eviction stop to discard saved progress and recompute on retention-policy
+  or protection changes, and a replay-safe `nimbus:PathPurge` receipt is journaled in
+  the same commit before orphan NAR reclamation, orphan chunk claims and S3 or R2
+  deletion.
 - **Named pin revision pruning and reverse dependencies:** named pins prune revisions
   past their revision-count and age limits before closure evaluation. Reverse-dependency
   inspection runs a single property-path query (`?dependent nimbus:references+ ?target`)
@@ -359,9 +367,12 @@ WHERE {
   cache signing private keys live exclusively in `urn:nimbus:secrets` (never in
   `urn:nimbus:cache:<name>`), and user sessions, OAuth tokens and password hashes stay
   in `urn:nimbus:auth`. Automated integration tests and startup policy self-checks
-  verify isolation by confirming that analyst and C37 principals receive HTTP 403 or
-  zero triples on direct reads of `urn:nimbus:secrets` and `urn:nimbus:auth` as well as
-  on dataset-wide `SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }` queries.
+  verify isolation by confirming that direct reads of `urn:nimbus:secrets` and
+  `urn:nimbus:auth` by analyst and C37 principals return HTTP 403 or zero triples
+  (404 on Graph Store Protocol graph reads), and that dataset-wide
+  `SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }` queries return triples from authorized
+  `urn:nimbus:cache:<name>` and `urn:nimbus:store` graphs while omitting
+  `urn:nimbus:secrets` and `urn:nimbus:auth` per [C12](../C12-graph-access-control.md).
 - **Encryption at rest:** self-hosted deployments storing Ed25519 signing private keys
   in `urn:nimbus:secrets` and OAuth tokens in `urn:nimbus:auth` can enable
   [F11](../F11-encryption-at-rest.md) encrypted backups (and live-dataset encryption in
@@ -376,11 +387,15 @@ WHERE {
   reachability scans run without blocking upload commits, but conditional RDF updates
   (`FILTER NOT EXISTS`) alone cannot serialize external S3 or R2 object-store
   operations. The adapter therefore preserves `nimbus`'s GC mutex and two-phase
-  deletion claim and takeover protocol (`web/src/lib/server/cache/db.ts`):
-  1. Orphan reaping skips any NAR or chunk with active upload holds (`nimbus:holder`)
-     or referencing objects/`chunkref`s, and skips orphan chunks younger than the
-     one-hour creation grace period so staged CDC chunks remain protected until NAR
-     completion.
+  deletion claim and takeover protocol (`web/src/lib/server/cache/db.ts` and `gc.ts`):
+  1. Before reaping unreferenced rows, orphan cleanup recovers leaked upload holds
+     whose `nimbus:heldAt` is missing or older than one day on unreferenced NARs and
+     chunks so crashed requests cannot strand garbage indefinitely. Orphan reaping
+     then skips any NAR or chunk with active upload holds (`nimbus:holder`) or
+     referencing objects/`chunkref`s, and enforces the one-hour creation grace period
+     on both orphan NARs (deleting `chunkref` links and NAR nodes only when
+     `createdAt` is older than one hour) and orphan chunks so in-flight uploads and
+     staged CDC chunks remain protected until completion.
   2. Before issuing S3 or R2 `DELETE` calls, GC atomically claims eligible orphan
      chunks in `urn:nimbus:store` by setting `nimbus:state "D"` and stamping
      `nimbus:heldAt`, and deletes chunk metadata only after object-store deletion
@@ -458,9 +473,12 @@ cutover and rollback contract:
   (`lastAccessedAt >= ?retentionCutoff`) ancestor reaches it through a 12-hop
   `nimbus:references*` chain preserves the entire transitive closure during GC; setting
   `retentionDays` to `0` or `null` expires no non-detached object; concurrently pinning,
-  touching or re-pushing a candidate during a GC sweep protects it and its descendants
-  in the deletion recheck commit; and orphan chunk deletion claims `state = "D"` before
-  S3/R2 deletion while respecting held NARs, active leases and one-hour stale takeover.
+  touching, re-pushing a candidate or increasing/disabling cache retention during a
+  paginated GC sweep protects affected objects and invalidates the previous cutoff in
+  the deletion recheck commit; and orphan cleanup preserves the one-hour orphan NAR and
+  chunk creation grace periods, recovers leaked holds older than one day, and claims
+  `state = "D"` before S3/R2 deletion while respecting active leases and one-hour stale
+  takeover.
 - **A6 (Reverse-dependency and byte accounting):** Querying a shared library store path
   returns every transitive dependent and protecting `gc_root` across the cache, and
   per-cache storage accounting separates unique physical chunk bytes from bytes shared
@@ -476,8 +494,9 @@ cutover and rollback contract:
   [C37](../C37-otel-threat-correlation-graph/README.md) within one SPARQL query; an
   unsigned or pull-through object with null `deriver`/`createdBy` omits missing fields
   and emits only an unverified C25 claim; and the analyst principal receives HTTP 403
-  or zero triples from `urn:nimbus:auth` and `urn:nimbus:secrets` on both targeted and
-  dataset-wide `GRAPH ?g` queries.
+  or zero triples on targeted reads of `urn:nimbus:auth` and `urn:nimbus:secrets`, while
+  dataset-wide `GRAPH ?g` queries return authorized `urn:nimbus:cache:<name>` and
+  `urn:nimbus:store` triples with `urn:nimbus:auth` and `urn:nimbus:secrets` absent.
 
 ### Open questions
 

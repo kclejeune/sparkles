@@ -328,12 +328,13 @@ the same MVCC snapshot while respecting strict graph ownership boundaries.
   rate toward 0% while retaining aggregated topology counts). If a mixed batch admits
   priority records while shedding normal telemetry under configured partial-acceptance
   policy, the endpoint returns OTLP partial success (`200 OK` with
-  `partialSuccess.rejectedSpans` / `rejectedLogRecords` / `rejectedMetricDataPoints`
-  and `errorMessage`); whenever priority or security records cannot be durably
-  buffered, the endpoint rejects the batch with retryable HTTP `503 Service
-  Unavailable` (or `429 Too Many Requests` / gRPC `UNAVAILABLE` or
-  `RESOURCE_EXHAUSTED`) and `Retry-After` so upstream OTel Collector retry queues
-  re-send without silent loss. Metrics record
+  `partialSuccess.rejectedSpans`, `rejectedLogRecords` or `rejectedDataPoints`
+  and `errorMessage`). Whenever priority or security records cannot be durably
+  buffered, the HTTP receiver rejects the batch with retryable `503 Service
+  Unavailable` or `429 Too Many Requests` carrying a `Retry-After` header, and the gRPC
+  receiver rejects it with `UNAVAILABLE` or with `RESOURCE_EXHAUSTED` carrying
+  `google.rpc.RetryInfo` metadata so OTLP collectors treat the response as retryable
+  and do not discard priority telemetry. Metrics record
   `sparkles_otlp_dropped_events_total{signal,reason}` and
   `sparkles_otlp_rejected_events_total{signal,reason}`.
 - **Tier-2 outbound safety:** optional server-proxied Tier-2 raw log queries obey the
@@ -409,8 +410,10 @@ immediate rollback.
   retention window are cleanly reported unavailable.
 - **A8 (Backpressure, partial acceptance, redaction and ACL isolation):** Flooding
   normal traces past the staging buffer limit triggers post-tail normal-trace shedding
-  with OTLP `partialSuccess` reporting for shed normal batches and retryable HTTP 503
-  (or gRPC `UNAVAILABLE`) with `Retry-After` when the security priority lane cannot be
+  with OTLP `partialSuccess` reporting (`rejectedSpans`, `rejectedLogRecords`,
+  `rejectedDataPoints`) for shed normal batches and retryable HTTP 503 or 429 with
+  `Retry-After` (or gRPC `UNAVAILABLE` or `RESOURCE_EXHAUSTED` with
+  `google.rpc.RetryInfo` metadata) when the security priority lane cannot be
   buffered; bearer tokens in log attributes are redacted before disk write; and a
   collector principal receives HTTP 403 on read queries against
   `urn:x-sparkles:sec:view:<rule>`, `urn:x-sparkles:sec:analytics` and
