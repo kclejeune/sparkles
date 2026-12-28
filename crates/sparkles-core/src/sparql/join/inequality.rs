@@ -118,7 +118,7 @@ fn const_int(e: &Expr) -> Option<i64> {
                 ArithOp::Add => x.checked_add(y),
                 ArithOp::Sub => x.checked_sub(y),
                 ArithOp::Mul => x.checked_mul(y),
-                ArithOp::Div => None,
+                ArithOp::Div | ArithOp::AvgDiv => None,
             }
         }
         _ => None,

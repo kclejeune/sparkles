@@ -838,6 +838,264 @@ fn factorize_tree(
     }
 }
 
+/// Extract a small inner join of ordinary scans regardless of which of its
+/// inputs the join ordering made into index probes. A projection, a residual
+/// filter or a non-inner join can change which rows reach the aggregate.
+fn avg_scans<'a>(node: &'a Node, scans: &mut Vec<&'a ScanSpec>) -> Option<()> {
+    match &node.kind {
+        Kind::Scan(scan) => scans.push(scan),
+        Kind::Sort(_) => avg_scans(&node.children[0], scans)?,
+        Kind::Join { algo, .. } if *algo != JoinAlgo::Cross => {
+            for child in &node.children {
+                avg_scans(child, scans)?;
+            }
+        }
+        Kind::IndexJoin(j) => {
+            avg_scans(&node.children[0], scans)?;
+            for p in &j.probes {
+                if !p.filter.is_empty() || scans.len() >= 4 {
+                    return None;
+                }
+                scans.push(&p.scan);
+            }
+        }
+        _ => return None,
+    }
+    (scans.len() <= 4).then_some(())
+}
+
+/// Group values by their parent before multiplying them by the parent's
+/// categories, or by the categories the parent lacks. Both SUMs must see
+/// errors. In particular a failed inner SUM stays unbound and poisons the
+/// outer SUM, even when COUNT omitted the failed argument.
+pub(super) fn partial_avg(
+    ctx: &Ctx,
+    child: &mut Node,
+    keys: &[VarId],
+    aggs: &[(VarId, Agg)],
+) -> Option<Node> {
+    use super::expr::{ArithOp, Func};
+    use super::plan::{join, ordinary_group, project};
+    let ([feature], [(result, avg)]) = (keys, aggs) else {
+        return None;
+    };
+    if !matches!(avg.func, AggregateFunction::Avg)
+        || avg.distinct
+        || avg.registered.is_some()
+        || avg.fold.is_some()
+        || ctx.aggregate_errors != super::AggregateErrors::default()
+        || ctx.calls_extensions
+        || ctx.snap.derived_layer().is_some()
+        || child.vars.len() != 4
+        || !child.certain.contains(feature)
+    {
+        return None;
+    }
+    let arg = avg.expr.as_ref()?;
+    if !expr_safe(ctx, arg) {
+        return None;
+    }
+    let [price] = *arg.var_set().as_slice() else {
+        return None;
+    };
+    if price == *feature {
+        return None;
+    }
+    // A partial SUM has to fit as an RDF term even if a later division
+    // would shrink it. Allow floating casts, or stored numeric terms whose
+    // integer and fractional digits plus 20 digits of growth fit together.
+    match arg {
+        Expr::Call(Func::Cast(dt), _)
+            if matches!(
+                dt.as_str(),
+                "http://www.w3.org/2001/XMLSchema#float"
+                    | "http://www.w3.org/2001/XMLSchema#double"
+            ) => {}
+        Expr::Var(_) => {
+            let generation = &ctx.snap.generation;
+            let bytes = generation
+                .vocab
+                .max_key_bound()
+                .max(generation.dvocab.with(|v| v.max_key_len()));
+            if bytes.saturating_mul(2).saturating_add(20) > super::bignum::MAX_DIGITS as u64 {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let mut scans = Vec::with_capacity(4);
+    let anti = match &child.kind {
+        Kind::Filter(es) => {
+            let [e] = es.as_slice() else { return None };
+            let (spec, true) = super::exists::exists_of(e)? else {
+                return None;
+            };
+            if super::exprcache::observable(ctx, e).is_some() {
+                return None;
+            }
+            let cross = &child.children[0];
+            if !matches!(
+                cross.kind,
+                Kind::Join {
+                    algo: JoinAlgo::Cross,
+                    ..
+                }
+            ) {
+                return None;
+            }
+            let features = cross
+                .children
+                .iter()
+                .position(|n| n.vars.as_slice() == keys)?;
+            if super::join::inequality::node_observable(ctx, &cross.children[features]) {
+                return None;
+            }
+            avg_scans(&cross.children[1 - features], &mut scans)?;
+            Some((features, spec))
+        }
+        Kind::Join { .. } | Kind::IndexJoin(_) => {
+            avg_scans(child, &mut scans)?;
+            None
+        }
+        _ => return None,
+    };
+    // A value and its parent must be two properties of the same row
+    // variable. No other column of that row survives partial grouping.
+    let edge = |s: &ScanSpec| {
+        if !s.eqs.is_empty() || s.cols.len() != 2 || s.prefix.len() != 1 || s.perm.order()[0] != P {
+            return None;
+        }
+        let var = |component| {
+            s.cols
+                .iter()
+                .find(|(c, _)| s.perm.order()[*c] == component)
+                .map(|c| c.1)
+        };
+        Some((var(S)?, var(O)?))
+    };
+    let offer = scans
+        .iter()
+        .find_map(|s| edge(s).filter(|e| e.1 == price))?
+        .0;
+    let product = scans
+        .iter()
+        .find_map(|s| edge(s).filter(|e| e.0 == offer && e.1 != price))?
+        .1;
+    if product == *feature || offer == *feature || product == offer || price == offer {
+        return None;
+    }
+    let feature_scan = if let Some((_, spec)) = anti {
+        if !spec.vars.contains(&product)
+            || !spec.vars.contains(feature)
+            || spec.vars.contains(&price)
+            || spec.vars.contains(&offer)
+        {
+            return None;
+        }
+        None
+    } else {
+        Some(
+            scans
+                .iter()
+                .position(|s| edge(s) == Some((product, *feature)))?,
+        )
+    };
+    let mut by_product = None;
+    let mut by_price = None;
+    let mut selection = None;
+    for (i, scan) in scans.iter().enumerate() {
+        if Some(i) == feature_scan {
+            continue;
+        }
+        let target = match edge(scan) {
+            Some(pair) if pair == (offer, product) => &mut by_product,
+            Some(pair) if pair == (offer, price) => &mut by_price,
+            None if scan.cols.len() == 1 && scan.cols[0].1 == product => &mut selection,
+            _ => return None,
+        };
+        if target.replace(i).is_some() {
+            return None;
+        }
+    }
+    let (by_product, by_price) = (by_product?, by_price?);
+    let (input, features, filter) = if let Some(index) = feature_scan {
+        let leaf = |i: usize| {
+            probe_node(
+                ctx,
+                Probe {
+                    scan: scans[i].clone(),
+                    filter: vec![],
+                    star: None,
+                },
+            )
+        };
+        let mut products = leaf(by_product);
+        if let Some(i) = selection {
+            products = join(leaf(i), products, ctx);
+        }
+        (join(products, leaf(by_price), ctx), leaf(index), None)
+    } else {
+        let (index, _) = anti?;
+        let mut node = std::mem::replace(child, Node::unit());
+        let mut cross = node.children.pop()?;
+        let features = cross.children.remove(index);
+        (cross.children.pop()?, features, Some(node))
+    };
+    let (value, sum, count, total, rows) = (
+        ctx.fresh_var(),
+        ctx.fresh_var(),
+        ctx.fresh_var(),
+        ctx.fresh_var(),
+        ctx.fresh_var(),
+    );
+    let extend = |input, var, expr: Expr| {
+        let desc = format!("?{} = {}", ctx.var_name(var), expr.display(ctx));
+        let mut node = Node::unary(Kind::Extend(var, expr), input, desc);
+        node.vars.push(var);
+        node.dist.insert(var, node.est);
+        node
+    };
+    let agg = |func, v| Agg {
+        func,
+        expr: Some(Expr::Var(v)),
+        ..count_star_agg()
+    };
+    let input = extend(input, value, arg.clone());
+    let mut partial = ordinary_group(
+        input,
+        vec![product],
+        vec![
+            (sum, agg(AggregateFunction::Sum, value)),
+            (count, agg(AggregateFunction::Count, value)),
+        ],
+        ctx,
+    );
+    partial.desc.push_str(" [partial AVG]");
+    let mut joined = join(features, partial, ctx);
+    if let Some(filter) = filter {
+        joined = Node::unary(filter.kind, joined, filter.desc);
+    }
+    let grouped = ordinary_group(
+        joined,
+        keys.to_vec(),
+        vec![
+            (total, agg(AggregateFunction::Sum, sum)),
+            (rows, agg(AggregateFunction::Sum, count)),
+        ],
+        ctx,
+    );
+    let quotient = Expr::Arith(
+        Box::new(Expr::Var(total)),
+        Box::new(Expr::Var(rows)),
+        ArithOp::AvgDiv,
+    );
+    Some(project(
+        extend(grouped, *result, quotient),
+        vec![*feature, *result],
+        ctx,
+    ))
+}
+
 /// Attempt to factorize an aggregation `Group(keys, aggs, child)`.
 ///
 /// Mutates `child` in-place when rewriting:
@@ -2167,6 +2425,99 @@ mod tests {
         make_store(&ttl)
     }
 
+    const AVG_DATA: &str = r#"
+        @prefix ex: <http://ex.org/> .
+        ex:p1 a ex:T ; ex:feature ex:a, ex:b .
+        ex:p2 a ex:T ; ex:feature ex:a .
+        ex:p3 a ex:T ; ex:feature ex:b .
+        ex:o1 ex:product ex:p1 ; ex:price 0 .
+        ex:o2 ex:product ex:p1 ; ex:price 1 .
+        ex:o3 ex:product ex:p2 ; ex:price 1 .
+        ex:o4 ex:product ex:p3 ; ex:price 1.25 .
+    "#;
+    const WITH: &str = "?p a ex:T ; ex:feature ?f . ?o ex:product ?p ; ex:price ?v .";
+    const WITHOUT: &str = "{ SELECT DISTINCT ?f { ?other a ex:T ; ex:feature ?f } }
+        ?p a ex:T . ?o ex:product ?p ; ex:price ?v .
+        FILTER NOT EXISTS { ?p ex:feature ?f }";
+
+    fn average(body: &str, expression: &str) -> String {
+        format!("SELECT ?f (AVG({expression}) AS ?avg) {{ {body} }} GROUP BY ?f")
+    }
+
+    #[test]
+    fn partial_avg_matches_both_sides_and_preserves_numeric_types() {
+        let snap = make_store(AVG_DATA).snapshot();
+        for body in [WITH, WITHOUT] {
+            for arg in ["?v", "xsd:float(xsd:string(?v))", "xsd:double(?v)"] {
+                let result = check_diff(&snap, &average(body, arg));
+                assert!(
+                    crate::sparql::opt_tests::has_desc(result.plan(), "partial AVG"),
+                    "{body} {arg}: {:#?}",
+                    result.plan()
+                );
+                assert!(!has_op(result.plan(), "WeightedGroupBy"));
+                if arg == "?v" && body == WITH {
+                    assert!(
+                        sorted_rows(&result)
+                            .iter()
+                            .any(|r| r.contains("0.666666666666666666666667"))
+                    );
+                }
+            }
+        }
+        let empty = make_store(&format!(
+            "{AVG_DATA} ex:p2 ex:feature ex:b . ex:p3 ex:feature ex:a ."
+        ));
+        assert!(sorted_rows(&check_diff(&empty.snapshot(), &average(WITHOUT, "?v"))).is_empty());
+    }
+
+    #[test]
+    fn partial_avg_propagates_errors_and_declines_unsafe_correlations() {
+        let data = format!(r#"{AVG_DATA} ex:o5 ex:product ex:p2 ; ex:price "bad" ."#);
+        let snap = make_store(&data).snapshot();
+        for body in [WITH, WITHOUT] {
+            let q = average(body, "xsd:float(xsd:string(?v))");
+            let r = check_diff(&snap, &q);
+            assert!(crate::sparql::opt_tests::has_desc(r.plan(), "partial AVG"));
+            assert_eq!(
+                sorted_rows(&r)
+                    .iter()
+                    .filter(|s| s.ends_with("UNDEF"))
+                    .count(),
+                1
+            );
+            let options = QueryOptions {
+                aggregate_errors: Some(crate::sparql::AggregateErrors::Spec),
+                no_cache: true,
+                ..Default::default()
+            };
+            let r = query(snap.clone(), &format!("{PREFIXES}{q}"), &options).unwrap();
+            assert!(!crate::sparql::opt_tests::has_desc(r.plan(), "partial AVG"));
+        }
+        for body in [
+            WITHOUT.replace("?p ex:feature ?f", "?p ex:feature ?f . ?o ex:price ?v"),
+            WITHOUT.replace("?p ex:feature ?f", "?p ex:feature ?f . ?o ex:product ?p"),
+        ] {
+            let r = check_diff(&snap, &average(&body, "?v"));
+            assert!(!crate::sparql::opt_tests::has_desc(r.plan(), "partial AVG"));
+        }
+        let r = run_opt(snap, &average(WITH, "RAND() * ?v"), opt_factorized(true));
+        assert!(!crate::sparql::opt_tests::has_desc(r.plan(), "partial AVG"));
+    }
+
+    #[test]
+    fn partial_avg_spills_ordinary_groups() {
+        let mut ttl = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..8000 {
+            ttl.push_str(&format!("ex:p{i} a ex:T ; ex:feature ex:f{i} . ex:o{i} ex:product ex:p{i} ; ex:price 1, 3 .\n"));
+        }
+        assert_group_spill(
+            &make_store(&ttl),
+            &average(WITH, "xsd:double(?v)"),
+            "partial AVG",
+        );
+    }
+
     #[test]
     fn factorize_star_count_and_grouped_aggs() {
         let s = star_dataset();
@@ -2494,6 +2845,12 @@ mod tests {
             ));
         }
         let s = make_store(&data);
+        let text = "SELECT ?g (COUNT(*) AS ?n) (COUNT(?v) AS ?c) (COUNT(1 / ?v) AS ?valid)
+            { ?k ex:group ?g ; ex:val ?v ; ex:p1 ?x ; ex:p2 ?y } GROUP BY ?g";
+        assert_group_spill(&s, text, "factorized");
+    }
+
+    fn assert_group_spill(s: &Store, text: &str, marker: &str) {
         let dir = tempfile::tempdir().unwrap();
         let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
             dir: dir.path().to_path_buf(),
@@ -2503,8 +2860,6 @@ mod tests {
             encrypted: false,
         })
         .unwrap();
-        let text = "SELECT ?g (COUNT(*) AS ?n) (COUNT(?v) AS ?c) (COUNT(1 / ?v) AS ?valid)
-            { ?k ex:group ?g ; ex:val ?v ; ex:p1 ?x ; ex:p2 ?y } GROUP BY ?g";
         let expected = sorted_rows(&run_opt(s.snapshot(), text, opt_factorized(false)));
         let opts = QueryOptions {
             optimizations: Some(opt_factorized(true)),
@@ -2546,7 +2901,7 @@ mod tests {
         assert_eq!(actual, expected);
         let plan = format!("{:?}", c.plan());
         assert!(
-            plan.contains("factorized") && plan.contains("spilledBytes"),
+            plan.contains(marker) && plan.contains("spilledBytes"),
             "{plan}"
         );
         assert!(spill.written_bytes() > 0);

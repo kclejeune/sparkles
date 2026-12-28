@@ -9359,6 +9359,7 @@ pub(super) fn compare_atom_checked(
                     ArithOp::Sub => NumOp::Sub,
                     ArithOp::Mul => NumOp::Mul,
                     ArithOp::Div => NumOp::Div,
+                    ArithOp::AvgDiv => return Ok(None),
                 };
                 let (Some(x), Some(y)) = (constant(x, ctx)?, constant(y, ctx)?) else {
                     return Ok(None);
@@ -10479,6 +10480,11 @@ pub(super) fn group(mut child: Node, keys: Vec<VarId>, aggs: Vec<(VarId, Agg)>, 
             children: child.children,
         };
     }
+    if ctx.opt.factorized_agg
+        && let Some(plan) = super::factorize::partial_avg(ctx, &mut child, &keys, &aggs)
+    {
+        return plan;
+    }
     // Factorized aggregation: pre-aggregate dead-variable inner-join branches into per-key
     // multiplicities (or semi-joins for multiplicity-insensitive aggregates) to avoid
     // materializing Cartesian join fan-outs before grouping.
@@ -10534,6 +10540,16 @@ pub(super) fn group(mut child: Node, keys: Vec<VarId>, aggs: Vec<(VarId, Agg)>, 
         n.sorted = vec![key];
         return n;
     }
+    ordinary_group(child, keys, aggs, ctx)
+}
+
+/// Build a spillable grouping without reconsidering algebraic rewrites.
+pub(super) fn ordinary_group(
+    child: Node,
+    keys: Vec<VarId>,
+    aggs: Vec<(VarId, Agg)>,
+    ctx: &Ctx,
+) -> Node {
     let est = if keys.is_empty() {
         1.0
     } else {

@@ -781,6 +781,9 @@ pub enum ArithOp {
     Sub,
     Mul,
     Div,
+    /// Internal division of partial AVG totals. Ordinary decimal division
+    /// and AVG use different rounding for a recurring quotient.
+    AvgDiv,
 }
 
 #[derive(Clone, Debug)]
@@ -1450,6 +1453,7 @@ impl Expr {
                     ArithOp::Sub => "-",
                     ArithOp::Mul => "*",
                     ArithOp::Div => "/",
+                    ArithOp::AvgDiv => "AVG/",
                 },
                 b,
                 term,
@@ -1837,6 +1841,47 @@ pub(super) fn eval_charged<'c>(
         }
         Expr::Arith(a, c, op) => {
             let va = eval(a, row, ctx)?;
+            if matches!(op, ArithOp::AvgDiv) {
+                let x = va.value(ctx)?;
+                let y = eval(c, row, ctx)?.value(ctx)?;
+                let Value::Integer(n) = y else {
+                    return Err(TypeError);
+                };
+                let rows = u64::try_from(i64::from(n)).map_err(|_| TypeError)?;
+                if rows == 0 {
+                    return Err(TypeError);
+                }
+                let mut charge = None;
+                let value = match Num::of(&x)? {
+                    Num::Float(_) | Num::Double(_) => arith(NumOp::Div, &x, &y)?,
+                    exact => {
+                        use super::value::{avg_fixed_integer, avg_fixed_raw, decimal_raw};
+                        let fixed = match exact {
+                            Num::Integer(i) => avg_fixed_integer(i128::from(i64::from(i)), rows),
+                            Num::Decimal(d) => avg_fixed_raw(decimal_raw(d), rows),
+                            _ => None,
+                        };
+                        if let Some(d) = fixed {
+                            return Ok(ChargedVal {
+                                val: Val::V(Value::Decimal(d)),
+                                charge,
+                            });
+                        }
+                        charge = Some(ctx.charge(super::bignum::AGG_SUM_SCRATCH_BYTES).map_err(
+                            |e| {
+                                ctx.fail_memory(&e);
+                                TypeError
+                            },
+                        )?);
+                        super::value::avg_big_decimal(&exact.to_big_dec().ok_or(TypeError)?, rows)
+                            .ok_or(TypeError)?
+                    }
+                };
+                return Ok(ChargedVal {
+                    val: Val::V(value),
+                    charge,
+                });
+            }
             if !matches!(op, ArithOp::Div)
                 && let Some(ia) = va.inline_int()
             {
@@ -1847,7 +1892,7 @@ pub(super) fn eval_charged<'c>(
                         ArithOp::Add => ia.checked_add(ic),
                         ArithOp::Sub => ia.checked_sub(ic),
                         ArithOp::Mul => ia.checked_mul(ic),
-                        ArithOp::Div => unreachable!(),
+                        ArithOp::Div | ArithOp::AvgDiv => unreachable!(),
                     };
                     if let Some(id) = r.and_then(Id::from_i64) {
                         return Ok(ChargedVal::uncharged(Val::Id(id)));
@@ -2326,6 +2371,7 @@ fn arith_values(op: &ArithOp, x: &Value, y: &Value) -> EvalResult<Val> {
         ArithOp::Sub => NumOp::Sub,
         ArithOp::Mul => NumOp::Mul,
         ArithOp::Div => NumOp::Div,
+        ArithOp::AvgDiv => unreachable!("AVG division is evaluated with charged scratch"),
     };
     // date/time arithmetic
     match (x, y, &op) {
