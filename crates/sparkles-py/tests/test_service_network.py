@@ -10,6 +10,7 @@ import os
 from collections.abc import Mapping, Sequence
 
 import pytest
+import service_queries as queries
 from conftest import optional_dependency
 
 optional_dependency("rdflib")
@@ -32,19 +33,7 @@ def g() -> Graph:
 
 
 def test_service(g: Graph) -> None:
-    q = """
-        SELECT ?p ?o
-        WHERE {
-            SERVICE <http://DBpedia.org/sparql> {
-                SELECT ?p ?o
-                WHERE {
-                    <http://dbpedia.org/resource/John_Lilburne> ?p ?o
-                }
-            }
-        }
-        LIMIT 2
-    """
-    results = g.query(q)
+    results = g.query(queries.SERVICE)
     assert len(results) == 2
 
     for r in results:
@@ -52,24 +41,7 @@ def test_service(g: Graph) -> None:
 
 
 def test_service_with_bind(g: Graph) -> None:
-    q = """
-        PREFIX dbp: <http://dbpedia.org/property/>
-        SELECT ?sameAs ?dbpComment ?subject
-        WHERE {
-        BIND(<http://dbpedia.org/resource/Category:1614_births> AS ?subject)
-        SERVICE <http://DBpedia.org/sparql> {
-            SELECT ?sameAs ?dbpComment ?subject
-            WHERE {
-                <http://dbpedia.org/resource/John_Lilburne>
-                    <http://www.w3.org/2002/07/owl#sameAs> ?sameAs ;
-                    dbp:caption ?dbpComment ;
-                    <http://purl.org/dc/terms/subject> ?subject .
-                }
-            }
-        }
-        LIMIT 2
-    """
-    results = g.query(q)
+    results = g.query(queries.SERVICE_WITH_BIND)
     assert len(results) == 2
 
     for r in results:
@@ -77,36 +49,8 @@ def test_service_with_bind(g: Graph) -> None:
 
 
 def test_service_with_bound_solutions(g: Graph) -> None:
-    g.update(
-        """
-        INSERT DATA {
-          []
-            <http://www.w3.org/2002/07/owl#sameAs> <http://de.dbpedia.org/resource/John_Lilburne> ;
-            <http://purl.org/dc/terms/subject> <http://dbpedia.org/resource/Category:1614_births> .
-        }
-        """
-    )
-    q = """
-            PREFIX dbp: <http://dbpedia.org/property/>
-            SELECT ?sameAs ?dbpComment ?subject
-            WHERE {
-            []
-                <http://www.w3.org/2002/07/owl#sameAs> ?sameAs ;
-                <http://purl.org/dc/terms/subject> ?subject .
-
-            SERVICE <http://DBpedia.org/sparql> {
-                SELECT ?sameAs ?dbpComment ?subject
-                WHERE {
-                    <http://dbpedia.org/resource/John_Lilburne>
-                        <http://www.w3.org/2002/07/owl#sameAs> ?sameAs ;
-                        dbp:caption ?dbpComment ;
-                        <http://purl.org/dc/terms/subject> ?subject .
-                    }
-                }
-            }
-            LIMIT 2
-        """
-    results = g.query(q)
+    g.update(queries.BOUND_DATA)
+    results = g.query(queries.SERVICE_WITH_BOUND_SOLUTIONS)
     assert len(results) == 1
 
     for r in results:
@@ -114,26 +58,7 @@ def test_service_with_bound_solutions(g: Graph) -> None:
 
 
 def test_service_with_values(g: Graph) -> None:
-    q = """
-        PREFIX dbp: <http://dbpedia.org/property/>
-        SELECT ?sameAs ?dbpComment ?subject
-        WHERE {
-            VALUES (?sameAs ?subject) {
-                (<http://de.dbpedia.org/resource/John_Lilburne> <http://dbpedia.org/resource/Category:1614_births>) (<https://global.dbpedia.org/id/4t6Fk> <http://dbpedia.org/resource/Category:Levellers>)
-            }
-            SERVICE <http://DBpedia.org/sparql> {
-                SELECT ?sameAs ?dbpComment ?subject
-                WHERE {
-                    <http://dbpedia.org/resource/John_Lilburne>
-                        <http://www.w3.org/2002/07/owl#sameAs> ?sameAs ;
-                        dbp:caption ?dbpComment ;
-                        <http://purl.org/dc/terms/subject> ?subject .
-                }
-            }
-        }
-        LIMIT 2
-    """
-    results = g.query(q)
+    results = g.query(queries.SERVICE_WITH_VALUES)
     assert len(results) == 2
 
     for r in results:
@@ -141,14 +66,7 @@ def test_service_with_values(g: Graph) -> None:
 
 
 def test_service_with_implicit_select(g: Graph) -> None:
-    q = """select ?s ?p ?o
-    where
-    {
-      service <https://DBpedia.org/sparql>
-    {
-      values (?s ?p ?o) {(<http://example.org/a> <http://example.org/b> 1) (<http://example.org/a> <http://example.org/b> 2)}
-    }} limit 2"""
-    results = g.query(q)
+    results = g.query(queries.SERVICE_WITH_IMPLICIT_SELECT)
     assert len(results) == 2
 
     for r in results:
@@ -156,15 +74,7 @@ def test_service_with_implicit_select(g: Graph) -> None:
 
 
 def test_service_with_implicit_select_and_prefix(g: Graph) -> None:
-    q = """prefix ex:<http://example.org/>
-    select ?s ?p ?o
-    where
-    {
-      service <https://DBpedia.org/sparql>
-    {
-      values (?s ?p ?o) {(ex:a ex:b 1) (<http://example.org/a> <http://example.org/b> 2)}
-    }} limit 2"""
-    results = g.query(q)
+    results = g.query(queries.SERVICE_WITH_IMPLICIT_SELECT_AND_PREFIX)
     assert len(results) == 2
 
     for r in results:
@@ -172,15 +82,7 @@ def test_service_with_implicit_select_and_prefix(g: Graph) -> None:
 
 
 def test_service_with_implicit_select_and_base(g: Graph) -> None:
-    q = """base <http://example.org/>
-    select ?s ?p ?o
-    where
-    {
-      service <https://DBpedia.org/sparql>
-    {
-      values (?s ?p ?o) {(<a> <b> 1) (<a> <b> 2)}
-    }} limit 2"""
-    results = g.query(q)
+    results = g.query(queries.SERVICE_WITH_IMPLICIT_SELECT_AND_BASE)
     assert len(results) == 2
 
     for r in results:
@@ -188,15 +90,7 @@ def test_service_with_implicit_select_and_base(g: Graph) -> None:
 
 
 def test_service_with_implicit_select_and_allcaps(g: Graph) -> None:
-    q = """SELECT ?s
-    WHERE
-    {
-      SERVICE <https://dbpedia.org/sparql>
-      {
-        ?s <http://www.w3.org/2002/07/owl#sameAs> ?sameAs .
-      }
-    } LIMIT 3"""
-    results = g.query(q)
+    results = g.query(queries.SERVICE_WITH_IMPLICIT_SELECT_AND_ALLCAPS)
     assert len(results) == 3
 
 
@@ -215,13 +109,7 @@ def test_simple_not_null(g: Graph) -> None:
     Issue: https://github.com/RDFLib/rdflib/issues/1278
     """
 
-    q = """SELECT ?s ?p ?o
-WHERE {
-    SERVICE <https://DBpedia.org/sparql> {
-        VALUES (?s ?p ?o) {(<http://example.org/a> <http://example.org/b> "c")}
-    }
-}"""
-    results = g.query(q)
+    results = g.query(queries.SIMPLE_NOT_NULL)
     assert results.bindings[0].get(Variable("o")) == Literal("c")
 
 
@@ -233,21 +121,7 @@ def test_service_node_types(g: Graph) -> None:
     - Literal with language tag .
     """
 
-    q = """
-SELECT ?o
-WHERE {
-    SERVICE <https://dbpedia.org/sparql> {
-        VALUES (?s ?p ?o) {
-            (<http://example.org/a> <http://example.org/uri> <http://example.org/URI>)
-            (<http://example.org/a> <http://example.org/simpleLiteral> "Simple Literal")
-            (<http://example.org/a> <http://example.org/dataType> "String Literal"^^xsd:string)
-            (<http://example.org/a> <http://example.org/language> "String Language"@en)
-            (<http://example.org/a> <http://example.org/language> "String Language"@en)
-        }
-    }
-    FILTER( ?o IN (<http://example.org/URI>, "Simple Literal", "String Literal"^^xsd:string, "String Language"@en) )
-}"""
-    results = g.query(q)
+    results = g.query(queries.SERVICE_NODE_TYPES)
 
     expected = freeze_bindings(
         [

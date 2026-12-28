@@ -24,14 +24,20 @@ review the exclusions that the run reports.
 
 ## Federated queries
 
-Two dedicated modules adapt [rdflib 7.6.0's SERVICE tests](https://github.com/RDFLib/rdflib/blob/7.6.0/test/test_sparql/test_service.py)
+Three dedicated modules adapt [rdflib 7.6.0's SERVICE tests](https://github.com/RDFLib/rdflib/blob/7.6.0/test/test_sparql/test_service.py)
 under the same license. The normal `mise run py:test` run includes
 [`test_service.py`](../test_service.py). A loopback server supplies the upstream mock
 bindings and invalid response. The assertions account for Sparkles' normalization of
 `xsd:string`, remote blank node scope and `ServiceError` for malformed responses.
 The suite also checks correlation, `SILENT`, redirects and refusals without HTTP requests.
 
-[`test_service_network.py`](../test_service_network.py) runs the ten DBpedia queries
+[`test_service_offline.py`](../test_service_offline.py) runs the ten DBpedia queries
+against a loopback server in the same suite. The server evaluates each received
+subquery over a fixed graph. It serves XML after an HTTP 301 redirect and JSON
+for direct requests. The node types case expects the RDF 1.1 plain string form
+and checks the duplicate language-tagged literal.
+
+[`test_service_network.py`](../test_service_network.py) runs the same queries
 once each with a store restricted to `dbpedia.org`. Four queries use the upstream
 HTTP URL and six use HTTPS. The results depend on the live endpoint and its data.
 The node types test retains rdflib's distinction between a plain literal and one
