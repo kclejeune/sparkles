@@ -213,8 +213,12 @@ boundary, late, out of order or with an error.
 `auth-sim.ts` holds what the tests of privileged pages share, which is a server that changes
 its caller and holds its answers, and the actions on both. An action that needs a grant takes
 a lease from `auth.lease()`, and passes its `beforeSend` to the request. The lease ends when
-the caller is read again, loses the grant or leaves the view, so nothing is sent for another
-caller. `endWithCaller()` closes a dialog with the caller who opened it.
+the caller is read again or loses the grant, so nothing is sent for another caller. The lease
+does not know the view that asked for it. An action that has to end with its page, its dialog
+or its dataset passes a `goesOn` predicate that says so, and the lease ends once that is
+false. The leases that a component takes from `viewLeases()` also end when the component is
+destroyed, and the component still passes the predicate for its dialog. `endWithCaller()`
+closes a dialog with the caller who opened it.
 
 ```sh
 PBT_REPLAY=tpbt2_… pnpm vitest run --project dom -t '<test name>'   # replay one failure
