@@ -1,10 +1,9 @@
 {
   "version": 1,
   "totals": {
-    "known-breakpoint": 33,
-    "no-literal-style": 1923,
+    "known-breakpoint": 32,
+    "no-literal-style": 1911,
     "no-raw-control": 44,
-    "platform-hint": 1,
     "primary-is-action": 5,
     "shortcut-registry": 4
   },
@@ -725,7 +724,6 @@
       "no-literal-style": 5
     },
     "src/routes/datasets/[name]/+page.svelte": {
-      "known-breakpoint": 1,
       "no-literal-style": 33,
       "no-raw-control": 2
     },
@@ -776,15 +774,14 @@
       "no-literal-style": 3
     },
     "src/routes/workbench/ontology/+page.svelte": {
-      "no-literal-style": 51,
+      "no-literal-style": 47,
       "no-raw-control": 1
     },
     "src/routes/workbench/shapes/+page.svelte": {
-      "no-literal-style": 16
+      "no-literal-style": 15
     },
     "src/routes/workbench/thesaurus/+page.svelte": {
-      "no-literal-style": 24,
-      "platform-hint": 1
+      "no-literal-style": 17
     }
   }
 }
