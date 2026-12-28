@@ -525,3 +525,160 @@ class SP2BOracleTests(unittest.TestCase):
             # Misordered rows keep identical multiset digests but produce a different order digest
             self.assertEqual(ans["tsv_wrong_order"]["value"], ans["tsv_ordered"]["value"])
             self.assertNotEqual(ans["tsv_wrong_order"]["order"], ans["tsv_ordered"]["order"])
+
+    def test_q2_blank_node_streamed_tsv_canonicalizes_labels_and_detects_structure_changes(self):
+        import http.server
+        import json
+        import subprocess
+        import sys
+        import threading
+
+        xsd_dec = "http://www.w3.org/2001/XMLSchema#decimal"
+        # Engine A: two papers sharing author _:a1 (1998) and one with _:a2 (2001)
+        tsv_a = (
+            "?inproc\t?author\t?yr\t?abstract\n"
+            "<urn:p1>\t_:a1\t1998\t\"First\"\n"
+            "<urn:p2>\t_:a1\t1998\t\n"
+            "<urn:p3>\t_:a2\t2001\t\"Later\"\n"
+        )
+        # Engine B: isomorphic blank node graph with completely different labels
+        tsv_b_renamed = (
+            "?inproc\t?author\t?yr\t?abstract\n"
+            "<urn:p1>\t_:genid_99\t1998\t\"First\"\n"
+            "<urn:p2>\t_:genid_99\t1998\t\n"
+            "<urn:p3>\t_:n7\t2001\t\"Later\"\n"
+        )
+        # Engine C: same structure with decimal spelling of 1998 (value matches, exact differs)
+        tsv_c_decimal = (
+            "?inproc\t?author\t?yr\t?abstract\n"
+            f"<urn:p1>\t_:x1\t\"1998.0\"^^<{xsd_dec}>\t\"First\"\n"
+            f"<urn:p2>\t_:x1\t\"1998.0\"^^<{xsd_dec}>\t\n"
+            "<urn:p3>\t_:x2\t2001\t\"Later\"\n"
+        )
+        # Engine D: broken sharing (p1 and p2 given distinct blank nodes instead of one shared author)
+        tsv_d_split = (
+            "?inproc\t?author\t?yr\t?abstract\n"
+            "<urn:p1>\t_:a1\t1998\t\"First\"\n"
+            "<urn:p2>\t_:a3\t1998\t\n"
+            "<urn:p3>\t_:a2\t2001\t\"Later\"\n"
+        )
+        # Engine E: blank node replaced with an IRI
+        tsv_e_iri = (
+            "?inproc\t?author\t?yr\t?abstract\n"
+            "<urn:p1>\t<urn:a1>\t1998\t\"First\"\n"
+            "<urn:p2>\t<urn:a1>\t1998\t\n"
+            "<urn:p3>\t_:a2\t2001\t\"Later\"\n"
+        )
+        # Engine F: triple term remains unsupported
+        tsv_f_triple = (
+            "?inproc\t?author\t?yr\t?abstract\n"
+            "<urn:p1>\t<< <urn:s> <urn:p> <urn:o> >>\t1998\t\"First\"\n"
+        )
+        # Engine G: non-bnode row differs in value while bnode rows match (exercises shared bnode hash path)
+        tsv_g_mixed_value_a = (
+            "?inproc\t?author\t?yr\t?abstract\n"
+            "<urn:p1>\t_:a1\t1998\t\"First\"\n"
+            "<urn:p2>\t<urn:named>\t1999\t\n"
+        )
+        tsv_g_mixed_value_b = (
+            "?inproc\t?author\t?yr\t?abstract\n"
+            "<urn:p1>\t_:z9\t1998\t\"First\"\n"
+            f"<urn:p2>\t<urn:named>\t\"1999.0\"^^<{xsd_dec}>\t\n"
+        )
+
+        routes = {
+            "/a": tsv_a,
+            "/b": tsv_b_renamed,
+            "/c": tsv_c_decimal,
+            "/d": tsv_d_split,
+            "/e": tsv_e_iri,
+            "/f": tsv_f_triple,
+            "/ga": tsv_g_mixed_value_a,
+            "/gb": tsv_g_mixed_value_b,
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(n)
+                body = routes[self.path].encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/tab-separated-values")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        retained_q2 = (
+            pathlib.Path(__file__).resolve().parents[2]
+            / "docs/benchmarks/sp2bench/runs/2026-10-25-error-recovery-wally/raw/data/queries/q2.rq"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            q2_path = root / "q2.rq"
+            q2_path.write_bytes(retained_q2.read_bytes())
+            ans_path = root / "answers.json"
+            port = server.server_address[1]
+            ba_script = str(SCRIPT.parents[1] / "bench-answers.py")
+
+            for label, route in (
+                ("eng_a", "/a"),
+                ("eng_b", "/b"),
+                ("eng_c", "/c"),
+                ("eng_d", "/d"),
+                ("eng_e", "/e"),
+                ("eng_f", "/f"),
+                ("eng_ga", "/ga"),
+                ("eng_gb", "/gb"),
+            ):
+                subprocess.run(
+                    [sys.executable, ba_script, f"127.0.0.1:{port}{route}", str(q2_path), str(ans_path), "q2", label, "--stream-tsv"],
+                    capture_output=True, text=True, check=True,
+                )
+
+            ans = json.loads(ans_path.read_text())["q2"]
+            self.assertEqual(ans["eng_a"]["rows"], 3)
+            self.assertTrue(ans["eng_a"]["exact"].startswith("row-sha256-v1:"))
+            self.assertIn("order", ans["eng_a"])
+
+            # Renamed blank nodes agree identically on exact, value, and order.
+            self.assertEqual(ans["eng_b"]["exact"], ans["eng_a"]["exact"])
+            self.assertEqual(ans["eng_b"]["value"], ans["eng_a"]["value"])
+            self.assertEqual(ans["eng_b"]["order"], ans["eng_a"]["order"])
+
+            # Decimal vs integer spelling differs in exact but matches in value and order.
+            self.assertNotEqual(ans["eng_c"]["exact"], ans["eng_a"]["exact"])
+            self.assertEqual(ans["eng_c"]["value"], ans["eng_a"]["value"])
+            self.assertEqual(ans["eng_c"]["order"], ans["eng_a"]["order"])
+
+            # Structural blank-node changes are caught.
+            self.assertNotEqual(ans["eng_d"]["exact"], ans["eng_a"]["exact"])
+            self.assertNotEqual(ans["eng_d"]["value"], ans["eng_a"]["value"])
+            self.assertNotEqual(ans["eng_e"]["exact"], ans["eng_a"]["exact"])
+            self.assertNotEqual(ans["eng_e"]["value"], ans["eng_a"]["value"])
+
+            # Triple terms remain rejected.
+            self.assertEqual(ans["eng_f"]["rows"], "error")
+            self.assertEqual(ans["eng_f"]["failure_class"], "unsupported-stream-tsv")
+
+            # Mixed non-bnode value difference + renamed bnode row shares refinement cleanly.
+            self.assertNotEqual(ans["eng_ga"]["exact"], ans["eng_gb"]["exact"])
+            self.assertEqual(ans["eng_ga"]["value"], ans["eng_gb"]["value"])
+
+            # bench-record.py admits matching engines as agrees=True and flags split structure as False.
+            rec_spec = importlib.util.spec_from_file_location("bench_record", SCRIPT.parents[1] / "bench-record.py")
+            rec_mod = importlib.util.module_from_spec(rec_spec)
+            rec_spec.loader.exec_module(rec_mod)
+            subset = {"q2": {k: ans[k] for k in ("eng_a", "eng_b", "eng_d")}}
+            fps = rec_mod.fingerprints(subset)
+            self.assertIsNotNone(fps["q2", "eng_a"])
+            self.assertTrue(fps["q2", "eng_a"]["agrees"])
+            self.assertTrue(fps["q2", "eng_b"]["agrees"])
+            self.assertFalse(fps["q2", "eng_d"]["agrees"])

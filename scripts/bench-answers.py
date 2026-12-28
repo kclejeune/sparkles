@@ -30,11 +30,14 @@ value. The fingerprints do not depend on it.
 `--count-only` records just the row count, for LIMIT-without-ORDER probes whose
 solutions are legitimately engine-dependent. A failed request records `error`.
 
-`--stream-tsv` fingerprints an unordered SELECT without blank nodes or triple terms in
-bounded memory. It normalizes RDF terms from TSV and sorts SHA-256 hashes of the complete
-multiset on disk, retaining duplicates. Its `row-sha256-v1:` digests must be compared only
-with the same algorithm. A 64 MiB sort buffer trades temporary disk space and extra
-fingerprinting time for bounded client memory. Timed requests do not fingerprint results.
+`--stream-tsv` fingerprints a SELECT result in bounded memory (without triple terms). It
+normalizes RDF terms from TSV and sorts SHA-256 hashes of the complete multiset on disk,
+retaining duplicates. When a response contains blank nodes, it runs four rounds of
+external-sort structural color refinement on the rows that contain blank nodes (matching
+`canon()`) before hashing those rows, so blank node labels never decide equality. Its
+`row-sha256-v1:` digests must be compared only with the same algorithm. A 64 MiB sort
+buffer trades temporary disk space and extra fingerprinting time for bounded client memory.
+Timed requests do not fingerprint results.
 
 Blank nodes compare by structure. Each response is canonicalized on its own, so a blank
 node label (which only has meaning inside one response) never decides equality, and two
@@ -911,12 +914,18 @@ def fetch(req, seconds, consume=None):
         signal.signal(signal.SIGALRM, old)
 
 
-def tsv_term(text):
+def tsv_term(text, allow_bnodes=False):
     """A SPARQL TSV field as a SPARQL JSON term. Reject syntax we cannot compare safely."""
     if not text:
         return None
-    if text.startswith("_:") or text.startswith("<<"):
-        raise ValueError("streamed TSV fingerprints do not support blank nodes or triple terms")
+    if text.startswith("<<"):
+        raise ValueError("streamed TSV fingerprints do not support triple terms")
+    if text.startswith("_:"):
+        if not allow_bnodes:
+            raise ValueError("streamed TSV fingerprints do not support blank nodes or triple terms")
+        if text == "_:":
+            raise ValueError("invalid SPARQL TSV field '_:'")
+        return {"type": "bnode", "value": text[2:]}
     if text.startswith("<") and text.endswith(">"):
         return {"type": "uri", "value": _unescape(text[1:-1])}
     if NT_LITERAL.fullmatch(text):
@@ -932,6 +941,81 @@ def tsv_term(text):
     else:
         raise ValueError(f"invalid SPARQL TSV field {text[:80]!r}")
     return {"type": "literal", "value": text, "datatype": XSD + datatype}
+
+
+def _bnode_label_key(label):
+    """Fixed-width ASCII key for grouping blank node labels during external sort."""
+    return hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+
+def _refine_bnode_rows(bnode_path, out_hash_path, directory):
+    """Canonicalize blank node rows with 4-round structural color refinement on disk.
+
+    Each round writes `<label_key>\\t<row_sig_sha256>` pairs, sorts them with bounded
+    memory via external `sort`, and folds each label's sorted signature multiset into a
+    12-hex color. Appends one SHA-256 hash per colored row to `out_hash_path`.
+    """
+    color = {}
+    with open(bnode_path, "r", encoding="utf-8") as stream:
+        for line in stream:
+            for t in json.loads(line):
+                if t[0] == "bnode":
+                    color.setdefault(_bnode_label_key(t[1]), "")
+    sig_path = os.path.join(directory, "bnode-sig")
+    for _ in range(4):
+        with open(bnode_path, "r", encoding="utf-8") as stream, open(sig_path, "wb") as sig_out:
+            for line in stream:
+                row = tuple(tuple(t) for t in json.loads(line))
+                seen = {}
+                for t in row:
+                    if t[0] == "bnode":
+                        seen[t[1]] = _bnode_label_key(t[1])
+                for raw_lbl, lkey in seen.items():
+                    shown = tuple(
+                        ("bnode", "*" if t[1] == raw_lbl else color[_bnode_label_key(t[1])])
+                        if t[0] == "bnode" else t
+                        for t in row
+                    )
+                    rh = hashlib.sha256(repr(shown).encode("utf-8")).hexdigest()
+                    sig_out.write(f"{lkey}\t{rh}\n".encode("ascii"))
+        new_color = {}
+        with tempfile.TemporaryFile() as errors:
+            with subprocess.Popen(
+                ["sort", "--parallel=1", "-S", "64M", "-T", directory, sig_path],
+                stdout=subprocess.PIPE, stderr=errors, env=dict(os.environ, LC_ALL="C"),
+            ) as proc:
+                cur_key = None
+                hasher = None
+                for raw_line in proc.stdout:
+                    lkey, _, rh = raw_line.rstrip(b"\n").partition(b"\t")
+                    if lkey != cur_key:
+                        if cur_key is not None:
+                            new_color[cur_key.decode("ascii")] = hasher.hexdigest()[:12]
+                        cur_key = lkey
+                        hasher = hashlib.sha256()
+                    hasher.update(rh + b"\n")
+                if cur_key is not None:
+                    new_color[cur_key.decode("ascii")] = hasher.hexdigest()[:12]
+                proc.stdout.close()
+                if proc.wait():
+                    errors.seek(0)
+                    raise ValueError("sorting blank node signatures failed: " + errors.read(200).decode(errors="replace"))
+        color = new_color
+    os.remove(sig_path)
+    with open(bnode_path, "r", encoding="utf-8") as stream, open(out_hash_path, "ab") as out:
+        for line in stream:
+            row = tuple(tuple(t) for t in json.loads(line))
+            colored = tuple(
+                ("bnode", color[_bnode_label_key(t[1])]) if t[0] == "bnode" else t
+                for t in row
+            )
+            out.write(hashlib.sha256(repr(colored).encode("utf-8")).hexdigest().encode("ascii") + b"\n")
+
+
+def _append_file(src_path, dst_path):
+    with open(src_path, "rb") as src, open(dst_path, "ab") as dst:
+        for chunk in iter(lambda: src.read(1 << 20), b""):
+            dst.write(chunk)
 
 
 def sorted_row_digest(path, directory):
@@ -955,11 +1039,12 @@ def sorted_row_digest(path, directory):
 
 
 @functools.lru_cache(maxsize=8192)
-def canonical_tsv_field(text):
+def canonical_tsv_field(text, allow_bnodes=False):
     """Cache a bounded number of repeated RDF terms, never solution rows."""
-    parsed = tsv_term(text)
+    parsed = tsv_term(text, allow_bnodes=allow_bnodes)
+    ex = term(parsed, False)
     va = term(parsed, True)
-    return repr(term(parsed, False)), repr(va), va
+    return repr(ex), repr(va), ex, va
 
 
 def response_lines(response):
@@ -975,13 +1060,16 @@ def response_lines(response):
         yield pending
 
 
-def streamed_tsv_record(response, query, count_only, raw_path=None, finish_response=None):
-    """Consume a complete SELECT response with one row in memory.
+def streamed_tsv_record(response, query, count_only, raw_path=None, finish_response=None, allow_bnodes=False):
+    """Consume a complete SELECT response with bounded client memory.
 
     Disk holds one SHA-256 per solution, and a second copy only when value normalization
     changes a term. Ordered SELECT queries without LIMIT/OFFSET stream the ORDER BY key
-    sequence digest in O(1) memory, matching select_record's `order` digest. Blank nodes
-    and sliced ORDER BY queries (LIMIT/OFFSET) need the legacy structure-aware checker.
+    sequence digest in O(1) memory, matching select_record's `order` digest. When
+    `allow_bnodes` is True, rows containing blank nodes are spilled separately and
+    canonicalized with 4-round structural color refinement before hashing. Direct callers
+    default to `allow_bnodes=False`, rejecting blank nodes and triple terms; sliced
+    ORDER BY queries (LIMIT/OFFSET) always require the legacy checker.
     """
     if form(query) != "select":
         raise ValueError("streamed TSV fingerprints require a SELECT query")
@@ -1014,7 +1102,11 @@ def streamed_tsv_record(response, query, count_only, raw_path=None, finish_respo
         with tempfile.TemporaryDirectory(prefix="bench-answer-") as directory:
             exact_path = os.path.join(directory, "exact")
             value_path = os.path.join(directory, "value")
+            bnode_exact_path = os.path.join(directory, "bnode-exact")
+            bnode_value_path = os.path.join(directory, "bnode-value")
             value = None
+            bnode_exact = None
+            bnode_value = None
             rows = 0
             first_key = last_key = first_row = last_row = None
             seq_first_vals = seq_last_vals = None
@@ -1024,7 +1116,7 @@ def streamed_tsv_record(response, query, count_only, raw_path=None, finish_respo
                         fields = text.split("\t")
                         if len(fields) != len(names):
                             raise ValueError("SPARQL TSV row has the wrong number of fields")
-                        terms = [canonical_tsv_field(fields[i]) for i in order]
+                        terms = [canonical_tsv_field(fields[i], allow_bnodes) for i in order]
                         rows += 1
                         if count_only:
                             continue
@@ -1040,7 +1132,7 @@ def streamed_tsv_record(response, query, count_only, raw_path=None, finish_respo
                             last_key = row_key
                             last_row = dict(zip(var_names, row_vals))
                         if is_orderable and key_indices is not None and order_hasher is not None and col_classes is not None:
-                            key_tuple = tuple(terms[idx][2] for idx in key_indices)
+                            key_tuple = tuple(terms[idx][3] for idx in key_indices)
                             for j, t in enumerate(key_tuple):
                                 if t[0] in ("undef", "uri"):
                                     continue
@@ -1061,6 +1153,19 @@ def streamed_tsv_record(response, query, count_only, raw_path=None, finish_respo
                         end = ",)" if len(terms) == 1 else ")"
                         ex = ("(" + ", ".join(t[0] for t in terms) + end).encode()
                         va = ("(" + ", ".join(t[1] for t in terms) + end).encode()
+                        if any(t[2][0] == "bnode" for t in terms):
+                            if bnode_exact is None:
+                                bnode_exact = open(bnode_exact_path, "wb")
+                            if bnode_value is None and ex != va:
+                                bnode_exact.flush()
+                                bnode_value = open(bnode_value_path, "wb")
+                                with open(bnode_exact_path, "rb") as prior:
+                                    for chunk in iter(lambda: prior.read(1 << 20), b""):
+                                        bnode_value.write(chunk)
+                            bnode_exact.write(json.dumps([t[2] for t in terms], ensure_ascii=False).encode("utf-8") + b"\n")
+                            if bnode_value is not None:
+                                bnode_value.write(json.dumps([t[3] for t in terms], ensure_ascii=False).encode("utf-8") + b"\n")
+                            continue
                         eh = hashlib.sha256(ex).hexdigest().encode() + b"\n"
                         if value is None and ex != va:
                             exact.flush()
@@ -1078,6 +1183,26 @@ def streamed_tsv_record(response, query, count_only, raw_path=None, finish_respo
             finally:
                 if value is not None:
                     value.close()
+                if bnode_exact is not None:
+                    bnode_exact.close()
+                if bnode_value is not None:
+                    bnode_value.close()
+            has_value_diff = value is not None or bnode_value is not None
+            if not count_only and bnode_exact is not None:
+                if bnode_value is not None:
+                    if value is None:
+                        with open(exact_path, "rb") as prior, open(value_path, "wb") as dst:
+                            for chunk in iter(lambda: prior.read(1 << 20), b""):
+                                dst.write(chunk)
+                    _refine_bnode_rows(bnode_exact_path, exact_path, directory)
+                    _refine_bnode_rows(bnode_value_path, value_path, directory)
+                elif value is not None:
+                    bnode_hashes = os.path.join(directory, "bnode-hashes")
+                    _refine_bnode_rows(bnode_exact_path, bnode_hashes, directory)
+                    _append_file(bnode_hashes, exact_path)
+                    _append_file(bnode_hashes, value_path)
+                else:
+                    _refine_bnode_rows(bnode_exact_path, exact_path, directory)
             rec = {"rows": rows}
             if not count_only:
                 ordered = keys is not None and is_orderable and order_hasher is not None
@@ -1085,7 +1210,7 @@ def streamed_tsv_record(response, query, count_only, raw_path=None, finish_respo
                     order_hasher.update(b"]")
                     rec["order"] = order_hasher.hexdigest()[:16]
                 rec["exact"] = sorted_row_digest(exact_path, directory)
-                rec["value"] = sorted_row_digest(value_path, directory) if value is not None else rec["exact"]
+                rec["value"] = sorted_row_digest(value_path, directory) if has_value_diff else rec["exact"]
                 if ordered:
                     rec["first_row"] = dict(zip(var_names, seq_first_vals)) if seq_first_vals is not None else None
                     rec["last_row"] = dict(zip(var_names, seq_last_vals)) if seq_last_vals is not None else None
@@ -1195,7 +1320,7 @@ def main():
     try:
         if stream_tsv:
             rec = fetch(request(query), max_time,
-                        lambda response, done: streamed_tsv_record(response, query, count_only, raw_path, done))
+                        lambda response, done: streamed_tsv_record(response, query, count_only, raw_path, done, allow_bnodes=True))
         else:
             rec = None
             body = fetch(request(query), max_time)
