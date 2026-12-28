@@ -21,55 +21,55 @@ only the queries with exact bag agreement in each suite.
 
 | Suite | Exact bag agreement | Queries timed | Sparkles total (s) | Ontop total (s) | Sparkles median (ms) | Ontop median (ms) | Geomean speedup |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| LUBM | 14 / 14 | 14 | **1.25** | 30.17 | **64.2** | 2,119.0 | 25.58× |
-| NPD (exact bag match) | 26 / 31 | 26 | **1.67** | 119.43 | **64.4** | 4,598.6 | **71.35×** |
-| OWL2Bench(1) (excl. `q20`) | 9 / 10 | 9 | **0.58** | 22.73 | **64.4** | 2,519.9 | 39.16× |
+| LUBM | 14 / 14 | 14 | **0.90** | 30.17 | **64.4** | 2,119.0 | 33.17× |
+| NPD (exact bag match) | 26 / 31 | 26 | **1.72** | 119.43 | **64.2** | 4,598.6 | **68.78×** |
+| OWL2Bench(1) (excl. `q20`) | 9 / 10 | 9 | **0.58** | 22.73 | **64.4** | 2,519.9 | 31.39× |
 | OWL2Bench(5) (excl. `q20`) | 9 / 10 | 9 | **1.03** | 20.98 | **114.6** | 2,268.8 | 20.16× |
 
-On NPD, `npd.record.json` establishes exact bag agreement on 26 of 31 queries with a 71.35×
+On NPD, `npd.ql-record.json` establishes exact bag agreement on 26 of 31 queries with a 68.78×
 geomean speedup. Four additional queries (`q15`, `q17`, `q18` and `q19`) return identical
 row counts (892, 36, 76 and 7) with different result bags in the record,
-and `q12` returns 70 rows in Sparkles (64.4 ms) versus 69,664 rows in Ontop 5.5.0 (47.46 s).
+and `q12` returns 70 rows in Sparkles (64.9 ms) versus 69,664 rows in Ontop 5.5.0 (47.53 s).
 On OWL2Bench `q20`, Sparkles QL rewriting returns extra reflexive self-pairs under
 `hasSameHomeTownWith` (6,490 vs 2,825 rows at one university and 41,079 vs 17,904 rows at
 five universities), so `q20` is excluded from both OWL2Bench geomeans. Sparkles also passes
 the four applicable [W3C entailment tests](../../specs/F17-query-time-reasoning.md#owl-2-ql-rewriting).
 
-The immutable `forge` records are [lubm.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm.record.json),
-[npd.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/npd.record.json),
-[owl2bench-1.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-1.record.json) and
+The immutable `forge` records are [lubm.ql-record.json](runs/2026-12-28-forge-27b2cd3/lubm.ql-record.json),
+[npd.ql-record.json](runs/2026-12-28-forge-27b2cd3/npd.ql-record.json),
+[owl2bench-1.ql-record.json](runs/2026-12-28-forge-27b2cd3/owl2bench-1.ql-record.json) and
 [owl2bench-5.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-5.record.json).
 
 ## LUBM and reasoning
 
 ### LUBM(100)
 
-UBA 1.7 generates 13,876,262 base triples. Sparkles materializes the OWL 2 RL closure
-(10,907,029 derived triples) in 17.8 s at 3,967 MiB peak RSS (RDFS derives 5,527,675 in
-11.3–12.7 s). Every engine loads the same 24,312,703-triple closure and runs queries under
-the [reference setup](../reference/README.md#setup), with paired 60-sample Sparkles/QLever
-means on `q2`. All five engines agree on all 14 queries. See [Run environment](#run-environment).
+UBA 1.7 generates 13,876,262 base triples. On `27b2cd3` (10 threads), Sparkles materializes
+the OWL 2 RL closure (10,907,379 derived triples) in 23.7 s at 1,603 MiB peak RSS (RDFS
+derives 5,527,675 in 16.5 s at 1,140 MiB peak RSS). Every engine loads the same
+24.3M-triple closure and runs queries under the [reference setup](../reference/README.md#setup).
+All five engines agree on all 14 queries. See [Run environment](#run-environment).
 
 | query | sparkles (ms) | jena-fuseki (ms) | qlever (ms) | fluree (ms) | oxigraph (ms) |
 |---|---:|---:|---:|---:|---:|
-| q1 | **3.5 ± 0.1** | 7.5 ± 0.8 | 7.0 ± 0.7 | 3.6 ± 0.2 | 959.2 ± 7.0 |
-| q2 | **26.8 ± 3.5** | 1274.3 ± 27.3 | 60.6 ± 6.9 | 2856.2 ± 25.9 | 4295.6 ± 19.5 |
-| q3 | **3.4 ± 0.1** | 6.9 ± 0.5 | 8.4 ± 1.0 | 3.7 ± 0.2 | 2388.5 ± 28.5 |
-| q4 | **3.6 ± 0.1** | 7.4 ± 0.3 | 11.7 ± 1.3 | 4.0 ± 0.1 | 286.4 ± 20.1 |
-| q5 | **3.7 ± 0.2** | 8.5 ± 0.5 | 7.5 ± 0.5 | 6.8 ± 0.2 | 3166.5 ± 17.2 |
-| q6 | **72.7 ± 0.7** | 944.7 ± 56.6 | 647.1 ± 4.0 | 407.6 ± 9.7 | 1701.9 ± 11.3 |
-| q7 | **3.7 ± 0.1** | 6.6 ± 0.4 | 11.9 ± 0.7 | 3.9 ± 0.1 | 4.8 ± 0.2 |
-| q8 | **10.3 ± 0.2** | 67.9 ± 18.3 | 153.5 ± 7.2 | 33.3 ± 1.1 | 9527.7 ± 33.4 |
-| q9 | **67.0 ± 5.0** | 4446.1 ± 82.9 | 221.6 ± 9.2 | 7273.9 ± 50.2 | 17660.2 ± 29.5 |
-| q10 | **3.5 ± 0.1** | 6.0 ± 0.6 | 6.7 ± 0.2 | 4.3 ± 1.4 | 2975.5 ± 14.7 |
-| q11 | **3.8 ± 0.1** | 7.4 ± 0.5 | 5.5 ± 0.3 | 4.6 ± 0.2 | 147.4 ± 6.2 |
-| q12 | **3.7 ± 0.1** | 7.9 ± 0.4 | 7.8 ± 0.5 | 5.9 ± 0.2 | 30.5 ± 1.9 |
-| q13 | **4.1 ± 0.2** | 8.4 ± 0.5 | 11.3 ± 0.6 | 5.9 ± 0.2 | 7.1 ± 1.2 |
-| q14 | **58.1 ± 0.8** | 561.3 ± 64.9 | 494.5 ± 4.8 | 328.6 ± 12.2 | 1370.7 ± 29.2 |
+| q1 | **3.6 ± 0.2** | 7.5 ± 0.8 | 7.0 ± 0.7 | **3.6 ± 0.2** | 959.2 ± 7.0 |
+| q2 | **17.3 ± 0.1** | 1274.3 ± 27.3 | 60.6 ± 6.9 | 2856.2 ± 25.9 | 4295.6 ± 19.5 |
+| q3 | **3.6 ± 0.2** | 6.9 ± 0.5 | 8.4 ± 1.0 | 3.7 ± 0.2 | 2388.5 ± 28.5 |
+| q4 | **3.7 ± 0.3** | 7.4 ± 0.3 | 11.7 ± 1.3 | 4.0 ± 0.1 | 286.4 ± 20.1 |
+| q5 | **3.9 ± 0.3** | 8.5 ± 0.5 | 7.5 ± 0.5 | 6.8 ± 0.2 | 3166.5 ± 17.2 |
+| q6 | **36.4 ± 5.2** | 944.7 ± 56.6 | 647.1 ± 4.0 | 407.6 ± 9.7 | 1701.9 ± 11.3 |
+| q7 | **3.8 ± 0.3** | 6.6 ± 0.4 | 11.9 ± 0.7 | 3.9 ± 0.1 | 4.8 ± 0.2 |
+| q8 | **10.7 ± 8.2** | 67.9 ± 18.3 | 153.5 ± 7.2 | 33.3 ± 1.1 | 9527.7 ± 33.4 |
+| q9 | 461.4 ± 5.3 | 4446.1 ± 82.9 | **221.6 ± 9.2** | 7273.9 ± 50.2 | 17660.2 ± 29.5 |
+| q10 | **3.5 ± 0.2** | 6.0 ± 0.6 | 6.7 ± 0.2 | 4.3 ± 1.4 | 2975.5 ± 14.7 |
+| q11 | **3.7 ± 0.1** | 7.4 ± 0.5 | 5.5 ± 0.3 | 4.6 ± 0.2 | 147.4 ± 6.2 |
+| q12 | **3.7 ± 0.2** | 7.9 ± 0.4 | 7.8 ± 0.5 | 5.9 ± 0.2 | 30.5 ± 1.9 |
+| q13 | **4.0 ± 0.2** | 8.4 ± 0.5 | 11.3 ± 0.6 | 5.9 ± 0.2 | 7.1 ± 1.2 |
+| q14 | **28.2 ± 0.3** | 561.3 ± 64.9 | 494.5 ± 4.8 | 328.6 ± 12.2 | 1370.7 ± 29.2 |
 
 Cold times are medians over three restarts. Closure load
-times appear in [Bulk loading](../loading/RESULTS.md#bulk-loading) (Sparkles 236 MiB index,
-5,158 MiB peak load RSS vs QLever's 1,778 MiB and TDB2's 6,299 MiB).
+times appear in [Bulk loading](../loading/RESULTS.md#bulk-loading) (Sparkles 226 MiB index,
+5,144 MiB peak load RSS vs QLever's 1,778 MiB and TDB2's 6,299 MiB).
 
 ### Materialization at scale
 
@@ -246,16 +246,18 @@ exceeds the incremental bound and falls back to full materialization.
 
 ### Against Nemo
 
-Quiet `forge` medians over three rounds on build `c02d0ffd8` compare `sparkles infer --full`
-from a loaded store against single-threaded Nemo 0.10.1 using aligned OWL 2 RL rules. Nemo's
-total time includes reading encoded N-Triples and writing output, while `Nemo reasoning`
-isolates rule evaluation. Every workload matched the [aligned Nemo program](README.md#the-owl-2-rl-reference)
-triple for triple with zero unexplained differences.
+Quiet `forge` medians over three rounds compare `sparkles infer --full`
+from a loaded store against single-threaded Nemo 0.10.1 using aligned OWL 2 RL rules
+(LUBM(10) and OWL2Bench(1) Sparkles cells refreshed on `27b2cd3`; LUBM(100) and peer
+baselines retained from `c02d0ffd8`). Nemo's total time includes reading encoded N-Triples
+and writing output, while `Nemo reasoning` isolates rule evaluation. Every workload matched
+the [aligned Nemo program](README.md#the-owl-2-rl-reference) triple for triple with zero
+unexplained differences.
 
 | Input | Host | Profile | Derived triples | Nemo | Nemo reasoning | Sparkles, 1 thread | Sparkles, 20 threads | Peak RSS, Nemo and Sparkles at 20 threads | Incremental 1% ins / del |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| LUBM(10) | `forge` | `owl-rl` | 1,038,100 | 27.28 s | 18.66 s | 2.29 s | **1.68 s** | **437** and 810 MiB | 0.24 / 0.37 s |
-| OWL2Bench(1) | `forge` | `owl-rl` | 1,400,688 | 19.59 s | 17.39 s | 0.86 s | **0.83 s** | **132** and 549 MiB | 0.42 / 0.62 s |
+| LUBM(10) | `forge` | `owl-rl` | 1,038,100 | 27.28 s | 18.66 s | 2.50 s | **1.84 s** | **437** and 529 MiB | 0.34 / 0.47 s |
+| OWL2Bench(1) | `forge` | `owl-rl` | 1,400,688 | 19.59 s | 17.39 s | 0.96 s | **0.92 s** | **132** and 327 MiB | 0.76 / 1.89 s |
 | LUBM(100) | `forge` | `owl-rl` | 10,907,379 | 305.34 s | 204.41 s | 33.13 s | **21.08 s** | 4,235 and **3,085** MiB | — |
 | OWL2Bench(5) | Atlas (15,620 MiB RAM, 13 GiB cap) | `owl-rl` | 52,966,139 | 752.8 s | 680.0 s | 72.0 s | **55.0 s** | **2,933** and 9,808 MiB | — |
 | LUBM(10) | `atlas` | `rdfs` | 526,316 | 8.33 s | 3.60 s | 2.55 s | **2.31 s** | **229** and 812 MiB | — |
@@ -265,11 +267,12 @@ triple for triple with zero unexplained differences.
 
 On `forge`, Sparkles finishes LUBM(100) `owl-rl` 14.5× faster than Nemo total wall time and
 9.7× faster than Nemo's reasoning step alone, while using 27% less peak RAM at 3,085 MiB
-versus 4,235 MiB (3,045 MiB at 1 thread). On smaller inputs and Atlas RDFS or OWL2Bench(5)
-runs, Nemo uses less peak RSS.
+versus 4,235 MiB (3,045 MiB at 1 thread). At 1 thread on `27b2cd3`, LUBM(10) peaks at
+338 MiB (below Nemo's 437 MiB) and OWL2Bench(1) peaks at 228 MiB. On smaller 20-thread
+inputs and Atlas RDFS or OWL2Bench(5) runs, Nemo uses less peak RSS.
 
-The immutable `forge` records are [lubm-10.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-10.rl-reference.json),
-[owl2bench-1.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-1.rl-reference.json) and
+The immutable `forge` records are [lubm-10.rl-reference.json](runs/2026-12-28-forge-27b2cd3/lubm-10.rl-reference.json),
+[owl2bench-1.rl-reference.json](runs/2026-12-28-forge-27b2cd3/owl2bench-1.rl-reference.json) and
 [lubm-100.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-100.rl-reference.json).
 
 ### Memory of the commit
@@ -426,7 +429,8 @@ reads every fact.
 
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
-| OWL 2 RL against Nemo 0.10.1 (quiet `forge`) | `forge` (Intel Core i5-13500, 20 CPUs, 15.6 GiB RAM) | Sparkles `c02d0ffd8fcfe3a9fdb00f532ad1609dec09f12b`, Nemo 0.10.1 | [lubm-10.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-10.rl-reference.json), [owl2bench-1.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-1.rl-reference.json), [lubm-100.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-100.rl-reference.json) |
+| LUBM(100), RL (`lubm-10`, `owl2bench-1`) and QL (`lubm`, `npd`, `owl2bench-1`) Sparkles refresh | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [lubm-100-record.json](runs/2026-12-28-forge-27b2cd3/lubm-100-record.json), [lubm-10.rl-reference.json](runs/2026-12-28-forge-27b2cd3/lubm-10.rl-reference.json), [owl2bench-1.rl-reference.json](runs/2026-12-28-forge-27b2cd3/owl2bench-1.rl-reference.json), [lubm.ql-record.json](runs/2026-12-28-forge-27b2cd3/lubm.ql-record.json), [npd.ql-record.json](runs/2026-12-28-forge-27b2cd3/npd.ql-record.json), [owl2bench-1.ql-record.json](runs/2026-12-28-forge-27b2cd3/owl2bench-1.ql-record.json) |
+| OWL 2 RL against Nemo 0.10.1 (quiet `forge` baseline) | `forge` (Intel Core i5-13500, 20 CPUs, 15.6 GiB RAM) | Sparkles `c02d0ffd8fcfe3a9fdb00f532ad1609dec09f12b`, Nemo 0.10.1 | [lubm-10.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-10.rl-reference.json), [owl2bench-1.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-1.rl-reference.json), [lubm-100.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-100.rl-reference.json) |
 | OWL 2 QL against Ontop 5.5.0 (quiet `forge`) | `forge` (Intel Core i5-13500, 4 Rayon threads, 12 GiB cap) | Sparkles `c131e42c3b8716e710c15d5b43ccfd9067136005`, Ontop 5.5.0 (H2 2.3.232) | [lubm.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm.record.json), [npd.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/npd.record.json), [owl2bench-1.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-1.record.json), [owl2bench-5.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-5.record.json) |
 | LUBM(100) full suite and materialization | `forge` | Sparkles `6699f27d`, 2026-10-23 | [2026-10-23-lubm-100-forge.json](../2026-10-23-lubm-100-forge.json) |
 | LUBM(100) paired `q2` secondary probes | `forge` | Sparkles `187f3170`, 2026-10-25 | [2026-10-25-lubm-secondary-probes-forge.json](../2026-10-25-lubm-secondary-probes-forge.json) |

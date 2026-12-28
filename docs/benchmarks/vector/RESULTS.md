@@ -15,15 +15,17 @@ cannot rank `ef` settings.
 
 | Search | Recall@10 against exact | Mean (ms) | p50 (ms) | p99 (ms) |
 |---|---:|---:|---:|---:|
-| Exact | **1.0000** | 5.39 | 5.44 | 5.99 |
-| HNSW `ef=16` | 0.9903 | 0.45 | 0.52 | 0.60 |
-| HNSW `ef=32` | 0.9994 | 0.72 | 0.72 | 0.86 |
-| HNSW `ef=64` | 0.9994 | 0.46 | 0.35 | 0.94 |
-| HNSW `ef=128` | 0.9994 | 0.54 | 0.54 | 0.65 |
-| HNSW `ef=256` | 0.9994 | 0.92 | 0.91 | 1.37 |
+| Exact | **1.0000** | 6.23 | 6.18 | 8.17 |
+| HNSW `ef=16` | 0.9947 | 0.67 | 0.67 | 0.81 |
+| HNSW `ef=32` | 0.9996 | 0.41 | 0.31 | 0.99 |
+| HNSW `ef=64` | 0.9996 | 0.41 | 0.36 | 0.92 |
+| HNSW `ef=128` | 0.9996 | 0.53 | 0.54 | 0.62 |
+| HNSW `ef=256` | 0.9996 | 0.84 | 0.84 | 1.07 |
+
+Index load took 1.42 s (1,292.4 MB peak RSS), HNSW build (`M=16`, `efConstruction=128`) took 6.38 s (655.0 MB peak RSS, 211.3 MB mapped files), and post-run server RSS was 399.6 MB.
 
 ## Run environment
 
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
-| Vector search (100k × 384-d HNSW vs. exact) | `forge` | Index built 2026-10-13 | Summary table above |
+| Vector search (100k × 384-d HNSW vs. exact) | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [record.json](runs/2026-12-28-forge-27b2cd3/record.json) |

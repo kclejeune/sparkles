@@ -8,21 +8,19 @@ description: Published spatial query and GeoSPARQL compliance results for Sparkl
 
 ## Spatial queries
 
-Spatial benchmarks measure how R-tree indexing speeds up GeoSPARQL containment, distance, nearest-neighbor and polygon queries, plus conformance against the 206-query GeoSPARQL 1.0 suite. Sparkles-only means ± σ in ms (`scripts/bench-geo.sh`, identical coordinate-normalized
-answers with index on and off, index builds in 0.54 s at 13.8 MiB). No peer engine is
-measured.
+Spatial benchmarks measure how R-tree indexing speeds up GeoSPARQL containment, distance, nearest-neighbor and polygon queries, plus conformance against the 206-query GeoSPARQL 1.0 suite. Sparkles-only means ± σ in ms (`scripts/bench-geo.sh` on quiet `forge`, identical coordinate-normalized answers with index on and off; load takes 0.62 s and the spatial index builds in 1.21 s over 190,820 rows and 180,640 literals with 0.9 MiB in-memory geometry state and 86.3 MiB mapped files). No peer engine is measured.
 
 | query | rows | with the index (ms) | without (ms) | speedup | rewrites off (ms) |
 |---|---:|---:|---:|---:|---:|
-| geo-q1-within | 2861 | **21.9 ± 4.0** | 793.7 ± 48.6 | 36.3× | — |
-| geo-q2-distance | 85 | **16.0 ± 2.9** | 419.6 ± 41.6 | 26.2× | — |
-| geo-q3-nearby | 10 | **15.9 ± 1.5** | 400.1 ± 15.7 | 25.1× | — |
-| geo-q4-withinbox | 1 | **31.2 ± 3.1** | 344.4 ± 6.5 | 11.0× | — |
-| geo-q5-points-per-state | 562 | **47.2 ± 2.2** | 100.9 ± 5.1 | 2.1× | — |
-| geo-q6-touching-counties | 1 | **241.2 ± 4.0** | 309.5 ± 4.3 | 1.3× | — |
-| geo-q7-knn | 10 | **7.2 ± 2.3** | 492.5 ± 10.8 | **68.0×** | 304.2 ± 43.1 |
-| geo-q8-area | 1 | **756.2 ± 0.9** | 971.6 ± 9.9 | 1.3× | — |
-| geo-q9-star | 1374 | **23.8 ± 5.3** | 821.7 ± 22.2 | 34.6× | — |
+| geo-q1-within | 2861 | **37.6 ± 3.1** | 1471.4 ± 91.1 | 39.2× | — |
+| geo-q2-distance | 85 | **14.9 ± 2.0** | 1329.1 ± 120.1 | 89.3× | — |
+| geo-q3-nearby | 10 | **14.9 ± 1.2** | 572.8 ± 3.2 | 38.5× | — |
+| geo-q4-withinbox | 1 | **82.8 ± 6.2** | 582.6 ± 1.7 | 7.0× | — |
+| geo-q5-points-per-state | 562 | **122.8 ± 0.6** | 238.6 ± 1.9 | 1.9× | — |
+| geo-q6-touching-counties | 1 | **2529.7 ± 19.8** | 2745.2 ± 35.4 | 1.1× | — |
+| geo-q7-knn | 10 | **7.9 ± 1.5** | 982.5 ± 53.2 | **124.1×** | 248.6 ± 22.7 |
+| geo-q8-area | 1 | **41.5 ± 0.8** | 657.4 ± 69.5 | 15.8× | — |
+| geo-q9-star | 1374 | **36.3 ± 0.3** | 1270.9 ± 97.0 | 35.0× | — |
 
 ### GeoSPARQL Compliance Benchmark
 
@@ -74,7 +72,7 @@ The 19 failing queries reflect deliberate semantic differences:
 
 ## Run environment
 
-| Run | Host | Harness | Record |
+| Run | Host | Commit / Build | Record |
 |---|---|---|---|
-| Spatial indexed vs. unindexed queries | Historical manual run (no host or commit record archived) | `scripts/bench-geo.sh` | Summary table above ([empty run catalog](RUNS.json)) |
-| GeoSPARQL 1.0 compliance (206 queries) | Historical manual run (no host or commit record archived) | `scripts/geosparql-benchmark.sh` | Summary table above ([empty run catalog](RUNS.json)) |
+| Spatial indexed vs. unindexed queries (`geo-100k`) | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [geo-100k-record.json](runs/2026-12-28-forge-27b2cd3/geo-100k-record.json) |
+| GeoSPARQL 1.0 compliance (206 queries, 29 requirements) | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [geo-compliance-record.json](runs/2026-12-28-forge-27b2cd3/geo-compliance-record.json) |

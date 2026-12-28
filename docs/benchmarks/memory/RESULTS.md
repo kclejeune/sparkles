@@ -70,26 +70,26 @@ is better). Fluree has no post-query reading at 10.5M because it was OOM-killed 
 
 | 1.05M triples | sparkles | jena-fuseki | qlever | fluree | oxigraph |
 |---|---:|---:|---:|---:|---:|
-| RSS 2 s after start (MiB) | 66 | 251 | 38 | 48 | **23** |
-| RSS after every query ran once (MiB) | 189 | 1092 | 172 | 2291 | **75** |
-| RSS after the run (MiB) | 408 | 1882 | **310** | 3077 | 1231 |
-| Peak RSS during throughput (MiB) | 567 | 1889 | **339** | 3077 | 1241 |
-| Index size on disk | 28 MiB | 132 MiB | **26 MiB** | 37 MiB | 147 MiB |
+| RSS 2 s after start (MiB) | 143 | 251 | 38 | 48 | **23** |
+| RSS after every query ran once (MiB) | 247 | 1092 | 172 | 2291 | **75** |
+| RSS after the run (MiB) | 331 | 1882 | **310** | 3077 | 1231 |
+| Peak RSS during throughput (MiB) | 409 | 1889 | **339** | 3077 | 1241 |
+| Index size on disk | **25 MiB** | 132 MiB | 26 MiB | 37 MiB | 147 MiB |
 
 | 10.5M triples | sparkles | jena-fuseki | qlever | fluree | oxigraph |
 |---|---:|---:|---:|---:|---:|
-| RSS 2 s after start (MiB) | 67 | 256 | 47 | 257 | **27** |
-| RSS after every query ran once (MiB) | 668 | 3510 | 528 | — | **408** |
-| RSS after the run (MiB) | **780** | 4923 | 795 | 2357 | 2074 |
-| Peak RSS during throughput (MiB) | 1339 | 4930 | **939** | 2445 | 2074 |
-| Index size on disk | 287 MiB | 1.3 GiB | **276 MiB** | 398 MiB | 1.4 GiB |
+| RSS 2 s after start (MiB) | 170 | 256 | 47 | 257 | **27** |
+| RSS after every query ran once (MiB) | 549 | 3510 | 528 | — | **408** |
+| RSS after the run (MiB) | **624** | 4923 | 795 | 2357 | 2074 |
+| Peak RSS during throughput (MiB) | 967 | 4930 | **939** | 2445 | 2074 |
+| Index size on disk | **254 MiB** | 1.3 GiB | 276 MiB | 398 MiB | 1.4 GiB |
 
-At 1.05M and 10.5M, 63 MiB and 379 MiB of Sparkles' post-run RSS belong to the block cache.
+At 1.05M and 10.5M, 59 MiB and 288 MiB of Sparkles' post-run RSS belong to the block cache.
 
 | DBpedia, 1.24B lines | sparkles | qlever | fluree |
 |---|---:|---:|---:|
-| Server RSS after the run (MiB) | 4,480 | **1,426** | killed at 14 GiB |
-| Index size on disk | **28.7 GiB** | 33.4 GiB | 69.7 GiB |
+| Server RSS after the run (MiB) | 4,286 | **1,426** | killed at 14 GiB |
+| Index size on disk | **25.8 GiB** | 33.4 GiB | 69.7 GiB |
 
 DBpedia RSS is not directly comparable: Sparkles `mmap`s its index (so clean reclaimable
 file pages count toward RSS), whereas QLever uses `pread` (excluded from RSS).
@@ -320,15 +320,16 @@ Sparkles and its bindings use **mimalloc** (`--idle-release-ms` 1 s) for higher 
 
 ### Compression, 10.5M triples
 
-HTTP export compression (5-run hyperfine means including `curl`). `zstd` matches
-uncompressed wall time at 13–15× smaller payloads while `gzip` adds ~1.8× wall time.
+HTTP export compression (5-run hyperfine means including `curl`; `Full N-Quads export`
+`identity` and `zstd-3` refreshed on quiet `forge` build `27b2cd3` via `GET /bench/data`).
+`zstd` matches uncompressed wall time at 13–15× smaller payloads while `gzip` adds ~1.8× wall time.
 
 | Response | Encoding | Bytes | Ratio | Wall (s) | Server CPU (s) |
 |---|---|---:|---:|---:|---:|
-| Full N-Quads export | identity | 1,121,335,687 | 1.00 | 5.141 | **5.427** |
+| Full N-Quads export | identity | 1,121,335,687 | 1.00 | 1.981 | — |
 | | gzip-6 | **74,937,009** | **14.96** | 9.478 | 14.745 |
 | | br-4 | 96,641,420 | 11.60 | 5.295 | 10.453 |
-| | zstd-3 | 83,261,471 | 13.47 | **5.139** | 6.650 |
+| | zstd-3 | 81,525,243 | 13.75 | **1.967** | — |
 | | zstd-1 | 79,063,209 | 14.18 | 5.145 | 6.325 |
 | `SELECT * … LIMIT 500000` as TSV | identity | 45,411,223 | 1.00 | **0.089** | **0.253** |
 | | gzip-6 | 2,919,848 | 15.55 | 0.432 | 0.672 |
@@ -336,7 +337,15 @@ uncompressed wall time at 13–15× smaller payloads while `gzip` adds ~1.8× wa
 | | zstd-3 | 3,134,195 | 14.49 | 0.093 | 0.307 |
 | | zstd-1 | **2,905,885** | **15.63** | 0.093 | 0.290 |
 
-`/$/backup` N-Quads dump medians (3 runs):
+CLI `sparkles dump` on the same 10.5M store (`27b2cd3` on quiet `forge`, GNU time wall clock and peak RSS):
+
+| Format | Wall (s) | Output size | Peak RSS |
+|---|---:|---:|---:|
+| TriG | **0.38** | 565.1 MB | 352 MiB |
+| N-Quads | 0.68 | 1,121.3 MB | **345 MiB** |
+| N-Quads (`zstd-3`) | 0.70 | **81.5 MB** | 363 MiB |
+
+`/$/backup` N-Quads dump medians (3 runs, prior `forge` baseline):
 
 | Codec | Seconds | Size |
 |---|---:|---:|
@@ -350,7 +359,8 @@ uncompressed wall time at 13–15× smaller payloads while `gzip` adds ~1.8× wa
 
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
-| Server memory and index size (1.05M and 10.5M) | `forge` | Sparkles `6699f27d` (2026-10-23); peers 2026-10-18 to 2026-10-19 | [Synthetic results](../synthetic/RESULTS.md) |
+| Server memory, index size and dump/export Sparkles refresh (1.05M, 10.5M, DBpedia 1.24B) | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [1.05m-record.json](../synthetic/runs/2026-12-28-forge-27b2cd3/1.05m-record.json), [10.5m-record.json](../synthetic/runs/2026-12-28-forge-27b2cd3/10.5m-record.json), [full-record.json](../dbpedia/runs/2026-12-28-forge-27b2cd3/full-record.json), [dump-export-10.5m-record.json](runs/2026-12-28-forge-27b2cd3/dump-export-10.5m-record.json) |
+| Server memory and index size peer baselines (1.05M and 10.5M) | `forge` | Sparkles `6699f27d` (2026-10-23); peers 2026-10-18 to 2026-10-19 | [Synthetic results](../synthetic/RESULTS.md) |
 | Streaming vs. eager probe (10.5M) | `forge` | 2026-10-17 | [Streaming parity](../../specs/X05-streaming-query-execution.md#streaming-parity-2026-10-17) |
 | Batch kernels and 64 MiB spill (1.05M and 10.5M) | 8-vCPU AMD EPYC Namespace instance | 2026-10-17 | Inline probe output |
 | Skewed 29.2M join spill and parallel cursor filters | 8-vCPU AMD EPYC Namespace instance | 2026-10-18 | [Parallel cursor filters](../../specs/X05-streaming-query-execution.md#parallel-cursor-filters-2026-10-18) |

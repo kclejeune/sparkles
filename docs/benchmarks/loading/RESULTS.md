@@ -20,26 +20,25 @@ using 8 GB sort memory and no Jena or Oxigraph runs. See [Run environment](#run-
 
 | Load | sparkles | jena (tdb2.tdbloader) | qlever | fluree | oxigraph |
 |---|---:|---:|---:|---:|---:|
-| 1.05M triples, time | **0.47 s** | 4.80 s | 1.36 s | 1.38 s | 4.42 s |
-| 1.05M triples, peak RSS | **444 MiB** | 2,166 MiB | 629 MiB | 479 MiB | 826 MiB |
-| 10.5M triples, time | **3.67 s** | 45.70 s | 9.35 s | 10.20 s | 18.22 s |
-| 10.5M triples, peak RSS | 2,024 MiB | 4,433 MiB | **1,929 MiB** | 3,007 MiB | 2,184 MiB |
-| SP²Bench, 10M triples, time | **3.93 s** | 44.88 s | 9.70 s | 8.90 s | 20.49 s |
-| LUBM(100) closure, 24.3M triples, time | **7.57 s** | 60.38 s | 18.96 s | 20.03 s | 48.23 s |
-| WatDiv, 10.97M triples, time | **3.51 s** | 33.77 s | 9.56 s | 8.92 s | 19.41 s |
-| DBpedia, 1.24B lines, time | **480 s** | — | 1,674 s | 2,919 s | — |
-| DBpedia, peak RSS | **6,059 MiB** | — | 11,401 MiB | 12,366 MiB | — |
+| 1.05M triples, time | **0.56 s** | 4.80 s | 1.36 s | 1.38 s | 4.42 s |
+| 1.05M triples, peak RSS | **337 MiB** | 2,166 MiB | 629 MiB | 479 MiB | 826 MiB |
+| 10.5M triples, time | **2.71 s** | 45.70 s | 9.35 s | 10.20 s | 18.22 s |
+| 10.5M triples, peak RSS | **1,929 MiB** | 4,433 MiB | **1,929 MiB** | 3,007 MiB | 2,184 MiB |
+| SP²Bench, 10M triples, time | **3.37 s** | 44.88 s | 9.70 s | 8.90 s | 20.49 s |
+| LUBM(100) closure, 24.3M triples, time | **6.10 s** | 60.38 s | 18.96 s | 20.03 s | 48.23 s |
+| WatDiv, 10.97M triples, time | **2.94 s** | 33.77 s | 9.56 s | 8.92 s | 19.41 s |
+| DBpedia, 1.24B lines, time | **439 s** | — | 1,674 s | 2,919 s | — |
+| DBpedia, peak RSS | **5,723 MiB** | — | 11,401 MiB | 12,366 MiB | — |
 
 ### Compressed inputs
 
-Medians of 3 `sparkles load` runs on the 10.5M N-Triples dataset (single-stream
-decompression ahead of the parallel parser adds 0.1–0.5 s):
+Medians of 3 `sparkles load` runs on the 10.5M N-Triples dataset (`raw`, `gzip-6` and `zstd-3` refreshed on quiet `forge` build `27b2cd3`; `brotli-5` and `lz4` retain prior `forge` baselines):
 
 | Input | File size | Seconds | CPU (s) | Parallelism |
 |---|---:|---:|---:|---:|
-| raw | 1,121.3 MB | **3.85** | **28.5** | 7.4 |
-| gzip-6 | 81.9 MB | 4.27 | 36.8 | 8.7 |
-| zstd-3 | 78.6 MB | 4.08 | 36.2 | 8.7 |
+| raw | 1,121.3 MB | **3.00** | **16.5** | 5.5 |
+| gzip-6 | 81.9 MB | 3.37 | 22.8 | 6.8 |
+| zstd-3 | 78.6 MB | 3.16 | 21.5 | 6.8 |
 | brotli-5 | **69.0 MB** | 4.37 | 36.9 | 8.2 |
 | lz4 | 160.0 MB | 3.99 | 36.2 | **9.0** |
 
@@ -77,12 +76,12 @@ parse single-threaded):
 
 | Build | Time | Result |
 |---|---:|---|
-| Full-text index, 1.05M triples | **0.39 s** (Fuseki 4.53, QLever 1.88) | 13.2 MB (QLever **11.1**, Fuseki 24.9) |
-| Full-text index, 10.5M triples | **6.48 s** (Fuseki 25.98, QLever 19.35) | 122.5 MB (QLever **99.9**, Fuseki 227.8) |
+| Full-text index, 1.05M triples | **0.43 s** (Fuseki 4.53, QLever 1.88) | 12.3 MB (QLever **11.1**, Fuseki 24.9) |
+| Full-text index, 10.5M triples | **5.19 s** (Fuseki 25.98, QLever 19.35) | 116.6 MB (QLever **99.9**, Fuseki 227.8) |
 | Full-text document store, every string literal of 10.5M (1,540,012 documents) | 6.17 s with zstd, 6.07 s with LZ4 | 114.1 MB with zstd (the default), 117.3 MB with LZ4 |
-| HNSW vector index, 100,000 × 384 dimensions, `M=16`, `efConstruction=128` | 6.43 s | 163 MB of mapped files, 1,044.4 MB peak RSS |
+| HNSW vector index, 100,000 × 384 dimensions, `M=16`, `efConstruction=128` | 6.38 s | 211.3 MB of mapped files, 655.0 MB peak RSS |
 | HNSW vector index, 1,000,000 × 384 dimensions, in-process example | 63.5 s. USearch 2.26.2 in half precision takes 50.0 s. | Recall@10 is 0.963 at `ef=128`. Peak RSS is 12.6 GB. |
-| Spatial index, 180,640 geometries | 0.54 s | 13.8 MiB |
+| Spatial index, 180,640 geometries | 1.21 s | 0.9 MiB in-memory geometry state, 86.3 MiB mapped files |
 | RDFS materialization, 1,001,418 triples to 2,751,996 with inferences | 3.974 s, of which inference takes 2.323 s | — |
 | Numeric column added to the DBpedia index by `sparkles vocab-index` | 4.8 s | 20.7 MB |
 | Predicate patterns, DBpedia 50M slice, 41.1M quads | 0.36 s of a 26.0 s load | 24.1 MB, 1.6% of the index |
@@ -156,8 +155,9 @@ time, not full writer hold duration.
 
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
-| Bulk loading (synthetic, SP²Bench, LUBM, WatDiv) | `forge` | Sparkles `6699f27d` (2026-10-23); peer engines 2026-10-18 to 2026-10-20 | Workload records under `docs/benchmarks/` |
-| Bulk loading (DBpedia 1.24B) | `forge` (14 GiB scope, performance cores pinned) | 2026-10-03 to 2026-10-09 | [DBpedia results](../dbpedia/RESULTS.md) |
+| Bulk loading and compressed inputs Sparkles refresh (synthetic, SP²Bench, LUBM, WatDiv, DBpedia 1.24B) | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [compressed-load-10.5m-record.json](runs/2026-12-28-forge-27b2cd3/compressed-load-10.5m-record.json), [synthetic](../synthetic/RESULTS.md), [DBpedia](../dbpedia/RESULTS.md) |
+| Bulk loading peer baselines (synthetic, SP²Bench, LUBM, WatDiv) | `forge` | Sparkles `6699f27d` (2026-10-23); peer engines 2026-10-18 to 2026-10-20 | Workload records under `docs/benchmarks/` |
+| Bulk loading peer baselines (DBpedia 1.24B) | `forge` (14 GiB scope, performance cores pinned) | 2026-10-03 to 2026-10-09 | [DBpedia results](../dbpedia/RESULTS.md) |
 | Jena syntaxes (1.05M) | Shared laptop (Intel Core Ultra X7 358H) | First streaming loader build, 2026-10-30 | [2026-10-30-jena-syntaxes-local](runs/2026-10-30-jena-syntaxes-local/README.md) |
 | Jena syntaxes (5.26M) | `atlas` (Intel Core i5-13500, 20 logical CPUs, quiet) | Final streaming loader build, 2026-10-31 | [2026-10-31-jena-syntaxes-atlas](runs/2026-10-31-jena-syntaxes-atlas/README.md) |
 | Python file objects (`Dataset.load`) | `atlas` (Intel Core i5-13500, 20 logical CPUs, heavy-job lock) | Final and pre-publication builds (including earlier RDF Thrift / buffered run), 2026-10-31 | [2026-10-31-python-file-objects-atlas](runs/2026-10-31-python-file-objects-atlas/README.md) |

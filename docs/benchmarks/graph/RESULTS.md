@@ -77,9 +77,14 @@ workspace.
 | K-core | 4 | 252.3 | 251.4–254.5 |
 | FastRP | 4 | 1009.4 | 1003.0–1015.1 |
 
+### Graphalytics reference verification
+
+`scripts/graphalytics-native.sh` verified all six Graphalytics algorithms (`bfs`, `wcc`, `pr`, `cdlp`, `lcc` and `sssp`) against reference outputs on both the directed and undirected example graphs on quiet `forge` (12 of 12 checks passing).
+
 ## Run environment
 
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
+| Graphalytics native reference verification (6 algorithms × 2 graphs) | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [graphalytics-record.json](runs/2026-12-28-forge-27b2cd3/graphalytics-record.json) |
 | Weighted pair searches (bidirectional Dijkstra and Yen) | `forge` (Intel Core i5-13500, pinned server and client cores) | 2026-10-24 | [Path search study](../../specs/F07-path-search.md#weighted-searches-from-both-ends-2026-10-24) |
 | Graph algorithms polling cost (1M nodes, 5M edges) | `forge` (4 cores pinned) | Release `polling_cost` test | `tests/graph_algorithms_scale.rs` |

@@ -8,7 +8,7 @@ description: Published write and update results covering serial latency, group c
 
 ## Comparison summary
 
-Write benchmarks measure durable commit latency, multi-writer group-commit throughput, read/write interference under concurrency, compaction, backups and incremental view updates. On the 5,000 single-triple churn test, Sparkles sustains 778 and 935 durable commits/s against 809 and 744 for unsynced Oxigraph at 1.05M, and 681 and 684 against 715 at 10.5M. Under sixteen unpaced readers, Oxigraph commits roughly five times faster at 1.05M while dropping to 12 to 16 reads/s against Sparkles' 2,101 to 2,198 reads/s. The [focused serial assessment](#serial-writes-with-reader-work) predates write-through fences.
+Write benchmarks measure durable commit latency, multi-writer group-commit throughput, read/write interference under concurrency, compaction, backups and incremental view updates. On the 5,000 single-triple churn test on `27b2cd3`, Sparkles sustains 541 durable commits/s at 1.05M and 422 at 10.5M (in Forge's slow NVMe sync state; prior fast-state runs reached 778 to 935 at 1.05M and 681 to 684 at 10.5M against 715 to 809 for unsynced Oxigraph). Under sixteen unpaced readers, Sparkles reaches 2,358 reads/s at 1.05M and 223 reads/s at 10.5M against Oxigraph's 15.7 and 0 reads/s. The [focused serial assessment](#serial-writes-with-reader-work) predates write-through fences.
 
 ## Writes and updates
 
@@ -33,12 +33,12 @@ The comparative `updates` mode (`mise run bench 100000 .artifacts/bench --mode u
 
 | Churn of 5,000 commits | sparkles | jena-fuseki | qlever | fluree | oxigraph |
 |---|---:|---:|---:|---:|---:|
-| 1.05M: commits/s | **935** | 16 | 423 | 259 | 744 |
-| 1.05M: latency p50 / p99 (ms) | **1.15 / 1.76** | 70.93 / 88.19 | 2.27 / 5.78 | 3.17 / 25.22 | 1.35 / 2.09 |
-| 10.5M: commits/s | 684 | 26 | 387 | 361 | **715** |
-| 10.5M: latency p50 / p99 (ms) | 1.36 / 3.19 | 19.75 / 90.27 | 2.48 / 6.30 | 1.69 / 6.46 | **1.35 / 2.14** |
+| 1.05M: commits/s | 541 | 16 | 423 | 259 | **744** |
+| 1.05M: latency p50 / p99 (ms) | 1.51 / 3.61 | 70.93 / 88.19 | 2.27 / 5.78 | 3.17 / 25.22 | **1.35 / 2.09** |
+| 10.5M: commits/s | 422 | 26 | 387 | 361 | **715** |
+| 10.5M: latency p50 / p99 (ms) | 2.67 / 3.74 | 19.75 / 90.27 | 2.48 / 6.30 | 1.69 / 6.46 | **1.35 / 2.14** |
 
-*Measured on Forge. Revisions, dates and a second 1.05M pair (778 vs 809 commits/s) appear in [Run environment](#run-environment).*
+*Measured on Forge (`27b2cd3` ran in the NVMe drive's slow sync state; prior fast-state pairs reached 778 and 935 commits/s at 1.05M and 684 at 10.5M). Revisions and records appear in [Run environment](#run-environment).*
 
 #### Persistent HTTP write dispatch
 
@@ -278,26 +278,36 @@ Sixteen `star-join` readers run for 30 s via `oha` while one unpaced writer inse
 
 | Mixed load | sparkles | jena-fuseki | qlever | fluree | oxigraph |
 |---|---:|---:|---:|---:|---:|
-| 1.05M: reads/s | **2197.9** | 80.6 | 522.9 | 36.5 | 15.7 |
-| 1.05M: read p50 / p99 (ms) | **6.9 / 12.3** | 193.8 / 376.2 | 26.9 / 36.3 | 423.0 / 739.7 | 935.4 / 2027.4 |
-| 1.05M: writes/s | 252.0 | 15.2 | 97.1 | 249.2 | **1276.9** |
-| 1.05M: write p50 / p99 (ms) | 3.7 / 8.3 | 67.9 / 86.6 | 6.2 / 30.5 | 3.8 / 14.2 | **0.8 / 1.0** |
+| 1.05M: reads/s | **2357.5** | 80.6 | 522.9 | 36.5 | 15.7 |
+| 1.05M: read p50 / p99 (ms) | **6.5 / 11.4** | 193.8 / 376.2 | 26.9 / 36.3 | 423.0 / 739.7 | 935.4 / 2027.4 |
+| 1.05M: writes/s | 278.0 | 15.2 | 97.1 | 249.2 | **1276.9** |
+| 1.05M: write p50 / p99 (ms) | 3.4 / 6.4 | 67.9 / 86.6 | 6.2 / 30.5 | 3.8 / 14.2 | **0.8 / 1.0** |
 | 1.05M: failed reads / writes | 0 / 0 | 0 / 0 | 30034 / 1046 | 0 / 0 | 0 / 0 |
-| 10.5M: reads/s | **197.1** | 5.7 | 74.7 | 3.4 | 0 |
-| 10.5M: read p50 / p99 (ms) | **78.8 / 125.5** | 2704.1 / 3588.4 | 212.1 / 257.6 | 4284.9 / 6931.1 | — |
-| 10.5M: writes/s | 210.5 | 18.1 | 47.5 | 237.8 | **565.1** |
-| 10.5M: write p50 / p99 (ms) | 4.1 / 12.4 | 67.3 / 87.7 | 10.7 / 133.6 | 3.8 / 16.8 | **1.6 / 3.9** |
+| 10.5M: reads/s | **222.6** | 5.7 | 74.7 | 3.4 | 0 |
+| 10.5M: read p50 / p99 (ms) | **70.5 / 118.2** | 2704.1 / 3588.4 | 212.1 / 257.6 | 4284.9 / 6931.1 | — |
+| 10.5M: writes/s | 146.9 | 18.1 | 47.5 | 237.8 | **565.1** |
+| 10.5M: write p50 / p99 (ms) | 6.5 / 14.1 | 67.3 / 87.7 | 10.7 / 133.6 | 3.8 / 16.8 | **1.6 / 3.9** |
 | 10.5M: failed reads / writes | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
 
-*Measured on Forge. Revisions, dates and a second 1.05M pair (2,101 reads/s and 246 writes/s vs Oxigraph's 12 and 1,264) appear in [Run environment](#run-environment).*
+*Measured on Forge (`27b2cd3` Sparkles refresh beside retained peer baselines). Revisions and records appear in [Run environment](#run-environment).*
 
-At 1.05M, QLever recorded 30,034 failed reads and 1,046 failed writes. At 10.5M, no Oxigraph read completed within 30 s. These Forge runs pinned requests to performance cores (on `atlas`, that placement gave 195–253 writes/s vs 279–367 with `--request-cpus all`). The server now spreads across all CPUs once concurrency exceeds one request per performance core, matching `--request-cpus all` on `atlas` (2,358.9 vs 2,365.2 reads/s at 1.05M), and the durable-commit harness sustained 299 commits/s (3.2 ms p50) under 16 readers at 10.5M.
+At 1.05M, QLever recorded 30,034 failed reads and 1,046 failed writes. At 10.5M, no Oxigraph read completed within 30 s. Earlier Forge runs pinned requests to performance cores (on `atlas`, that placement gave 195–253 writes/s vs 279–367 with `--request-cpus all`). The server now spreads across all CPUs once concurrency exceeds one request per performance core, reaching 2,357.5 reads/s and 278.0 writes/s at 1.05M on Forge and 222.6 reads/s at 10.5M.
+
+### Sustained mixed write run, 10.5M triples
+
+A 300-second sustained run (`scripts/bench-longwrite.sh` on quiet `forge`, `27b2cd3`) drove 16 concurrent readers across nine SPARQL templates alongside one unpaced writer committing 100-triple synced batches (38,254 writes / 1,920,343 triples written and 147,938 reads, zero write or read errors).
+
+| Engine | Durability | Writes/s | Triples/s | Write p50 / p99 (ms) | Reads/s | Read p50 / p99 (ms) | RSS end / max (MiB) | Disk start / end (MiB) | SIGKILL recovery / restart (s) |
+|---|---|---:|---:|---|---:|---|---|---|---|
+| sparkles | synced | 127.5 | 6,401.1 | 8.0 / 16.8 | 493.1 | 12.0 / 150.7 | 1,515.4 / 1,528.3 | 254.3 / 453.7 | 1.872 / 1.768 |
+
+Net of idle background I/O, the run issued 1.66 device writes and 0.01 disk flushes per committed batch. State verification matched all 199,917 live triples at the end of the run, after a `SIGKILL` crash recovery and after a clean restart.
 
 ### Queries after updates
 
-After 5,000 single-triple changes, Sparkles merges its uncompacted delta into affected index blocks on read. At 10.5M, changed-store latencies rose modestly from 17.5, 7.0 and 8.3 ms to 21.6, 8.1 and 9.2 ms on `two-hop-count`, `contains` and `regex-iri`. At 1.05M, `two-hop-count` took 6.2 ms (vs 5.1 ms loaded and Fluree's 7.8 ms changed).
+After 5,000 single-triple changes on `27b2cd3`, Sparkles merges its uncompacted delta into affected index blocks on read. At 10.5M, changed-store latencies moved from 13.5, 5.2 and 7.2 ms to 16.3, 6.7 and 8.5 ms on `two-hop-count`, `contains` and `regex-iri`. At 1.05M, `two-hop-count` took 5.6 ms (vs 4.7 ms loaded and Fluree's 7.8 ms changed).
 
-In the full changed-store suite on Forge (see [Run environment](#run-environment)), Sparkles led 27 of 28 queries at both sizes (Fluree led `two-hop-count`), with throughput moving from 239 to 217 q/s against QLever's 85 q/s. QLever's changed-store `types-grouped` answer differed and was unranked, and Fluree's 10.5M changed run again hit OOM on `optional-chain` and erred on `count-all`.
+In the changed-store suite on Forge (see [Run environment](#run-environment)), Sparkles' 16-client `star-join` throughput moved from 235 to 200 q/s at 10.5M against QLever's 85 q/s. QLever's changed-store `types-grouped` answer differed and was unranked, and Fluree's 10.5M changed run again hit OOM on `optional-chain` and erred on `count-all`.
 
 ### Automatic compaction, 1.05M triples
 
@@ -386,16 +396,16 @@ Grouping adds roughly 1.2 µs per change, scaling with diff size rather than sto
 
 ### Backup repositories, 10.5M triples
 
-`mise run bench:backup` ran three rounds (median and range, including startup) on the 299.8 MB store with warm page cache and a local `fs` repository on the same ext4 volume.
+`scripts/backup-bench.sh` ran three rounds on quiet `forge` (`27b2cd3`, median and range, including startup) on the 266.5 MB store (10,527,319 quads) with warm page cache and a local `fs` repository on the same ext4 volume.
 
 | Case | Seconds | Size |
 |---|---:|---|
-| Full backup into an empty repository | 0.59 (0.56–0.61) | 299.8 MB logical, 281.1 MB stored, 509 MB/s |
-| Incremental backup after 1,000 single-quad commits | 0.34 (0.33–0.34) | 55.2 KB added (3 new blobs, 29 reused) |
-| Restore into a new directory, with the quick check | 0.81 (0.71–1.63) | 300.0 MB |
-| Verify at level `data` | 0.21 (0.20–0.22) | 33 GETs |
+| Full backup into an empty repository | 1.18 (1.14–1.19) | 266.5 MB logical, 238.9 MB stored, 225 MB/s |
+| Incremental backup after 1,000 single-quad commits | 0.55 (0.53–0.56) | 64.4 KB added (3 new blobs, 59 reused) |
+| Restore into a new directory, with the quick check | 1.29 (1.20–1.50) | 266.7 MB |
+| Verify at level `data` | 0.30 (0.27–0.31) | 65 GETs |
 
-Incremental backups copy only the appended WAL tail and changed files. S3, cold caches and stores larger than memory were not measured.
+Incremental backups copy only the appended WAL tail and changed files. S3, cold caches and stores larger than memory were not measured. On the same `27b2cd3` build, the functional catalog recovery replay (`scripts/test-f8/run.sh`) restored both datasets offline in 515.2 ms (526.2 ms with `--capture-after-jobs`) with 1,430.7 ms RTO (1,464.5 ms after jobs) and zero lost commits ([recovery-f8-record.json](runs/2026-12-28-forge-27b2cd3/recovery-f8-record.json)).
 
 ### Incremental views
 
@@ -543,7 +553,8 @@ Inferred-view rounds matched one-off queries (17.5 ms RDFS team sizes, 6.3 ms RD
 
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
-| 5,000-commit churn, mixed load and changed-store queries | `forge` | Sparkles `98f1728d` and `b62d3722` (2026-11-02); peer cells 2026-10-18 to 2026-10-19; full changed-store suite `6699f27d` (2026-10-23) | [2026-11-02-competitive-writes-forge](runs/2026-11-02-competitive-writes-forge/README.md), [1.05M updates](../2026-10-23-synthetic-updates-1.05m-forge.json), [10.5M updates](../2026-10-23-synthetic-updates-10.5m-forge.json) |
+| 5,000-commit churn, mixed load, changed-store queries, 300 s sustained write, backup and catalog recovery refresh | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [1.05m-record.json](../synthetic/runs/2026-12-28-forge-27b2cd3/1.05m-record.json), [10.5m-record.json](../synthetic/runs/2026-12-28-forge-27b2cd3/10.5m-record.json), [longwrite-10.5m-record.json](runs/2026-12-28-forge-27b2cd3/longwrite-10.5m-record.json), [backup-10.5m-record.json](runs/2026-12-28-forge-27b2cd3/backup-10.5m-record.json), [recovery-f8-record.json](runs/2026-12-28-forge-27b2cd3/recovery-f8-record.json) |
+| 5,000-commit churn, mixed load and changed-store peer baselines | `forge` | Sparkles `98f1728d` and `b62d3722` (2026-11-02); peer cells 2026-10-18 to 2026-10-19; full changed-store suite `6699f27d` (2026-10-23) | [2026-11-02-competitive-writes-forge](runs/2026-11-02-competitive-writes-forge/README.md), [1.05M updates](../2026-10-23-synthetic-updates-1.05m-forge.json), [10.5M updates](../2026-10-23-synthetic-updates-10.5m-forge.json) |
 | Focused durable write assessment | `forge` | Pre-item-501/502 build, 2026-10-25 | [2026-10-25-durable-write-assessment-forge.json](../2026-10-25-durable-write-assessment-forge.json) |
 | Concurrent durable commits (group commit) | `forge` (6 server CPUs, 4 client CPUs) | Sparkles `758a6a25`, 2026-10-17 | Inline A/B output |
 | Indexed group-commit gates and reruns | `forge` and `atlas` (Intel Core i5-13500, SK hynix drive, LUKS/LVM/ext4) | Initial `5b40d0ec` (2026-10-23), mixed checkpoint (2026-10-24), reruns `a202e8f2` (2026-10-31) | [forge rerun](runs/2026-10-31-indexed-group-commit-forge/README.md), [atlas rerun](runs/2026-10-31-indexed-group-commit-atlas/README.md) |

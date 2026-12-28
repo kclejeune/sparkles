@@ -8,10 +8,7 @@ description: Published Sparkles results for the BSBM Explore and Business Intell
 
 ## Comparison summary
 
-BSBM (Berlin SPARQL Benchmark) simulates e-commerce product search (Explore) and analytical aggregation (Business Intelligence) under single and concurrent clients. At 10M triples, Sparkles holds the lowest median across every ranked Explore and Business
-Intelligence (BI) template. Fluree's Explore and BI driver throughput stays unranked
-because its fixed-instance answers disagree (`q8`, `q11`, `q12` in Explore and `q2`, `q3`,
-`q8` in BI). No engine completed a qualified BI driver run.
+BSBM (Berlin SPARQL Benchmark) simulates e-commerce product search (Explore) and analytical aggregation (Business Intelligence) under single and concurrent clients. At 10M triples, Sparkles holds the lowest median on nine of ten ranked Explore templates (tying Oxigraph on `q7` within 1%) and reaches 814,819 standard QMpH and 918,784 SELECT-only QMpH at 16 clients. On BI templates, Sparkles leads `q1`, `q2`, `q5`, `q7` and `q8`, while QLever leads `q3`, Fluree leads `q4` and Jena leads `q6`. Fluree's Explore and BI driver throughput stays unranked because its fixed-instance answers disagree (`q8`, `q11`, `q12` in Explore and `q2`, `q3`, `q8` in BI). No engine completed a qualified BI driver run.
 
 ## BSBM
 
@@ -21,37 +18,38 @@ unresolved answer disagreements from ranking. The 100M scale is unmeasured.
 
 ### BSBM Explore at 10M triples
 
-Paired reruns supply `q5` (Sparkles/QLever/Fluree) and `q7`/`q8` (Sparkles/Oxigraph).
+Sparkles medians come from the quiet-`forge` `27b2cd3` refresh (30 samples across three
+fixed instances per template), while peer columns retain the prior `forge` baselines.
 See [Run environment](#run-environment) for revisions and records.
 
 | Template, median ms | Sparkles | Jena | QLever | Fluree | Oxigraph |
 |---|---:|---:|---:|---:|---:|
-| q1 | **3.95** | 8.00 | 9.63 | 4.71 | 4.60 |
-| q2 | **4.09** | 9.31 | 14.91 | 4.41 | 4.67 |
-| q3 | **4.02** | 8.22 | 12.64 | 4.53 | 4.79 |
-| q4 | **4.11** | 8.23 | 25.43 | 5.25 | 5.65 |
-| q5 | **4.65** | 629.44 | 20.26 | 5.59 | 42.65 |
-| q7 | **3.78** | 7.23 | 90.64 | 5.07 | 4.09 |
-| q8 | **3.75** | 7.26 | 50.76 | 4.29 † | 3.96 |
-| q9, unranked | 3.46 | 6.61 | 6.24 | 3.61 | 3.67 |
-| q10 | **4.12** | 6.98 | 139.03 | 5.55 | 4.35 |
-| q11 | **3.41** | 6.63 | 6.13 | 3.56 † | 3.54 |
-| q12 | **3.65** | 7.18 | 11.96 † | 3.96 † | 3.90 |
+| q1 | **3.69** | 8.00 | 9.63 | 4.71 | 4.60 |
+| q2 | **3.83** | 9.31 | 14.91 | 4.41 | 4.67 |
+| q3 | **3.99** | 8.22 | 12.64 | 4.53 | 4.79 |
+| q4 | **4.22** | 8.23 | 25.43 | 5.25 | 5.65 |
+| q5 | **4.78** | 629.44 | 20.26 | 5.59 | 42.65 |
+| q7 | 4.13 | 7.23 | 90.64 | 5.07 | **4.09** |
+| q8 | **3.91** | 7.26 | 50.76 | 4.29 † | 3.96 |
+| q9, unranked | 3.44 | 6.61 | 6.24 | 3.61 | 3.67 |
+| q10 | **4.09** | 6.98 | 139.03 | 5.55 | 4.35 |
+| q11 | **3.46** | 6.63 | 6.13 | 3.56 † | 3.54 |
+| q12 | **3.76** | 7.18 | 11.96 † | 3.96 † | 3.90 |
 
 Source reconstruction independently confirms Sparkles on `q8`, `q11` and `q12` (where
 Fluree differs on all nine instances and QLever differs on `q12`). `q9` (DESCRIBE) is
-engine-dependent and unranked. On `q5`, the closest single instance is within 4% of Fluree.
+engine-dependent and unranked. On `q7`, Sparkles and Oxigraph tie within 1%.
 
 Driver throughput (50 warm-up and 500 measured mixes):
 
 | Mix | Clients | Sparkles | Jena | QLever | Fluree | Oxigraph |
 |---|---:|---:|---:|---:|---:|---:|
-| Standard QMpH | 1 | **45,077** | 2,047 | error | 95,969 † | 15,622 |
-| Standard QMpH | 4 | **165,605** | 3,173 | error | 304,636 † | error |
-| Standard QMpH | 16 | **200,083** | 2,012 | error | 579,271 † | error |
-| SELECT-only QMpH | 1 | **36,687** | 2,105 | error | 103,489 † | 18,144 |
-| SELECT-only QMpH | 4 | **169,528** | 3,237 | error | 329,816 † | 74,102 |
-| SELECT-only QMpH | 16 | **203,454** | error | error | 662,847 † | error |
+| Standard QMpH | 1 | **151,403** | 2,047 | error | 95,969 † | 15,622 |
+| Standard QMpH | 4 | **498,491** | 3,173 | error | 304,636 † | error |
+| Standard QMpH | 16 | **814,819** | 2,012 | error | 579,271 † | error |
+| SELECT-only QMpH | 1 | **100,840** | 2,105 | error | 103,489 † | 18,144 |
+| SELECT-only QMpH | 4 | **520,594** | 3,237 | error | 329,816 † | 74,102 |
+| SELECT-only QMpH | 16 | **918,784** | error | error | 662,847 † | error |
 
 - QLever refuses the standard mix's RDF/XML requests (HTTP 406) and crashed with SIGSEGV
   in isolated SELECT-only retries after 256–292 mixes ([receipt](runs/2026-10-25-error-recovery-explore-forge/validation.json)).
@@ -61,27 +59,30 @@ Driver throughput (50 warm-up and 500 measured mixes):
 
 ### BSBM BI at 10M triples
 
-Paired reruns supply `q2` (Sparkles/QLever/Fluree) and `q3` (Sparkles/QLever). Oxigraph
-timed out on two `q7` instances.
+Sparkles medians come from the quiet-`forge` `27b2cd3` refresh (30 samples across three
+fixed instances per template, all 12 `q4` to `q7` instances verified by the independent
+data oracle), while peer columns retain the prior `forge` baselines. Oxigraph timed out
+on two `q7` instances.
 
 | Template, median ms | Sparkles | Jena | QLever | Fluree | Oxigraph |
 |---|---:|---:|---:|---:|---:|
-| q1 | **13.59** | 3,241.71 | 52.51 | 155.26 | 2,077.28 |
-| q2 | **20.54** | 3,562.21 | 162.30 | 22.50 † | 32,569.39 |
-| q3 | **25.41** | 1,733.90 | 27.62 | 287.78 † | 3,287.87 |
-| q4 | **152.80** | 8,452.57 | 1,848.57 | 162.22 | 6,868.73 |
-| q5 | **27.32** | 198.17 | 98.63 | 693.70 | 138.93 |
-| q6 | **16.50** | 23.72 | 67.88 | 338.27 | 28.77 |
-| q7 | **52.62** | 74.60 | 59.38 | 210.01 | timeout |
-| q8 | **35.04** | 121.75 | 68.09 † | 202.66 † | 184.04 |
+| q1 | **17.90** | 3,241.71 | 52.51 | 155.26 | 2,077.28 |
+| q2 | **26.31** | 3,562.21 | 162.30 | 22.50 † | 32,569.39 |
+| q3 | 55.64 | 1,733.90 | **27.62** | 287.78 † | 3,287.87 |
+| q4 | 814.83 | 8,452.57 | 1,848.57 | **162.22** | 6,868.73 |
+| q5 | **72.97** | 198.17 | 98.63 | 693.70 | 138.93 |
+| q6 | 47.31 | **23.72** | 67.88 | 338.27 | 28.77 |
+| q7 | **21.50** | 74.60 | 59.38 | 210.01 | timeout |
+| q8 | **55.52** | 121.75 | 68.09 † | 202.66 † | 184.04 |
 
 - Source oracles (`bi-float-oracle.py`, `bi-answer-oracle.py`) verify all five engines on
   `q4` to `q7` within binary32 float rounding (allowing tie-breaking variation on `q7`'s
   inner LIMIT) and confirm Sparkles on `q2`, where Fluree differs and stays unranked.
   Fluree `q3`/`q8` and QLever `q8` remain unresolved fingerprint disagreements.
-- `q4` is within 10% of Fluree. On `q3`, Sparkles' lead over QLever (1.09×–1.13× across
-  paired passes) depends on hybrid P-core placement, taking 31.46 ms vs QLever's 29.18 ms
-  when an instance schedules on an efficiency core ([placement study](runs/2026-11-02-hybrid-placement-forge/README.md)).
+- Under default streaming execution on `27b2cd3`, `q7` drops from 52.62 ms to 21.50 ms,
+  while `q3`, `q4` and `q6` run slower than QLever, Fluree and Jena respectively. Earlier
+  paired `q3` placement runs remain archived under
+  [placement study](runs/2026-11-02-hybrid-placement-forge/README.md).
 
 BI driver throughput (generated parameters, 1,800 s wall budget):
 
@@ -105,7 +106,8 @@ BI driver throughput (generated parameters, 1,800 s wall budget):
 
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
-| BSBM Explore 10M full suite | `forge` (12 GiB cap) | Sparkles `6699f27d`, 2026-10-23 | [2026-10-23-bsbm-10m-explore-forge.json](../2026-10-23-bsbm-10m-explore-forge.json) |
+| BSBM Explore and BI 10M Sparkles refresh | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [explore-record.json](runs/2026-12-28-forge-27b2cd3/explore-record.json), [bi-record.json](runs/2026-12-28-forge-27b2cd3/bi-record.json) |
+| BSBM Explore 10M peer baselines | `forge` (12 GiB cap) | Sparkles `6699f27d`, 2026-10-23 | [2026-10-23-bsbm-10m-explore-forge.json](../2026-10-23-bsbm-10m-explore-forge.json) |
 | BSBM Explore paired `q5` and BI paired `q2` | `forge` (12 GiB cap) | Sparkles `2ec8a266`, 2026-10-25 | [2026-10-25-competitive-query-pairs-forge.json](../2026-10-25-competitive-query-pairs-forge.json) |
 | BSBM Explore paired `q7` and `q8` (Wave A) | `forge` (12 GiB cap) | Sparkles `47bec6f2`, 2026-10-31 | [2026-10-31-wave-a-forge](runs/2026-10-31-wave-a-forge/README.md) |
 | BSBM Explore driver recovery (Oxigraph / QLever) | `forge` (12 GiB cap) | Isolated driver checks, 2026-10-25 | [record.json](runs/2026-10-25-error-recovery-explore-forge/isolated/oxigraph/results/record.json), [validation.json](runs/2026-10-25-error-recovery-explore-forge/validation.json) |

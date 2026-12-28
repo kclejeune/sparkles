@@ -4,7 +4,7 @@ description: Sixty-second headline benchmark overview comparing Sparkles query l
 
 # Benchmarks
 
-Sparkles classifies the Gene Ontology's 51,986 classes in 77 ms (post-parse, 8 threads on Forge), loads 1.24B-line English DBpedia in 480 s under 6.1 GiB peak RSS, and averages a 4.63 ms WatDiv geometric mean across 20 templates on 10.97M triples. Exploration, typeahead, OWL classification, and grounded Ask stay interactive on one workstation.
+Sparkles classifies the Gene Ontology's 51,986 classes in 77 ms (post-parse, 8 threads on Forge), loads 1.24B-line English DBpedia in 439 s under 5.6 GiB peak RSS, and averages a 4.46 ms WatDiv geometric mean across 20 templates on 10.97M triples. Exploration, typeahead, OWL classification, and grounded Ask stay interactive on one workstation.
 
 Reference suites run each engine alone on Forge (Intel Core i5-13500, 16 GiB RAM, NVMe SSD, 12 GiB cap unless noted) with result caches off and verified answers ([reference setup](benchmarks/reference/README.md)). Non-Forge runs and exceptions without isolation or archived commits are labeled explicitly. For engine capabilities and non-measured peers, see [Engine comparison](COMPARISON.md).
 
@@ -12,7 +12,7 @@ Reference suites run each engine alone on Forge (Intel Core i5-13500, 16 GiB RAM
 
 ![Warm HTTP query medians across 28 synthetic SPARQL queries at 10.5M triples on Forge on a logarithmic scale where lower is faster: Sparkles holds the lowest plotted median on all 28 plotted queries.](benchmarks/synthetic/figures/10.5m-warm.svg)
 
-On Forge (12 GiB cap, warm HTTP including ~3.5 ms client startup), Sparkles holds the lowest plotted median on all 28 synthetic queries (27 of 28 warm means in the recovered table), ahead of QLever on all 28 (median 3.8x), Fuseki on all 27 default-stack completions and all 28 in the recovered table with a 256 MiB JVM stack, and Oxigraph with 26 wins and 2 ties (median 100x). Sparkles ties Fluree within 10% on recovered `count-all` and `distinct-obj` and ties Oxigraph on `path-plus` and `values-star`.
+On Forge (12 GiB cap, warm HTTP including ~3.5 ms client startup), Sparkles holds the lowest plotted median on all 28 synthetic queries (all 28 warm means in the refreshed table), ahead of QLever on all 28 (median 5.5x), Fuseki on all 27 default-stack completions and all 28 with a 256 MiB JVM stack, and Oxigraph with 26 wins and 2 ties (median 152x). Sparkles ties Fluree within 10% on `count-all` and `distinct-obj` and ties Oxigraph on `path-plus` and `values-star`.
 
 Omitted points cover Fluree's `count-all` (recovered separately), Fluree's `optional-chain` (OOM-killed at 12 GiB) plus its 14 later unchecked queries, and Fuseki's `knows-reach`, which errored on the default JVM stack in the generated table. See [synthetic methodology](benchmarks/synthetic/README.md), [synthetic results](benchmarks/synthetic/RESULTS.md), and the [1.05M warm chart](benchmarks/synthetic/figures/1.05m-warm.svg).
 
@@ -20,29 +20,29 @@ Omitted points cover Fluree's `count-all` (recovered separately), Fluree's `opti
 
 ### SPARQL queries
 
-- **Synthetic (Forge, 1.05M and 10.5M):** 16-client `star-join` reaches 1,205 and 239 q/s versus 475 and 90 q/s for QLever; 13 of 28 warm means at 10.5M exceed 10 ms ([Synthetic](benchmarks/synthetic/README.md), [results](benchmarks/synthetic/RESULTS.md)).
-- **WatDiv (Forge, 10.97M, 20 templates):** 4.63 ms geometric mean versus 6.97 ms for Fluree and 13.6 ms for Fuseki, leading 19 templates and tying Fluree on `S7` ([WatDiv](benchmarks/watdiv/README.md), [results](benchmarks/watdiv/RESULTS.md#watdiv)).
-- **SP²Bench (Forge, 10M, 12 GiB cap):** completes all 17 queries within 600 s (`q5a` in 3.95 s where all peers time out), using a 4 GiB response cap for `q4` and tying Oxigraph on `q12b` ([SP²Bench](benchmarks/sp2bench/README.md), [results](benchmarks/sp2bench/RESULTS.md)).
-- **DBpedia (Forge, 50M and 1.24B lines):** 1.01B distinct triples run under a 14 GiB cap at 1,517 q/s on `entity-facts-1` versus 1,064 q/s for QLever; QLever leads cold `outlink-classes-2` (34.9 vs 43.8 ms) and ties `people-no-birthdate` ([DBpedia](benchmarks/dbpedia/README.md), [results](benchmarks/dbpedia/RESULTS.md)).
-- **BSBM (Forge, 10M):** lowest median on every ranked Explore and BI template; BI `q4` ties Fluree within 10%, and no engine completed a qualified BI driver run ([BSBM](benchmarks/bsbm/README.md), [results](benchmarks/bsbm/RESULTS.md)).
+- **Synthetic (Forge, 1.05M and 10.5M):** 16-client `star-join` reaches 1,214 and 235 q/s versus 475 and 90 q/s for QLever; 11 of 28 warm means at 10.5M exceed 10 ms ([Synthetic](benchmarks/synthetic/README.md), [results](benchmarks/synthetic/RESULTS.md)).
+- **WatDiv (Forge, 10.97M, 20 templates):** 4.46 ms geometric mean versus 6.97 ms for Fluree and 13.6 ms for Fuseki, leading 18 templates and tying Fluree within 10% on `L1` and `S1` ([WatDiv](benchmarks/watdiv/README.md), [results](benchmarks/watdiv/RESULTS.md#watdiv)).
+- **SP²Bench (Forge, 10M, 12 GiB cap):** completes all 17 queries within 600 s (`q4` in 12.2 s and `q5a` in 4.17 s where all peers time out), using a 4 GiB response cap for `q4`; Oxigraph leads `q12b` (3.7 vs 4.3 ms) ([SP²Bench](benchmarks/sp2bench/README.md), [results](benchmarks/sp2bench/RESULTS.md)).
+- **DBpedia (Forge, 50M and 1.24B lines):** 1.01B distinct triples run under a 14 GiB cap at 1,180 q/s on `entity-facts-1` and 1,183 q/s on `place-births-1` versus 1,064 and 231 q/s for QLever; QLever leads three cold queries including `geo-box` ([DBpedia](benchmarks/dbpedia/README.md), [results](benchmarks/dbpedia/RESULTS.md)).
+- **BSBM (Forge, 10M):** Explore reaches 814,819 standard QMpH and 918,784 SELECT-only QMpH at 16 clients; Sparkles leads nine of ten ranked Explore templates (tying Oxigraph on `q7`) and five of eight BI templates, while QLever leads BI `q3`, Fluree leads `q4`, and Jena leads `q6` ([BSBM](benchmarks/bsbm/README.md), [results](benchmarks/bsbm/RESULTS.md)).
 
 ### Reasoning and ontologies
 
 - **OWL 2 EL (Forge):** 8-thread post-parse classification takes 77 ms on GO (ELK 579 ms) and 393 ms on ChEBI lite (ELK 2,591 ms), with all 298 ORE 2015 EL ontologies finishing in 73.84 s at 4 threads; ELK is faster on large structural removals ([OWL 2 EL](benchmarks/owl-el.md)).
 - **OWL 2 DL (Forge, 4T, 120 s / 10 GiB caps):** all 591 ORE 2015 DL ontologies finish in 292.37 s (zero timeouts or OOMs), beating Konclude 0.7.0-1138 across 580 common strict files at 184.26 versus 904.27 s (552/580 wins); 1 of 580 lacks a carried-over oracle entry ([OWL 2 DL](benchmarks/owl-dl.md)).
-- **OWL 2 RL and QL (Forge):** LUBM(100) RL closure finishes in 21.08 s at 20T versus 305.34 s total for single-threaded Nemo 0.10.1, and QL rewriting beats Ontop 5.5.0 on verified LUBM (14/14, 25.58x geomean) and NPD (26/31 exact bags, 71.35x geomean); OWL2Bench `q20` is excluded for extra reflexive rows ([OWL 2 RL and QL](benchmarks/owl-rl-ql.md)).
+- **OWL 2 RL and QL (Forge):** LUBM(100) RL closure finishes in 21.08 s at 20T versus 305.34 s total for single-threaded Nemo 0.10.1, and QL rewriting beats Ontop 5.5.0 on verified LUBM (14/14, 33.17x geomean) and NPD (26/31 exact bags, 68.78x geomean); OWL2Bench `q20` is excluded for extra reflexive rows ([OWL 2 RL and QL](benchmarks/owl-rl-ql.md)).
 
 ### Loading, memory, and durable writes
 
-- **Bulk loading (Forge):** 10.5M triples load in 3.67 s versus 9.35 s for QLever, and 1.24B DBpedia loads in 480 s at 6,059 MiB peak RSS versus 1,674 s for QLever; Oxigraph read stdin to preserve blank nodes ([Loading](benchmarks/loading/README.md), [results](benchmarks/loading/RESULTS.md#bulk-loading)).
-- **Memory and disk (Forge):** the 10.5M index takes 287 MiB on disk (QLever 276 MiB) with 780 MiB post-run RSS; a 256 MiB block cache matches the 1 GiB default within 1% ([Memory](benchmarks/memory/README.md), [results](benchmarks/memory/RESULTS.md#memory-and-the-speed-it-buys)).
-- **Durable writes (`forge`):** synced 10.5M churn reaches 684 commits/s (unsynced Oxigraph 715, synced Fuseki 26) and 16-writer group commit reaches 18,304 tx/s; beside one writer, 16 readers hold 2,198 reads/s at 1.05M versus 15.7 for Oxigraph ([Writes](benchmarks/writes/README.md), [results](benchmarks/writes/RESULTS.md)).
+- **Bulk loading (Forge):** 10.5M triples load in 2.71 s versus 9.35 s for QLever, and 1.24B DBpedia loads in 439 s at 5,723 MiB peak RSS versus 1,674 s for QLever; Oxigraph read stdin to preserve blank nodes ([Loading](benchmarks/loading/README.md), [results](benchmarks/loading/RESULTS.md#bulk-loading)).
+- **Memory and disk (Forge):** the 10.5M index takes 254 MiB on disk (QLever 276 MiB) with 624 MiB post-run RSS and 967 MiB throughput peak RSS; CLI `sparkles dump` exports 10.5M N-Quads in 0.68 s (0.70 s with `zstd-3`) and Graph Store HTTP export runs in 1.98 s ([Memory](benchmarks/memory/README.md), [results](benchmarks/memory/RESULTS.md#memory-and-the-speed-it-buys)).
+- **Durable writes (`forge`):** synced 10.5M churn reaches 422 commits/s in slow NVMe sync state (prior fast-state runs reached 684; unsynced Oxigraph 715, synced Fuseki 26) and 16-writer group commit reaches 18,304 tx/s; beside one writer, 16 readers hold 2,358 reads/s at 1.05M and 223 at 10.5M versus 15.7 and 0 for Oxigraph ([Writes](benchmarks/writes/README.md), [results](benchmarks/writes/RESULTS.md)).
 
 ### Search, spatial, and graph
 
-- **Full-text (Forge):** BM25 `text:query` beats Fuseki across all seven queries at 1.05M and 10.5M and ties QLever on 10.5M `common-count` (14.8 vs 13.5 ms); 10.5M lacked CPU/cgroup isolation and `common-top10` and `highlight` check counts only ([Full-text](benchmarks/full-text/README.md), [results](benchmarks/full-text/RESULTS.md)).
-- **Typeahead and vectors (Atlas and Forge):** ontology typeahead runs at 0.99 ms median on GO and 1.07 ms on ChEBI lite on quiet Atlas; HNSW cosine search over 100k 384-d vectors hits 0.9994 recall@10 at `ef=32` in 0.72 ms versus 5.39 ms exact on Forge, with no peer rankings ([Entity search](benchmarks/entity-search/RESULTS.md), [Vector search](benchmarks/vector/RESULTS.md)).
-- **GeoSPARQL and graph algorithms:** spatial indexing cuts `geo-q1-within` from 793.7 to 21.9 ms in a historical Sparkles-only run without archived host or commit metadata; on Forge, bidirectional pair search finds 17-edge paths at 10.5M in 3.24 ms and 4T PageRank over 1M nodes runs in 161.6 ms ([Spatial](benchmarks/spatial/RESULTS.md), [Graph](benchmarks/graph/RESULTS.md)).
+- **Full-text (Forge):** BM25 `text:query` beats Fuseki across all seven queries at 1.05M and 10.5M, leads QLever on six of seven queries at 1.05M and four at 10.5M, and ties QLever on 10.5M `text-join` (48.0 vs 46.6 ms); `common-top10` and `highlight` check counts only ([Full-text](benchmarks/full-text/README.md), [results](benchmarks/full-text/RESULTS.md)).
+- **Typeahead and vectors (Atlas and Forge):** ontology typeahead runs at 0.99 ms median on GO and 1.07 ms on ChEBI lite on quiet Atlas; HNSW cosine search over 100k 384-d vectors hits 0.9996 recall@10 at `ef=32` in 0.41 ms versus 6.23 ms exact on Forge, with no peer rankings ([Entity search](benchmarks/entity-search/RESULTS.md), [Vector search](benchmarks/vector/RESULTS.md)).
+- **GeoSPARQL and graph algorithms (Forge):** spatial indexing cuts `geo-q1-within` from 1,471.4 to 37.6 ms and `geo-q7-knn` from 982.5 to 7.9 ms (124.1x) while scoring 187/206 on GeoSPARQL 1.0 compliance; bidirectional pair search finds 17-edge paths at 10.5M in 3.24 ms, 4T PageRank over 1M nodes runs in 161.6 ms, and Graphalytics reference checks pass 12/12 ([Spatial](benchmarks/spatial/RESULTS.md), [Graph](benchmarks/graph/RESULTS.md)).
 
 ### Client libraries and Ask
 
@@ -53,10 +53,10 @@ Omitted points cover Fluree's `count-all` (recovered separately), Fluree's `opti
 ## Known tradeoffs
 
 - **Small embedded lookups:** Jena TIM leads tiny JVM calls (`Graph.contains` 0.53 vs 1.68 µs on Atlas); `pyoxigraph` and Oxigraph JS lead tiny point lookups, and N3.js with Comunica exports 105,300 rows faster in Node.js (406.8 vs 586.8 ms) ([Bindings results](benchmarks/bindings/RESULTS.md)).
-- **Resident memory:** QLever uses less peak RSS under 16 concurrent readers at 10.5M (939 vs 1,339 MiB on Forge); disabling the block cache drops Sparkles RSS to 304 MiB at 3.4x latency ([Memory results](benchmarks/memory/RESULTS.md#memory-and-the-speed-it-buys)).
-- **Reasoning RAM and EL removals:** Nemo 0.10.1 uses less RAM on smaller RL inputs and OWL2Bench(5) on Atlas (2,933 vs 9,808 MiB), while Sparkles uses less on LUBM(100) on Forge (3,085 vs 4,235 MiB); ELK stays faster on large EL removals ([OWL 2 RL and QL](benchmarks/owl-rl-ql.md#owl-2-rl-materialization-against-nemo-0101), [OWL 2 EL](benchmarks/owl-el.md#incremental-el-edits-and-restart-reload)).
+- **Resident memory:** QLever uses less peak RSS under 16 concurrent readers at 1.05M (339 vs 409 MiB on Forge) and ties Sparkles within 3% at 10.5M (939 vs 967 MiB); disabling the block cache drops Sparkles RSS to 304 MiB at 3.4x latency ([Memory results](benchmarks/memory/RESULTS.md#memory-and-the-speed-it-buys)).
+- **Reasoning RAM and EL removals:** Nemo 0.10.1 uses less RAM on smaller 20-thread RL inputs and OWL2Bench(5) on Atlas (2,933 vs 9,808 MiB), while Sparkles uses less on LUBM(100) on Forge (3,085 vs 4,235 MiB); ELK stays faster on large EL removals ([OWL 2 RL and QL](benchmarks/owl-rl-ql.md#owl-2-rl-materialization-against-nemo-0101), [OWL 2 EL](benchmarks/owl-el.md#incremental-el-edits-and-restart-reload)).
 - **Sync durability:** unsynced Oxigraph commits faster serially (0.549 to 0.929 vs 1.075 to 1.284 ms) and during unpaced mixed writes, while its read rate falls to 12 to 16 reads/s at 1.05M and zero at 10.5M ([Writes results](benchmarks/writes/RESULTS.md)).
-- **Cold reads after pauses:** after a 1 s pause on Forge at 1.05M, NVMe wake latency puts Fluree ahead on `count-all` (2.8 vs 10.1 ms), and QLever leads cold 1.24B DBpedia `outlink-classes-2` (34.9 vs 43.8 ms) ([Synthetic cold study](benchmarks/synthetic/RESULTS.md#cold-against-fluree-at-105m), [DBpedia](benchmarks/dbpedia/RESULTS.md#dbpedia-at-124-billion-triples)).
+- **Cold reads after pauses:** after a 1 s pause on Forge at 1.05M, NVMe wake latency puts Fluree ahead on `count-all` (2.8 vs 10.1 ms), and QLever leads cold 1.24B DBpedia `geo-box` (157.9 vs 277.1 ms) and `country-population` (45.6 vs 56.5 ms) ([Synthetic cold study](benchmarks/synthetic/RESULTS.md#cold-against-fluree-at-105m), [DBpedia](benchmarks/dbpedia/RESULTS.md#dbpedia-at-124-billion-triples)).
 
 ## Measurement coverage
 
