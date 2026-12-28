@@ -168,75 +168,53 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.`;
 
-const MIT_BODY_NORMALIZED = MIT.slice(MIT.indexOf('Permission is hereby granted'))
-  .replace(/\s+/g, ' ')
-  .trim();
-const MIT_TITLE_LINE = /^(?:the\s+)?mit\s+license(?:\s*\(mit\))?$/i;
-const COPYRIGHT_LINE =
-  /^copyright(?:\s+(?:\(c\)|©))?\s+(?:(?:19|20)\d{2}(?:\s*[-–]\s*(?:(?:19|20)\d{2}|present)|\s*,\s*(?:19|20)\d{2})*,?\s+)(.+)$/i;
-const TRAILING_CONTACT =
-  /\s+(?:<https?:\/\/[^\s<>]+>|<[^\s<>@]+@[^\s<>@]+>|\(https?:\/\/[^\s()]+\))$/i;
-const COPYRIGHT_FORBIDDEN_PUNCT = /[;:!?()[\]<>—–]|--|\s-\s/;
-const COPYRIGHT_SENTENCE_BREAK = /(?<!\b[A-Za-z])\.\s+\S/;
-const COPYRIGHT_RESTRICTION_WORDS =
-  /\b(?:non-?commercial|commercial|licen[cs]e[ds]?|restrict(?:ed|ion|ions)?|prohibit(?:ed|s)?|forbid(?:den|s)?|permission|terms?|conditions?|redistribut(?:e|ion)|modif(?:y|ication)|patent|trademark|warranty|except|unless|only|subject\s+to|all\s+rights\s+reserved|personal\s+use|academic|educational|internal\s+use|evaluation|proprietary|confidential|gpl|agpl|lgpl|mpl|apache|bsd|copyleft)\b/i;
-
 /**
- * Whether a preamble line is a plain single-clause copyright notice
- * (`Copyright (c)? <years> <holder>`) with no trailing restriction sentence or license terms.
- * @param {string} line
+ * Audited packages whose `package.json` omits `license` and `licenses`, pinned by exact
+ * `name@version` and the raw SHA-256 digest of their `LICENSE` file. Any unknown package,
+ * version bump, extra license file, or 1-byte change to `LICENSE` fails the build until
+ * a human audits the file and updates this table.
+ * @type {Readonly<Record<string, Readonly<{ license: string, sha256: string }>>>}
  */
-function isStandardCopyrightLine(line) {
-  const match = COPYRIGHT_LINE.exec(line);
-  if (!match) return false;
-  const holder = match[1].replace(TRAILING_CONTACT, '').trim();
-  if (!holder) return false;
-  if (COPYRIGHT_FORBIDDEN_PUNCT.test(holder)) return false;
-  if (COPYRIGHT_SENTENCE_BREAK.test(holder)) return false;
-  if (COPYRIGHT_RESTRICTION_WORDS.test(holder)) return false;
-  return true;
-}
+export const AUDITED_MISSING_LICENSES = Object.freeze({
+  'svelte-toolbelt@0.10.7': Object.freeze({
+    license: 'MIT',
+    sha256: '8914f144af4333312a07b30438dc6b75dd8da7a665c3ae9fa751f229eb615e8b',
+  }),
+});
 
 /**
- * Whether `text` matches the complete standard MIT license text, allowing only an optional
- * standard MIT title and one or more plain copyright-holder/year lines before the grant.
- * @param {string} text
- */
-export function isStandardMitText(text) {
-  const lines = text
-    .replaceAll('\r\n', '\n')
-    .split('\n')
-    .map((line) => line.trim());
-  const grantIndex = lines.findIndex((line) => /^Permission is hereby granted\b/.test(line));
-  if (grantIndex === -1) return false;
-
-  const preamble = lines.slice(0, grantIndex).filter(Boolean);
-  let sawCopyright = false;
-  for (let i = 0; i < preamble.length; i++) {
-    const line = preamble[i];
-    if (i === 0 && MIT_TITLE_LINE.test(line)) continue;
-    if (isStandardCopyrightLine(line)) {
-      sawCopyright = true;
-      continue;
-    }
-    return false;
-  }
-  if (!sawCopyright) return false;
-
-  const body = lines.slice(grantIndex).join(' ').replace(/\s+/g, ' ').trim();
-  return body === MIT_BODY_NORMALIZED;
-}
-
-/**
- * Infer a permissive SPDX identifier from a package's shipped LICENSE file when
- * `package.json` omits the `license` field (e.g. `svelte-toolbelt`).
- * Only matches when every license file in the package carries the complete standard MIT text.
+ * Resolve a permissive SPDX identifier for a package whose `package.json` omits `license`
+ * and `licenses` using `AUDITED_MISSING_LICENSES`. Matches only when `name@version` is
+ * pinned, no extra unpinned license or notice files exist at the package root, and the
+ * raw `LICENSE` bytes match the pinned SHA-256 digest.
  * @param {string} dir
+ * @param {{ name?: unknown, version?: unknown, license?: unknown, licenses?: unknown }} [pkg]
+ * @returns {string}
  */
-export function inferLicenseFromFiles(dir) {
-  const candidates = licenseFiles(dir).filter(([name]) => !name.toLowerCase().startsWith('notice'));
-  if (candidates.length === 0) return '';
-  return candidates.every(([, text]) => isStandardMitText(text)) ? 'MIT' : '';
+export function inferLicenseFromFiles(dir, pkg) {
+  let meta = pkg;
+  if (meta === undefined) {
+    const pkgPath = join(dir, 'package.json');
+    if (!existsSync(pkgPath)) return '';
+    meta = JSON.parse(readFileSync(pkgPath, 'utf8'));
+  }
+  if (!meta || meta.license !== undefined || meta.licenses !== undefined) return '';
+  if (typeof meta.name !== 'string' || typeof meta.version !== 'string') return '';
+
+  const id = `${meta.name}@${meta.version}`;
+  if (!Object.hasOwn(AUDITED_MISSING_LICENSES, id)) return '';
+  const audited = AUDITED_MISSING_LICENSES[id];
+
+  const candidates = readdirSync(dir)
+    .filter((f) => LICENSE_FILE.test(f) && !SCRIPT.test(f))
+    .sort();
+  if (candidates.length !== 1 || candidates[0] !== 'LICENSE') return '';
+
+  const licensePath = join(dir, candidates[0]);
+  if (!statSync(licensePath).isFile()) return '';
+
+  const sha256 = createHash('sha256').update(readFileSync(licensePath)).digest('hex');
+  return sha256 === audited.sha256 ? audited.license : '';
 }
 
 /**
@@ -251,7 +229,7 @@ function readPackage(dir) {
       ? pkg.license
       : Array.isArray(pkg.licenses)
         ? pkg.licenses.map((/** @type {{ type: string }} */ l) => l.type).join(' OR ')
-        : inferLicenseFromFiles(dir);
+        : inferLicenseFromFiles(dir, pkg);
   // `author`: a string ("Name <mail> (url)") or { name }
   const author = (typeof pkg.author === 'string' ? pkg.author : (pkg.author?.name ?? ''))
     .replace(/\s*[<(].*$/, '')

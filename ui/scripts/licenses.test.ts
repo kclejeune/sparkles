@@ -1,12 +1,12 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  AUDITED_MISSING_LICENSES,
   bundledDependencies,
   inferLicenseFromFiles,
-  isStandardMitText,
   permissive,
 } from './licenses.js';
 
@@ -51,34 +51,19 @@ describe('bundledDependencies', () => {
   });
 });
 
-const VALID_MIT = `MIT License
+function resolveToolbeltDir() {
+  const require = createRequire(import.meta.url);
+  const bitsEntry = require.resolve('bits-ui');
+  const bitsRequire = createRequire(bitsEntry);
+  const toolbeltEntry = bitsRequire.resolve('svelte-toolbelt');
+  return toolbeltEntry.replace(/\/dist\/.*$/, '');
+}
 
-Copyright (c) 2024 Example Corp
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-`;
-
-function withTempPkg(files: Record<string, string>, fn: (dir: string) => void) {
+function withTempPkg(files: Record<string, string | Buffer>, fn: (dir: string) => void) {
   const dir = mkdtempSync(join(tmpdir(), 'sparkles-licenses-'));
   try {
     for (const [name, content] of Object.entries(files)) {
-      writeFileSync(join(dir, name), content, 'utf8');
+      writeFileSync(join(dir, name), content);
     }
     fn(dir);
   } finally {
@@ -87,78 +72,73 @@ function withTempPkg(files: Record<string, string>, fn: (dir: string) => void) {
 }
 
 describe('inferLicenseFromFiles', () => {
-  it('recognizes a standard MIT LICENSE file when package.json omits license', () => {
-    const require = createRequire(import.meta.url);
-    const bitsEntry = require.resolve('bits-ui');
-    const bitsRequire = createRequire(bitsEntry);
-    const toolbeltEntry = bitsRequire.resolve('svelte-toolbelt');
-    const dir = toolbeltEntry.replace(/\/dist\/.*$/, '');
-    expect(inferLicenseFromFiles(dir)).toBe('MIT');
-  });
+  const toolbeltDir = resolveToolbeltDir();
+  const toolbeltLicense = readFileSync(join(toolbeltDir, 'LICENSE'));
+  const toolbeltPkgJson = JSON.stringify({ name: 'svelte-toolbelt', version: '0.10.7' });
 
-  it('accepts standard MIT variants that vary only in title and copyright lines', () => {
-    const multiHolder = VALID_MIT.replace(
-      'MIT License\n\nCopyright (c) 2024 Example Corp',
-      'The MIT License (MIT)\n\nCopyright (c) 2020-2024 Alice\nCopyright 2025 Bob <bob@example.com>',
-    );
-    const noTitle = VALID_MIT.replace('MIT License\n\n', '');
-    expect(isStandardMitText(VALID_MIT)).toBe(true);
-    expect(isStandardMitText(multiHolder)).toBe(true);
-    expect(isStandardMitText(noTitle)).toBe(true);
+  it('accepts an exact SHA-256 match for an audited package omitting license', () => {
+    expect(AUDITED_MISSING_LICENSES['svelte-toolbelt@0.10.7']?.license).toBe('MIT');
+    expect(inferLicenseFromFiles(toolbeltDir)).toBe('MIT');
 
-    withTempPkg({ LICENSE: multiHolder }, (dir) => {
+    withTempPkg({ 'package.json': toolbeltPkgJson, LICENSE: toolbeltLicense }, (dir) => {
       expect(inferLicenseFromFiles(dir)).toBe('MIT');
     });
   });
 
-  it('rejects altered grants, additional restrictions, and truncated MIT text', () => {
-    const omittedRedistribution = VALID_MIT.replace(
-      'to use, copy, modify, merge, publish, distribute, sublicense, and/or sell',
-      'to use, copy, and modify',
+  it('rejects any 1-byte modification or same-line restriction in LICENSE', () => {
+    const trailingSpace = Buffer.concat([toolbeltLicense, Buffer.from(' ')]);
+    const crlfLicense = Buffer.from(
+      toolbeltLicense.toString('utf8').replaceAll('\n', '\r\n'),
+      'utf8',
     );
-    const nonCommercialGrant = VALID_MIT.replace(
-      'in the Software without restriction',
-      'in the Software for non-commercial use only',
-    );
-    const prependedRestriction = VALID_MIT.replace(
-      'Copyright (c) 2024 Example Corp\n',
-      'Copyright (c) 2024 Example Corp\nNon-commercial use only.\n',
-    );
-    const sameLineRestriction = VALID_MIT.replace(
-      'Copyright (c) 2024 Example Corp\n',
-      'Copyright (c) 2024 Example Corp. Non-commercial use only.\n',
-    );
-    const sameLineClauseRestriction = VALID_MIT.replace(
-      'Copyright (c) 2024 Example Corp\n',
-      'Copyright (c) 2024 Example Corp, non-commercial use only\n',
-    );
-    const sameLineExtraSentence = VALID_MIT.replace(
-      'Copyright (c) 2024 Example Corp\n',
-      'Copyright (c) 2024 Example Corp. Do not deploy to production.\n',
-    );
-    const appendedRestriction = `${VALID_MIT}\nNon-commercial use only.\n`;
-    const truncatedBody = VALID_MIT.slice(0, VALID_MIT.indexOf('IN NO EVENT SHALL'));
-    const missingCopyright = VALID_MIT.replace('Copyright (c) 2024 Example Corp\n', '');
+    const sameLineRestriction = toolbeltLicense
+      .toString('utf8')
+      .replace(/^Copyright .*$/m, 'Copyright (c) 2024 Example Corp, do not deploy to production.');
+    const appendedRestriction = `${toolbeltLicense.toString('utf8')}\nNon-commercial use only.\n`;
 
-    for (const [label, text] of [
-      ['omitted redistribution rights', omittedRedistribution],
-      ['altered grant (non-commercial)', nonCommercialGrant],
-      ['prepended restriction', prependedRestriction],
+    for (const [label, content] of [
+      ['1-byte trailing space', trailingSpace],
+      ['CRLF line endings', crlfLicense],
       ['same-line copyright restriction', sameLineRestriction],
-      ['same-line comma copyright restriction', sameLineClauseRestriction],
-      ['same-line extra sentence on copyright line', sameLineExtraSentence],
       ['appended restriction', appendedRestriction],
-      ['truncated warranty disclaimer', truncatedBody],
-      ['missing copyright notice', missingCopyright],
-    ]) {
-      expect(isStandardMitText(text), label).toBe(false);
-      withTempPkg({ LICENSE: text }, (dir) => {
+    ] as const) {
+      withTempPkg({ 'package.json': toolbeltPkgJson, LICENSE: content }, (dir) => {
         expect(inferLicenseFromFiles(dir), label).toBe('');
       });
     }
+  });
 
-    withTempPkg({ LICENSE: VALID_MIT, 'LICENSE-EXTRA': 'Non-commercial use only.' }, (dir) => {
+  it('rejects extra unpinned license or notice files alongside LICENSE', () => {
+    for (const extraName of ['LICENSE-EXTRA', 'LICENSE.md', 'NOTICE', 'COPYING']) {
+      withTempPkg(
+        {
+          'package.json': toolbeltPkgJson,
+          LICENSE: toolbeltLicense,
+          [extraName]: 'Additional terms apply.\n',
+        },
+        (dir) => {
+          expect(inferLicenseFromFiles(dir), extraName).toBe('');
+        },
+      );
+    }
+
+    withTempPkg({ 'package.json': toolbeltPkgJson, 'LICENSE.md': toolbeltLicense }, (dir) => {
       expect(inferLicenseFromFiles(dir)).toBe('');
     });
+  });
+
+  it('rejects unpinned packages, version bumps, and packages that declare license', () => {
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ['unknown package', { name: 'unpinned-pkg', version: '0.10.7' }],
+      ['version bump', { name: 'svelte-toolbelt', version: '0.10.8' }],
+      ['explicit license field', { name: 'svelte-toolbelt', version: '0.10.7', license: '' }],
+      ['explicit licenses array', { name: 'svelte-toolbelt', version: '0.10.7', licenses: [] }],
+    ];
+
+    for (const [label, pkg] of cases) {
+      withTempPkg({ 'package.json': JSON.stringify(pkg), LICENSE: toolbeltLicense }, (dir) => {
+        expect(inferLicenseFromFiles(dir), label).toBe('');
+      });
+    }
   });
 });
