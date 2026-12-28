@@ -82,6 +82,24 @@ class BindingSources(unittest.TestCase):
             if (ROOT / rel / "build.rs").exists():
                 self.assertIn(f"{rel}/build.rs", group, binding)
 
+    def test_binding_profiles_match_local_workspace_dependencies(self):
+        root = tomllib.loads((ROOT / "Cargo.toml").read_text())["profile"]
+        for binding in BINDINGS:
+            directory = ROOT / "crates" / binding
+            profiles = tomllib.loads((directory / "Cargo.toml").read_text())["profile"]
+            lock = tomllib.loads((directory / "Cargo.lock").read_text())
+            # The lock omits optional path dependencies the binding never enables.
+            local = self.closure(binding) & {p["name"] for p in lock["package"] if "source" not in p}
+            self.assertEqual(profiles["test"]["debug"], root["test"]["debug"])
+            for name in sorted(local):
+                with self.subTest(binding=binding, package=name):
+                    # Named overrides take precedence over the wildcard, even in tests.
+                    expected = root["dev"] | root["dev"]["package"].get(name, {})
+                    dev = profiles["dev"]["package"][name]
+                    self.assertEqual(dev["opt-level"], expected["opt-level"])
+                    self.assertEqual(dev["debug"], expected["debug"])
+                    self.assertEqual(profiles["test"]["package"][name]["debug"], root["test"]["debug"])
+
     def test_each_build_report_lists_every_cargo_feature(self):
         for binding in BINDINGS:
             manifest = tomllib.loads((ROOT / f"crates/{binding}/Cargo.toml").read_text())

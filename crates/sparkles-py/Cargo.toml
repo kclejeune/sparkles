@@ -83,39 +83,58 @@ debug = "line-tables-only"
 debug-assertions = true
 overflow-checks = true
 
-[profile.dev.package."*"]
-opt-level = 2
+# Cargo treats the root workspace's crates as external dependencies here. Override
+# both wildcard settings so they compile with the root workspace's dev profile.
+[profile.dev.package]
+"*" = { opt-level = 2, debug = false }
+sparkles = { opt-level = 0, debug = "line-tables-only" }
+sparkles-alloc = { opt-level = 0, debug = "line-tables-only" }
+sparkles-backup = { opt-level = 0, debug = "line-tables-only" }
+sparkles-binding-support = { opt-level = 0, debug = "line-tables-only" }
+sparkles-budget = { opt-level = 0, debug = "line-tables-only" }
+sparkles-core = { opt-level = 1, debug = "line-tables-only" }
+sparkles-evidence = { opt-level = 0, debug = "line-tables-only" }
+sparkles-geometry = { opt-level = 1, debug = "line-tables-only" }
+sparkles-graph = { opt-level = 1, debug = "line-tables-only" }
+sparkles-graphql = { opt-level = 0, debug = "line-tables-only" }
+sparkles-incremental = { opt-level = 1, debug = "line-tables-only" }
+sparkles-io = { opt-level = 0, debug = "line-tables-only" }
+sparkles-mapping = { opt-level = 0, debug = "line-tables-only" }
+sparkles-ontology = { opt-level = 1, debug = "line-tables-only" }
+sparkles-owl = { opt-level = 1, debug = "line-tables-only" }
+sparkles-reasoner = { opt-level = 1, debug = "line-tables-only" }
+sparkles-schema = { opt-level = 0, debug = "line-tables-only" }
+sparkles-shacl = { opt-level = 1, debug = "line-tables-only" }
+sparkles-shaclc = { opt-level = 0, debug = "line-tables-only" }
+sparkles-shex = { opt-level = 1, debug = "line-tables-only" }
+sparkles-text = { opt-level = 1, debug = "line-tables-only" }
+
+[profile.test]
 debug = false
 
-[profile.dev.package.sparkles-core]
-opt-level = 1
-
-[profile.dev.package.sparkles-owl]
-opt-level = 1
-
-[profile.dev.package.sparkles-reasoner]
-opt-level = 1
-
-[profile.dev.package.sparkles-shacl]
-opt-level = 1
-
-[profile.dev.package.sparkles-shex]
-opt-level = 1
-
-[profile.dev.package.sparkles-incremental]
-opt-level = 1
-
-[profile.dev.package.sparkles-graph]
-opt-level = 1
-
-[profile.dev.package.sparkles-text]
-opt-level = 1
-
-[profile.dev.package.sparkles-geometry]
-opt-level = 1
-
-[profile.dev.package.sparkles-ontology]
-opt-level = 1
+# Package settings inherited from dev take precedence over profile.test.debug.
+[profile.test.package]
+sparkles = { debug = false }
+sparkles-alloc = { debug = false }
+sparkles-backup = { debug = false }
+sparkles-binding-support = { debug = false }
+sparkles-budget = { debug = false }
+sparkles-core = { debug = false }
+sparkles-evidence = { debug = false }
+sparkles-geometry = { debug = false }
+sparkles-graph = { debug = false }
+sparkles-graphql = { debug = false }
+sparkles-incremental = { debug = false }
+sparkles-io = { debug = false }
+sparkles-mapping = { debug = false }
+sparkles-ontology = { debug = false }
+sparkles-owl = { debug = false }
+sparkles-reasoner = { debug = false }
+sparkles-schema = { debug = false }
+sparkles-shacl = { debug = false }
+sparkles-shaclc = { debug = false }
+sparkles-shex = { debug = false }
+sparkles-text = { debug = false }
 
 # the root workspace's patches (see vendor/spargebra/PATCHED.md and
 # vendor/oxrdfxml/PATCHED.md)
