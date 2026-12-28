@@ -50,7 +50,7 @@ class RunnerPolicy(unittest.TestCase):
                     self.assertLess(block.index("scripts/ci-rust-volume.sh "), block.index("setup-rust-toolchain@"))
                 for step in block.split("\n      - "):
                     if "scripts/ci-rust-volume.sh " in step:
-                        if name == "server-artifacts" and "SPARKLES_RUNNER_ARM_LARGE" in step:
+                        if name == "server-artifacts" and "scripts/ci-rust-volume.sh server-musl" in step:
                             self.assertIn(NAMESPACE_ARCH_GUARD, step)
                         else:
                             self.assertIn("runner.os == 'Linux' && runner.arch == 'X64'", step)
