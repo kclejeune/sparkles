@@ -1086,8 +1086,12 @@ impl AppStateBuilder {
         std::fs::create_dir_all(data_dir.join("databases"))?;
         let options = catalog_options(&self.store_opts, self.pool_bytes)?;
         let catalog = sparkles::Catalog::open(data_dir, options)?;
-        let mut st =
-            AppState::with_catalog(data_dir, catalog, self.store_opts, self.default_timeout);
+        let mut st = AppState::with_catalog(
+            Some(data_dir),
+            catalog,
+            self.store_opts,
+            self.default_timeout,
+        );
         *st.mcp_hooks.get_mut() = self.mcp_hooks;
         #[cfg(feature = "mcp")]
         {
@@ -1104,8 +1108,12 @@ impl AppStateBuilder {
         })?;
         let options = catalog_options(&self.store_opts, self.pool_bytes)?;
         let (catalog, pending) = sparkles::Catalog::open_deferred(data_dir, options)?;
-        let mut st =
-            AppState::with_catalog(data_dir, catalog, self.store_opts, self.default_timeout);
+        let mut st = AppState::with_catalog(
+            Some(data_dir),
+            catalog,
+            self.store_opts,
+            self.default_timeout,
+        );
         *st.mcp_hooks.get_mut() = self.mcp_hooks;
         #[cfg(feature = "mcp")]
         {
@@ -1492,7 +1500,7 @@ impl AppState {
         let options = catalog_options(&store_opts, pool_bytes)?;
         let catalog = sparkles::Catalog::open(data_dir, options)?;
         Ok(AppState::with_catalog(
-            data_dir,
+            Some(data_dir),
             catalog,
             store_opts,
             default_timeout,
@@ -1511,24 +1519,41 @@ impl AppState {
         let options = catalog_options(&store_opts, pool_bytes)?;
         let (catalog, pending) = sparkles::Catalog::open_deferred(data_dir, options)?;
         Ok((
-            AppState::with_catalog(data_dir, catalog, store_opts, default_timeout),
+            AppState::with_catalog(Some(data_dir), catalog, store_opts, default_timeout),
             pending,
         ))
     }
 
+    /// State without a data directory or registry, for embedded use (`sparkles mcp`):
+    /// datasets are only [`attach`](Self::attach)ed, and nothing is ever written besides
+    /// the datasets themselves.
+    pub fn standalone(store_opts: StoreOptions, default_timeout: std::time::Duration) -> AppState {
+        let mut options: sparkles::CatalogOptions = store_opts.clone().into();
+        options.dataset.defer_views = true;
+        let catalog = sparkles::Catalog::memory(options);
+        Self::with_catalog(None, catalog, store_opts, default_timeout)
+    }
+
     fn with_catalog(
-        data_dir: &Path,
+        data_dir: Option<&Path>,
         catalog: sparkles::Catalog,
         store_opts: StoreOptions,
         default_timeout: std::time::Duration,
-    ) -> AppState {
-        if let Err(error) = crate::http::tasks_ctx::recover_backups(data_dir) {
-            tracing::warn!(%error, "could not clean up interrupted N-Quads backups");
-        }
-        let settings = crate::settings::Settings::in_dir(data_dir);
-        settings.configure_index_settings(&catalog, &store_opts.build);
+    ) -> Self {
+        let server = data_dir.is_some();
+        let (settings, phase) = if let Some(data_dir) = data_dir {
+            if let Err(error) = crate::http::tasks_ctx::recover_backups(data_dir) {
+                tracing::warn!(%error, "could not clean up interrupted N-Quads backups");
+            }
+            let settings = crate::settings::Settings::in_dir(data_dir);
+            settings.configure_index_settings(&catalog, &store_opts.build);
+            (settings, crate::obs::Phase::Starting)
+        } else {
+            (Default::default(), crate::obs::Phase::Ready)
+        };
+        let root = data_dir.unwrap_or_else(|| Path::new(""));
         AppState {
-            data_dir: data_dir.to_path_buf(),
+            data_dir: root.to_path_buf(),
             graphrag_guard: Arc::new(crate::graphrag::guard::Guard::new()),
             builtin_stops: Default::default(),
             projections: Default::default(),
@@ -1554,7 +1579,7 @@ impl AppState {
             read_only: false,
             allow_dry_runs: false,
             max_bulk_preview_quads: 10_000_000,
-            allow_service: true,
+            allow_service: server,
             outbound: Default::default(),
             spill: None,
             file_loads: sparkles::sparql::FileLoads::Disabled,
@@ -1568,15 +1593,17 @@ impl AppState {
             #[cfg(feature = "cypher")]
             cypher_max_path_length: sparkles_cypher::DEFAULT_MAX_PATH_LENGTH,
             limits: Limits::default(),
-            access_log: true,
-            metrics: crate::obs::Metrics::new(true, 100),
+            access_log: server,
+            metrics: crate::obs::Metrics::new(server, 100),
             rate_limit: None,
             generation: Default::default(),
             workers: Default::default(),
-            phase: AtomicU8::new(crate::obs::Phase::Starting as u8),
+            phase: AtomicU8::new(phase as u8),
             ready_ignore_failed: false,
-            resources: crate::resources::Resources::in_dir(data_dir),
-            governance: crate::governance::Governance::in_dir(data_dir),
+            resources: crate::resources::Resources::in_dir(root),
+            governance: data_dir
+                .map(crate::governance::Governance::in_dir)
+                .unwrap_or_default(),
             license_policy: Default::default(),
             source_store: Default::default(),
             startup_pending: Default::default(),
@@ -1623,112 +1650,6 @@ impl AppState {
             #[cfg(all(any(test, feature = "failpoints"), feature = "ontology"))]
             pattern_test_limits: Mutex::new(None),
             restore_admission: Mutex::new(()),
-        }
-    }
-
-    /// State without a data directory or registry, for embedded use (`sparkles mcp`):
-    /// datasets are only [`attach`](Self::attach)ed, and nothing is ever written besides
-    /// the datasets themselves.
-    pub fn standalone(store_opts: StoreOptions, default_timeout: std::time::Duration) -> AppState {
-        let mut options: sparkles::CatalogOptions = store_opts.clone().into();
-        options.dataset.defer_views = true;
-        let catalog = sparkles::Catalog::memory(options);
-        AppState {
-            data_dir: PathBuf::new(),
-            graphrag_guard: Arc::new(crate::graphrag::guard::Guard::new()),
-            builtin_stops: Default::default(),
-            projections: Default::default(),
-            catalog,
-            admission: Default::default(),
-            residency: Default::default(),
-            routing: Mutex::new(BTreeMap::new()),
-            leaving: Mutex::default(),
-            leaving_changed: Condvar::new(),
-            #[cfg(any(test, feature = "failpoints"))]
-            lifecycle_hooks: Default::default(),
-            lifecycle: AtomicU64::new(0),
-            swapping: Default::default(),
-            tasks: Arc::new(Mutex::new(Vec::new())),
-            running: Default::default(),
-            task_counter: AtomicU64::new(1),
-            started: Instant::now(),
-            started_at: now(),
-            store_opts,
-            default_timeout,
-            stream_idle_timeout: std::time::Duration::from_secs(60),
-            stream_transfer_timeout: None,
-            read_only: false,
-            allow_dry_runs: false,
-            max_bulk_preview_quads: 10_000_000,
-            allow_service: false,
-            outbound: Default::default(),
-            spill: None,
-            file_loads: sparkles::sparql::FileLoads::Disabled,
-            schema_max_entries: sparkles::schema::DEFAULT_MAX_ENTRIES,
-            schema_statistics_above: Some(sparkles::schema::DEFAULT_STATISTICS_ABOVE),
-            #[cfg(feature = "shex")]
-            shex_import_limits: Default::default(),
-            #[cfg(feature = "graphql")]
-            graphql_limits: Default::default(),
-            bolt_metrics: Default::default(),
-            #[cfg(feature = "cypher")]
-            cypher_max_path_length: sparkles_cypher::DEFAULT_MAX_PATH_LENGTH,
-            limits: Limits::default(),
-            access_log: false,
-            metrics: crate::obs::Metrics::new(false, 100),
-            generation: Default::default(),
-            workers: Default::default(),
-            phase: AtomicU8::new(crate::obs::Phase::Ready as u8),
-            ready_ignore_failed: false,
-            resources: crate::resources::Resources::in_dir(std::path::Path::new("")),
-            governance: Default::default(),
-            license_policy: Default::default(),
-            source_store: Default::default(),
-            startup_pending: Default::default(),
-            holding: AtomicBool::new(false),
-            auto_reason: None,
-            reason_cache_triples: DEFAULT_REASON_CACHE_TRIPLES,
-            views_options: Default::default(),
-            reason_max_inferred: DEFAULT_REASON_MAX_INFERRED,
-            reason_max_derived: DEFAULT_REASON_MAX_DERIVED,
-            compaction: Default::default(),
-            tiering: Default::default(),
-            replication: crate::replication::ReplicationManager::disabled(),
-            #[cfg(feature = "backup")]
-            backup: None,
-            task_queue: TaskQueue::new(default_max_tasks()),
-            exports: Default::default(),
-            #[cfg(feature = "fmt")]
-            format: FormatConf::default(),
-            #[cfg(feature = "mcp")]
-            mcp_slot: parking_lot::RwLock::new(McpSlot::default()),
-            mcp_hooks: parking_lot::RwLock::new(McpHooks::default()),
-            volatile: Default::default(),
-            models: Default::default(),
-            local_models: None,
-            settings: Default::default(),
-            asks: Default::default(),
-            notifier: Default::default(),
-            git_sync: Default::default(),
-            watches: Default::default(),
-            #[cfg(feature = "ontology")]
-            coedit: Arc::new(crate::http::coedit::CoeditHub::default()),
-            #[cfg(feature = "mcp")]
-            extensions: parking_lot::RwLock::new(std::collections::HashMap::new()),
-            restore_admission: Mutex::new(()),
-            rate_limit: None,
-            auth: None,
-            cors_origins: Vec::new(),
-            hosts: crate::exposure::Hosts::default(),
-            listener: Default::default(),
-            transport: Default::default(),
-            map_style_url: None,
-            jsonld_contexts: Default::default(),
-            gsp_direct_naming: GspDirectNaming::default(),
-            allow_unvalidated_writes: false,
-            http_compression: Default::default(),
-            #[cfg(all(any(test, feature = "failpoints"), feature = "ontology"))]
-            pattern_test_limits: Mutex::new(None),
         }
     }
 

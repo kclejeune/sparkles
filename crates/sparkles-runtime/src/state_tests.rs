@@ -476,6 +476,23 @@ mod unit_tests {
 }
 
 #[test]
+fn app_state_defaults_follow_catalog_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let timeout = Duration::from_secs(17);
+    let server = AppState::new(dir.path(), StoreOptions::default(), timeout).unwrap();
+    let standalone = AppState::standalone(StoreOptions::default(), timeout);
+
+    assert_eq!(server.data_dir, dir.path());
+    assert_eq!(server.phase(), crate::obs::Phase::Starting);
+    assert!(server.allow_service && server.access_log && server.metrics.enabled);
+    assert!(standalone.data_dir.as_os_str().is_empty());
+    assert_eq!(standalone.phase(), crate::obs::Phase::Ready);
+    assert!(!standalone.allow_service && !standalone.access_log && !standalone.metrics.enabled);
+    assert_eq!(server.default_timeout, timeout);
+    assert_eq!(standalone.default_timeout, timeout);
+}
+
+#[test]
 fn app_state_builder_injects_mcp_hooks_per_instance() {
     fn dummy_metrics(_: &AppState, out: &mut String) {
         out.push_str("# injected\n");
