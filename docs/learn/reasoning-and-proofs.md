@@ -6,7 +6,7 @@ description: Learn semantic reasoning from first principles, covering logic foun
 
 Ontological axioms from [Chapter 4](vocabularies-and-ontologies.md) carry no operational effect as passive triples until a **reasoner** computes their logical consequences. Like a static type checker that deduces implicit types and rejects impossible definitions before deployment, a deterministic reasoner derives entailed facts under a chosen profile, detects contradictions, and emits inspectable proof trees.
 
-Expressive power trades directly against worst-case complexity, which is why W3C standardized three tractable [OWL 2 profiles](https://www.w3.org/TR/owl2-profiles/) (EL, QL, and RL) alongside RDFS and full OWL 2 DL, summarized in the [OWL 2 Overview](https://www.w3.org/TR/owl2-overview/). Evaluating those profiles over the operations TBox, `ops-catalog.trig`, and `ops:telemetry-feed` grounds each algorithmic tradeoff and produces a five-rule proof that `ops:refund-worker` requires human approval.
+Expressive power trades directly against worst-case complexity, which is why W3C standardized three tractable [OWL 2 profiles](https://www.w3.org/TR/owl2-profiles/) (EL, QL, and RL) alongside RDFS and full OWL 2 DL, summarized in the [OWL 2 Overview](https://www.w3.org/TR/owl2-overview/). Each profile addresses a distinct modeling problem that grounds its algorithmic tradeoff: OWL 2 EL covers schema classification, OWL 2 QL covers query rewriting over constructs without transitivity or equality, and OWL 2 RL over the operations TBox, `ops-catalog.trig`, and `ops:telemetry-feed` produces a five-rule proof that `ops:refund-worker` requires human approval.
 
 ## Logic foundations
 

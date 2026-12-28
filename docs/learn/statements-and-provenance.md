@@ -152,7 +152,7 @@ W3C **[PROV-O](https://www.w3.org/TR/prov-o/)** (`http://www.w3.org/ns/prov#`) m
 - **Source derivation (`prov:wasDerivedFrom`):** links a claim reifier to its supporting document, ticket, or passage.
 - **Attribution (`prov:wasAttributedTo`):** identifies the person, team, or pipeline that produced the claim.
 - **Generation time (`prov:generatedAtTime`):** records when the claim was created.
-- **Invalidation time (`prov:invalidatedAtTime`):** records when the claim ceased to hold.
+- **Invalidation time (`prov:invalidatedAtTime`):** records when the claim ceased to be active.
 - **Revision lineage (`prov:wasRevisionOf`):** chains a replacement claim to the claim it superseded.
 
 When ownership of `ops:billing-api` transfers from `ops:team-core` to `ops:team-payments`, the graph retracts the old asserted edge, invalidates the runbook-backed retired claim, and asserts the ticket-backed replacement linked via `prov:wasRevisionOf`:
@@ -199,7 +199,7 @@ Separating an omitted `validUntil` (open-ended) from an explicit unknown marker 
 >
 > **Answer:** Valid time updates retroactively so queries over Monday's real-world interval return the new owner. Transaction time remains append-only, so replaying Monday's store commit returns the prior owner seen by the deployment gate.
 
-In `ops-catalog.trig`, these mechanisms make the catalog auditable without altering operational reads: active edges answer live queries, `ops:review-42` cites `ops:arch-doc-42` on the ledger dependency, retired ownership claims remain queryable through `rdf:reifies`, and separate timelines isolate store commits from real-world effective dates.
+With this chapter's additions applied to `ops-catalog.trig`, these mechanisms make the catalog auditable without altering operational reads: active edges answer live queries, `ops:review-42` cites `ops:arch-doc-42` on the ledger dependency, retired ownership claims remain queryable through `rdf:reifies`, and separate timelines isolate store commits from real-world effective dates.
 
 ## In Sparkles
 
