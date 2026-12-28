@@ -90,4 +90,4 @@ Query results containing geometries open an offline MapLibre **Map** tab, and Ex
 
 - **HTTP API and CLI:** [HTTP and protocol API](../reference/http-api.md) and [CLI reference](../reference/cli.md) document analyzer lists, quantization options, embedding workers, and CRS shift-grid configuration.
 - **Browser workspaces:** [Query, explore, and analytics](ui-query-and-explore.md) covers spatial maps, arcs, and embedding projections in `/ui/`.
-- **Standards and limits:** [Standards and compatibility](../reference/standards.md) covers GeoSPARQL conformance; [Limits and tradeoffs](../reference/limits.md) lists all index caps.
+- **Standards and limits:** [Standards and compatibility](../CAPABILITIES.md) covers GeoSPARQL conformance; [Limits and tradeoffs](../reference/limits.md) lists all index caps.

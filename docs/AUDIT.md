@@ -6,8 +6,8 @@
 > kept as provenance for the original reuse and language decisions, not as a live feature
 > specification.
 >
-> For current behavior, see [ARCHITECTURE.md](ARCHITECTURE.md) (system design),
-> [guides-limitations.md](guides-limitations.md) (current limits) and
+> For current behavior, see [System architecture](reference/architecture/overview.md) (system design),
+> [Limits and tradeoffs](reference/limits.md) (current limits) and
 > [COMPARISON.md](COMPARISON.md) (compatibility differences). Features added beyond these
 > three projects have design specs in [`specs/`](specs/README.md) (§2b).
 
@@ -130,7 +130,7 @@ make up for re-creating the parser, algebra and datatype stack.
 
 ## 4. Sparkles architecture
 
-[ARCHITECTURE.md](ARCHITECTURE.md) describes the current library boundaries, storage
+[System architecture](reference/architecture/overview.md) describes the current library boundaries, storage
 and query execution, optimization mechanisms, and decisions across the implemented
 specs, with Mermaid diagrams. This audit records the source projects and the rationale
 for adopting their mechanisms.
@@ -144,6 +144,6 @@ authentication ([C09](specs/C09-dataset-access-control.md)). RDF Thrift, RDF Pro
 TriX, RDF/JSON, RDF Patch and GeoSPARQL were also outside that scope, and Sparkles
 implements them with limits.
 
-The current [format and feature limits](guides-limitations.md) and
+The current [format and feature limits](reference/limits.md) and
 [GeoSPARQL divergences](COMPARISON.md#geosparql) are maintained in the product guides.
 The design specs record each original choice and its outcome.

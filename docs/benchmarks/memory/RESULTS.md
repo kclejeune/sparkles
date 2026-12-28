@@ -143,7 +143,7 @@ to 69 to 71 ms. `path-plus` moved from 3.016 to 3.158 ms (paired median differen
 
 #### Streaming execution
 
-The [current policy](../../querying/README.md#planning-and-execution) streams reads by
+The [current policy](../../features/sparql-and-execution.md) streams reads by
 default. The tables below come from an earlier hybrid policy (fresh Forge processes at
 10.5M, [study](../../specs/X05-streaming-query-execution.md#streaming-parity-2026-10-17)).
 Streamed answers truncated by a display `send` cap omit total row counts.

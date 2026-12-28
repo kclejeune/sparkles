@@ -22,17 +22,15 @@ exception (such as memory caps for full DBpedia, separate hosts or model evaluat
 
 ### Setup
 
-| Measurement | Procedure |
-|---|---|
-| Isolation | Each engine runs alone in a 12 GiB systemd scope without swap. The client uses CPU 11 (last performance core); servers run unpinned. |
-| Storage | `fstrim` runs before each timed batch. Runs before 2026-10-23 relied on weekly trim. |
-| Page cache | Warm OS page cache except cold runs, which restart the server and evict engine files via `posix_fadvise`. |
-| Query latency | Hyperfine 1.20 times SPARQL HTTP POSTs (TSV, mean ± σ ms, 10 runs after 2 warm-ups, ~3.5 ms `curl` overhead). |
-| Serialization | SELECT timers request TSV. Fluree returns unquoted TSV while typed checks use JSON, so Fluree latencies are native endpoint times, not format-matched ratios. |
-| Update latency | Untimed `DELETE DATA` precedes single-triple `INSERT DATA` into a named graph; ASK verifies state before and after. |
-| Throughput and memory | Sixteen unpinned `curl` clients send 160 `star-join` requests. Peak RSS during the run and RSS 2 s later are recorded. |
-| Ranking | Differences within 10% count as ties. Reference tables omit significance tests and confidence intervals. |
-| Reuse | `bench-record.py build --reuse` reuses peers only on matching version, binary and host, logs `manifest.reused` and re-checks Sparkles answers. |
+- **Isolation:** each engine runs alone in a 12 GiB systemd scope without swap. The client uses CPU 11 (last performance core); servers run unpinned.
+- **Storage:** `fstrim` runs before each timed batch. Runs before 2026-10-23 relied on weekly trim.
+- **Page cache:** warm OS page cache except cold runs, which restart the server and evict engine files via `posix_fadvise`.
+- **Query latency:** Hyperfine 1.20 times SPARQL HTTP POSTs (TSV, mean ± σ ms, 10 runs after 2 warm-ups, ~3.5 ms `curl` overhead).
+- **Serialization:** SELECT timers request TSV. Fluree returns unquoted TSV while typed checks use JSON, so Fluree latencies are native endpoint times, not format-matched ratios.
+- **Update latency:** untimed `DELETE DATA` precedes single-triple `INSERT DATA` into a named graph; ASK verifies state before and after.
+- **Throughput and memory:** sixteen unpinned `curl` clients send 160 `star-join` requests. Peak RSS during the run and RSS 2 s later are recorded.
+- **Ranking:** differences within 10% count as ties. Reference tables omit significance tests and confidence intervals.
+- **Reuse:** `bench-record.py build --reuse` reuses peers only on matching version, binary and host, logs `manifest.reused` and re-checks Sparkles answers.
 
 Result caching is disabled on every engine:
 

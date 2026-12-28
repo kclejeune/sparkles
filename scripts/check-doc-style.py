@@ -59,11 +59,16 @@ ROOT = Path(__file__).resolve().parent.parent
 # directory covers the pages added to it later.
 CONFORMING = (
     "docs/README.md",
+    "docs/BENCHMARKS.md",
+    "docs/CAPABILITIES.md",
+    "docs/COMPARISON.md",
+    "docs/FEATURES.md",
     "docs/compare",
     "docs/contributing",
     "docs/deploy",
+    "docs/features",
     "docs/get-started",
-    "docs/guides",
+    "docs/learn",
     "docs/reference/README.md",
     "docs/use-cases",
 )
@@ -85,12 +90,13 @@ BUDGETS = {
     "docs/README.md": LANDING_WORDS,
     "docs/get-started/README.md": LANDING_WORDS,
     "docs/use-cases/README.md": LANDING_WORDS,
-    "docs/guides/README.md": LANDING_WORDS,
+    "docs/features/README.md": LANDING_WORDS,
+    "docs/learn/README.md": LANDING_WORDS,
     "docs/deploy/README.md": LANDING_WORDS,
     "docs/reference/README.md": LANDING_WORDS,
 }
 # Directories that hold only task and concept pages.
-TASK_DIRS = ("docs/compare/", "docs/get-started/", "docs/use-cases/", "docs/guides/", "docs/deploy/")
+TASK_DIRS = ("docs/compare/", "docs/get-started/", "docs/use-cases/", "docs/features/", "docs/learn/", "docs/deploy/")
 
 CELL_WORDS = 35
 ROW_WORDS = 80

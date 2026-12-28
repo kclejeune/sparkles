@@ -31,7 +31,7 @@ and in the affected [specification outcomes](specs/README.md), while extension
 evaluations live in the [extension decision records](specs/EXTENSION-DECISIONS.md).
 Verified improvements ship as they are ready.
 
-### Test the limits
+### Scale limits
 
 Scale measurement guidance for join planning (`454`) and bounded exchange
 (`857`) remains in [Test the limits](ROADMAP-DETAILS.md#test-the-limits), with
@@ -49,7 +49,7 @@ verification tests only open gaps.
 ### Wave D. Core database and standards completeness
 
 Twenty-four quiet Intel and write-screen measurement gates remain open across
-`D2`–`D4` and `D6`–`D11`, covering control-log idle overhead, adaptive
+D2 through D4 and D6 through D11, covering control-log idle overhead, adaptive
 compaction and cold-open checks, FastCDC backup upload measurements, reasoner
 maintenance and derivation-record parity, incremental view write screens,
 ontology scale and off-writer classification hold times, backup lock-hold
@@ -59,17 +59,16 @@ confirmations, unified executor timing and demand reasoning latency.
 ### Wave E. Competitive benchmarks and scale optimization
 
 Storage and query scale work includes memory-mapped binary planner statistics
-(`stats.bin`, Reader 17), default `partitioned` vocabularies (Reader 15),
-`bp128-columns` (Reader 18), virtual GSPO `default-gspo-v1` (Reader
-19), Unix-only opt-in `lsm` runs and single-copy delta `delta-runs-v1`
-(Reader 20), and tiered hot/cold segments on S3 (Reader 16) with lazy open and
-idle unload.
+(`stats.bin`, Reader 17), default partitioned vocabularies (Reader 15),
+BP128 columns (Reader 18), virtual GSPO (`default-gspo-v1`, Reader 19),
+Unix-only opt-in LSM runs and single-copy delta (`delta-runs-v1`, Reader 20),
+and tiered hot/cold segments on S3 (Reader 16) with lazy open and idle unload.
 
 Remaining Wave E exit work consists of quiet Intel timing confirmations across
-`E1` (`700`, `996`, `40`, `88`, `91`, `1246`, `600`, `448`, `170` and core
-benchmark cells), `E5` (`1472`), `E9` (`1605`, `1690`, `1621`, `736`), `E11`
-(`1490`, `847`, `1097` and `1772` timing gates) and `E12` (X15 query screens
-including large predicates and short WatDiv `F`/`C` queries).
+E1 (items 700, 996, 40, 88, 91, 1246, 600, 448, 170, and core benchmark cells),
+E5 (1472), E9 (1605, 1690, 1621, 736), E11 (1490, 847, 1097, and 1772 timing
+gates), and E12 (X15 query screens including large predicates and short WatDiv
+F and C queries).
 [Wave E workstreams and targets](ROADMAP-DETAILS.md#wave-e-competitive-benchmarks-and-scale-optimization)
 
 ### Wave F. Bindings parity, web UI and operational completion
@@ -83,7 +82,7 @@ checks (60), reruns multi-dataset recovery and Demos 2.1 and 2.4 against
 installed releases (F8), runs quiet Intel startup and ontology preview checks
 (657, 707, 736, Cell 12) and refreshes published benchmark tables after final
 quiet Intel runs finish. The
-[Workbench](visualization/ontology-workbench.md#ontology-review) covers
+[Workbench](features/ui-ontology-workbench.md) covers
 single-branch ontology review alongside ranked entity search, branch write
 grants and paged thesaurus trees.
 [Wave F workstreams and release checks](ROADMAP-DETAILS.md#wave-f-bindings-parity-web-ui-and-operational-completion)

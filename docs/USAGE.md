@@ -5,14 +5,14 @@ description: Operational reference for the Sparkles server, CLI tools, embedded 
 # Usage
 
 Use this reference to look up command syntax, server options and library calls.
-For a first run, [getting started](GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui) walks through creating a dataset, uploading RDF, and running a query over HTTP.
+For a first run, [Quick start](get-started/quick-start.md) walks through creating a dataset, uploading RDF, and running a query over HTTP.
 For an existing database, check which process owns it before running a command. Use [HTTP](API.md) while a server holds the directory.
 Use [local commands](#command-line-tools) or an [embedded library](#embedded-libraries-and-clients)
 when the application owns it.
 
 Sparkles is experimental. The on-disk format, HTTP API and CLI may change between commits
 without a migration path. Keep the original data, regeneration steps and a compatible
-build. [Test restores separately](operations/README.md#test-a-restore) and keep
+build. [Test restores separately](deploy/backup-and-replication.md) and keep
 irreplaceable data outside Sparkles.
 
 ## Quick navigation
@@ -20,11 +20,11 @@ irreplaceable data outside Sparkles.
 | Task | Start here | Check the result |
 |---|---|---|
 | Start a service | [Run the server](#running-the-server) and [set limits](#serve-options). | [Check readiness](#endpoints-and-operations) for the named dataset. |
-| Grant access | Choose [network exposure](#network-exposure), [TLS](#tls) and [graph grants](#restricting-users-to-some-graphs). | Compare [what each caller sees](server/README.md#access-control-and-security). |
+| Grant access | Choose [network exposure](#network-exposure), [TLS](#tls) and [graph grants](#restricting-users-to-some-graphs). | Compare [what each caller sees](deploy/access-control.md). |
 | Import or change data | [Load and query RDF](#load-and-query-rdf) or [preview an update](#previewing-a-write). | Inspect the [commit log and changes](#read-a-past-state). |
 | Investigate a revision | [Read a snapshot](#read-a-past-state) or [create a branch](#branches-and-merges). | [Compare commits visually](#commit-diffs-on-the-graph) or [follow changes](#track-a-resource-across-commits). |
 | Work with an ontology | [Inspect and classify](#inspect-and-classify-an-ontology) or [derive facts](#materialize-and-check-inferences). | [Validate the data](#validating-with-shacl-and-shex) or [inspect an inference](#why-is-this-inferred). |
-| Recover a database | [Capture a backup](#backup-repositories) and [restore a separate copy](operations/README.md#test-a-restore). | [Check integrity](#checking-a-database) before [upgrading](#upgrading-databases). |
+| Recover a database | [Capture a backup](#backup-repositories) and [restore a separate copy](deploy/backup-and-replication.md). | [Check integrity](#checking-a-database) before [upgrading](#upgrading-databases). |
 | Connect an application | Choose an [embedded library or HTTP client](#embedded-libraries-and-clients). | Check [when a result is complete](#incremental-query-execution). |
 | Connect an agent | Choose [stdio](#mcp-server-llm-agents) or [HTTP](#over-http) and [select tools](#choose-mcp-tools). | Check [memory grants](#agent-memory-grants) before enabling writes. |
 
@@ -43,7 +43,7 @@ irreplaceable data outside Sparkles.
 | Deployment | [Docker](#docker), [Compose](#compose-profiles), [Kubernetes](#kubernetes-helm), [NixOS](#deploying-on-nixos) and [Home Manager](#home-manager). |
 
 See [source builds and testing](DEVELOPMENT.md#building-from-source) for development
-and [architecture](ARCHITECTURE.md) for the engine design.
+and [architecture](reference/architecture/overview.md) for the engine design.
 
 ## Running the server
 
@@ -982,7 +982,7 @@ with `SPARKLES_GROUP_COMMIT=off`.
 Disable grouping by setting `SPARKLES_GROUP_COMMIT` to
 `off`, `false`, `no` or `0`. Unrecognized values log a warning and are ignored.
 Node.js accepts `groupCommit: false` and Python accepts `group_commit=False`.
-The JVM binding has no corresponding option. See [durability and group commit](ARCHITECTURE.md#durability-and-group-commit)
+The JVM binding has no corresponding option. See [storage engine](reference/architecture/storage-engine.md)
 for the write path.
 
 #### Request budgets and cancellation
@@ -1276,7 +1276,7 @@ print(info["version"], info["commit"], info["target"], info["features"])
 
 ### Load and query RDF
 
-In an empty directory, load a sample Turtle file into a local store (see [getting started](GETTING-STARTED.md#first-dataset-over-http-and-the-web-ui) for the HTTP workflow).
+In an empty directory, load a sample Turtle file into a local store (see [Quick start](get-started/quick-start.md) for the HTTP workflow).
 The CSV output has a `title` header and one row, `A book`.
 
 ```sh
@@ -1322,7 +1322,7 @@ A local load shows its phase, the percentage done and the predicted remaining ti
 standard error, and `--quiet` turns this off. With several files, a terminal also shows a
 bar for each file, or for up to eight of them and a count of the rest. Backups, dumps,
 clones, compactions, index builds, reasoning runs, graph algorithms and view builds draw
-the same bar on a terminal. The [command reference](reference/cli.md#progress-on-standard-error)
+the same bar on a terminal. The [command reference](reference/cli.md#progress-output-on-standard-error)
 describes the output. A load over HTTP and the background tasks of a server appear in the
 [task list](API.md#task-progress) with the same fields, and the **Upload data** panel of the
 web console shows the progress of each file.
@@ -1623,7 +1623,7 @@ imports again. A run without these options reads the graphs the recorded status 
 ### Inspect and classify an ontology
 
 Classification includes assertions by default. Pass `--no-assertions` for terminology alone.
-See [default rule selection](reasoning/owl-classification.md#owl-2-classification),
+See [OWL 2 classification](features/owl-classification.md),
 [pinned kept reads](API.md#reading-a-kept-classification) and
 [automatic classification after restart](API.md#automatic-classification).
 
@@ -2185,7 +2185,7 @@ The Workbench's **SHACL shapes** page authors stored shapes through trees and fo
 Open `/ui/workbench/shapes?ds=NAME`, choose the branch and shapes graph, create a node or
 property shape and apply its targets, path and constraints. Enter sample focus nodes and
 a data graph to check the draft, then choose **Preview commit** and **Commit** to store
-the changes. The [visual editor guide](visualization/ontology-workbench.md#visual-shacl-shape-editor)
+the changes. The [visual editor guide](features/ui-ontology-workbench.md#visual-shacl-shape-editor)
 describes draft undo, concurrent changes, permissions and graph limits. The dataset's
 Validate panel retains its Turtle and SHACLC text editors.
 
@@ -2375,7 +2375,7 @@ graph of a local database can be behind after `sparkles update`.
 A server whose policy restricts reads of the dataset requires `--declassify`, which
 releases the graph's triples to whoever may read the graph. `views graphs` lists the
 graphs that views wrote without it, and `views declassify IRI` releases one
-([graph views](querying/incremental-views.md#graph-views)).
+([incremental views](features/incremental-views.md)).
 
 On a dataset with RDFS on read or materialized inferences, a view evaluates its whole
 query again with them at each commit that touches it, so its rows match the one-off
@@ -2548,7 +2548,7 @@ A request's mutations make one commit, which the write-time guard validates, or 
 [GraphQL mutations](API.md#graphql-mutations) describes the inputs, the graph that is
 written and the refusals.
 
-The web UI's [GraphQL page](visualization/explore-and-query.md#graphql-page) runs queries
+The web UI's [GraphQL page](features/ui-query-and-explore.md#graphql-playground-and-configuration) runs queries
 and mutations, shows the generated schema, and drafts, edits and installs configurations.
 
 ### Cypher
@@ -2936,7 +2936,7 @@ sparkles fmt --canonicalize data.nq  # RDFC-1.0 canonical form (drops comments)
   `--max-canonicalize-quads` quads (default 20,000,000).
 
 `sparkles lsp` serves the same formatting to editors over the Language Server Protocol,
-with syntax errors and the formatter's warnings as diagnostics. [editors.md](editors.md)
+with syntax errors and the formatter's warnings as diagnostics. [Editor integration](features/editor-integration.md)
 has the editor setups. `POST /$/format` is the HTTP form ([API.md](API.md#formatting)).
 The UI formats in the page when it is built with the formatter's WebAssembly module.
 
@@ -3042,9 +3042,9 @@ single-use-variable = "off"
 ```
 
 `sparkles lsp` publishes the same findings in editors and offers the safe fixes as quick
-fixes ([editors.md](editors.md)). The same file's `[prefixes]` and `[lsp]` tables give
+fixes ([Editor integration](features/editor-integration.md)). The same file's `[prefixes]` and `[lsp]` tables give
 `sparkles lsp` the prefixes it completes and declares, and the formatter and the lint only
-check them ([editors.md](editors.md#prefixes)). The UI's query editor lints while you type, and its
+check them ([Editor integration](features/editor-integration.md)). The UI's query editor lints while you type, and its
 Format menu fixes the safe findings. The shapes editor on a dataset's page lints Turtle and
 SHACLC shapes the same way, and marks the findings in the queries of
 `sh:select` and the like. `POST /$/lint` is the HTTP form ([API.md](API.md#linting)), and
@@ -3249,8 +3249,8 @@ server without the option. A backup repository does not depend on the bucket.
 ## Backup repositories
 
 For a first recovery exercise, [capture one title and restore it to a separate
-directory](operations/README.md#test-a-restore). For an existing installation,
-check [what the backup retains](operations/README.md#recovery-limits) before
+directory](deploy/backup-and-replication.md). For an existing installation,
+check [what the backup retains](deploy/backup-and-replication.md) before
 choosing the repository and retention policy.
 
 Backup repositories (see [API.md](API.md#backup-repositories)) also work offline, on a
@@ -3280,7 +3280,7 @@ Credentials never go in URLs. They come from the environment or a credentials fi
 Only `backup repo add` and `backup create` initialize an empty location. The other commands
 attach to an existing repository. Manifests are cached in
 `$XDG_CACHE_HOME/sparkles/backup/`. On a terminal, the commands that move or check data draw
-a [progress bar](reference/cli.md#progress-on-standard-error) on standard error, also while
+a [progress bar](reference/cli.md#progress-output-on-standard-error) on standard error, also while
 they wait for the task of a remote server, and `--quiet` turns it off. Ctrl-C cancels, and a
 second Ctrl-C quits. The commands that print a result take `--format json` (or
 `--json`). The exit code is 0 on success, 1 on errors, and 2 on warnings only, such as

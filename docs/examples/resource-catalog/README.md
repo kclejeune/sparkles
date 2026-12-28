@@ -1,10 +1,12 @@
 # Curated resource catalog records
 
-These catalog documents register public RDF releases by URL, version and SHA-256.
-Work from `docs/examples/resource-catalog` with `SPARKLES_SERVER` set to the server URL.
-Use a catalog administrator with write access to an existing disposable dataset
-named `example-dataset`. Registration adds catalog records. Loading replaces
-`urn:example:dcat`, `urn:example:prov` and `urn:example:skos` in that dataset.
+These catalog documents register public RDF releases by URL, version, and SHA-256.
+Work from `docs/examples/resource-catalog` with `SPARKLES_SERVER` set to the server URL
+and a catalog administrator holding write access to a disposable dataset named
+`example-dataset`.
+
+Registration adds catalog records, and loading replaces `urn:example:dcat`,
+`urn:example:prov`, and `urn:example:skos` in that dataset.
 
 Register the records and check the plan before loading.
 
@@ -29,9 +31,13 @@ sparkles query --server "$SPARKLES_SERVER" --dataset example-dataset \
   } GROUP BY ?g'
 ```
 
-To install a vocabulary's named graph and namespaces directly, register
-its record and run `sparkles source bundle example-dataset skos 2009`. The files
-[qudt.json](qudt.json) and [schema.json](schema.json) register QUDT and Schema.org releases.
+To install a vocabulary's named graph and namespaces directly, register its record and run:
+
+```sh
+sparkles source bundle example-dataset skos 2009
+```
+
+The files [qudt.json](qudt.json) and [schema.json](schema.json) register QUDT and Schema.org releases.
 
 The pinned distributions come from the vocabulary publishers. Some publishers update
 their namespace documents at the same URL. If one changes, verify the new bytes

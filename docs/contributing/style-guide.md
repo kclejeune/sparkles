@@ -58,7 +58,7 @@ the other.
 - Split a section whose heading resists a noun phrase, since it has more than one subject.
 - Group six or more H2 sections under two to four broader ones. An H3 needs a sibling.
 - Keep a heading that other pages link to, or follow the
-  [steps for a page move](documentation-map.md#page-moves). Section names on the site, such
+  [steps for moving or retiring a page](documentation-map.md#moving-or-retiring-pages). Section names on the site, such
   as "Get started", stay as they are.
 
 ### Subtitles
@@ -202,7 +202,7 @@ Run the style check on the pages a change touches, then the link and path checks
 
 ```sh
 python3 scripts/check-doc-style.py --changed
-python3 scripts/check-doc-style.py docs/guides/analyze.md
+python3 scripts/check-doc-style.py docs/features/paths-and-graph-algorithms.md
 python3 scripts/check-doc-links.py
 python3 scripts/check-doc-paths.py
 ```

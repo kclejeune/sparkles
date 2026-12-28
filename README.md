@@ -5,7 +5,7 @@ written in Rust and shipped as a single binary. It combines ontology authoring a
 management with modern database performance, SHACL and ShEx validation, hybrid search,
 and git-like graph versioning in one cohesive toolset.
 
-[Get started](#getting-started) · [Documentation](https://sparkles.kclj.io/) · [Benchmarks](docs/BENCHMARKS.md) · [Web UI gallery](https://sparkles.kclj.io/visualization/ui-tour/)
+[Get started](#getting-started) · [Documentation](https://sparkles.kclj.io/) · [Benchmarks](docs/BENCHMARKS.md) · [Web UI gallery](https://sparkles.kclj.io/features/ui-tour/)
 
 > [!WARNING]
 > **Sparkles is experimental.** There are no releases or published binding packages,
@@ -18,13 +18,13 @@ and git-like graph versioning in one cohesive toolset.
 
 ## Starting paths
 
-Pick a focused path to try one part of Sparkles, or follow the [quick start](docs/GETTING-STARTED.md) and [Learn the Semantic Web](docs/learn/README.md) to connect queries, reasoning, proofs, and validation on one dataset.
+Pick a focused path to try one part of Sparkles, or follow the [quick start](docs/get-started/quick-start.md) and [Learn the Semantic Web](docs/learn/README.md) to connect queries, reasoning, proofs, and validation on one dataset.
 
 | Reader | First task | Next step |
 |---|---|---|
-| Ontology curators | Tour the [ontology workbench](docs/visualization/ontology-workbench.md) and [UI tour](docs/visualization/ui-tour.md) to edit OWL 2 classes, SKOS vocabularies, and SHACL shapes on branches. | Run [OWL 2 reasoning](docs/reasoning/README.md) and gate merges with [SHACL and ShEx](docs/reasoning/validation.md). |
-| Application developers | Follow the [quick start](docs/GETTING-STARTED.md) or run the [local and HTTP quickstart](#getting-started) below, then check [installation options](docs/get-started/install.md). | Configure production servers in [Deploy](docs/deploy/README.md) or embed a library from [language bindings](docs/reference/bindings.md). |
-| AI developers | Connect cited memory and scoped MCP tools in [AI and agents](docs/ai/README.md) and read the [agent memory use case](docs/use-cases/agent-memory.md). | Review [document QA and GraphRAG](docs/use-cases/document-qa-graphrag.md) and check memory grants before enabling writes. |
+| Ontology curators | Tour the [ontology workbench](docs/features/ui-ontology-workbench.md) and [UI tour](docs/features/ui-tour.md) to edit OWL 2 classes, SKOS vocabularies, and SHACL shapes on branches. | Run [OWL 2 reasoning](docs/features/reasoning-and-rules.md) and gate merges with [SHACL and ShEx](docs/features/validation-and-guards.md). |
+| Application developers | Follow the [quick start](docs/get-started/quick-start.md) or run the [local and HTTP quickstart](#getting-started) below, then check [installation options](docs/get-started/install.md). | Configure production servers in [Deploy](docs/deploy/README.md) or embed a library from [language libraries](docs/reference/libraries/README.md). |
+| AI developers | Connect cited memory and scoped MCP tools in [MCP server and grounded Ask](docs/features/mcp-and-ask.md) and read the [agent memory use case](docs/use-cases/agent-memory.md). | Review [document QA and GraphRAG](docs/use-cases/document-qa-graphrag.md) and check memory grants before enabling writes. |
 
 ## Design principles
 
@@ -33,8 +33,8 @@ querying, reasoning, and authoring:
 
 - **Shared core across CLI, server, and bindings:** storage, querying, reasoning,
   validation, search, and versioning run in one Jena-inspired Rust core, giving the CLI,
-  [Fuseki-compatible HTTP server](docs/COMPARISON.md#fuseki-migration-checklist), MCP
-  server, and [Apache Jena, rdflib, and RDF/JS bindings](docs/reference/bindings.md)
+  [Fuseki-compatible HTTP server](docs/compare/fuseki-and-jena.md), MCP
+  server, and [Apache Jena, rdflib, and RDF/JS libraries](docs/reference/libraries/README.md)
   identical semantics.
 - **Performance as a foundation:** compressed columnar storage, streaming execution with
   disk spill, and native Rust classification keep queries, reasoning, diffs, and search
@@ -43,7 +43,7 @@ querying, reasoning, and authoring:
   diffs treat class axioms, validation shapes, and RDF data as one unit so teams inspect
   inferred effects and test application queries before merging.
 - **First-class developer and curator tooling:** the formatter, linter,
-  [language server](docs/editors.md), and browser workbench ship in the same binary as
+  [language server](docs/features/editor-integration.md), and browser workbench ship in the same binary as
   the database, keeping ontology authors and application engineers on the same live graph.
 
 ## Highlights
@@ -51,34 +51,34 @@ querying, reasoning, and authoring:
 - **Native OWL 2 reasoning and proofs:** classifies OWL 2 EL, Horn-SHIQ, and DL
   ontologies, materializes OWL 2 RL incrementally, rewrites OWL 2 QL queries, and
   explains derived facts with step-by-step proofs and entailment diffs
-  ([reasoning guide](docs/reasoning/README.md)).
+  ([reasoning guide](docs/features/reasoning-and-rules.md)).
 - **Validation and standards conformance:** checks writes and proposed merges against
-  [SHACL shapes and ShEx schemas](docs/reasoning/validation.md) and passes the
-  [listed W3C SPARQL 1.0–1.2 and SHACL suites](docs/querying/README.md#standards-conformance).
+  [SHACL shapes and ShEx schemas](docs/features/validation-and-guards.md) and passes the
+  [listed W3C SPARQL 1.0–1.2 and SHACL suites](docs/CAPABILITIES.md#standards-conformance).
 - **Hybrid search and graph analysis:** combines
-  [BM25 full-text search and HNSW vector similarity](docs/search/README.md#search) with
+  [BM25 full-text search and HNSW vector similarity](docs/features/search-and-spatial.md) with
   SPARQL graph patterns, retrieval explanations, path and community algorithms, and OGC
   GeoSPARQL.
-- **Grounded AI and GraphRAG:** [MCP tools](docs/ai/README.md#mcp-server) honor dataset
+- **Grounded AI and GraphRAG:** [MCP tools](docs/features/mcp-and-ask.md#mcp-server) honor dataset
   grants and record cited provenance in agent memory. The workbench traces Ask answers
   and GraphRAG community reports to their sources and commits, and marks stale answers
   and reports.
-- **Interactive browser workbench:** [the web UI](docs/guides/workbench.md) combines a
+- **Interactive browser workbench:** [the web UI](docs/features/ui-tour.md) combines a
   synchronized visual Pattern pane (covering optional, union, named-graph, and negation
   patterns), query plan overlays, ontology and SKOS editors, SHACL forms, and a
-  [release board](docs/visualization/ui-tour.md#release-board) for merge impact previews.
+  [release board](docs/features/ui-datasets-and-admin.md) for merge impact previews.
 - **Embedded and client bindings:** runs in-process from Rust, Python (sync,
   `sparkles.aio`, and `rdflib`), Node.js (`RDF/JS` and Comunica), and the JVM
   (`DatasetGraph` with ARQ fallback), or over standard SPARQL and Graph Store endpoints
-  ([bindings reference](docs/reference/bindings.md)).
+  ([libraries overview](docs/reference/libraries/README.md)).
 
 ## Architecture
 
 The server, CLI, and language bindings share one synchronous Rust core over seven
 compressed quad orderings with MVCC snapshots so readers stay isolated while writers
-commit. Read [how Sparkles works](docs/get-started/how-it-works.md) for a concise
-overview or the [architecture guide](docs/ARCHITECTURE.md) for the storage layout and
-execution engine.
+commit. Read the [system architecture](docs/reference/architecture/overview.md) and
+[storage engine](docs/reference/architecture/storage-engine.md) references for crate
+layering, storage layout, and execution internals.
 
 ![Sparkles architecture: CLI, Fuseki HTTP and SPARQL, Web UI, MCP, and Python, JVM, and Node bindings call Sparkles Core for planning, reasoning, and search over the columnar MVCC store](docs/images/architecture-overview.svg)
 
@@ -99,12 +99,12 @@ hosts.
 
 Memory and cache sizing are [measured tradeoffs](docs/BENCHMARKS.md#known-tradeoffs);
 review [engine comparisons](docs/COMPARISON.md) and
-[known limitations](docs/guides-limitations.md) before
+[limits and tradeoffs](docs/reference/limits.md) before
 migrating an existing Fuseki deployment.
 
 ## Web UI
 
-The optional [web workbench](docs/guides/workbench.md) runs at `/ui/` for visual query
+The optional [web workbench](docs/features/ui-tour.md) runs at `/ui/` for visual query
 authoring, graph diffs, ontology classification, SHACL-guided editing, Ask citation
 drilldowns, and merge release boards:
 
@@ -116,9 +116,9 @@ drilldowns, and merge release boards:
 | ![SHACL-generated resource editing form reporting inline and server validation errors](docs/images/forms.png) | ![Ontology editor comparing asserted and OWL 2 EL inferred class hierarchies side by side](docs/images/ontology-inferred.png) |
 | Edit resources with SHACL-generated forms checked inline and on the server. | Compare asserted and EL-inferred OWL class hierarchies side by side. |
 
-Browse all 83 screenshots in the
-[interactive Web UI gallery](https://sparkles.kclj.io/visualization/ui-tour/) or read
-the [workbench guide](docs/guides/workbench.md).
+Explore the curated gallery in the
+[interactive Web UI tour](https://sparkles.kclj.io/features/ui-tour/) or read
+[Datasets, branches, and admin](docs/features/ui-datasets-and-admin.md).
 
 ## Getting started
 
@@ -174,21 +174,19 @@ If a build fails, verify that the Rust toolchain matches
 any server holding `sparkles.lock` before running a local command on the same directory,
 and pass a different `--port` if port `3030` is busy.
 
-Continue with the [quick start](docs/GETTING-STARTED.md) to derive deployment policy
-consequences with proofs, or browse [visual use cases](docs/use-cases/README.md).
+Continue with the [quick start](docs/get-started/quick-start.md) to preview a graph change
+before committing, or browse [applied use cases](docs/use-cases/README.md).
 
 ## Documentation
 
 | Section | Contents |
 |---|---|
-| [Get started](docs/get-started/README.md) | Product overview, [quick start](docs/GETTING-STARTED.md), [installation](docs/get-started/install.md), and [how Sparkles works](docs/get-started/how-it-works.md). |
-| [Learn](docs/learn/README.md) | Semantic Web guide covering RDF 1.2, SPARQL, OWL reasoning, and [use cases](docs/use-cases/README.md). |
-| [Guides](docs/guides/README.md) | Querying, reasoning, validation, search, versioning, AI, and the [web workbench](docs/guides/workbench.md). |
-| [Deploy](docs/deploy/README.md) | Server setup, access control, backups, replication, sizing, and monitoring. |
-| [Reference](docs/reference/README.md) | [CLI](docs/reference/cli.md), [HTTP API](docs/reference/http-api.md), [bindings](docs/reference/bindings.md), [environment](docs/ENVIRONMENT.md), and [features](docs/FEATURES.md). |
-| [Benchmarks](docs/BENCHMARKS.md) | Methodology, published results, charts, raw records, and [measured tradeoffs](docs/BENCHMARKS.md#known-tradeoffs). |
-| [Compare](docs/COMPARISON.md) | Engine tradeoffs against Jena, QLever, Fluree, and Oxigraph, plus [migration](docs/compare/migration.md). |
-| [Architecture](docs/ARCHITECTURE.md) | Crate boundaries, storage layout, execution engine, and [feature index](docs/FEATURES.md). |
+| [Get started](docs/get-started/README.md) | Product overview, [installation](docs/get-started/install.md), [quick start](docs/get-started/quick-start.md), and [migration guides](docs/compare/migration.md). |
+| [Features](docs/features/README.md) | Web workbench, storage, branches, SPARQL, search, reasoning, validation, AI, CLI, and LSP. |
+| [Deployment and configuration](docs/deploy/README.md) | Deployment options, configuration, access control, backups, replication, monitoring, and upgrades. |
+| [Reference](docs/reference/README.md) | [CLI](docs/reference/cli.md), [HTTP API](docs/reference/http-api.md), [configuration](docs/reference/configuration.md), [libraries](docs/reference/libraries/README.md), [architecture](docs/reference/architecture/overview.md), [standards](docs/CAPABILITIES.md), and [limits](docs/reference/limits.md). |
+| [Benchmarks](docs/BENCHMARKS.md) | Headline numbers, [engine comparison](docs/COMPARISON.md), per-workload suites, and [running benchmarks](docs/BENCHMARKING.md). |
+| [Learn](docs/learn/README.md) | Six-chapter Semantic Web book covering RDF 1.2, SPARQL, OWL, proofs, SHACL, ShEx, and [use cases](docs/use-cases/README.md). |
 | [Development & roadmap](docs/DEVELOPMENT.md) | Repository layout, builds, test suites, [roadmap](docs/ROADMAP.md), and [design specs](docs/specs/README.md). |
 
 Browse [the full documentation index](docs/README.md) or read the published site at <https://sparkles.kclj.io>.

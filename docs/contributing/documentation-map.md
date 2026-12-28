@@ -1,143 +1,82 @@
 ---
-description: What each documentation section owns, which pages it still needs, and how to split or retire a page without breaking links.
+description: Ownership of the six documentation sections, page layout rules, and how to move or retire pages without breaking links.
 ---
 
 # Documentation map
 
-The documentation has five sections, and the site adds Benchmarks and Compare beside them in
-its header. Each fact has one home. This map names the files that each part owns, so that
-two changes do not rewrite the same page, and lists the pages it still needs. The
-[style guide](style-guide.md) sets the form of a page, and
-[the site manifest](../../website/src/lib/docs-manifest.ts) publishes it.
-
-A new page goes under its section's directory. A page that already exists keeps its path
-and site route, since other pages and readers link to it.
+The documentation is organized into six top-level sections: Get Started, Features, Deployment
+and Configuration, Reference, Benchmarks, and Learn. Each fact has one canonical home. The
+[style guide](style-guide.md) sets the prose and structural rules, and
+[the site manifest](../../website/src/lib/docs-manifest.ts) controls what publishes to the
+site.
 
 ## Site areas
 
 ### Site home
 
-The home page makes the case for Sparkles, so no section repeats it. It shows the sections,
-the preview of a change and three measurements, and lives in `website/src/pages/index.astro`.
+The home page at `website/src/pages/index.astro` introduces Sparkles, links fast paths,
+previews the workbench, and highlights benchmark charts without repeating guide prose.
 
-### Get started
+### Get Started
 
-The section takes a reader from no build to a first answer.
+- Owns `docs/get-started/` (`README.md`, `install.md`, `quick-start.md`) and the migration
+  playbooks under `docs/compare/`.
+- Provides user-type fast paths, direct install commands, a three-minute quick start, and
+  per-engine migration checklists.
 
-- Owns `docs/get-started/` and `docs/GETTING-STARTED.md`.
-- Needs a quick start that ends with a visible consequence of a change, and an install page
-  with library examples moved to the bindings reference.
+### Features
 
-### Learn
+- Owns `docs/features/`, organized into Web UI and workbench, Data and storage, Query and
+  analytics, Reasoning and validation, AI and agents, and CLI and editors.
+- Each feature page stays between 400 and 1,200 words, opens with a runnable example or
+  workbench view, and links to Reference for exhaustive flags, payloads, and limits.
 
-The section teaches RDF, SPARQL and OWL to a newcomer, then shows where they apply.
+### Deployment and Configuration
 
-- **Lessons** own `docs/learn/` and `docs/LEARN.md`, an older entry page that stays as a
-  pointer. New lessons join the manifest as they land.
-- **Use cases** own `docs/use-cases/` and `docs/examples/resource-catalog/`, with worked pages in
-  `agent-memory.md`, `document-qa-graphrag.md`, `software-operations.md`,
-  `biomedical-ontology.md` and `geospatial-network.md`.
-
-### Guides
-
-Each guide covers one task from the common case to its main limit.
-
-- **Model and load** owns `docs/CONCEPTS.md` and `docs/storage/README.md`, and needs
-  `guides/load-data.md` from the loading, table and mapping sections of `docs/USAGE.md`.
-- **Query and profile** owns `docs/querying/README.md` and
-  `docs/querying/incremental-views.md`, and takes stored queries, `DESCRIBE`, GraphQL and
-  incremental views from `docs/USAGE.md`.
-- **Reason and explain** owns `docs/reasoning/README.md` and
-  `docs/reasoning/owl-classification.md`.
-- **Validate** owns `docs/reasoning/validation.md`, and takes the SHACL, ShEx and
-  write-guard sections from `docs/USAGE.md`.
-- **Search** owns `docs/search/README.md`, and takes embeddings and local models from
-  `docs/USAGE.md`.
-- **Version and review** owns `docs/storage/versioning.md`, and takes write previews,
-  commits, history and branches from `docs/USAGE.md`.
-- **Agents and AI** owns `docs/ai/`, and takes MCP, agent memory, questions and community
-  reports from `docs/USAGE.md`.
-- **Analyze** owns `docs/guides/analyze.md`, and takes paths and graph algorithms from
-  `docs/USAGE.md`.
-- **Workbench & Console** owns `docs/visualization/` and `docs/guides/workbench.md`, and
-  takes the Explore, map, Pattern, lens, form and time-slider sections from
-  `docs/USAGE.md`. The UI tour comes first and holds every screenshot. The catalog links
-  each feature to its guide and does not explain it again.
-- **CLI & Developer Tooling** owns `docs/guides/developer-tooling.md`, `docs/editors.md` and
-  `docs/querying/formats-and-tooling.md`, and takes the formatting, linting, completion and
-  file-tool workflows from `docs/USAGE.md`. Each command's flags stay in Reference.
-
-`docs/guides/README.md` belongs to the section as a whole.
-
-### Deploy
-
-The section puts a server into service and keeps it safe, observable and current.
-
-- Owns `docs/deploy/`, `docs/operations/README.md`, `docs/server/README.md` and
-  `docs/reference/deployment.md`.
-- Needs `choose-a-deployment.md`, `configure.md`, `access-control.md`, `backup-and-restore.md`,
-  `replication.md`, `monitoring.md`, `sizing.md` and `upgrading.md`.
-- Draws on the server, compaction, replication, backup, integrity, upgrade, outbound
-  request, job, notification, Docker, Helm and Nix sections of `docs/USAGE.md`.
+- Owns `docs/deploy/` (`README.md`, `choose-a-deployment.md`, `configure.md`,
+  `access-control.md`, `backup-and-replication.md`, `monitoring-and-upgrades.md`).
+- Covers operational procedures and sizing guidance while delegating exhaustive flag and
+  environment tables to `docs/reference/configuration.md`.
 
 ### Reference
 
-The section is complete, and its landing page only routes.
-
-- Owns the rest of `docs/reference/`, `docs/USAGE.md`, `docs/API.md`, `docs/ENVIRONMENT.md`,
-  `docs/guides-limitations.md` and `docs/architecture-limitations.md`.
-- Owns the architecture pages, which are `docs/ARCHITECTURE.md`, `docs/internals/` and
-  `docs/reasoning/optimizations.md`.
-- Owns the status pages, which are `docs/FEATURES.md` and `docs/ROADMAP.md`. The site links to the roadmap in the repository and does not publish it.
-- Needs `cli/` with a page per command, `http-api/` with a page per route group,
-  `libraries/` with a page per language, `vocabulary.md`, `conformance.md` and `limits.md`.
-- Generates command pages from the command definitions and endpoint pages from
-  `docs/openapi.json`.
+- Owns `docs/reference/` (CLI, HTTP API, configuration, per-language libraries under
+  `reference/libraries/`, architecture essays under `reference/architecture/`, and unified
+  limits in `reference/limits.md`).
+- Also owns `docs/FEATURES.md` (feature index), `docs/CAPABILITIES.md` (standards and
+  compatibility), `docs/ROADMAP.md` (repository-only), and the collapsed legacy full manuals
+  `docs/USAGE.md` and `docs/API.md`.
 
 ### Benchmarks
 
-The overview shows charts first, then leads to one page per workload and its raw results.
+- Owns `docs/BENCHMARKS.md`, `docs/COMPARISON.md`, `docs/BENCHMARKING.md`, and
+  `docs/benchmarks/`.
+- `docs/BENCHMARKS.md` provides the headline overview, `docs/COMPARISON.md` provides the
+  four-category peer comparison, and each workload combines plain-English takeaways with
+  retained run records and charts.
 
-- Owns `docs/BENCHMARKS.md`, `docs/BENCHMARKING.md` and `docs/benchmarks/`.
-- Needs a short summary under the charts of what the measurements make possible.
+### Learn
 
-### Compare
+- Owns `docs/learn/` (a six-chapter sequential Semantic Web book on one running operations
+  graph) and `docs/use-cases/` (Chapter 7 applied architectures), plus
+  `docs/examples/resource-catalog/`.
 
-The section compares engines fairly and plans a move from one of them. It links to
-Benchmarks for numbers.
+## Moving or retiring pages
 
-- Owns `docs/COMPARISON.md` and `docs/compare/`.
-- Ships `migration.md` alongside source-system guides (`fuseki-and-jena.md`,
-  `qlever-and-oxigraph.md`, `blazegraph-and-graphdb.md`, `stardog.md` and
-  `property-graphs.md`).
+When moving content or retiring legacy sections from `docs/USAGE.md` and `docs/API.md`:
 
-## Page moves
+1. Create or update the canonical page from its [template](style-guide.md#page-types) and
+   register it in the site manifest.
+2. Move the text rather than keeping duplicate copies.
+3. Update internal links across `README.md`, `docs/`, `website/`, and `scripts/`.
+4. Run the style, link, path, benchmark, and website checks before committing:
 
-`docs/USAGE.md` and `docs/API.md` have thousands of lines and many inbound links. They
-become indexes one section at a time, by the same steps.
-
-1. Create the new page from its [template](style-guide.md#page-types) and add it to the site
-   manifest.
-2. Move the text. Do not leave a second copy.
-3. Keep the old heading, word for word and at the same level, and put one sentence with a
-   link to the new page under it. The heading keeps its anchor on GitHub and on the site.
-   Subheadings that other pages link to stay as well.
-4. Update the links in the repository to point at the new page. Search the code, the web UI
-   and the specs too, since they cite these headings.
-5. Run the [checks](style-guide.md#automated-check), then build the site and resolve every
-   published anchor.
-
-   ```sh
-   pnpm --dir website run build
-   pnpm --dir website run check:dist
-   ```
-
-An old heading can go once nothing in the repository links to it and one release has
-carried the pointer.
-
-## Retired capability matrix
-
-Capability ratings and limits live in each feature guide, so a reader sees whether a
-feature fits beside its instructions. Consolidated limits live in
-`docs/guides-limitations.md` and `docs/architecture-limitations.md`. `docs/FEATURES.md`
-remains the concise index linking to every guide.
+```sh
+python3 scripts/check-doc-style.py
+python3 scripts/check-doc-links.py
+python3 scripts/check-doc-paths.py
+python3 scripts/bench-docs.py --check
+pnpm --dir website run test
+pnpm --dir website run build
+pnpm --dir website run check:dist
+```

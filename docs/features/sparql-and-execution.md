@@ -86,4 +86,4 @@ Send a query to the explain route to inspect estimated costs, operator trees, an
 
 - **HTTP endpoints and headers:** [HTTP and protocol API](../reference/http-api.md) documents SPARQL, GraphQL, stored queries, linked data, explain, and running-query routes.
 - **Internals:** [Query planner and executor](../reference/architecture/query-engine.md) covers characteristic sets, join ordering, Leapfrog Triejoin, and memory accounting.
-- **Standards and limits:** [Standards and compatibility](../reference/standards.md) lists W3C conformance counts; [Limits and tradeoffs](../reference/limits.md) covers execution caps.
+- **Standards and limits:** [Standards and compatibility](../CAPABILITIES.md) lists W3C conformance counts; [Limits and tradeoffs](../reference/limits.md) covers execution caps.

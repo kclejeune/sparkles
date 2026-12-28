@@ -1,56 +1,51 @@
 # Documentation
 
 Sparkles stores an RDF graph together with what the graph means, so that people and agents
-can query it, reason over it and check a change before it lands. It ships as one binary
-with a database, an OWL 2 reasoner and an ontology workbench. The same pages are
+can query it, reason over it, and check a change before it lands. It ships as one binary
+with a database, an OWL 2 reasoner, and an ontology workbench. The same pages are
 [published on the site](https://sparkles.kclj.io/).
 
 > **Sparkles is experimental.** Formats and APIs can change without a migration path. Keep
-> the original data, the rebuild steps and a compatible build.
+> the original data, the rebuild steps, and a compatible build.
 
 ## Documentation sections
 
 ### Get started
 
-[See what Sparkles is](get-started/README.md), follow the
-[quick start](GETTING-STARTED.md), [install it](get-started/install.md) or read
-[how it works](get-started/how-it-works.md).
+[Overview](get-started/README.md), [installation](get-started/install.md),
+[quick start](get-started/quick-start.md), and [migration guides](compare/migration.md).
 
-### Learn
+### Features
 
-[Learn the Semantic Web](learn/README.md) without earlier graph experience, then
-[find a use case](use-cases/README.md) close to the problem at hand.
+[Capability guides](features/README.md) covering the web workbench, storage, branches,
+SPARQL, search, graph algorithms, OWL 2 reasoning, validation, AI agents, CLI, and LSP.
 
-### Guides
+### Deployment and configuration
 
-[Pick a task](guides/README.md) such as loading data, writing a query, enforcing shapes or
-connecting an agent.
-
-### Deploy
-
-[Run a server](deploy/README.md), control access, take backups and upgrade.
+[Server operations](deploy/README.md) covering deployment options, configuration, access
+control, backups, replication, monitoring, and upgrades.
 
 ### Reference
 
-[Look up](reference/README.md) a command, endpoint, setting, library or limit.
-
-## Evidence and comparisons
+[Lookup manuals](reference/README.md) for the CLI, HTTP API, configuration, language
+libraries, system architecture, feature index, standards, and limits.
 
 ### Benchmarks
 
-[See the measurements](BENCHMARKS.md), including the cases where Sparkles is slower.
+[Headline results](BENCHMARKS.md), [engine comparison](COMPARISON.md), and per-workload
+reports.
 
-### Compare
+### Learn
 
-[Compare Sparkles](COMPARISON.md) with other engines, or
-[plan a migration](compare/migration.md).
+[The Semantic Web book](learn/README.md) across six sequential chapters plus
+[applied use cases](use-cases/README.md).
 
 ## Contributing
 
 - [Contributor guide](../CONTRIBUTING.md) and [development setup](DEVELOPMENT.md)
 - [Documentation style guide](contributing/style-guide.md) and
   [documentation map](contributing/documentation-map.md)
-- [Design specifications](specs/README.md), [provenance](specs/PROVENANCE.md) and
+- [Design specifications](specs/README.md), [provenance](specs/PROVENANCE.md), and
   [source audit](AUDIT.md)
 - [Benchmark method](BENCHMARKING.md) and
   [reverted experiments](PERFORMANCE-EXPERIMENTS.md)

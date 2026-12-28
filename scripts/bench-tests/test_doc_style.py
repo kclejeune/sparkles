@@ -156,11 +156,11 @@ class PageRules(unittest.TestCase):
 
     def test_outline_and_contrast_apply_to_conforming_pages(self):
         sections = page("".join(f"## Part {i}\n\n" for i in range(6)))
-        self.assertEqual(found(sections, "docs/guides/a.md"), [(13, "outline")])
+        self.assertEqual(found(sections, "docs/features/a.md"), [(13, "outline")])
         self.assertEqual(found(sections, "docs/API.md"), [])
-        self.assertEqual(found(page("## A\n\n### B\n\n## C\n\n### D\n\n### E\n"), "docs/guides/a.md"), [(5, "outline")])
+        self.assertEqual(found(page("## A\n\n### B\n\n## C\n\n### D\n\n### E\n"), "docs/features/a.md"), [(5, "outline")])
         contrast = page("It reads a rather than b.\n" * 3)
-        self.assertEqual(found(contrast, "docs/guides/a.md"), [(1, "contrast")])
+        self.assertEqual(found(contrast, "docs/features/a.md"), [(1, "contrast")])
         self.assertEqual(found(contrast, "docs/API.md"), [])
 
     def test_table_cells_and_rows(self):
@@ -181,7 +181,7 @@ class PageRules(unittest.TestCase):
     def test_private_notes(self):
         self.assertEqual(found(page("See docs/plans/x.md.\n")), [(3, "private-link")])
         self.assertEqual(found(page("See [x](plans/x.md#a).\n")), [(3, "private-link")])
-        self.assertEqual(found(page("See [x][n].\n\n[n]: ../plans/x.md\n"), "docs/guides/a.md"),
+        self.assertEqual(found(page("See [x][n].\n\n[n]: ../plans/x.md\n"), "docs/features/a.md"),
                          [(5, "private-link")])
         self.assertEqual(found(page("See [x](https://example.org/docs/a) and [y](plans.md).\n")), [])
 
@@ -203,14 +203,14 @@ class PageRules(unittest.TestCase):
 
     def test_budgets(self):
         body = page("word " * 300)
-        self.assertEqual(found(body, "docs/guides/README.md"), [(1, "budget")])
-        self.assertEqual(found(body, "docs/guides/load.md"), [])
-        self.assertEqual(found(page("word " * 1200), "docs/guides/load.md"), [(1, "budget")])
+        self.assertEqual(found(body, "docs/features/README.md"), [(1, "budget")])
+        self.assertEqual(found(body, "docs/features/load.md"), [])
+        self.assertEqual(found(page("word " * 1200), "docs/features/load.md"), [(1, "budget")])
         self.assertEqual(found(page("word " * 1200), "docs/API.md"), [])
-        self.assertEqual(found(page("```\n" + "word " * 400 + "\n```\n"), "docs/guides/README.md"), [])
+        self.assertEqual(found(page("```\n" + "word " * 400 + "\n```\n"), "docs/features/README.md"), [])
 
     def test_public_scope(self):
-        for name in ("README.md", "docs/API.md", "docs/guides/a.md", "docs/benchmarks/watdiv/RESULTS.md"):
+        for name in ("README.md", "docs/API.md", "docs/features/a.md", "docs/benchmarks/watdiv/RESULTS.md"):
             self.assertTrue(ds.is_public(name), name)
         for name in ("AGENTS.md", "docs/plans/a.md", "docs/specs/a.md", "docs/openapi.json", "docs/DEVELOPMENT.md",
                      "docs/benchmarks/watdiv/runs/a/summary.md", "docs/benchmarks/memory/records/a/summary.md"):

@@ -37,7 +37,7 @@ between commits without a migration path.
 
 ## Project layout
 
-[ARCHITECTURE.md](ARCHITECTURE.md) explains how these components fit together.
+[System architecture](reference/architecture/overview.md) explains how these components fit together.
 
 | Path | Role | Jena analogue |
 |---|---|---|

@@ -47,7 +47,9 @@ modes, see [Limits and tradeoffs](reference/limits.md).
 | OWL 2 classification and ROBOT | Tiered EL, Horn-SHIQ, and bounded DL classification, Manchester DL queries, locality modules, and ROBOT command chains. | [OWL 2 classification](features/owl-classification.md) |
 | SHACL, ShEx, and write guards | Pre-commit SHACL, ShEx 2.2, and combined write guards, dry-run previews, OWL-compiled guards, quality history, and schema discovery. | [SHACL, ShEx, and write guards](features/validation-and-guards.md) |
 
-## AI, agents, CLI, and editors
+## AI, tooling, libraries, and operations
+
+### AI, agents, CLI, and editors
 
 | Capability | Summary | Canonical guide |
 |---|---|---|
@@ -56,7 +58,7 @@ modes, see [Limits and tradeoffs](reference/limits.md).
 | CLI, formatting, and linting | Single-binary local and remote tools, Jena-compatible file utilities, `.sparklesfmt.toml` formatter, and semantic linter with auto-fixes. | [CLI, formatting, and linting](features/cli-and-formatting.md) |
 | Editor integration and LSP | Stdio language server (`sparkles lsp`) providing diagnostics, formatting, quick fixes, and live schema completions. | [Editor integration and LSP](features/editor-integration.md) |
 
-## Libraries, deployment, and operations
+### Libraries, deployment, and operations
 
 | Capability | Summary | Canonical guide |
 |---|---|---|

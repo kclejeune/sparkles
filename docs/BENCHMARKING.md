@@ -1,8 +1,7 @@
 # Running benchmarks
 
-This guide explains how to measure Sparkles: which host to use, how comparison engines are
-pinned, how release builds are configured, and what each benchmark harness runs and
-writes. [BENCHMARKS.md](BENCHMARKS.md) summarizes the published results, the
+Measuring Sparkles covers host selection, pinned comparison engines, release build
+settings, and what each benchmark harness runs and writes. [BENCHMARKS.md](BENCHMARKS.md) summarizes the published results, the
 [reference setup and methodology](benchmarks/reference/README.md) defines shared
 hardware, timing boundaries, answer checks and exclusions, the
 [benchmark index](benchmarks/README.md) organizes every workload's methodology and result
@@ -46,7 +45,7 @@ each A/B comparison on one host with matching tools and configuration,
 retain the actual host identity with its results, and never compare timings from
 different providers.
 
-| Host | Use | Why |
+| Host | Use | Basis |
 |---|---|---|
 | Boat worker, `mise run bench:remote --executor boat:bx_ID A B` | Use this worker for quick approximate A/B checks of changes of about 10% or more. | A Boat worker is a shared virtual machine. The same binary's speed moves too much between its server processes for a verdict. |
 | `atlas` or `forge`, Intel Core i5-13500 | Use these hosts for the batch query screen, effects under about 5%, queries under 0.3 ms and changes sensitive to code generation. | The published numbers come from this microarchitecture, and a result that depends on how one CPU schedules a loop has to be measured on that CPU. |

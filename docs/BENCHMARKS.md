@@ -68,6 +68,10 @@ Each bar compares two Sparkles builds on a different EL, Horn, or RL stage, so p
 
 ## Measurement coverage
 
-The [workload index](benchmarks/README.md) catalogs every suite and run record. Spatial, vector, typeahead, graph algorithm, and on-demand RL/RDFS query-time suites have no peer rankings; 100M BSBM/SP²Bench, multi-hour writes, clustering, and Virtuoso, RDF4J, MillenniumDB, Blazegraph, GraphDB, Stardog, Neptune, AllegroGraph, Neo4j, Memgraph, SurrealDB, TerminusDB, or TypeDB comparisons are unmeasured. Differences within 1.10x count as ties, unresolved disagreements stay out of rankings, and timings compare only within one host, run, and timing contract.
+The [workload index](benchmarks/README.md) catalogs every suite and run record. Spatial, vector, typeahead, graph algorithm, and on-demand RL/RDFS query-time suites have no peer rankings; 100M BSBM/SP²Bench, multi-hour writes, clustering, and Virtuoso, RDF4J, MillenniumDB, Blazegraph, GraphDB, Stardog, Neptune, AllegroGraph, Neo4j, Memgraph, SurrealDB, TerminusDB, or TypeDB comparisons are unmeasured.
+
+## Reading the comparisons
+
+Differences within 1.10x count as ties. Unresolved disagreements, errors, and timeouts stay out of rankings. Compare timings only within one host, run, and timing contract ([reference setup](benchmarks/reference/README.md)).
 
 [Reference setup](benchmarks/reference/README.md) · [Workload index](benchmarks/README.md) · [Engine comparison](COMPARISON.md) · [Running benchmarks](BENCHMARKING.md)

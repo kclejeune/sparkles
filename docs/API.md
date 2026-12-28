@@ -5,7 +5,7 @@ description: HTTP request and response contracts for Fuseki-compatible SPARQL an
 # Sparkles HTTP API
 
 Sparkles accepts standard SPARQL and Graph Store requests from Fuseki clients.
-Check the [migration checklist](COMPARISON.md#fuseki-migration-checklist) for
+Check the [Fuseki migration guide](compare/fuseki-and-jena.md) for
 configuration, limits and unsupported extensions. The `/$/…` extensions provide dataset administration, history, search
 configuration, validation and agent services. The sections below are grouped by area,
 from the server and its datasets through queries, history, search, reasoning and
@@ -14,7 +14,7 @@ validation, to access control and the agent endpoints.
 [USAGE.md](USAGE.md) provides workflows and CLI and binding examples. This document owns
 the HTTP contracts. [openapi.json](openapi.json) is their machine-readable description.
 For a first request and deployment guidance, start with
-[getting started and operations](GETTING-STARTED.md).
+[quick start and deployment](get-started/quick-start.md).
 
 All admin endpoints live under `/$/`. Dataset names match `[A-Za-z0-9_.-]+` and are
 addressed as `/{ds}`. JSON responses use `application/json`.
@@ -3472,7 +3472,7 @@ axiom with structural equality. Node.js's `dataset.ontology` has `summary`, `axi
 `ClassifyQuery` and `dlQuery` a `DlQuery`,
 `SparklesOnt` has them over one graph, and `SparklesOnt.model` returns a `jena-ontapi`
 `OntModel` over a Sparkles graph
-([integrations](integrations/README.md#libraries-and-bindings)). An axiom given to an
+([libraries](reference/libraries/README.md)). An axiom given to an
 edit is its JSON form or a string in functional-style syntax with the dataset's
 prefixes. Manchester text that `parse` or `dl_query` cannot read raises Python's
 `InvalidInputError`, a `ValueError`, with `reason`, `start`, `end` and `candidates` as
@@ -4727,7 +4727,7 @@ reading ignores errors in MIN and MAX. The `spec` reading follows the text of SP
 is Sum over Count after Count leaves out the errors, and its GROUP_CONCAT is CONCAT over
 the values, which takes only strings. In every reading an error makes SUM, AVG and
 GROUP_CONCAT unbound, and COUNT and SAMPLE pass over errors. The
-[querying guide](querying/README.md#aggregate-errors) gives examples.
+[SPARQL guide](features/sparql-and-execution.md) gives examples.
 
 A request's `aggregate-errors` parameter sets the reading of one query, or of the WHERE
 clauses of one update at `/{ds}/update`. Without it the request takes the dataset's
@@ -5790,7 +5790,7 @@ directory as `views/{name}/view.json`, and the state is checkpointed beside them
 | `maintenance` | `async`, the default, maintains the view after each commit is published. `commit` maintains a table view [inside the commit](#views-maintained-at-commit). |
 | `onFailure` | What a failed pass at commit does. `suspend`, the default, publishes the write and suspends the view. `reject` refuses the write and needs `"maintenance": "commit"`. |
 | `branches`, `keepCommits` | Branch names and globs select separate results. The defaults are `["main"]` and zero additional commits of in-memory history. |
-| `provenance` | The default is `none`. The other modes are `count`, `lineage` and `why`. See [reading witnesses](querying/incremental-views.md#reading-witnesses). |
+| `provenance` | The default is `none`. The other modes are `count`, `lineage` and `why`. See [incremental views](features/incremental-views.md). |
 
 If a stored `view.json` uses an unsupported value, the server lists the view as failed
 with `unsupported-option`. It cannot run until it is defined again.
@@ -5803,7 +5803,7 @@ read materialized inferences through the merged default graph. Schema changes
 rebuild the circuit. Other queries retain whole-query evaluation with the
 dataset's inference settings. Views and live queries never read the graphs that a disclosure guard
 protects. `ORDER BY`, `LIMIT` and `OFFSET` are maintained as
-[ordered windows](querying/incremental-views.md#maintained-property-paths-and-ordered-windows).
+[ordered windows](features/incremental-views.md).
 Operators that the circuit cannot maintain run as
 `recompute` nodes, which evaluate their subtree again at each commit that touches it and
 subtract the previous output. A property path with `+` or `*` over a step of IRIs,
@@ -6024,7 +6024,7 @@ operator and pattern. An accumulator does not take a provenance setting.
 
 ## Live queries
 
-`GET /{ds}/live/ws` multiplexes [WebSocket subscriptions](querying/incremental-views.md#websocket-subscriptions)
+`GET /{ds}/live/ws` multiplexes [WebSocket subscriptions](features/incremental-views.md)
 on one connection with the same events and subscription limits as SSE.
 
 `GET /{ds}/live?query=…` runs a SELECT, ASK or CONSTRUCT query that a view could be and
@@ -7725,7 +7725,7 @@ its own range, so labels never collide across branches.
 
 A protected branch can require gate suites on every merge into it. A protected branch
 refuses reverts and cherry-picks, so none reaches a gated branch. A gate suite is an RDF description of checks with severities, as the
-[reasoning and validation guide](reasoning/validation.md#gate-suite-validation) describes,
+[validation guide](features/validation-and-guards.md) describes,
 stored in the named graph whose name is the suite's IRI. Suites can combine SHACL,
 ShEx, SPARQL, lint, `chk:UnsatisfiableClassesCheck` and `chk:ConservativityCheck` checks.
 The last two use the fail-closed OWL terminology reader, which refuses unmapped structural
@@ -10374,7 +10374,7 @@ codec (raw or LZ4), the encryption (none) and the plaintext length. The original
 is the SHA-256 of the plaintext. After garbage collection retires that address,
 a new copy of the same content uses a suffix such as `.v1.1`. The manifest stores
 the full address in `blobs[].id` and requires `blob-generation/1`. The digest
-still covers only the plaintext. The [backup guide](operations/README.md#backups)
+still covers only the plaintext. The [backup guide](deploy/backup-and-replication.md)
 describes how to preserve the retirement markers.
 
 In builds with `backup-encryption`, the operator's server TOML file can configure
@@ -18291,7 +18291,7 @@ new entity. A client without elicitation, or of an older revision, gets the
 ### Evidence settings
 
 A dataset's evidence settings declare the graphs of the
-[evidence profile](ai/graphrag-and-ingestion.md#evidence-profile), its named review policies and its
+[evidence profile](features/agent-memory-and-graphrag.md), its named review policies and its
 named matching policies. They are
 kept in `<db>/evidence.json` as format 1 and profile 1, and in the process for an
 in-memory dataset. See
@@ -18479,7 +18479,7 @@ open.
 ### Evidence resolution
 
 `POST /{ds}/claims/resolve` verifies evidence references of the
-[evidence profile](ai/graphrag-and-ingestion.md#evidence-profile) without writing anything. It needs
+[evidence profile](features/agent-memory-and-graphrag.md) without writing anything. It needs
 `read` on the dataset through the query endpoint and counts as a query. See
 [references and source spans](specs/C25-evidence-and-assessments.md#3-references-and-source-spans).
 
@@ -18560,7 +18560,7 @@ allowance. Reads that exceed the allowance answer `incomplete-evidence`.
 
 ### Evidence proposals
 
-`POST /{ds}/claims` publishes one batch of [evidence profile](ai/graphrag-and-ingestion.md#evidence-profile)
+`POST /{ds}/claims` publishes one batch of [evidence profile](features/agent-memory-and-graphrag.md)
 records as one commit: source revisions, renditions and passages, evidence references,
 claim occurrences, evidence links, assessments and
 [identity proposals](#evidence-identities). Claims describe their propositions
@@ -18611,7 +18611,7 @@ existed. Inputs and targets of the batch's assessments may not form a cycle.
 [Evidence dependents](#evidence-dependents) finds the assessments that used a record
 after it changed.
 
-A claim's optional `validity` is its [valid-time](ai/graphrag-and-ingestion.md#valid-time-profile) record,
+A claim's optional `validity` is its [valid-time](features/agent-memory-and-graphrag.md) record,
 a half-open interval with a `start` and an `end` boundary and the `normalization` that
 interpreted the source time.
 
@@ -20115,7 +20115,7 @@ A `PUT` replaces the runtime layer with the explicit values even when they match
 The runtime overrides are kept in the dataset's `index-settings.json`. A bulk
 load or compaction captures the effective choices for the generation it builds.
 Queries keep using the files of their selected generation. The
-[storage guide](storage/README.md#dataset-index-settings) covers the command line
+[storage guide](features/storage-and-loading.md) covers the command line
 and compaction behavior.
 
 #### Prefixes
