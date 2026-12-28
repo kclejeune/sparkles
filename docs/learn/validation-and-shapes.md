@@ -233,4 +233,10 @@ sparkles shex validate --loc ./ops-book \
 
 Sparkles also enforces SHACL and ShEx schemas as incremental write-time guards (returning HTTP 422 on violation), compiles OWL-derived constraints into closed-world guards, and ships a multi-shape demo in `docs/demo/network.shex` and `docs/demo/network.smap`. See [SHACL, ShEx, and write guards](../features/validation-and-guards.md).
 
+In the browser UI, the Dataset **Validate** panel runs SHACL and ShEx schemas alongside OWL 2 RL consistency checks, and the Explore validation overlay highlights SHACL violations directly on graph nodes with guard-checked fix previews:
+
+![Dataset Validate panel with SHACL and ShEx tabs showing nonconformant shape-map validation results beside OWL 2 RL consistency checks](../images/validate.png)
+
+![Explore graph validation overlay showing SHACL violation badges, severity legend, and a guard-checked fix preview](../images/validation-overlay.png)
+
 Continue to [Chapter 7: Ontology alignment](ontology-alignment.md) to connect independently authored vocabularies with upper ontologies, mapping standards, locality modules, and governed release workflows, or jump ahead to [Chapter 8: Applied use cases](use-cases/README.md).

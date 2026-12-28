@@ -355,6 +355,10 @@ Unsatisfiability justifications on the classification route use the default stat
 
 On the semantic diff route, `from` names the earlier commit or snapshot selector while `to` defaults to `HEAD`.
 
+In the browser Ontology Workbench, the **Diff** tab marks newly inferred superclasses directly inside the asserted class tree beside **Why?** justification links:
+
+![Ontology workbench Diff view showing Asserted vs. Inferred Diff with Professor marked as an inferred subclass of Teacher beside Why? justification links](../images/ontology-diff.png)
+
 See [OWL 2 classification](../features/owl-classification.md), [Ontology and schema workbench](../features/ui-ontology-workbench.md), [SHACL, ShEx, and write guards](../features/validation-and-guards.md), and [Versions and branches](../features/versions-and-branches.md) for full CLI, HTTP, and workbench workflows.
 
 Continue to [Chapter 8: Applied use cases](use-cases/README.md) to see how RDF 1.2, SPARQL, OWL 2 reasoning, SHACL/ShEx validation, and ontology alignment combine across five end-to-end engineering architectures.

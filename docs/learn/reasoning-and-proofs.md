@@ -1,5 +1,5 @@
 ---
-description: Learn semantic reasoning from first principles, covering core reasoner tasks, Description Logic complexity, worked examples of RDFS and OWL 2 EL, QL, RL, and DL, modern reasoner optimizations, fundamental limits, and proofs.
+description: Learn semantic reasoning from first principles, covering logic foundations, core reasoner tasks, Description Logic complexity, worked examples of RDFS and OWL 2 EL, QL, RL, and DL, modern reasoner optimizations, fundamental limits, and proofs.
 ---
 
 # 5. Inference, profiles, and proofs
@@ -7,6 +7,58 @@ description: Learn semantic reasoning from first principles, covering core reaso
 An ontology written in [Chapter 4](vocabularies-and-ontologies.md) sits inert as passive triples until a **reasoner** computes its logical consequences. Much as a static type checker deduces implicit types and catches impossible definitions before deployment, a deterministic reasoner derives every entailed fact under the chosen profile, flags contradictions, and outputs inspectable proof trees.
 
 Choosing a reasoner also involves an algorithmic tradeoff between expressive power and computational cost, which is why W3C standardized three tractable OWL 2 profiles (EL, QL, and RL) beside RDFS and full OWL 2 DL. By the end of this chapter, each profile runs on a concrete modeling problem, and combining the operations TBox from [Chapter 4](vocabularies-and-ontologies.md) with `ops-catalog.trig` and `ops:telemetry-feed` from [Chapter 1](rdf-graphs.md) produces a five-rule proof that `ops:refund-worker` requires human approval.
+
+## Logic foundations
+
+Formal logic defines what a reasoner is allowed to conclude, why open-world ontologies differ from closed-world checks, and why expressive profiles hit computational limits.
+
+### Syntax, interpretations, and models
+
+An ontology or RDF graph begins as **syntax**: finite strings of axioms and triples stored in a knowledge base *K*. Symbols such as `ops:PiiStore`, `ops:dependsOn`, and `ops:ledger-db` carry no built-in meaning as raw text.
+
+**Semantics** assigns meaning to those symbols through a mathematical **interpretation** *I* = (Δᴵ, ·ᴵ). In Description Logic and OWL 2 Direct Semantics, Δᴵ is a **non-empty** domain of individual elements (kept disjoint from a separate datatype domain for literals), and the mapping function ·ᴵ assigns:
+
+- a subset *C*ᴵ ⊆ Δᴵ to each named class *C* (with `owl:Thing`ᴵ = Δᴵ and `owl:Nothing`ᴵ = ∅);
+- a binary relation *P*ᴵ ⊆ Δᴵ × Δᴵ to each object property *P* (and a relation from Δᴵ into the datatype domain to each datatype property);
+- an element *a*ᴵ ∈ Δᴵ to each named individual *a* (under No-UNA, distinct IRIs may map to the same element).
+
+RDF 1.2 Semantics follows the same structure over a non-empty universe of resources, mapping IRIs to resources and properties to binary relation extensions.
+
+An interpretation *I* **satisfies** an axiom α (written *I* ⊨ α) when its sets and relations obey the axiom's condition: *C* ⊑ *D* holds when *C*ᴵ ⊆ *D*ᴵ, a type assertion `a rdf:type C` holds when *a*ᴵ ∈ *C*ᴵ, and a property assertion `a P b` holds when (*a*ᴵ, *b*ᴵ) ∈ *P*ᴵ. An interpretation that satisfies every axiom in *K* is a **model** of *K* (*I* ⊨ *K*).
+
+Consider a minimal knowledge base *K* containing two statements: `ops:PiiStore rdfs:subClassOf ops:SensitiveStore` and `ops:ledger-db a ops:PiiStore`. One model *I*₁ maps the ledger database to *d*₁ with *PiiStore*ᴵ¹ = {*d*₁} and *SensitiveStore*ᴵ¹ = {*d*₁}. A second model *I*₂ keeps those assignments while extending the domain with an extra element *d*₂ in *SensitiveStore*ᴵ² = {*d*₁, *d*₂}. An interpretation *I*₃ with *ledger-db*ᴵ³ = *d*₁, *PiiStore*ᴵ³ = {*d*₁}, and *SensitiveStore*ᴵ³ = ∅ violates the subclass inclusion and is not a model of *K*.
+
+### Entailment vs. derivation
+
+Model theory separates mathematical truth from mechanical computation:
+
+- **Entailment (*K* ⊨ α):** *K* entails α when α holds in **every** model of *K* (every interpretation *I* with *I* ⊨ *K* also satisfies *I* ⊨ α). In the example above, every model of *K* satisfies *ledger-db*ᴵ ∈ *PiiStore*ᴵ ⊆ *SensitiveStore*ᴵ, so *K* ⊨ `ops:ledger-db a ops:SensitiveStore`.
+- **Derivation (*K* ⊢ α):** a reasoner derives α from *K* when a finite sequence of inference rules or search steps produces α from the written axioms of *K*.
+
+Entailment quantifies over all possible models (often infinitely many), while derivation executes a finite algorithm that emits an inspectable proof. That distinction explains the **Open-World Assumption (OWA)** directly. Because `ops-catalog.trig` omits any `ops:runbook` triple for `ops:refund-worker`, *K* admits models where that service has an outgoing runbook edge and models where it has none. Neither presence nor absence holds in every model, so *K* entails neither statement.
+
+### Satisfiability, consistency, and explosion
+
+Model existence defines two distinct health checks over an ontology:
+
+- **Class satisfiability:** a class *C* is **satisfiable** under *K* when some model *I* of *K* has *C*ᴵ ≠ ∅. When *C*ᴵ = ∅ in every model of *K*, *C* is **unsatisfiable** (*C* ≡ ⊥, equivalent to `owl:Nothing`). An ontology containing an unsatisfiable class remains **consistent** as long as no axiom forces any individual into *C*. For example, defining a class as a subclass of both disjoint classes `ops:AutoDeployEligible` and `ops:RequiresHumanApproval` makes that class unsatisfiable while leaving *K* consistent when no service is typed with it.
+- **Consistency and logical explosion:** a knowledge base *K* is **consistent** when it has at least one model and **inconsistent** when it has **zero** models (such as asserting `ops:refund-worker a ops:AutoDeployEligible` once it also belongs to `ops:RequiresHumanApproval`). Because entailment asks whether α holds in every model of *K*, an empty set of models makes *K* ⊨ α hold vacuously for **every** statement α. Logicians call this collapse **logical explosion** (*ex falso quodlibet*: from falsehood, anything follows).
+
+### Monotonicity vs. non-monotonicity
+
+An entailment relation is **monotonic** when adding axioms can never retract a previously valid entailment: if *K* ⊨ α and *K* ⊆ *K*′, then *K*′ ⊨ α. Every model of the larger set *K*′ also satisfies *K*, so adding axioms can only shrink the set of models (adding new entailments or reducing the model set to zero and causing inconsistency), never introduce a counter-model that falsifies α. Open-world RDFS and OWL 2 entailment are strictly monotonic, which allows teams to merge independent graphs without breaking prior proofs.
+
+Closed-world checks are **non-monotonic**: adding a new triple can invalidate an earlier conclusion. In SHACL and ShEx, omitting `ops:runbook` on `ops:refund-worker` triggers a violation, and inserting that runbook triple flips the check from failing to passing.
+
+SQL `NOT EXISTS` and SPARQL `FILTER NOT EXISTS` or `MINUS` behave identically, dropping a row from the result set as soon as the missing fact arrives.
+
+### Soundness, completeness, and decidability
+
+Three formal guarantees evaluate any reasoning algorithm against model-theoretic entailment:
+
+- **Soundness (*K* ⊢ α ⇒ *K* ⊨ α):** every derived statement is genuinely entailed by *K*, guaranteeing zero false positives. Production reasoners treat soundness as mandatory.
+- **Completeness (*K* ⊨ α ⇒ *K* ⊢ α):** every entailed statement is derived by the algorithm, guaranteeing zero missed answers. Profile-restricted engines (such as OWL 2 RL encountering a right-hand existential) or bounded OWL 2 DL classifiers hitting a time, width, or memory cap preserve soundness while trading completeness for predictable latency, reporting `complete: false` in run metadata so callers know an incomplete run cannot certify non-entailment or consistency.
+- **Decidability:** a decision problem is decidable when an algorithm terminates with a correct yes or no answer on every valid input in finite time. Unrestricted First-Order Logic is undecidable: valid entailments are semi-decidable (proof search eventually succeeds when *K* ⊨ α holds), whereas non-entailments can run forever. OWL 2 DL (`SROIQ(D)`) restricts full First-Order Logic to stay decidable by enforcing **regularity** on property chains (ordering properties so chains avoid cyclic non-regular recursion) and **simple-role restrictions** (requiring cardinality axioms, functional and inverse-functional object properties, self-restrictions, irreflexivity, asymmetry, and property disjointness to reference only simple properties, never transitive or chained ones). Lifting those global restrictions yields OWL 2 Full, where entailment is undecidable.
 
 ## Core reasoning tasks
 
@@ -312,5 +364,11 @@ Sparkles implements both rule-based ABox reasoning and native Rust TBox classifi
 
 - **Rule-based reasoning (RDFS, OWL 2 RL, OWL 2 QL, SWRL, Jena rules, Datalog):** supports forward materialization into `urn:x-sparkles:inferred` (or layered canonical-equality storage), query-time demand derivation, OWL 2 QL rewriting, derivation trees, Why-not diagnostics, and entailment diffs. By default, reasoning reads only the default graph, so multi-graph examples configure named graphs such as `ops:telemetry-feed` explicitly in the reasoning inputs. See [Reasoning and rules](../features/reasoning-and-rules.md).
 - **Tiered OWL 2 classification (`EL`, `Horn-SHIQ`, `DL`):** selects the lowest required consequence-based tier in native Rust (with bounded memory, work, and width caps and one-way fallbacks on overrun), caches kept taxonomies on disk, answers Manchester DL Queries, extracts locality modules, and isolates minimal unsatisfiability justifications. See [OWL 2 classification](../features/owl-classification.md).
+
+In the browser UI, the Explore **Why is this inferred?** drawer traces rule-based derivations on the graph, and the Ontology Workbench displays the classified inferred class tree beside asserted definitions:
+
+![Explore graph and Why is this inferred drawer tracing Alice Ng through Manager and Employee to Person via two rdfs9 subclass steps](../images/explore-why.png)
+
+![Ontology workbench displaying the asserted class tree beside the classified inferred hierarchy with Professor under Teacher](../images/ontology-inferred.png)
 
 Continue to [Chapter 6: Validation with SHACL and ShEx](validation-and-shapes.md) to pair open-world inference with closed-world structural contracts that catch missing runbooks and malformed writes.

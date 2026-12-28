@@ -51,6 +51,8 @@ OWL 2 makes **no Unique-Name Assumption (No-UNA)**: two different IRIs (such as 
 
 No-UNA turns cross-system entity resolution into a first-class logical operation. When `ops:telemetry-feed` asserts `ops:payments-gateway owl:sameAs ops:billing-api`, every fact about one IRI applies to the other without rewriting historical records or mutating upstream feeds.
 
+See [Logic foundations](reasoning-and-proofs.md#logic-foundations) in Chapter 5 for the formal definitions of interpretations, models, entailment, monotonicity, soundness, completeness, and decidability.
+
 ## TBox and ABox
 
 Description Logic divides an ontological knowledge base into two conceptual layers, both serialized as RDF triples:
