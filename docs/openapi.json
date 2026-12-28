@@ -33713,6 +33713,241 @@
                   "resolve"
                 ],
                 "type": "object"
+              },
+              "config": {
+                "description": "Configuration ownership and write policy by action and settings kind. Caller permissions still apply.",
+                "properties": {
+                  "datasetSettings": {
+                    "additionalProperties": {
+                      "properties": {
+                        "layered": {
+                          "type": "boolean"
+                        },
+                        "methods": {
+                          "additionalProperties": {
+                            "properties": {
+                              "action": {
+                                "type": "string"
+                              },
+                              "domain": {
+                                "type": "string"
+                              },
+                              "owner": {
+                                "enum": [
+                                  "runtime",
+                                  "config"
+                                ],
+                                "type": "string"
+                              },
+                              "permission": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "anyOf": [
+                                  {
+                                    "properties": {
+                                      "code": {
+                                        "type": "string"
+                                      },
+                                      "scope": {
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "code"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "writable": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "action",
+                              "permission",
+                              "domain",
+                              "owner",
+                              "writable",
+                              "reason"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "layered",
+                        "methods"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "object"
+                  },
+                  "generation": {
+                    "type": "integer"
+                  },
+                  "lockConfig": {
+                    "type": "boolean"
+                  },
+                  "locked": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "operations": {
+                    "additionalProperties": {
+                      "properties": {
+                        "action": {
+                          "type": "string"
+                        },
+                        "domain": {
+                          "type": "string"
+                        },
+                        "owner": {
+                          "enum": [
+                            "runtime",
+                            "config"
+                          ],
+                          "type": "string"
+                        },
+                        "permission": {
+                          "type": "string"
+                        },
+                        "reason": {
+                          "anyOf": [
+                            {
+                              "properties": {
+                                "code": {
+                                  "type": "string"
+                                },
+                                "scope": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "code"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "writable": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "action",
+                        "permission",
+                        "domain",
+                        "owner",
+                        "writable",
+                        "reason"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "object"
+                  },
+                  "owners": {
+                    "additionalProperties": {
+                      "enum": [
+                        "runtime",
+                        "config"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "object"
+                  },
+                  "serverSettings": {
+                    "additionalProperties": {
+                      "properties": {
+                        "methods": {
+                          "additionalProperties": {
+                            "properties": {
+                              "action": {
+                                "type": "string"
+                              },
+                              "domain": {
+                                "type": "string"
+                              },
+                              "owner": {
+                                "enum": [
+                                  "runtime",
+                                  "config"
+                                ],
+                                "type": "string"
+                              },
+                              "permission": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "anyOf": [
+                                  {
+                                    "properties": {
+                                      "code": {
+                                        "type": "string"
+                                      },
+                                      "scope": {
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "code"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "writable": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "action",
+                              "permission",
+                              "domain",
+                              "owner",
+                              "writable",
+                              "reason"
+                            ],
+                            "type": "object"
+                          },
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "methods"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "object"
+                  },
+                  "version": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "version",
+                  "generation",
+                  "lockConfig",
+                  "owners",
+                  "locked",
+                  "operations",
+                  "serverSettings",
+                  "datasetSettings"
+                ],
+                "type": "object"
               }
             },
             "type": "object"
@@ -33830,6 +34065,13 @@
           "limits": {
             "$ref": "#/components/schemas/Limits"
           },
+          "locked": {
+            "description": "Configuration domains locked independently of read-only mode.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "openingDatasets": {
             "description": "The datasets the caller may read that startup has not opened yet.",
             "items": {
@@ -33900,6 +34142,7 @@
           "startedAt",
           "uptimeSeconds",
           "readOnly",
+          "locked",
           "datasets",
           "auth"
         ],

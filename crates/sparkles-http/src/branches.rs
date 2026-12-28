@@ -402,9 +402,9 @@ pub async fn patch_settings(
     Extension(p): Extension<Principal>,
     body: Bytes,
 ) -> ApiResult {
+    check(&p, &name, MAIN, Level::Admin, None)?;
     writable(&st)?;
     let ds = main_dataset(&st, &name)?;
-    check(&p, &name, MAIN, Level::Admin, None)?;
     let v: J = serde_json::from_slice(&body)
         .map_err(|e| invalid("invalid-branch", format!("invalid request body: {e}")))?;
     let obj = v
@@ -538,10 +538,10 @@ pub async fn put_gate(
     Extension(p): Extension<Principal>,
     body: Bytes,
 ) -> ApiResult {
-    writable(&st)?;
-    let ds = main_dataset(&st, &name)?;
     check(&p, &name, &branch, Level::Admin, None)?;
     whole(&p, &name, &branch)?;
+    writable(&st)?;
+    let ds = main_dataset(&st, &name)?;
     let bad = || invalid("invalid-gate", "the body is {\"suites\": [IRI, …]}");
     let v: J = serde_json::from_slice(&body).map_err(|_| bad())?;
     let obj = v.as_object().ok_or_else(bad)?;
@@ -1601,10 +1601,25 @@ fn analysis_parameters(value: &J) -> ApiResult<Params> {
     Ok(params)
 }
 
+/// Publication takes its preview mode from the body. A query flag may
+/// confirm that choice but must never turn a requested preview into a commit.
+pub(super) fn check_publication_preview(params: &Params, dry_run: bool) -> ApiResult<()> {
+    for value in params.all("dryRun") {
+        if dry_run::flag(&value, "dryRun")? != dry_run {
+            return Err(invalid(
+                "invalid-merge",
+                "dryRun conflicts with the merge body",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `POST /api/v1/datasets/{ds}/merge`: merge, or (`dryRun`) preview the merge commit with the
 /// target's write-time validation and quota.
 pub async fn merge(
     State(st): St,
+    uri: Uri,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
     headers: HeaderMap,
@@ -1614,6 +1629,7 @@ pub async fn merge(
     let v: J = serde_json::from_slice(&body)
         .map_err(|e| invalid("invalid-merge", format!("invalid request body: {e}")))?;
     let ask = merge_options(&st, &v, false)?;
+    check_publication_preview(&Params::from_query(&uri), ask.dry_run)?;
     let op = Op::Merge {
         source: ask.source,
         target: ask.target,
@@ -1689,6 +1705,7 @@ pub async fn revert(
     let ds = main_dataset(&st, &name)?;
     let params = Params::from_query(&uri);
     let (v, ask) = pick_options(&st, &body, false)?;
+    check_publication_preview(&params, ask.dry_run)?;
     let op = Op::Revert {
         branch: branch_param(&params),
         commit: commit_param(&params)?,
@@ -2343,6 +2360,7 @@ pub async fn cherry_pick(
     let ds = main_dataset(&st, &name)?;
     let params = Params::from_query(&uri);
     let (v, ask) = pick_options(&st, &body, false)?;
+    check_publication_preview(&params, ask.dry_run)?;
     let op = cherry_pick_op(&params)?;
     execute(&st, &p, &name, ds, &headers, &v, op, ask.o, ask.dry_run).await
 }

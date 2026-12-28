@@ -180,7 +180,9 @@ fn decide(st: &AppState, req: &Request) -> Result<(), ApiError> {
         return Ok(());
     }
     let Some(b) = catalog::binding(route, req.method()) else {
-        if catalog::ROUTES.iter().any(|(r, _)| *r == route) {
+        if catalog::dataset_settings_route(route)
+            || catalog::ROUTES.iter().any(|(r, _)| *r == route)
+        {
             return Err(super::err(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "unsupported method",
@@ -224,19 +226,30 @@ fn decide(st: &AppState, req: &Request) -> Result<(), ApiError> {
     } else {
         domain(a)
     };
+    // These routes admit callers who can see any branch. Resolve the actual
+    // branch before disclosing whether configuration is locked.
+    if a.effect == Effect::ConfigDatasetBranches {
+        use crate::auth::{Level, Principal, routes::path_param};
+        let p = req
+            .extensions()
+            .get::<Principal>()
+            .ok_or_else(|| ApiError::internal("missing principal"))?;
+        let ds = path_param(route, req.uri(), "{ds}")
+            .ok_or_else(|| ApiError::bad_request("missing dataset"))?;
+        if b.action_id == "setGate" {
+            let branch = path_param(route, req.uri(), "{name}")
+                .ok_or_else(|| ApiError::bad_request("missing branch"))?;
+            super::branches::check(p, &ds, &branch, Level::Admin, None)?;
+            super::branches::whole(p, &ds, &branch)?;
+        } else {
+            super::branches::check(p, &ds, sparkles::branch::MAIN, Level::Admin, None)?;
+        }
+    }
     if a.resolve == Some(Resolver::Bundle) {
         resolved(st, Resolver::Bundle, Effect::DataWrite)?;
     }
     if a.resolve == Some(Resolver::Ingest) {
         resolved(st, Resolver::Ingest, Effect::Operational)?;
-    }
-    if a.resolve == Some(Resolver::Stored)
-        && req
-            .extensions()
-            .get::<crate::ratelimit::StoredRun>()
-            .is_some_and(|s| s.writes)
-    {
-        check(st, &CATALOG.actions["update"], Domain::Settings)?;
     }
     if super::branches::current().is_some_and(|branch| branch != sparkles::branch::MAIN)
         && matches!(a.branch, BranchSelector::None | BranchSelector::Main)
@@ -276,9 +289,7 @@ fn decide(st: &AppState, req: &Request) -> Result<(), ApiError> {
                 "dryRun" if a.resolve == Some(Resolver::Stored) => {}
                 "dryRun" => {
                     let flag = super::dry_run::flag(&value, "dryRun")?;
-                    if dry.replace(flag).is_some_and(|old| old != flag)
-                        || !a.dry_run && a.resolve.is_none()
-                    {
+                    if dry.replace(flag).is_some_and(|old| old != flag) || !a.dry_run {
                         return Err(ApiError::bad_request("unsupported or conflicting dryRun"));
                     }
                 }

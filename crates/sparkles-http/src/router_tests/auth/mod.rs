@@ -181,3 +181,31 @@ async fn login_cost_is_bounded() {
         (50usize.div_ceil(wave) * wave) as u64
     );
 }
+
+#[tokio::test]
+async fn resolved_settings_dispatch_errors_preserve_dataset_visibility() {
+    let s = auth_server();
+    for (method, kind, status) in [
+        ("GET", "unknown", StatusCode::NOT_FOUND),
+        ("PATCH", "quota", StatusCode::METHOD_NOT_ALLOWED),
+        ("POST", "quota", StatusCode::METHOD_NOT_ALLOWED),
+        ("PUT", "quota", StatusCode::FORBIDDEN),
+    ] {
+        let r = call(
+            &s.app,
+            method,
+            &format!("/api/v1/datasets/wiki/settings/{kind}"),
+            &[("authorization", &b("bob"))],
+            "",
+        )
+        .await;
+        assert_eq!(r.status, status, "{method} {kind} {}", r.text());
+    }
+    let r = get_as(
+        &s.app,
+        "/api/v1/datasets/secret/settings/unknown",
+        Some(&b("bob")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}

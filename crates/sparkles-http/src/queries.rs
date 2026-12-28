@@ -464,8 +464,11 @@ pub(super) async fn run(
 ) -> ApiResult {
     let ds = dataset(&st, &ds_name)?;
     let mut params = Params::from_query(&uri);
-    // The branch selector is consumed by the router before binding parameters.
-    params.0.retain(|(name, _)| name != "branch");
+    // URI controls are not stored parameters. A form or JSON body can
+    // still supply a binding of the same name.
+    params
+        .0
+        .retain(|(name, _)| !matches!(name.as_str(), "branch" | "minCommit" | "minCommitWait"));
     let mut json_body = None;
     if method == Method::POST && !body.is_empty() {
         match content_type(&headers).as_str() {
@@ -529,17 +532,32 @@ pub(super) async fn run(
         ));
     }
 
+    let (endpoint, label) = if stored.definition.is_graphql() {
+        (Endpoint::Graphql, "graphql")
+    } else {
+        (Endpoint::Query, "query")
+    };
+    if !p.can_at(&ds.name, endpoint, Level::Read) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            format!(
+                "read access to the {label} endpoint of /{} required",
+                ds.name
+            ),
+        ));
+    }
+    if method == Method::POST
+        && let Some(response) = sparkles_runtime::replication::admin::enforce_min_commit_wait(
+            &st,
+            &ds.name,
+            &Params::from_query(&uri),
+            &headers,
+        )
+        .await
+    {
+        return Ok(response);
+    }
     if stored.definition.is_graphql() {
-        // as `/api/v1/datasets/{ds}/graphql` needs
-        if !p.can_at(&ds.name, Endpoint::Graphql, Level::Read) {
-            return Err(err(
-                StatusCode::FORBIDDEN,
-                format!(
-                    "read access to the graphql endpoint of /{} required",
-                    ds.name
-                ),
-            ));
-        }
         #[cfg(feature = "graphql")]
         {
             // both sources are checked together, then only the text is converted
@@ -564,13 +582,6 @@ pub(super) async fn run(
         ));
     }
 
-    // the route admits any reader of the dataset: a query needs the query endpoint
-    if !p.can_at(&ds.name, Endpoint::Query, Level::Read) {
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            format!("read access to the query endpoint of /{} required", ds.name),
-        ));
-    }
     let given = values(&params, json_body, &[])?;
     if stored.definition.metric.is_some() {
         return metric::run(
@@ -694,6 +705,9 @@ async fn run_update(
                 ds.name
             ),
         ));
+    }
+    if let Some(error) = sparkles_runtime::replication::admin::write_fence_error(st, &ds.name) {
+        return Err(error);
     }
     // the update itself refuses a request that is not a dry run
     if st.read_only && !st.allow_dry_runs {

@@ -603,7 +603,12 @@ fn is_dataset_read_route(
             // form may carry `update=` instead of `query=` (P2-3).
             params.get("query").is_some() || ct == "application/sparql-query"
         }
-        _ => crate::http::catalog::action(route, method, uri).is_some_and(|a| a.min_commit),
+        // The stored definition and the selected GraphQL operation determine
+        // whether these POSTs are reads. Their handlers wait after resolution.
+        _ => crate::http::catalog::action(route, method, uri).is_some_and(|a| {
+            use crate::http::catalog::Resolver;
+            a.min_commit && !matches!(a.resolve, Some(Resolver::Stored | Resolver::Graphql))
+        }),
     }
 }
 
@@ -668,11 +673,16 @@ fn json_error_resp(status: StatusCode, body: serde_json::Value) -> Response {
 /// startup-fenced). Shared by `replication_middleware` and `http::dataset_root` for
 /// form-encoded `update=` bodies (P2-3).
 pub fn check_write_fenced(st: &AppState, ds_name: &str) -> Option<Response> {
+    write_fence_error(st, ds_name).map(IntoResponse::into_response)
+}
+
+/// Keep refusals as errors for handlers that audit the resolved operation.
+pub fn write_fence_error(st: &AppState, ds_name: &str) -> Option<ApiError> {
     let Lookup::Open(dataset) = st.lookup(ds_name) else {
         return None;
     };
     if st.replication.is_startup_fenced(ds_name) {
-        return Some(json_error_resp(
+        return Some(ApiError::new(
             StatusCode::CONFLICT,
             json!({
                 "error": format!("dataset /{ds_name} is fenced after a failed startup replica conversion"),
@@ -691,9 +701,9 @@ pub fn check_write_fenced(st: &AppState, ds_name: &str) -> Option<Response> {
             if let Some(primary) = st.replication.advertised_primary(ds_name, store) {
                 body["primary"] = json!(primary);
             }
-            Some(json_error_resp(StatusCode::CONFLICT, body))
+            Some(ApiError::new(StatusCode::CONFLICT, body))
         }
-        Role::Demoted => Some(json_error_resp(
+        Role::Demoted => Some(ApiError::new(
             StatusCode::CONFLICT,
             json!({
                 "error": format!("dataset /{ds_name} has been demoted and refuses writes"),

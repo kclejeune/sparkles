@@ -342,6 +342,14 @@ pub(super) async fn run(
         })
         .await;
     }
+    if method == Method::POST
+        && let Some(response) = sparkles_runtime::replication::admin::enforce_min_commit_wait(
+            &st, &ds_name, &params, &headers,
+        )
+        .await
+    {
+        return Ok(response);
+    }
     execute(st, ds, p, method, uri, headers, params, req, stored).await
 }
 

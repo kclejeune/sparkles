@@ -6771,3 +6771,58 @@ async fn semantic_diff_separates_equal_commit_numbers_on_two_branches() {
         }
     }
 }
+
+#[tokio::test]
+async fn resolved_classification_waits_on_reads_and_fences_writes() {
+    let s = server();
+    let ds = s._state.create("persistent", DbType::Persistent).unwrap();
+    let uri = "/api/v1/datasets/persistent/ontology/classify?minCommit=999999&minCommitWait=0";
+    let r = post(&s.app, uri, json!({})).await;
+    assert_eq!(r.json()["code"], "commit-not-visible", "{}", r.text());
+    s._state.replication.inject_startup_fence("persistent");
+    let r = post(&s.app, uri, json!({"target":"urn:tax"})).await;
+    assert_eq!(r.json()["code"], "replica-conversion-failed");
+    s._state.replication.clear_startup_fence("persistent");
+    ds.store
+        .set_role(sparkles::replication::Role::Demoted)
+        .unwrap();
+    let r = post(&s.app, uri, json!({"target":"urn:tax"})).await;
+    assert_eq!(r.json()["code"], "demoted", "{}", r.text());
+}
+
+#[tokio::test]
+async fn resolved_classification_preview_requires_read_only_opt_in() {
+    for allowed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state =
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+        state.read_only = true;
+        state.allow_dry_runs = allowed;
+        let state = Arc::new(state);
+        let ds = state.attach("t", DbType::Mem, None).unwrap();
+        ds.store
+            .load(&[Source::from_bytes(
+                DATA.as_bytes().to_vec(),
+                oxrdfio::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let before = ds.store.head_commit().seq;
+        let app = router(state);
+        for preview in [true, false] {
+            let uri = format!("/api/v1/datasets/t/ontology/classify?dryRun={preview}");
+            let r = post(&app, &uri, json!({"target":"urn:tax"})).await;
+            assert_eq!(
+                r.status,
+                if preview && allowed {
+                    StatusCode::OK
+                } else {
+                    StatusCode::CONFLICT
+                },
+                "{}",
+                r.text()
+            );
+            assert_eq!(ds.store.head_commit().seq, before);
+        }
+    }
+}

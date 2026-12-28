@@ -1073,6 +1073,12 @@ impl ReplicationManager {
         self.startup_fenced.read().contains(ds)
     }
 
+    /// Simulate a failed startup conversion while the store is still primary.
+    #[cfg(any(test, feature = "failpoints"))]
+    pub fn inject_startup_fence(&self, ds: &str) {
+        self.startup_fenced.write().insert(ds.to_owned());
+    }
+
     /// Clear any startup conversion fence on `ds` after an explicit role transition.
     pub fn clear_startup_fence(&self, ds: &str) {
         self.startup_fenced.write().remove(ds);

@@ -369,8 +369,12 @@ pub static ROUTES: LazyLock<Vec<(&str, Vec<&str>)>> = LazyLock::new(|| {
     }
     routes.into_iter().collect()
 });
+pub fn dataset_settings_route(route: &str) -> bool {
+    route.starts_with(PREFIX) && !route.ends_with("/history")
+}
+
 pub fn binding(route: &str, method: &Method) -> Option<&'static Binding> {
-    let route = if route.starts_with(PREFIX) && !route.ends_with("/history") {
+    let route = if dataset_settings_route(route) {
         SETTINGS
     } else {
         route

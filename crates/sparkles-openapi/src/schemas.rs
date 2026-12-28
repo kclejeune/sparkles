@@ -105,6 +105,15 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         "recovery",
         "error",
     ];
+    let config_action = obj_schema! {
+        *"action": string(),
+        *"permission": string(),
+        *"domain": string(),
+        *"owner": string_enum(&["runtime", "config"]),
+        *"writable": boolean(),
+        *"reason": any_or_null(obj_schema! { *"code": string(), "scope": string() }),
+    };
+    let methods = map_of(config_action.clone());
     put_obj! { put, "ServerInfo" => {
         "version": string() => "Left out for anonymous callers when auth is on.",
         "commit": string() => "Source revision or `unknown`. Omitted for anonymous callers.",
@@ -112,10 +121,21 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         *"startedAt": date_time(),
         *"uptimeSeconds": num(),
         *"readOnly": boolean(),
+        *"locked": strings() => "Configuration domains locked independently of read-only mode.",
         *"datasets": sref_array("DatasetInfo"),
         "limits": sref("Limits"),
         *"auth": obj_schema! { *"enabled": boolean() },
         "capabilities": obj_schema! {
+            "config": obj_schema! {
+                *"version": int(),
+                *"generation": int(),
+                *"lockConfig": boolean(),
+                *"owners": map_of(string_enum(&["runtime", "config"])),
+                *"locked": strings(),
+                *"operations": map_of(config_action),
+                *"serverSettings": map_of(obj_schema! { *"methods": methods.clone() }),
+                *"datasetSettings": map_of(obj_schema! { *"layered": boolean(), *"methods": methods }),
+            } => "Configuration ownership and write policy by action and settings kind. Caller permissions still apply.",
             "claims": obj_schema! {
                 *"profiles": array(int()) => "The evidence profile versions whose typed operations this build serves.",
                 *"propose": string() => "The route template of authenticated claim proposals.",

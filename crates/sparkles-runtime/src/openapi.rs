@@ -241,6 +241,20 @@ mod tests {
     }
 
     #[test]
+    fn resolved_server_info_describes_config_discovery() {
+        let doc = build("test");
+        let info = &doc["components"]["schemas"]["ServerInfo"]["properties"];
+        assert_eq!(info["locked"]["type"], "array");
+        assert_eq!(info["locked"]["items"]["type"], "string");
+        let config = &info["capabilities"]["properties"]["config"]["properties"];
+        assert_eq!(config["lockConfig"]["type"], "boolean");
+        assert_eq!(config["locked"]["items"]["type"], "string");
+        for field in ["owners", "operations", "serverSettings", "datasetSettings"] {
+            assert_eq!(config[field]["type"], "object", "{field}");
+        }
+    }
+
+    #[test]
     fn operation_bindings_are_unique_and_authorized() {
         let doc = build("0.0.0");
         let paths = doc["paths"].as_object().unwrap();

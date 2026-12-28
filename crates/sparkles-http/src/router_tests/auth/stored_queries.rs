@@ -1215,3 +1215,60 @@ fn a_refused_governed_update_is_audited() {
     assert_eq!(runs[1].1, "precondition-failed");
     assert_eq!(runs[4].1, "review-required");
 }
+
+#[tokio::test]
+async fn resolved_grants_precede_read_only_and_configuration_locks() {
+    for read_only in [true, false] {
+        let mut s = server();
+        s.fixture.read_only = read_only;
+        s.fixture.lock_config = !read_only;
+        let s = s.restart();
+        let ds = s.state.get("wiki").unwrap();
+        ds.dataset
+            .queries()
+            .put(
+                "mark",
+                serde_json::from_str(MARK).unwrap(),
+                Default::default(),
+            )
+            .unwrap();
+        let before = head(&s.state, "wiki");
+        for (user, expected) in [
+            ("dave", StatusCode::FORBIDDEN),
+            ("carol", StatusCode::CONFLICT),
+        ] {
+            let r = patch_json_user(
+                &s.app,
+                user,
+                "/api/v1/datasets/wiki/branches",
+                r#"{"exemptPredicates":[]}"#,
+            )
+            .await;
+            assert_eq!(r.status, expected, "{}", r.text());
+            let r = put_json_user(
+                &s.app,
+                user,
+                "/api/v1/datasets/wiki/branches/main/gate",
+                r#"{"suites":[]}"#,
+            )
+            .await;
+            assert_eq!(r.status, expected, "{}", r.text());
+        }
+        let run = "/api/v1/datasets/wiki/stored-queries/mark/run";
+        let form = "application/x-www-form-urlencoded";
+        let r = post(&s.app, run, "dave", form, ITEM).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+        assert_eq!(head(&s.state, "wiki"), before);
+        let r = post(&s.app, run, "upd", form, ITEM).await;
+        assert_eq!(
+            r.status,
+            if read_only {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::OK
+            },
+            "{}",
+            r.text()
+        );
+    }
+}

@@ -2549,12 +2549,27 @@ pub(super) async fn classify(
         }) || params.0.iter().any(|(k, _)| {
             !matches!(
                 k.as_str(),
-                "graph" | "mode" | "branch" | "timeout" | "at" | "imports" | "assertions"
+                "graph"
+                    | "mode"
+                    | "branch"
+                    | "timeout"
+                    | "at"
+                    | "imports"
+                    | "assertions"
+                    | "minCommit"
+                    | "minCommitWait"
             )
         }) {
             return Err(bad(
                 "justify takes only an ontology selector and assertions",
             ));
+        }
+        if let Some(response) = sparkles_runtime::replication::admin::enforce_min_commit_wait(
+            &st, &name, &params, &headers,
+        )
+        .await
+        {
+            return Ok(response);
         }
         let goal = onto::wire::axiom_of(
             goal,
@@ -2653,6 +2668,8 @@ pub(super) async fn classify(
             "at",
             "timeout",
             "branch",
+            "minCommit",
+            "minCommitWait",
         ];
         for (key, _) in &params.0 {
             if !allowed.contains(&key.as_str()) {
@@ -2749,8 +2766,16 @@ pub(super) async fn classify(
     {
         return Ok(denied);
     }
-    if writes && st.read_only {
-        return Err(sparkles_runtime::config::Refusal::ServerReadOnly.into());
+    // body_write_options checks read-only mode after parsing the preview.
+    if writes {
+        if let Some(fenced) = sparkles_runtime::replication::admin::check_write_fenced(&st, &name) {
+            return Ok(fenced);
+        }
+    } else if let Some(response) =
+        sparkles_runtime::replication::admin::enforce_min_commit_wait(&st, &name, &params, &headers)
+            .await
+    {
+        return Ok(response);
     }
     let endpoint = if writes {
         Endpoint::Update

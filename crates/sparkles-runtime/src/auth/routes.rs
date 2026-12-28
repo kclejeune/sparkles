@@ -99,12 +99,10 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         }
         _ => action(route, method, uri)
             .map(|a| a.auth.need())
+            // An unresolved settings method has no operation to authorize.
+            // Preserve dataset visibility before policy returns 404 or 405.
             .or_else(|| {
-                binding(route, method).map(|b| {
-                    crate::http::catalog::CATALOG.actions[&b.action_id]
-                        .auth
-                        .need()
-                })
+                crate::http::catalog::dataset_settings_route(route).then_some(Dataset(Read))
             })?,
     })
 }
@@ -605,7 +603,11 @@ pub fn protected_resource(
 
 /// The `{ds}` segment of the request path.
 fn ds_of(route: &str, uri: &Uri) -> Option<String> {
-    let pos = route.split('/').position(|s| s == "{ds}")?;
+    path_param(route, uri, "{ds}")
+}
+
+pub(crate) fn path_param(route: &str, uri: &Uri, key: &str) -> Option<String> {
+    let pos = route.split('/').position(|s| s == key)?;
     let seg = uri.path().split('/').nth(pos)?;
     Some(
         percent_encoding::percent_decode_str(seg)

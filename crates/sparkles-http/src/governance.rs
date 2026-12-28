@@ -1911,6 +1911,7 @@ async fn review(
 /// `admin`) and `expect.target`.
 async fn merge(
     State(st): St,
+    uri: axum::http::Uri,
     Path((name, id)): Path<(String, String)>,
     Extension(p): Extension<Principal>,
     headers: HeaderMap,
@@ -1946,6 +1947,7 @@ async fn merge(
             ));
         }
     };
+    branches::check_publication_preview(&crate::Params::from_query(&uri), dry_run)?;
     let expect_target = match body.get("expect") {
         None | Some(J::Null) => None,
         Some(J::Object(e)) => {

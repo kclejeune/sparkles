@@ -883,3 +883,52 @@ async fn a_metric_with_volatile_facts_is_not_stored() {
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
     assert!(r.body.contains("the same facts"), "{}", r.body);
 }
+
+#[tokio::test]
+async fn resolved_stored_runs_wait_on_reads_and_fence_updates() {
+    let s = server();
+    assert_eq!(
+        put(&s.app, "retire", retire(), &[]).await.status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        put(
+            &s.app,
+            "all",
+            json!({"query":"SELECT * WHERE { ?s ?p ?o }"}),
+            &[]
+        )
+        .await
+        .status,
+        StatusCode::CREATED
+    );
+    let wait = "minCommit=999999&minCommitWait=0";
+    let read = |seq| {
+        send(
+            &s.app,
+            Request::post(format!(
+                "/api/v1/datasets/t/stored-queries/all/run?minCommit={seq}&minCommitWait=0"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+    };
+    let r = read(999999).await;
+    assert_eq!(r.json()["code"], "commit-not-visible", "{}", r.body);
+    let r = read(0).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = run_retire(&s.app, &format!("{ANN}&{wait}")).await;
+    assert!(r.status.is_success(), "{}", r.body);
+    s.state.replication.inject_startup_fence("t");
+    let r = run_retire(&s.app, &format!("{ANN}&{wait}")).await;
+    assert_eq!(r.json()["code"], "replica-conversion-failed");
+    s.state.replication.clear_startup_fence("t");
+    s.state
+        .get("t")
+        .unwrap()
+        .store
+        .set_role(sparkles::replication::Role::Demoted)
+        .unwrap();
+    let r = run_retire(&s.app, &format!("{ANN}&{wait}")).await;
+    assert_eq!(r.json()["code"], "demoted", "{}", r.body);
+}

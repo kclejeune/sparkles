@@ -67,3 +67,19 @@ async fn grants_covering_both_names_do_not_block_a_rename() {
     let r = rename(&s, "team-x", "team-y", "alice").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
+
+#[tokio::test]
+async fn resolved_rename_rejects_unsupported_preview() {
+    let s = auth_server();
+    drop(s.state.create("ungranted", DbType::Persistent).unwrap());
+    let r = patch_json_user(
+        &s.app,
+        "alice",
+        "/api/v1/datasets/ungranted?dryRun=true",
+        r#"{"name":"renamed"}"#,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert!(s.state.get("ungranted").is_some());
+    assert!(s.state.get("renamed").is_none());
+}

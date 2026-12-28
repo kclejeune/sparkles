@@ -1290,3 +1290,26 @@ async fn stored_graphql_queries() {
         assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
     }
 }
+
+#[tokio::test]
+async fn resolved_graphql_waits_on_reads_and_fences_mutations() {
+    let s = server();
+    install_writable(&s.app).await;
+    let uri = "/api/v1/datasets/org/graphql?minCommit=999999&minCommitWait=0";
+    let r = mutate(&s.app, uri, "{ __typename }", &[]).await;
+    assert_eq!(r.json()["code"], "commit-not-visible", "{}", r.body);
+    let r = mutate(&s.app, uri, RENAME, &[]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    s.state.replication.inject_startup_fence("org");
+    let r = mutate(&s.app, uri, RENAME, &[]).await;
+    assert_eq!(r.json()["code"], "replica-conversion-failed");
+    s.state.replication.clear_startup_fence("org");
+    s.state
+        .get("org")
+        .unwrap()
+        .store
+        .set_role(sparkles::replication::Role::Demoted)
+        .unwrap();
+    let r = mutate(&s.app, uri, RENAME, &[]).await;
+    assert_eq!(r.json()["code"], "demoted", "{}", r.body);
+}

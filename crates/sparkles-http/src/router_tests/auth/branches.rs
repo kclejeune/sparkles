@@ -2626,3 +2626,42 @@ datasets = {{ nightly = "read" }}
     }
     release.send(()).unwrap();
 }
+
+#[tokio::test]
+async fn resolved_merge_requires_agreement_with_body_preview() {
+    let s = br_server("");
+    create_branches(&s.app, &["dev"]).await;
+    let r = update_as(
+        &s.app,
+        "br@dev",
+        &b("owner"),
+        "INSERT DATA { <urn:a> <urn:b> <urn:c> }",
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let before = head(&s.state, "br");
+    for (query, body, status) in [
+        (
+            "false",
+            r#"{"source":"dev","dryRun":true}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "true",
+            r#"{"source":"dev","dryRun":false}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        ("true", r#"{"source":"dev"}"#, StatusCode::BAD_REQUEST),
+        ("true", r#"{"source":"dev","dryRun":true}"#, StatusCode::OK),
+    ] {
+        let r = post_json(
+            &s.app,
+            "owner",
+            &format!("/api/v1/datasets/br/merge?dryRun={query}"),
+            body,
+        )
+        .await;
+        assert_eq!(r.status, status, "{}", r.text());
+        assert_eq!(head(&s.state, "br"), before);
+    }
+}
