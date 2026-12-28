@@ -1651,7 +1651,9 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     // On a hybrid processor request work runs on the performance cores while they
     // can hold it, and the query pool leaves room for it (see `cpus`).
     let hybrid = cpus::Hybrid::detect();
-    let mut pool = rayon::ThreadPoolBuilder::new().thread_name(|i| format!("query-{i}"));
+    let mut pool = rayon::ThreadPoolBuilder::new()
+        .thread_name(|i| format!("query-{i}"))
+        .start_handler(|_| cpus::query_thread_started());
     if let Some(h) = &hybrid
         && std::env::var_os("RAYON_NUM_THREADS").is_none()
     {
@@ -2054,6 +2056,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     // and waits a little for it to stop; a write stops before its commit or
     // finishes it
     rt.shutdown_timeout(shutdown::CANCEL_WAIT);
+    st_after.shutdown_writers(shutdown::CANCEL_WAIT);
     // a shutdown while datasets open waits for those opening now, and leaves
     // the rest registered for the next start
     if let Some(s) = startup_after.lock().take()

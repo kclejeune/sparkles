@@ -165,7 +165,8 @@ pub(super) async fn apply(
     let body = spool(body, &mut BodyBudget::new(&st.limits)).await?;
     let (wopts, timeout) = wopts.start();
     let dry = dry.map(|request| request.started(&wopts));
-    super::blocking(move || {
+    let executor = st.write_executor(&ds, &wopts);
+    let work = move || {
         let t0 = std::time::Instant::now();
         let opts = PatchOptions {
             write: wopts,
@@ -206,9 +207,11 @@ pub(super) async fn apply(
                 restricted,
             )),
         )
-    })
-    .await
-    .map_err(|e| with_timeout(e, timeout))
+    };
+    executor
+        .run(work)
+        .await
+        .map_err(|e| with_timeout(e, timeout))
 }
 
 /// The answer to a patch that cannot be read or applied: `400` with where the error is,

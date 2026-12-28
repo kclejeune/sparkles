@@ -16,6 +16,51 @@ async fn append_events(
     Ok(())
 }
 
+#[test]
+fn persistent_protocol_writes_bypass_a_saturated_query_pool() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let server = rt.block_on(async { server_with_type(DbType::Persistent) });
+    rt.block_on(async {
+        let (release, reader) = std::sync::mpsc::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let busy = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            reader.recv_timeout(Duration::from_secs(15)).unwrap();
+        });
+        ready.await.unwrap();
+        let responses = tokio::time::timeout(Duration::from_secs(10), async {
+            let (update, _) = sparql_update(
+                &server.app,
+                "INSERT DATA { <urn:s> <urn:p> <urn:o> . }",
+                None,
+            )
+            .await;
+            let graph = send(
+                &server.app,
+                req(
+                    "POST",
+                    "/ds/data?default",
+                    Some("text/turtle"),
+                    "<urn:g> <urn:p> <urn:o> .",
+                ),
+            )
+            .await;
+            (update, graph)
+        })
+        .await;
+        release.send(()).unwrap();
+        busy.await.unwrap();
+        let (update, graph) = responses.expect("writes queued behind the reader");
+        assert!(update.status.is_success(), "{}", update.text());
+        assert!(graph.status.is_success(), "{}", graph.text());
+    });
+    server.state.shutdown_writers(Duration::from_secs(5));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn persistent_updates_keep_independent_durable_receipts() {
     let temp = tempfile::tempdir().unwrap();

@@ -10,9 +10,8 @@
 
 use super::tabular::{self, Ctx, Mappings};
 use super::{
-    ApiResult, BodyBudget, Params, Spooled, Target, blocking, conditional,
-    conditional_write_response, dry_run, err, err_code, receipt_wanted, spool, write_error,
-    write_report,
+    ApiResult, BodyBudget, Params, Spooled, Target, conditional, conditional_write_response,
+    dry_run, err, err_code, receipt_wanted, spool, write_error, write_report,
 };
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
@@ -206,7 +205,8 @@ pub(super) async fn write(
     let (wopts, timeout) = wopts.start();
     let dry = dry.map(|request| request.started(&wopts));
     let grant = sparkles_runtime::server_memory::current_grant();
-    blocking(move || {
+    let executor = st.write_executor(&ds, &wopts);
+    let work = move || {
         let lookup = match lookup {
             true => Some(super::tabular_lookup(
                 &st,
@@ -305,9 +305,11 @@ pub(super) async fn write(
                 restricted,
             )),
         )
-    })
-    .await
-    .map_err(|e| super::with_timeout(e, timeout))
+    };
+    executor
+        .run(work)
+        .await
+        .map_err(|e| super::with_timeout(e, timeout))
 }
 
 /// `DELETE` with a table body: remove the mapped triples from the graph, read from the

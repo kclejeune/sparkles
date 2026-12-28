@@ -711,11 +711,17 @@ pub async fn blocking<T: Send + 'static>(
 pub(crate) async fn blocking_live<T: Send + 'static>(
     f: impl FnOnce() -> ApiResult<T> + Send + 'static,
 ) -> ApiResult<T> {
+    tokio::task::spawn_blocking(request_job(f))
+        .await
+        .map_err(|e| internal_error(format_args!("a blocking task failed: {e}")))?
+}
+
+pub(super) fn request_job<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
     let span = tracing::Span::current();
     let held = crate::ratelimit::hold();
     #[cfg(any(test, feature = "failpoints"))]
     let probe = probe::current();
-    tokio::task::spawn_blocking(move || {
+    move || {
         #[cfg(any(test, feature = "failpoints"))]
         let _completion = probe.blocking.clone().map(probe::Completion);
         let _held = held;
@@ -725,9 +731,7 @@ pub(crate) async fn blocking_live<T: Send + 'static>(
         }
         crate::cpus::place_request();
         span.in_scope(f)
-    })
-    .await
-    .map_err(|e| internal_error(format_args!("a blocking task failed: {e}")))?
+    }
 }
 
 #[cfg(test)]

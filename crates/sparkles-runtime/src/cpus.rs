@@ -193,6 +193,18 @@ pub fn place_request() {
     }
 }
 
+/// Give the server's Rayon workers less CPU weight under contention. Linux nice
+/// values are per thread. Never raise an inherited priority or change the process.
+pub fn query_thread_started() {
+    #[cfg(target_os = "linux")]
+    {
+        let tid = Some(rustix::thread::gettid());
+        if let Ok(current) = rustix::process::getpriority_process(tid) {
+            let _ = rustix::process::setpriority_process(tid, (current + 5).min(19));
+        }
+    }
+}
+
 /// The physical cores among `performance`, by the kernel's topology of each logical CPU,
 /// or one per logical CPU where the kernel does not say.
 pub fn physical_cores(performance: &[usize]) -> usize {
@@ -281,6 +293,22 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn query_priority_is_local_to_the_worker() {
+        let nice = || rustix::process::getpriority_process(Some(rustix::thread::gettid()));
+        let Ok(parent) = nice() else { return };
+        let worker = std::thread::spawn(move || {
+            query_thread_started();
+            nice().unwrap()
+        })
+        .join()
+        .unwrap();
+        // A restricted container can deny setpriority.
+        assert!(worker == (parent + 5).min(19) || worker == parent);
+        assert_eq!(nice().unwrap(), parent);
+    }
 
     #[test]
     fn parses_kernel_cpu_lists() {

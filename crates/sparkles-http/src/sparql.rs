@@ -1089,15 +1089,17 @@ async fn execute_update_with_mode(
         || !opts.list_bindings.is_empty()
         || !inline::available()
     {
-        return blocking(move || {
-            let _feed = feed;
-            let parsed = Parsed::parse(&update, &opts);
-            drop(update);
-            let r = parsed.and_then(|parsed| run(&ds, &parsed, &opts));
-            finish(&ds, r)
-        })
-        .await
-        .map_err(|e| with_timeout(e, timeout));
+        return st
+            .write_executor(&ds, &opts.write)
+            .run(move || {
+                let _feed = feed;
+                let parsed = Parsed::parse(&update, &opts);
+                drop(update);
+                let r = parsed.and_then(|parsed| run(&ds, &parsed, &opts));
+                finish(&ds, r)
+            })
+            .await
+            .map_err(|e| with_timeout(e, timeout));
     }
     let parsed = match Parsed::parse(&update, &opts) {
         Ok(parsed) => parsed,

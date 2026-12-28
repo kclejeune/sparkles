@@ -827,7 +827,8 @@ pub(super) async fn gsp_on(
             let listed = load_task(&st, &ds, &headers, &mut wopts.opts);
             let (wopts, timeout) = wopts.start();
             let dry = dry.map(|request| request.started(&wopts));
-            blocking(move || {
+            let executor = st.write_executor(&ds, &wopts);
+            let work = move || {
                 let graph = match &target {
                     Target::Named(iri) => Some(
                         oxrdf::NamedNode::new(iri.clone())
@@ -890,9 +891,11 @@ pub(super) async fn gsp_on(
                         restricted,
                     )),
                 )
-            })
-            .await
-            .map_err(|e| with_timeout(e, timeout))
+            };
+            executor
+                .run(work)
+                .await
+                .map_err(|e| with_timeout(e, timeout))
         }
         Method::DELETE => {
             if st.read_only && !st.allow_dry_runs {
@@ -927,7 +930,8 @@ pub(super) async fn gsp_on(
             let dry = dry.map(|request| request.started(&wopts));
             // the admitted grant, read on the request's task before the blocking thread
             let grant = sparkles_runtime::server_memory::current_grant();
-            blocking(move || {
+            let executor = st.write_executor(&ds, &wopts);
+            let work = move || {
                 let snap = ds.store.snapshot();
                 let clear = match &target {
                     Target::Default => "CLEAR DEFAULT".to_string(),
@@ -977,9 +981,11 @@ pub(super) async fn gsp_on(
                         restricted,
                     )),
                 )
-            })
-            .await
-            .map_err(|e| with_timeout(e, timeout))
+            };
+            executor
+                .run(work)
+                .await
+                .map_err(|e| with_timeout(e, timeout))
         }
         _ => Err(err(StatusCode::METHOD_NOT_ALLOWED, "unsupported method")),
     }
@@ -1270,7 +1276,8 @@ pub(super) async fn upload(
     let dry = dry.map(|request| request.started(&wopts));
     // the admitted grant, read on the request's task before the blocking thread
     let grant = sparkles_runtime::server_memory::current_grant();
-    blocking(move || {
+    let executor = st.write_executor(&ds, &wopts);
+    let work = move || {
         let g = match graph {
             Some(g) => Some(
                 oxrdf::NamedNode::new(g)
@@ -1344,18 +1351,22 @@ pub(super) async fn upload(
         if !tables.is_empty() {
             body["tables"] = tables.into();
         }
-        Ok(write_report(Op::Upload, count).attach(conditional_write_response(
-            &ds,
-            reviewed_source,
-            StatusCode::OK,
-            Some(body),
-            &receipt,
-            wanted,
-            restricted,
-        )))
-    })
-    .await
-    .map_err(|e| with_timeout(e, timeout))
+        Ok(
+            write_report(Op::Upload, count).attach(conditional_write_response(
+                &ds,
+                reviewed_source,
+                StatusCode::OK,
+                Some(body),
+                &receipt,
+                wanted,
+                restricted,
+            )),
+        )
+    };
+    executor
+        .run(work)
+        .await
+        .map_err(|e| with_timeout(e, timeout))
 }
 
 /// `lookup=true`: a template reads the dataset (spec F19 §7.2).
