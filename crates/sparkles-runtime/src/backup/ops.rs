@@ -207,6 +207,33 @@ fn create_now(
     r.map(|(s, _)| s)
 }
 
+// Runtime overlays only. Declared values and effective defaults are not overrides.
+fn memory_configs(st: &AppState, ds: &Dataset) -> Result<Vec<(String, Vec<u8>)>, BackupError> {
+    let mut files = Vec::new();
+    if ds.store.root().is_none() {
+        for (name, _) in sparkles::replication::registry::dataset_configs() {
+            if !name.ends_with(".json") {
+                continue;
+            }
+            let value = if name == crate::git_sync::GIT_SYNC_CONFIG_FILE {
+                st.git_sync
+                    .memory_config(ds.store.dataset_id())
+                    .map(|config| json!(config))
+            } else {
+                crate::assist::read_file(st, ds, name)
+                    .map_err(|e| BackupError::internal(e.to_string()))?
+            };
+            if let Some(value) = value {
+                files.push((
+                    name.into(),
+                    sparkles::formats::settings_to_vec(name, &value)?,
+                ));
+            }
+        }
+    }
+    Ok(files)
+}
+
 fn create_in(
     st: &AppState,
     b: &BackupState,
@@ -222,7 +249,11 @@ fn create_in(
         note: a.note,
         policy: a.policy,
         dataset_name: ds.name.clone(),
-        extra: Vec::new(),
+        extra: if a.history {
+            Vec::new()
+        } else {
+            memory_configs(st, ds)?
+        },
         min_free_disk_bytes: st.limits.min_free_disk_bytes,
         ctl: ctl.clone(),
     };
@@ -425,6 +456,7 @@ fn restore_in(
         "dataset": a.target,
         "datasetId": report.dataset_id,
         "identity": report.identity,
+        "quarantined": report.quarantined,
         "check": report.check,
         "millis": t0.elapsed().as_millis() as u64,
     });
@@ -751,6 +783,7 @@ pub(super) fn capture_member(
             },
         )
         .map_err(library_error)?;
+    options.extra.extend(memory_configs(st, ds)?);
     options.dataset_name = ds.name.clone();
     Ok((source, options))
 }
@@ -776,6 +809,95 @@ mod capture_tests {
             ..Default::default()
         };
         (dir, st, b, opts)
+    }
+
+    fn restore_members(
+        b: &BackupState,
+        members: Vec<(sparkles_backup::Source, CreateOptions)>,
+        opts: &CreateOptions,
+        out: &std::path::Path,
+    ) {
+        b.block_on(async {
+            let cfg = RepoConfig::from_url("test", "memory://").unwrap();
+            let repo = sparkles_backup::Repository::open(
+                &cfg,
+                &sparkles_backup::OpenEnv {
+                    store: Some(Arc::new(
+                        sparkles_backup::object_store::memory::InMemory::new(),
+                    )),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            repo.create_run(members, None, opts).await.unwrap();
+            repo.restore_run("run", out, &Default::default())
+                .await
+                .unwrap();
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn memory_backup_restores_runtime_overlays_and_reasoning() {
+        let (dir, st, b, opts) = fixture();
+        st.attach("mem", DbType::Mem, None).unwrap();
+        let ds = st.get("mem").unwrap();
+        ds.dataset
+            .reasoning()
+            .rdfs()
+            .set(sparkles::reasoning::rdfs::NewSchema::Triples(vec![]))
+            .unwrap();
+        ds.dataset
+            .set_query_reasoning(Some(Default::default()))
+            .unwrap();
+        crate::assist::write_file(&st, &ds, "ingest.json", &json!({"keepText":false})).unwrap();
+        crate::assist::write_file(
+            &st,
+            &ds,
+            "memory.json",
+            &json!({"scratchBranches": {"ttl": "1d"}}),
+        )
+        .unwrap();
+        crate::assist::write_file(&st, &ds, "asks.json", &json!({})).unwrap();
+        let member = capture_member(&st, &b, &ds, &opts, false).unwrap();
+        let out = dir.path().join("out");
+        restore_members(&b, vec![member], &opts, &out);
+        let root = out.join("databases/mem");
+        let reopened = sparkles::Dataset::open(&root).unwrap();
+        assert!(reopened.reasoning().rdfs().get().is_some());
+        assert!(reopened.query_reasoning().is_some());
+        assert!(!root.join("asks.json").exists());
+        assert!(!root.join("memory.json").exists());
+        assert_eq!(
+            crate::backup::restored_from(&root).unwrap()["quarantined"],
+            json!(["restore-paused/memory.json"])
+        );
+        for name in [
+            "ingest.json",
+            "memory.json",
+            "rdfs.json",
+            "query-reasoning.json",
+        ] {
+            let base = if name == "memory.json" {
+                root.join("restore-paused")
+            } else {
+                root.clone()
+            };
+            let value: J =
+                serde_json::from_slice(&std::fs::read(base.join(name)).unwrap()).unwrap();
+            let format = sparkles::formats::settings_file(name).unwrap();
+            // A TTL alone keeps the memory settings readable at format 2.
+            let expected = if name == "memory.json" {
+                2
+            } else {
+                format.writes
+            };
+            assert_eq!(value[format.member], expected, "{name}");
+            if name == "ingest.json" {
+                assert_eq!(value["keepText"], false);
+            }
+        }
     }
 
     #[test]
@@ -845,30 +967,7 @@ mod capture_tests {
         let other = st.create("wiki", DbType::Persistent).unwrap();
         let other = capture_member(&st, &b, &other, &opts, false).unwrap();
         let out = dir.path().join("out");
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let cfg = RepoConfig::from_url("test", "memory://").unwrap();
-                let repo = sparkles_backup::Repository::open(
-                    &cfg,
-                    &sparkles_backup::OpenEnv {
-                        store: Some(Arc::new(
-                            sparkles_backup::object_store::memory::InMemory::new(),
-                        )),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-                repo.create_run(vec![member, other], None, &opts)
-                    .await
-                    .unwrap();
-                repo.restore_run("run", &out, &Default::default())
-                    .await
-                    .unwrap();
-            });
+        restore_members(&b, vec![member, other], &opts, &out);
         let journal =
             std::fs::read_to_string(out.join("databases/mem/reasoning-imports.json")).unwrap();
         assert!(journal.contains("urn:import"));

@@ -1210,6 +1210,35 @@ impl Settings {
         self.locks.lock().entry((scope, name)).or_default().clone()
     }
 
+    #[cfg(feature = "backup")]
+    pub(crate) fn backup_config(&self, st: &AppState) -> sparkles_backup::RunConfig {
+        // Serialize each sample with reload publication. No lock spans repository IO.
+        let lock = self.write_lock("", &server::MODELS);
+        let _guard = lock.lock();
+        let generation = st.generation.load_full();
+        let declarations = self.live_declared();
+        let (settings, models) = generation
+            .paths
+            .as_ref()
+            .map(|(s, m)| (s.is_some(), m.is_some()))
+            .unwrap_or((self.file.is_some(), self.models_file.is_some()));
+        sparkles_backup::RunConfig {
+            effective: Some(sparkles_backup::ConfigSnapshot {
+                generation: generation.number,
+                read_only: st.read_only,
+                auth_enabled: st.auth.is_some(),
+                backup_declared: st.backup.as_ref().is_some_and(|b| b.config_path.is_some()),
+                settings_file: settings,
+                models_file: models,
+                declared_datasets: declarations.dataset_names().count(),
+                server_locks: declarations.server_locked.len(),
+                pending_restart: !generation.pending_restart_fields.is_empty(),
+                sealed: self.server.sealing.sealed(),
+            }),
+            sealers: self.server.sealing.backup_keys(),
+        }
+    }
+
     /// `GET /$/settings`.
     pub fn status_json(&self, st: &AppState) -> Value {
         let d = self.declared();

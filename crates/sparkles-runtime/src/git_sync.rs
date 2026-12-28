@@ -109,6 +109,11 @@ pub struct GitSyncState {
 }
 
 impl GitSyncState {
+    #[cfg(feature = "backup")]
+    pub(crate) fn memory_config(&self, id: Uuid) -> Option<GitSyncConfig> {
+        self.memory_configs.lock().get(&id).cloned()
+    }
+
     /// Set the directory under which server-side imports may read repositories.
     pub fn set_root(&self, root: Option<PathBuf>) {
         *self.root.write() = root.map_or(Roots::Disabled, Roots::Shared);

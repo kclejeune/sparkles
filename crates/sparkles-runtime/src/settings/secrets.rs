@@ -497,6 +497,11 @@ impl Sealing {
         self.state.keys.read().first().map(sealer::memory)
     }
 
+    #[cfg(feature = "backup")]
+    pub(crate) fn backup_keys(&self) -> Vec<sparkles_backup::SecretSealer> {
+        self.state.keys.read().to_vec()
+    }
+
     /// The sealer for a write: the key that was read, or a key generated now in the data
     /// directory. `None` for plaintext values.
     fn sealer_for_write(&self) -> std::io::Result<Option<sealer::Sealer>> {

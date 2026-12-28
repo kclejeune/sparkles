@@ -9819,6 +9819,12 @@ members together. The task returns a `BackupSummary` in `detail`. Its `dataset.t
 `multi` or `server`. The run name identifies the backup. The commit and generation of
 each dataset are in `members`. The outer commit has sequence zero.
 
+Dataset manifests that carry additional runtime configuration require
+`dataset-config/1`. New server runs require `config-provenance/1` for a checked,
+redacted summary of the source environment. Restore reports differences in its
+checklist and never installs the summary. The [recovery guide](deploy/backup-and-replication.md#dataset-configuration-and-recovery)
+describes the settings and the offline inspection command.
+
 Repository listings include runs. Dataset listings omit them. A server administrator
 can inspect, verify or delete a run through the backup routes using its
 `dataset.name` for `{ds}`. Restore runs offline with
@@ -9887,7 +9893,10 @@ The task can be cancelled until it publishes the dataset. At that point `cancell
 turns `false`. A restore also needs `admin` on the target name, or it fails with
 `403 no admin access to the target name /x`. The task's `detail` is
 `{backup: BackupSummary, dataset, datasetId, identity: "kept" | "new", forkedFrom?: {id,
-seq}, check: object | null, millis}`.
+seq}, quarantined: string[], check: object | null, millis}`.
+The paths in `quarantined` are relative to the restored dataset directory. Git sync,
+GraphRAG, memory and automatic ontology classification settings remain under
+`restore-paused/` until an operator reviews them.
 
 A backup of an in-memory dataset restores as a new persistent dataset or replaces a
 persistent one, like any other backup. The restored dataset's head has the backup's

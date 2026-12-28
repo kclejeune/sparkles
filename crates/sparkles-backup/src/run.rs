@@ -272,11 +272,13 @@ pub(crate) fn capture(
     members: &[(&str, uuid::Uuid)],
     config: impl Fn() -> crate::RunConfig,
 ) -> Result<Vec<CapturedFile>> {
-    let _guard = secrets_guard();
     if let Some(root) = root {
         crate::restore::check_directory(root)?;
     }
     let before = root.map(|_| config());
+    // Rotation takes the settings lock before this guard. Both config
+    // samples need that lock, so keep them outside the guarded reads.
+    let guard = secrets_guard();
     let mut files = capture_once(root, members)?;
     // Settings writers replace individual files atomically. Reject a changing
     // set instead of mixing revisions across a registration and its policy.
@@ -288,6 +290,7 @@ pub(crate) fn capture(
             return Err(BackupError::new(Code::InvalidRequest, "server settings changed during capture, retry"));
         }
     }
+    drop(guard);
     if let Some(before) = before {
         if before.effective != config().effective {
             return Err(BackupError::new(

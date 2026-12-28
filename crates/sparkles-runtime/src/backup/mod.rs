@@ -982,12 +982,17 @@ pub fn restored_from(root: &Path) -> Option<serde_json::Value> {
                 return None;
             }
             let r: sparkles_backup::RestoreRecord = serde_json::from_value(v).ok()?;
-            sparkles::commit::RestoredFrom {
+            let mut result = serde_json::to_value(sparkles::commit::RestoredFrom {
                 repository: r.repository.name,
                 backup: r.backup,
                 dataset_id: r.source.dataset_id,
                 seq: r.source.seq,
+            })
+            .ok()?;
+            if !r.quarantined.is_empty() {
+                result["quarantined"] = serde_json::json!(r.quarantined);
             }
+            return Some(result);
         }
     };
     serde_json::to_value(from).ok()

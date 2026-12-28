@@ -3401,10 +3401,12 @@ A whole-server or multi-dataset run publishes one atomic manifest.
 `sparkles backup restore-server` (alias `restore-run`) restores it offline into an absent
 or empty data directory.
 
-The restore puts everything that would contact the outside world under `restore-paused/`: backup
-policies, repository registrations and their storage files, notifications, watches, connections,
-`models.json` and the `vector.json` embedding settings of each dataset. To resume one, stop the
-server and move its file back to the active relative path.
+Server restore places backup policies, repository registrations and their storage files,
+notifications, watches, connections, `models.json` and dataset embedding settings under
+`restore-paused/`. Each dataset also has its own quarantine for Git sync, GraphRAG,
+memory and automatic ontology classification, including on standalone restore.
+The [recovery guide](deploy/backup-and-replication.md#dataset-configuration-and-recovery)
+covers the checklist, configuration provenance and atomic restore on a mounted volume.
 
 A server run captures `auth/tokens.json` and the sealed files under `secrets/`, but not
 `secrets.key`. That key is generated inside `<data>` unless `--secrets-key` supplies an

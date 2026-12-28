@@ -585,6 +585,7 @@ pub enum BackupCmd {
         out: OutputArg,
     },
     /// Show a backup's manifest
+    #[command(alias = "inspect")]
     Show {
         #[command(flatten)]
         remote: Remote,
@@ -2173,7 +2174,7 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
                 false,
                 std::slice::from_ref(&data),
             )?;
-            let report = cli.block_on(r.restore_run(
+            let report = cli.block_on(r.restore_run_report(
                 &name,
                 &data,
                 &RestoreOptions {
@@ -2185,9 +2186,15 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
             ))?;
             cli.bar.finish();
             if out.is_json() {
-                print_json(&report)
+                let mut result = serde_json::to_value(&report.backup)?;
+                result["quarantined"] = json!(report.quarantined);
+                if let Some(p) = &report.provenance {
+                    result["checklist"] = json!(p.checklist(None));
+                }
+                print_json(&result)
             } else {
                 println!("restored {name} to {}", data.display());
+                print_checklist(&report);
                 Ok(())
             }
         }
@@ -2254,8 +2261,14 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
             let cli = Cli::new()?;
             let r = cli.open(&cfg, false)?;
             let m = cli.block_on(r.manifest(&name))?;
+            let provenance = cli.block_on(r.config_provenance(&m, &cli.ctl()))?;
             if out.is_json() {
-                return print_json(&m.view(&cfg.name));
+                let mut view = serde_json::to_value(m.view(&cfg.name))?;
+                if let Some(p) = provenance {
+                    view["configProvenance"] = json!(p);
+                    view["checklist"] = json!(p.checklist(None));
+                }
+                return print_json(&view);
             }
             let mut rows = vec![
                 vec!["name".to_string(), m.name.clone()],
@@ -2298,6 +2311,11 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
                             member.dataset.id, member.commit.seq, member.generation
                         ),
                     ]);
+                }
+            }
+            if let Some(p) = provenance {
+                for line in p.checklist(None) {
+                    rows.push(vec!["checklist".into(), line]);
                 }
             }
             if let Some(p) = &m.parent {
@@ -2572,6 +2590,17 @@ struct RestoreArgs {
 }
 
 /// Print what a restore did.
+fn print_checklist(report: &sparkles_backup::RestoreReport) {
+    if let Some(p) = &report.provenance {
+        for line in p.checklist(None) {
+            println!("{line}");
+        }
+    }
+    for path in &report.quarantined {
+        println!("Review before enabling {path}");
+    }
+}
+
 fn print_restore(
     r: &sparkles_backup::RestoreReport,
     target: &Path,
@@ -2584,6 +2613,7 @@ fn print_restore(
             "target": target,
             "datasetId": r.dataset_id,
             "identity": r.identity,
+            "quarantined": r.quarantined,
             "check": r.check,
             "millis": r.millis,
         });
@@ -2592,6 +2622,9 @@ fn print_restore(
         }
         if let Some(f) = &r.forked_from {
             v["forkedFrom"] = json!(f);
+        }
+        if let Some(p) = &r.provenance {
+            v["checklist"] = json!(p.checklist(None));
         }
         return print_json(&v);
     }
@@ -2614,6 +2647,7 @@ fn print_restore(
         r.identity,
         r.millis as f64 / 1000.0
     );
+    print_checklist(r);
     Ok(())
 }
 
@@ -2667,6 +2701,7 @@ fn restore_to(
     quiet: QuietArg,
 ) -> Result<()> {
     let to = std::path::absolute(to)?;
+    sparkles_backup::restore::check_directory(&to)?;
     let empty = |d: &Path| std::fs::read_dir(d).is_ok_and(|mut e| e.next().is_none());
     if to.exists() {
         if !to.is_dir() {
@@ -2719,11 +2754,15 @@ fn restore_to(
     };
     let published = (|| -> Result<()> {
         o.ctl.check()?;
+        sparkles_backup::restore::check_directory(&to)?;
         if a.protected.is_some() {
             // A target populated during download must never be swapped out.
             std::fs::rename(&tmp, &to)?;
             sparkles::fsutil::sync_dir(parent)?;
             return Ok(());
+        }
+        if !replace && to.try_exists()? && !empty(&to) {
+            bail!("{} was populated during restore", to.display());
         }
         if to.exists() && empty(&to) {
             std::fs::remove_dir(&to)?;

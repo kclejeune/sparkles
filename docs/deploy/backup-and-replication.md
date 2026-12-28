@@ -104,6 +104,55 @@ routing traffic, and leave damaged directories intact if integrity checks fail.
   (`auth.toml`, `backup.toml`, `settings.json`), external credentials, and repository
   encryption keys.
 
+### Dataset configuration and recovery
+
+A dataset backup includes its runtime settings. This includes the RDFS setting and
+uploaded schema, query reasoning, assistant, temporal, paths, forms, ontology imports,
+ingest and backup notification settings. Those files return to their active paths.
+A dataset manifest requires `dataset-config/1` only when it contains one or more of the
+fourteen additional files. Replication keeps its own file selection.
+
+Standalone, multi-dataset and server restores put `git-sync.json`, `graphrag.json`,
+`memory.json` and `ontology-classify.json` under `restore-paused/` inside each restored
+dataset. The `quarantined` list in the restore report and each dataset's `restore.json`
+identifies files to review. With the server stopped, check destinations, credentials and
+job policies before moving a selected file back to the dataset root.
+
+Whole-server runs require `config-provenance/1` for a checked advisory blob. The local
+inspection command shows the recovery checklist and the known configuration facts.
+
+```sh
+sparkles backup inspect RUN --repo REPO --json
+```
+
+Online captures record the accepted generation, counts of declarations and locks,
+policy flags and fingerprints of keys that open the captured sealed values.
+Offline captures mark unavailable facts as unknown. The checklist warns
+when the Sparkles version or platform differs. Restore never installs the provenance
+file. Keep deployment inputs and historical keys separately.
+
+### Restore on a mounted volume
+
+Mount a writable volume at a parent such as `/data`. Leave the target child absent.
+For a fresh catalog, inspect the restore checklist before starting the server.
+
+```sh
+sparkles backup restore-server RUN --repo REPO --data /data/catalog
+sparkles serve --data /data/catalog
+```
+
+A standalone dataset follows the same layout.
+
+```sh
+sparkles backup restore NAME --repo REPO --to /data/books
+```
+
+The staging directory and target share a parent on the volume. A single rename
+publishes the checked directory and Sparkles syncs its parent. The mount root and
+`lost+found` stay in place. Preserve an existing
+root layout until its data has been migrated. Use regular configuration files inside
+the data directory and mount external declarations separately.
+
 ## Replication
 
 An asynchronous replica follows one dataset's `main` branch from a primary, preserves the

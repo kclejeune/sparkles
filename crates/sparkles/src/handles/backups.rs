@@ -105,6 +105,36 @@ impl Dataset {
                     .map_err(|e| crate::Error::invalid(e.to_string()))?,
             ));
         }
+        if cap.in_memory {
+            use crate::reasoning::{rdfs, setting};
+            use crate::sparql::rdfs::SchemaSource;
+            if let Some(current) = self.state().rdfs.read().clone() {
+                let mut value = serde_json::json!({});
+                match &current.source {
+                    SchemaSource::Graph(graph) => {
+                        value["graph"] = graph.as_deref().unwrap_or("default").into();
+                    }
+                    SchemaSource::Fixed(schema) => {
+                        use std::fmt::Write;
+                        let mut nt = String::new();
+                        for triple in schema.triples() {
+                            writeln!(nt, "{triple} .").expect("write to string");
+                        }
+                        extra.push((rdfs::SCHEMA_FILE.into(), nt.into_bytes()));
+                    }
+                }
+                extra.push((
+                    rdfs::SETTING_FILE.into(),
+                    crate::formats::settings_to_vec(rdfs::SETTING_FILE, &value)?,
+                ));
+            }
+            if let Some(setting) = self.state().query_reasoning.read().as_ref() {
+                extra.push((
+                    setting::SETTING_FILE.into(),
+                    crate::formats::settings_to_vec(setting::SETTING_FILE, setting)?,
+                ));
+            }
+        }
         if cap.in_memory
             && let Some(guard) = self.write_guard()
         {

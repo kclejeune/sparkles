@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub(crate) struct Generation {
-    number: u64,
+    pub(crate) number: u64,
     pub(crate) pending_restart_fields: Vec<String>,
     pub(crate) paths: Option<(Option<std::path::PathBuf>, Option<std::path::PathBuf>)>,
     // The active generation also sees live settings edits. Before replacing

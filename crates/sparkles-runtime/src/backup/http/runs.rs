@@ -116,7 +116,9 @@ async fn start(st: Arc<AppState>, repo: String, request: Request, server: bool) 
                     sources.push(source);
                 }
                 let root = server.then_some(app.data_dir.as_path());
-                b.block_on(r.create_run(sources, root, &opts))?
+                b.block_on(r.create_run_with_config(sources, root, &opts, || {
+                    app.settings.backup_config(&app)
+                }))?
             };
             let report = create();
             // whether it succeeded or not, as after a backup of one dataset

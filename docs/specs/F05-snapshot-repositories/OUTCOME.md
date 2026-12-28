@@ -264,9 +264,10 @@ work in `4966529a1` (`3a86e00a5`, `fea5b3bce`, `4b7cbe728`, `ac36330d8`, `fea43c
 * **Server files and the `auth.toml` boundary.** A server run captures `config.json`
   (rewritten to the captured datasets as `persistent`), `models.json`,
   `notifications.json`, `watches.json`, `resources.json`, `governance.json`,
-  `connections.json`, `auth/tokens.json`, `auth/users.json` when present in the data
-  directory, `backup/repositories.json`, `backup/repositories.json.<repo>.storage.json`
-  sidecars, `backup/policies.json`, `settings.json` and sealed files under `secrets/`.
+  `connections.json`, `auth/tokens.json`, `backup/repositories.json`,
+  `backup/repositories.json.<repo>.storage.json` sidecars, `backup/policies.json` and
+  sealed files under `secrets/`. Legacy runs may also contain `auth/users.json` and
+  `settings.json`.
   It re-reads server settings to reject a changing set and excludes sessions, device
   grants, plaintext secrets, `secrets.key` and temporary files. By default, Sparkles
   generates `<data>/secrets.key` inside `<data>` and excludes it from backups, so
@@ -276,6 +277,13 @@ work in `4966529a1` (`3a86e00a5`, `fea5b3bce`, `4b7cbe728`, `ac36330d8`, `fea43c
   than in `<data>/auth/users.json`. Operators keep `auth.toml`, `--backup-config` TOML
   files, `--settings` files and repository encryption keys outside `<data>` and supply
   them separately on restore.
+* Dataset manifests at formats 1 and 2 require `dataset-config/1` exactly when
+  they carry additional settings from the placement registry. Four settings return
+  only to the dataset quarantine. Format 3 server runs carry a checked
+  `config-provenance.json` under `config-provenance/1`. Restore consumes it for
+  the checklist before publication. Older runs without the feature remain readable.
+  The [recovery guide](../../deploy/backup-and-replication.md#dataset-configuration-and-recovery)
+  lists the settings and the procedure for mounted volumes.
 * **Offline catalog restore and `restore-paused/` quarantine.**
   `sparkles backup restore-server RUN --repo REPO --data DIR` (alias `restore-run`)
   restores a server or multi-dataset run offline into an absent or empty directory. It
