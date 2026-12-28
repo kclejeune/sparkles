@@ -366,11 +366,12 @@ fn a_crash_loses_no_recorded_change() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
     let s = Store::open(&root, opts()).unwrap();
-    let mut states = churn(&s, 3, 60);
+    // Disable scheduling before the first write. A worker already scheduled by
+    // churn could otherwise drain later commits while the files are being copied.
     let log = s.change_log().unwrap().clone();
-    // the background writer stops: later commits stay queued, as after a crash before
-    // it ran
     log.set_background(false);
+    let mut states = churn(&s, 3, 60);
+    s.flush_change_log().unwrap();
     for i in 0..40 {
         upd(
             &s,
@@ -425,6 +426,92 @@ fn a_crash_loses_no_recorded_change() {
     drop(s);
     let s = Store::open(&root, opts()).unwrap();
     check_all(&s, &states, &BTreeSet::new());
+}
+
+fn check_bulk_crash(count: u64, expect_summary: bool) {
+    use sparkles_core::commit::CommitKind;
+    use sparkles_core::guard::WriteOptions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let options = StoreOptions {
+        bulk_threshold: 1,
+        change_log_bulk_max_quads: 50,
+        ..opts()
+    };
+    let s = Store::open(&root, options.clone()).unwrap();
+    let log = s.change_log().unwrap();
+    log.set_background(false);
+    // Establish the last durable record before publishing the new generation.
+    upd(&s, "INSERT DATA { <urn:seed> <urn:p> 0 }");
+    s.flush_change_log().unwrap();
+    // Recovery needs both states to distinguish a small delta from a summary.
+    s.create_snapshot("before", &At::Head, None).unwrap();
+    let before = live(&s);
+    let data: String = (0..count)
+        .map(|i| format!("<urn:s{i}> <urn:p> {i} .\n"))
+        .collect();
+    let receipt = s
+        .load_with(
+            &[Source::from_bytes(
+                data.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )],
+            CommitKind::Load,
+            &WriteOptions {
+                author: Some("user:ann".into()),
+                message: Some("bulk import".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(receipt.committed && receipt.commit.bulk);
+    let seq = receipt.commit.seq;
+    let status = log.status();
+    assert_eq!((status.last, status.pending), (Some(seq - 1), 1));
+    let crash = dir.path().join("crash");
+    copy_dir(&root, &crash);
+
+    // The queued entry still has its author in the original store.
+    let original = s.commit_record(seq).unwrap();
+    assert_eq!(original.author.as_deref(), Some("user:ann"));
+    let recovered = Store::open(&crash, options).unwrap();
+    let after = live(&recovered);
+    assert_eq!(after, live(&s));
+    let commit = recovered.commit_record(seq).unwrap();
+    assert!(commit.bulk);
+    assert_eq!((commit.inserted, commit.deleted), (count, 0));
+    assert_eq!(commit.message.as_deref(), Some("bulk import"));
+    assert_eq!(commit.author, None);
+    if expect_summary {
+        let history = recovered
+            .history_changes(&HistoryQuery {
+                from: Some(HistoryBound::Commit(seq)),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(history.changes.is_empty());
+        let [gap] = history.unrecorded.as_slice() else {
+            panic!("expected one bulk summary");
+        };
+        assert_eq!(
+            (gap.from, gap.to, gap.reason),
+            (seq, seq, UnrecordedReason::Bulk)
+        );
+    } else {
+        assert_eq!(recorded(&recovered, seq), delta(&before, &after));
+    }
+}
+
+#[test]
+fn a_crash_after_bulk_publication_recovers_detail() {
+    check_bulk_crash(20, false);
+}
+
+#[test]
+fn a_crash_after_bulk_publication_recovers_a_bulk_summary() {
+    check_bulk_crash(60, true);
 }
 
 #[test]
