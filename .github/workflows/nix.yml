@@ -1,40 +1,54 @@
-# The flake's packages, dependency layers, comparison engines, dev shell and checks
-# (`cacheable.<system>` in flake.nix), built with nix-fast-build and pushed to the binary
-# cache at https://cache.kclj.io, so that CI, development machines and benchmark hosts
-# download what another of them already built (docs/DEVELOPMENT.md, "Nix").
-#
-# This workflow runs only when dispatched manually. It publishes only when the
-# repository has NIMBUS_ENDPOINT and NIMBUS_AUTH_TOKEN; otherwise it only builds.
-# `--skip-cached` skips whatever a substituter already has.
+# Warm Linux release outputs automatically. Manual dispatch also covers Darwin,
+# bindings, benchmarks, the dev shell and checks (docs/DEVELOPMENT.md, "Nix").
 name: Nix
 
 on:
+  schedule:
+    - cron: '43 2 * * *'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/nix.yml'
+      - 'flake.*'
+      - 'nix/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'vendor/**'
+      - 'ui/**'
+      - 'scripts/build-fmt-wasm.sh'
+      - 'THIRD_PARTY_LICENSES.md'
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Main runs have distinct groups so neither running nor pending checks are superseded.
-# Repeated manual runs on another branch supersede that branch's earlier run.
+# Coalesce pending warmers without interrupting a running upload or a manual build.
 concurrency:
-  group: nix-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.run_id || 'latest' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: nix-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'release' }}
+  cancel-in-progress: false
 
 jobs:
   build:
-    name: Build (${{ matrix.system }})
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.repository == 'kclejeune/sparkles' && github.ref == 'refs/heads/main' &&
+       (github.event_name == 'push' || github.event_name == 'schedule'))
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Full build' || 'Warm release cache' }} (${{ matrix.system }})
     timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
-        system: [x86_64-linux, aarch64-linux, aarch64-darwin]
+        system: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["x86_64-linux","aarch64-linux","aarch64-darwin"]' || '["x86_64-linux","aarch64-linux"]') }}
     # Sized to GitHub's runners: Linux has 4 vCPUs and 16 GB, macOS 3 vCPUs and 7 GB.
     runs-on: ${{ matrix.system == 'aarch64-darwin' && 'macos-15' || matrix.system == 'aarch64-linux' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     env:
+      CACHE_SET: ${{ github.event_name == 'workflow_dispatch' && 'cacheable' || 'releaseCache' }}
       BUILD_JOBS: ${{ matrix.system == 'aarch64-darwin' && '1' || '2' }}
       EVAL_MAX_MEMORY: ${{ matrix.system == 'aarch64-darwin' && '4096' || '8192' }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       # about 30 GB of preinstalled toolchains that the Nix builds do not use
@@ -61,36 +75,20 @@ jobs:
             max-free = 6442450944
             extra-substituters = https://cache.kclj.io
             extra-trusted-public-keys = cache.kclj.io-1:StGAmbogIZLS5IAQD2IQCbbmIjv3Sq8rl/AVEw4Sy7s=
-      - name: Decide whether to push
-        id: push
+      - name: Install nix-fast-build
+        run: nix profile add --inputs-from . nixpkgs#nix-fast-build
+      - name: Build, and push trusted main outputs to cache.kclj.io
         env:
+          # Manual dispatch on another ref or in a fork is build-only.
           NIMBUS_ENDPOINT: ${{ vars.NIMBUS_ENDPOINT }}
-          NIMBUS_AUTH_TOKEN: ${{ secrets.NIMBUS_AUTH_TOKEN }}
+          NIMBUS_AUTH_TOKEN: ${{ github.repository == 'kclejeune/sparkles' && github.ref == 'refs/heads/main' && secrets.NIMBUS_AUTH_TOKEN || '' }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            echo "pull request: building without pushing"
-            echo enabled=false >> "$GITHUB_OUTPUT"
-          elif [ -z "$NIMBUS_ENDPOINT" ] || [ -z "$NIMBUS_AUTH_TOKEN" ]; then
-            echo "::notice::NIMBUS_ENDPOINT or NIMBUS_AUTH_TOKEN is not set: building without pushing"
-            echo enabled=false >> "$GITHUB_OUTPUT"
-          else
-            echo enabled=true >> "$GITHUB_OUTPUT"
-          fi
-      - name: Install nix-fast-build and nimbus
-        run: |
-          nix profile add --inputs-from . nixpkgs#nix-fast-build
-          if [ "${{ steps.push.outputs.enabled }}" = true ]; then
-            nix profile add github:kclejeune/nimbus/048eedac026c60ce7df58b9c5e2b130accbac4b7#nimbus
-          fi
-      - name: Build, and push when enabled
-        env:
-          NIMBUS_ENDPOINT: ${{ vars.NIMBUS_ENDPOINT }}
-          NIMBUS_AUTH_TOKEN: ${{ secrets.NIMBUS_AUTH_TOKEN }}
-        run: |
-          build=(nix-fast-build --flake ".#cacheable.${{ matrix.system }}" --no-nom --skip-cached
+          build=(nix-fast-build --flake ".#${CACHE_SET}.${{ matrix.system }}" --no-nom --skip-cached
             --eval-workers 1 --eval-max-memory-size "$EVAL_MAX_MEMORY" -j "$BUILD_JOBS")
-          if [ "${{ steps.push.outputs.enabled }}" = true ]; then
+          if [ -n "$NIMBUS_ENDPOINT" ] && [ -n "$NIMBUS_AUTH_TOKEN" ]; then
+            nix profile add github:kclejeune/nimbus/048eedac026c60ce7df58b9c5e2b130accbac4b7#nimbus
             nimbus watch-exec kclejeune "${build[@]}"
           else
+            echo "::notice::No cache credentials for this run. Building without pushing."
             "${build[@]}"
           fi

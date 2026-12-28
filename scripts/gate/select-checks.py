@@ -198,8 +198,8 @@ RULES = [
 # the gate. The post-push report of scripts/gate/github-runs.py catches what that leaves to
 # GitHub. ci.yml runs the Rust tasks that changed-crates.py selects. server-artifacts.yml
 # builds the release server, which the nightly gate's server link check and gate.sh
-# --link-only cover rather than the batch selection. nix.yml runs only by hand. None of
-# the three has an entry.
+# --link-only cover rather than the batch selection. nix.yml warms the binary cache
+# outside the batch gate. None of the three has an entry.
 def load_workflow_push_paths(workflow_rel, root=ROOT):
     """Read the `paths: &paths` list under `push:` from WORKFLOW_REL."""
     path = os.path.join(root, workflow_rel)

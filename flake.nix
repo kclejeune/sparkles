@@ -21,6 +21,21 @@
 
   outputs =
     inputs@{ self, flake-parts, ... }:
+    let
+      serverCache = packages: {
+        inherit (packages)
+          sparkles
+          sparkles-cli
+          sparkles-ui
+          sparkles-fmt-wasm
+          ;
+        sparkles-deps = packages.sparkles-cli.deps3p;
+        sparkles-deps-foundation = packages.sparkles-cli.depsFoundation;
+        sparkles-deps-core = packages.sparkles-cli.depsCore;
+        sparkles-deps-engine = packages.sparkles-cli.depsEngine;
+        sparkles-fmt-wasm-deps = packages.sparkles-fmt-wasm.cargoArtifacts;
+      };
+    in
     flake-parts.lib.mkFlake { inherit inputs; } (
       { withSystem, ... }:
       {
@@ -51,7 +66,16 @@
             };
           homeModules.sparkles = self.homeModules.default;
 
-          # What the Nix workflow builds and pushes to the binary cache, per system: the
+          # Automatic Linux builds warm the release packages and both image closures.
+          releaseCache = inputs.nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (
+            system:
+            let
+              packages = self.packages.${system};
+            in
+            serverCache packages // { inherit (packages) image image-ocr; }
+          );
+
+          # What the manual Nix workflow builds and pushes to the binary cache: the
           # packages with their dependency layers, every package the benchmark runners
           # resolve (the comparison engines and data generators of nix/benchmarks.nix and
           # the nixpkgs tools of nix/benchmark-tools.nix), the dev shell and the checks
@@ -73,26 +97,18 @@
                   name: inputs.nixpkgs.legacyPackages.${system}.${name}
                 );
               in
-              {
+              serverCache self'.packages
+              // {
                 inherit (self'.packages)
-                  sparkles
-                  sparkles-cli
-                  sparkles-ui
-                  sparkles-fmt-wasm
                   sparkles-py
                   sparkles-ffi
                   sparkles-jena
                   sparkles-node-native
                   sparkles-node
                   ;
-                sparkles-deps = self'.packages.sparkles-cli.passthru.deps3p;
-                sparkles-deps-foundation = self'.packages.sparkles-cli.passthru.depsFoundation;
-                sparkles-deps-core = self'.packages.sparkles-cli.passthru.depsCore;
-                sparkles-deps-engine = self'.packages.sparkles-cli.passthru.depsEngine;
                 sparkles-tests-deps = self'.packages.sparkles-cli.passthru.testsDeps;
                 sparkles-ffi-deps = self'.packages.sparkles-ffi.passthru.cargoArtifacts;
                 sparkles-node-native-deps = self'.packages.sparkles-node-native.passthru.cargoArtifacts;
-                sparkles-fmt-wasm-deps = self'.packages.sparkles-fmt-wasm.cargoArtifacts;
                 devShell = self'.devShells.default;
               }
               // lib.mapAttrs' (name: lib.nameValuePair "bench-${name}") benchmarks

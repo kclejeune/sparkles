@@ -1632,9 +1632,9 @@ prunes superseded `v0-rust-windows-storage-` entries on `main`.
 daily at 05:40 UTC, on manual dispatch, before a server release or a package is published,
 and on changes to the files it reads. The [Dependency advisories](#dependency-advisories) section describes its policy.
 
-`nix.yml` builds the flake's `cacheable` output with nix-fast-build on x86_64 Linux,
-arm64 Linux and arm64 macOS only when started manually through `workflow_dispatch`.
-Pushes and pull requests do not start `nix.yml`. On packaging changes, `server-artifacts.yml`
+`nix.yml` warms the Linux binary cache daily and on pushes to `main` that touch
+build inputs. Manual dispatch runs the broader matrix. Pull requests do not start
+the workflow. On packaging changes, `server-artifacts.yml`
 evaluates the Nix packages and images for both Linux architectures, and its daily schedule
 and manual dispatch build and test them. The [Nix](#nix) section describes the build set.
 
@@ -2190,17 +2190,21 @@ nix build .#checks.x86_64-linux.ui-e2e -L   # only the UI end-to-end tests
 
 ### Binary cache
 
-`.github/workflows/nix.yml` builds the flake's `cacheable.<system>` output with
-nix-fast-build and pushes what it built to the binary cache at `https://cache.kclj.io`
-with nimbus. The output holds the packages, the dependency layers of `sparkles` and the
-formatter's WebAssembly module, every package the benchmark runners resolve (see
-[BENCHMARKING.md](BENCHMARKING.md#pinned-comparison-engines)), the dev shell and the
-checks other than the NixOS VM test and the UI end-to-end tests. `--skip-cached` skips
-whatever a substituter already holds, so a run builds only what changed since the last
-push. The workflow runs only through manual dispatch and publishes only when the
-repository has the `NIMBUS_ENDPOINT` variable and the `NIMBUS_AUTH_TOKEN` secret.
-Each manual run builds all three cacheable systems, `x86_64-linux`, `aarch64-linux` and `aarch64-darwin`, on native
-GitHub runners.
+`.github/workflows/nix.yml` builds `releaseCache.<system>` on native `x86_64-linux`
+and `aarch64-linux` runners daily at 02:43 UTC and on pushes to `main` that touch
+the workflow or build inputs. This set covers the CLI and its Crane layers, the
+WebAssembly formatter and its dependencies, the UI, the `sparkles` wrapper and
+the `image` and `image-ocr` streaming scripts with their runtime closures.
+
+Manual dispatch builds `cacheable.<system>` on both Linux architectures and
+`aarch64-darwin`. This set includes the server and UI packages, bindings,
+[benchmark engines and tools](BENCHMARKING.md#pinned-comparison-engines), the
+development shell and checks other than the NixOS VM and UI end-to-end tests.
+
+Both modes use nix-fast-build with `--skip-cached` to skip outputs already held by
+a substituter. Only runs on `main` in `kclejeune/sparkles` can publish to
+`https://cache.kclj.io` through nimbus. Publishing requires the `NIMBUS_ENDPOINT`
+repository variable and the `NIMBUS_AUTH_TOKEN` secret. Other runs only build.
 
 The flake's `nixConfig` names the cache and its key, which Nix uses after asking or with
 `accept-flake-config = true`. Machines that build unattended should list the cache in
