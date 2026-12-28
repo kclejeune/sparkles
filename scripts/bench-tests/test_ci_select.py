@@ -129,7 +129,9 @@ class RunnerSelection(unittest.TestCase):
         self.assertIn("run_tests rest -E 'not group(=timing)'", script)
         self.assertIn("run_tests timing -E 'group(=timing)' --test-threads=1", script)
         self.assertNotIn("mbx nextest archive", script)
-        self.assertIn("mbx test --locked --workspace --doc", workflow.split("\n  doctests:\n")[1])
+        docs = workflow.split("\n  doctests:\n")[1].split("\n  test-rest:\n")[0]
+        self.assertIn("needs.changes.outputs.direct == 'true' && vars.SPARKLES_RUNNER_LARGE", docs)
+        self.assertIn("mbx test --locked --workspace --doc", docs)
 
 
 class BindingWorkflows(unittest.TestCase):

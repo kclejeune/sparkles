@@ -1732,11 +1732,10 @@ fail the scan at any severity, so the owner reads them in the report before a re
 ### Larger runners
 
 The compile-heavy Linux x86_64 jobs take their runner label from the repository variable
-`SPARKLES_RUNNER_LARGE`. These jobs are Build tests, Clippy, the server candidate build and
+`SPARKLES_RUNNER_LARGE`. These jobs are Build tests, Doctests, Clippy, the server candidate build and
 the branch builds of the JVM natives, the Node addon, the Node client's test server and the
-Python wheels. Checks, the
-doctests, the test shards and the other Linux x86_64 binding jobs take theirs from
-`SPARKLES_RUNNER`. A job uses `ubuntu-24.04` when its variable is unset, for a fork pull
+Python wheels. Checks, the archive shards and the other Linux x86_64 binding jobs
+take theirs from `SPARKLES_RUNNER`. Doctests also use that label when the large runner is unset. A job uses `ubuntu-24.04` when its variable is unset, for a fork pull
 request, for a binding release tag and for a manual run with **github-hosted** checked.
 Short jobs such as Changes, Jena clients and the installed server smoke tests always run on
 GitHub's runners, as do arm64, macOS and every publishing job. The workflows treat each
@@ -1865,7 +1864,7 @@ client versions may miss cache entries or lack features used by these build scri
 
 With `SPARKLES_RUNNER_LARGE` set, each selected build runs nextest in place under
 its target lease. The `rest` job runs the timing group separately with one test
-thread. Doctests run directly in a parallel job on either path.
+thread. Doctests run directly in a parallel job on the same class of runner.
 
 Fork pull requests, runs with **github-hosted** checked and runs without a large
 runner use archives. Each build holds its target lease until nextest writes its archives

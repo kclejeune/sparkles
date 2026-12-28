@@ -420,7 +420,7 @@ jobs:
             mbx sparkles-task -- scripts/ci-test-archive.sh "$PART" "$out" || {
             # The processes left at a failure or at the limit, for a stall that is not memory
             status=$?
-            echo "the archive commands ended with status $status at $(date -u +%H:%M:%S)"
+            echo "the test commands ended with status $status at $(date -u +%H:%M:%S)"
             ps -eo pid,ppid,stat,etime,rss,args --sort=-rss | head -n 40 | cut -c1-200
             exit "$status"
           }
@@ -533,7 +533,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.doctests == 'true'
     timeout-minutes: 45
-    runs-on: *runner
+    runs-on: ${{ needs.changes.outputs.direct == 'true' && vars.SPARKLES_RUNNER_LARGE || !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
     # the build of the `rest` part, whose caches this job restores
     env: { CARGO_PROFILE_DEV_LTO: "off", MBX_GC_MAX_SIZE: 6GiB }
     steps:
