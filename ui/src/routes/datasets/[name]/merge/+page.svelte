@@ -48,6 +48,7 @@
     type Choices,
     type Take,
   } from '$lib/merge-page';
+  import { branchAccess } from '$lib/workbench/access.svelte';
   import { releasesHref } from '$lib/release-board';
   import { LatestRun } from '$lib/supersede';
   import DiffLines from '$components/DiffLines.svelte';
@@ -75,14 +76,29 @@
     return b === MAIN ? path : `${path}?branch=${encodeURIComponent(b)}`;
   };
 
+  // `who` holds the grants on main, and those on another branch are read by its name
+  const accessTo = (branch: () => string) =>
+    branchAccess(
+      () => name,
+      () => (branch() === MAIN ? null : branch() || null),
+      principalKey,
+    );
+  const sourceAccess = accessTo(() => source);
+  const targetAccess = accessTo(() => target);
+  /** Whether the grants on both branches are known, or could not be read. */
+  const judged = $derived(sourceAccess.ready && targetAccess.ready);
   /** The caller and what they may do with the dataset and with both branches. */
   const grants = $derived(
     JSON.stringify([
       principalKey(auth.who),
       auth.who?.restricted?.[name] ?? null,
-      ...[name, onBranch(name, source), onBranch(name, target)].map((ds) =>
-        LEVELS.filter((level) => auth.can(ds, level)),
-      ),
+      LEVELS.filter((level) => auth.can(name, level)),
+      ...[sourceAccess, targetAccess].map((a) => [
+        a.ready,
+        a.known,
+        a.restricted,
+        LEVELS.filter((level) => a.can(level)),
+      ]),
     ]),
   );
 
@@ -117,7 +133,14 @@
       () => {},
     );
   });
-  const canMerge = $derived(auth.can(name, 'write') && !readOnly);
+  // the server asks for the whole of both branches, to read the one and to write the other
+  const canMerge = $derived(
+    !readOnly &&
+      sourceAccess.can('read') &&
+      !sourceAccess.restricted &&
+      targetAccess.can('write') &&
+      !targetAccess.restricted,
+  );
 
   // --- the preview: base, counts and conflicts --------------------------------------
 
@@ -131,8 +154,12 @@
   let includeReasoning = $state(false);
   let analysisProfile = $state('');
   let comparisonKey = '';
+  let comparedBy = '';
   // the same caller read again compares nothing anew, unless they can no longer read
-  const comparer = $derived(JSON.stringify([principalKey(auth.who), auth.can(name, 'read')]));
+  const unreadable = (a: typeof sourceAccess) => a.known && (!a.can('read') || a.restricted);
+  const comparer = $derived(
+    JSON.stringify([principalKey(auth.who), unreadable(sourceAccess) || unreadable(targetAccess)]),
+  );
   const comparing = () => `${name}\0${source}\0${target}\0${comparer}`;
   /** Why the page read the branches again. */
   let note = $state<string | null>(null);
@@ -176,6 +203,12 @@
     }
   }
 
+  function compareAgain() {
+    sourceAccess.retry();
+    targetAccess.retry();
+    void load();
+  }
+
   $effect(() => {
     void name;
     void source;
@@ -184,7 +217,9 @@
     void analysisProfile;
     // what was read under other grants may be hidden now
     void grants;
-    if (!auth.loaded) return;
+    const reads = judged;
+    // a failed read of the caller says nothing about the grants
+    if (!auth.loaded || auth.error !== null) return;
     // what one caller compared and chose is not the next one's
     const key = comparing();
     untrack(() => {
@@ -204,10 +239,14 @@
         note = null;
         refused = null;
         error = null;
-        consequences = null;
       }
+      // the drawer follows another comparison, and goes with the caller or their access
+      if (comparer !== comparedBy) consequences = null;
+      comparedBy = comparer;
       comparisonKey = key;
-      void load();
+      if (reads) return void load();
+      runs.claim('preview');
+      loading = false;
     });
   });
 
@@ -342,7 +381,8 @@
       !loading &&
       !merging &&
       canMerge &&
-      auth.holder(name, 'write') !== null,
+      sourceAccess.confirmed &&
+      targetAccess.confirmed,
   );
 
   // a merged branch opens for the caller who merged it, once that caller is confirmed
@@ -359,11 +399,7 @@
     if (!preview || !ready || comparisonKey !== comparing()) return;
     const [ds, from, into] = [name, source, target];
     const owns = runs.claim('merge');
-    const lease = auth.lease(
-      ds,
-      'write',
-      () => owns() && !readOnly && comparisonKey === comparing(),
-    );
+    const lease = auth.lease(ds, null, () => owns() && canMerge && comparisonKey === comparing());
     if (!lease) return;
     merging = true;
     error = null;
@@ -447,7 +483,13 @@
           ><Icon name="table" size={14} /> Release board</a
         >
       {/if}
-      <button class="btn" data-primary onclick={load} disabled={loading} aria-label="Compare again">
+      <button
+        class="btn"
+        data-primary
+        onclick={compareAgain}
+        disabled={loading}
+        aria-label="Compare again"
+      >
         {#if loading}<span class="spinner"></span>{:else}<Icon name="refresh" size={14} />{/if} Compare
         again
       </button>
@@ -740,7 +782,7 @@
                     (suite.passed ? 'passed' : suite.blocked.join(', '))}
                 </p>
               {/each}
-              {#if auth.can(name, 'admin') && overrideRequest(gate, 'check', source, target, expect)}
+              {#if targetAccess.can('admin') && overrideRequest(gate, 'check', source, target, expect)}
                 {#if override}
                   <p>Override pending review · {override.gateOverride.reason}</p>
                   <button

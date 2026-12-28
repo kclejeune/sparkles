@@ -5,7 +5,7 @@
   import { auth } from '$lib/auth.svelte';
   import { cancelTask, followTask, isActive } from '$lib/backups';
   import { fmtRemaining } from '$lib/format';
-  import { taskAudience } from '$lib/tasks.svelte';
+  import { mayCancelTask, taskAudience } from '$lib/tasks.svelte';
 
   let {
     task,
@@ -80,7 +80,7 @@
 
   async function cancel() {
     const { id } = t;
-    const stoppable = () => follows && t.id === id && isActive(t) && t.cancellable;
+    const stoppable = () => follows && t.id === id && mayCancelTask(t);
     if (cancelling || id !== shownId || !stoppable()) return;
     const { tenure, caller } = auth;
     cancelling = true;
@@ -114,7 +114,7 @@
       </span>
       <span class="faint mono small">task {t.id}</span>
       <span class="spacer"></span>
-      {#if isActive(t) && t.cancellable}
+      {#if mayCancelTask(t)}
         <button class="btn sm" onclick={cancel} disabled={cancelling || !follows}>Cancel</button>
       {/if}
     </div>

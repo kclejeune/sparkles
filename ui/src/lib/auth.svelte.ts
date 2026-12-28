@@ -149,13 +149,15 @@ class AuthStore {
   /**
    * The access that an action of the present caller runs under, or null when nobody confirmed
    * has it. It ends for good once the caller is read again, whatever the answer is, and with
-   * `goesOn`, as when the view that started the action closes.
+   * `goesOn`, as when the view that started the action closes. For a null `need` only `goesOn`
+   * judges the grants, such as those on a branch, which `who` does not tell.
    */
-  lease(ds: string | null, need: Level, goesOn = () => true): Lease | null {
-    const by = this.holder(ds, need);
+  lease(ds: string | null, need: Level | null, goesOn = () => true): Lease | null {
+    const holder = () => (need === null ? this.caller : this.holder(ds, need));
+    const by = holder();
     if (by === null) return null;
     const signal = this.tenure;
-    const stands = () => !signal.aborted && this.holder(ds, need) === by && goesOn();
+    const stands = () => !signal.aborted && holder() === by && goesOn();
     return {
       stands,
       mine: () => this.caller === by,

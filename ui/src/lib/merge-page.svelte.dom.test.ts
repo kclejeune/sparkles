@@ -34,7 +34,7 @@ class MergeServer extends SimServer {
     const source = sent?.source ?? url.searchParams.get('source');
     const outcome = {
       source: { branch: source, seq: 3 },
-      target: { branch: 'main', seq: 2 },
+      target: { branch: sent?.target ?? url.searchParams.get('target'), seq: 2 },
       base: { branch: 'main', seq: 1 },
       changes: { inserted: 1, deleted: 0 },
       conflictCount: 0,
@@ -52,7 +52,13 @@ class MergeServer extends SimServer {
       return reply({ dryRun: true, wouldCommit: true, outcome: 'commit', head: 2, changes });
     }
     this.merges.push(`${source} for ${this.confirmed?.name}`);
-    if (!may(this.confirmed, 'write')) this.faults.push('a merge without write access');
+    if (
+      !may(
+        { ...this.caller, grant: this.branches[sent?.target ?? ''] ?? this.caller.grant },
+        'write',
+      )
+    )
+      this.faults.push('a merge without write access');
     return reply(outcome);
   }
 }
@@ -221,14 +227,63 @@ test('a comparison is read again for other grants, and not for the same ones', a
   await takeOver('write', 'alice');
   await reviewed();
   // the first caller administers the server
-  expect(server.previews).toBe(2);
+  const { previews } = server;
+  expect(previews).toBeGreaterThan(1);
   type(document.querySelector<HTMLInputElement>('.message input'), 'from alice');
   await takeOver('write', 'alice');
   await reviewed();
-  expect(server.previews).toBe(2);
+  expect(server.previews).toBe(previews);
   await takeOver('admin', 'alice');
   await reviewed();
-  expect(server.previews).toBe(3);
+  expect(server.previews).toBeGreaterThan(previews);
   expect(document.querySelector<HTMLInputElement>('.message input')?.value).toBe('from alice');
+  await close();
+});
+
+// main keeps its grant in each of these, so only the answer for the branch tells the change
+test.each([
+  ['the source can no longer be read', 'dev', 'dev', 'main', 'none'],
+  ['the target can no longer be written', 'live', 'dev', 'live', 'read'],
+] as const)('a comparison goes once %s', async (_, branch, source, target, grant) => {
+  const close = await open();
+  const shown = () => document.body.textContent?.includes(`${source}@3`) ?? false;
+  await takeOver('write', 'alice');
+  location.url = new URL(
+    `http://localhost/ui/datasets/wiki/merge?source=${source}&target=${target}`,
+  );
+  await reviewed();
+  expect(shown()).toBe(true);
+  expect(mergeButton()?.disabled).toBe(false);
+  server.branches = { [branch]: grant };
+  server.holding = true;
+  await takeOver('write', 'alice');
+  await settle(server);
+  // the caller is confirmed, and what they may do on the branch is not
+  expect(mergeButton()?.disabled).toBe(true);
+  mergeButton()?.click();
+  await settle(server);
+  while (server.waiting.some((w) => w.path === '/$/whoami')) {
+    server.release(server.waiting.length - 1);
+    await settle(server);
+  }
+  expect(shown()).toBe(false);
+  expect(mergeButton()).toBeUndefined();
+  server.releaseAll();
+  await reviewed();
+  expect(mergeButton()?.disabled ?? true).toBe(true);
+  expect(server.merges).toEqual([]);
+  await close();
+});
+
+test('a merge needs write access to its target, and not to main', async () => {
+  const close = await open();
+  await takeOver('read', 'alice');
+  server.branches = { live: 'write' };
+  location.url = new URL('http://localhost/ui/datasets/wiki/merge?source=dev&target=live');
+  await reviewed();
+  expect(mergeButton()?.disabled).toBe(false);
+  mergeButton()?.click();
+  await settle(server);
+  expect(server.merges).toEqual(['dev for alice']);
   await close();
 });

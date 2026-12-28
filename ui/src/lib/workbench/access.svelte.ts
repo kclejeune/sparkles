@@ -5,13 +5,22 @@ import { auth } from '$lib/auth.svelte';
 
 // Keep the shell's main-branch grants intact. An outstanding read never grants access
 // to a new branch, even during the render before its effect starts.
-export function branchAccess(dataset: () => string, branch: () => string | null) {
-  const caller = $derived(callerSessionKey(auth.who));
-  let result = $state.raw<{ caller: string; branch: string; who: Whoami | null }>();
+// `keyOf` says whose displayed grant stays while it is read again: that of the same session, or
+// with `principalKey` that of the same principal in a new one.
+export function branchAccess(
+  dataset: () => string,
+  branch: () => string | null,
+  keyOf: (who: Whoami | null) => string | null = callerSessionKey,
+) {
+  const caller = $derived(keyOf(auth.who));
+  type Result = { caller: string; branch: string; who: Whoami | null; source: Whoami };
+  let result = $state.raw<Result>();
+  let again = $state(0);
   $effect(() => {
     const source = auth.who;
     const b = branch();
     const key = caller;
+    void again;
     if (!source?.authEnabled || !b || !key || auth.error) {
       result = undefined;
       return;
@@ -30,11 +39,12 @@ export function branchAccess(dataset: () => string, branch: () => string | null)
         result = {
           caller: key,
           branch: b,
-          who: who.branch === b && callerSessionKey(who) === key ? who : null,
+          who: who.branch === b && keyOf(who) === key ? who : null,
+          source,
         };
       },
       () => {
-        if (!ctl.signal.aborted) result = { caller: key, branch: b, who: null };
+        if (!ctl.signal.aborted) result = { caller: key, branch: b, who: null, source };
       },
     );
     return () => ctl.abort();
@@ -52,6 +62,19 @@ export function branchAccess(dataset: () => string, branch: () => string | null)
   return {
     get ready() {
       return ready;
+    },
+    /** Whether the grants are those of the newest answer about the caller, not of an earlier one. */
+    get confirmed() {
+      const main = !branch() || !auth.who?.authEnabled;
+      return ready && auth.caller !== null && (main || result?.source === auth.who);
+    },
+    /** Ask again when the last answer failed. */
+    retry() {
+      if (result?.who === null) again++;
+    },
+    /** Whether the server said what the caller may do on the branch. */
+    get known() {
+      return !!who;
     },
     get restricted() {
       return !who || graphRestricted(who, dataset());

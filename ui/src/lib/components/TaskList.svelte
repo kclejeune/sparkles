@@ -9,7 +9,7 @@
   import { fmtRelative, fmtRemaining } from '$lib/format';
   import { mayCancelSource } from '$lib/source-tasks.svelte';
   import { isSourceTask } from '$lib/sources';
-  import { followTasks, taskActive, taskFeed, taskScope } from '$lib/tasks.svelte';
+  import { followTasks, mayCancelTask, taskActive, taskFeed, taskScope } from '$lib/tasks.svelte';
 
   let {
     dataset,
@@ -89,12 +89,7 @@
    * Cancelling needs admin on the task's dataset, or server-admin for server tasks. A source
    * task needs the catalog's grants on its sources instead.
    */
-  const mayCancel = (t: api.Task) =>
-    isSourceTask(t)
-      ? mayCancelSource(t)
-      : t.cancellable === true &&
-        active(t) &&
-        (t.dataset ? auth.can(t.dataset, 'admin') : auth.hasServer('server-admin'));
+  const mayCancel = (t: api.Task) => (isSourceTask(t) ? mayCancelSource(t) : mayCancelTask(t));
   let cancelling = $state<Record<string, boolean>>({});
 
   let destroyed = false;

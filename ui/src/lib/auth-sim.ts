@@ -14,7 +14,8 @@ import { auth } from './auth.svelte';
 
 export type Name = 'alice' | 'bob' | 'anonymous';
 export type Grant = Level | 'none' | 'server-admin';
-export type Caller = { name: Name; grant: Grant };
+/** `restricted` grants cover only some graphs of each dataset. */
+export type Caller = { name: Name; grant: Grant; restricted?: boolean };
 type Read = { caller: Caller; answer: (ok: boolean) => void };
 export type Request = { method: string; url: URL; path: string; body: unknown };
 type Waiting = Request & { answer: (refusal?: number) => void };
@@ -39,6 +40,8 @@ export abstract class SimServer {
   /** Whether an aborted request rejects. Otherwise its answer was already on the way. */
   honorsAbort = true;
   requests = 0;
+  /** The caller's grants on the branches where they differ from those on main. */
+  branches: Record<string, Grant> = {};
   /** What arrived although the test forbids it. */
   faults: string[] = [];
 
@@ -59,7 +62,8 @@ export abstract class SimServer {
     this.requests++;
     const url = new URL(path, 'http://localhost');
     if (url.pathname === '/$/auth/config') return reply({ enabled: true });
-    if (url.pathname === '/$/whoami') return this.#whoami();
+    const branch = url.searchParams.get('branch');
+    if (url.pathname === '/$/whoami' && branch === null) return this.#whoami();
     if (url.pathname === '/$/refused') return reply({ error: 'sign in' }, 401);
     if (url.pathname === '/$/auth/logout') {
       this.caller = { name: 'anonymous', grant: 'none' };
@@ -71,7 +75,7 @@ export abstract class SimServer {
       path: decodeURIComponent(url.pathname),
       body: typeof init.body === 'string' ? JSON.parse(init.body) : null,
     };
-    const response = this.answer(request);
+    const response = url.pathname === '/$/whoami' ? this.#onBranch(branch!) : this.answer(request);
     if (!this.holding) return response;
     return new Promise((resolve, reject) => {
       const entry: Waiting = {
@@ -87,6 +91,12 @@ export abstract class SimServer {
     });
   };
 
+  /** What the caller may do on `branch`, as `?branch=` asks. */
+  #onBranch(branch: string) {
+    const grant = this.branches[branch] ?? this.caller.grant;
+    return reply({ ...this.#identity({ ...this.caller, grant }, this.reads.length), branch });
+  }
+
   #whoami(): Promise<Response> {
     const { caller } = this;
     const seq = this.reads.length + 1;
@@ -101,7 +111,7 @@ export abstract class SimServer {
     });
   }
 
-  #identity({ name, grant }: Caller, seq: number): Whoami {
+  #identity({ name, grant, restricted }: Caller, seq: number): Whoami {
     const level = grant === 'none' || grant === 'server-admin' ? null : grant;
     return {
       authEnabled: true,
@@ -111,6 +121,9 @@ export abstract class SimServer {
       csrfToken: String(seq),
       server: grant === 'server-admin' ? ['server-admin'] : [],
       datasets: level ? Object.fromEntries(this.datasets.map((d) => [d, level])) : {},
+      ...(restricted && level
+        ? { restricted: Object.fromEntries(this.datasets.map((d) => [d, { graphs: true }])) }
+        : {}),
       canMintTokens: false,
       logout: true,
     };

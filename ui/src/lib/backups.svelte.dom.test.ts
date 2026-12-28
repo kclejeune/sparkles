@@ -1011,3 +1011,56 @@ test('a source task is cancelled once, and only for a confirmed caller', async (
   await unmount(card);
   await view.end();
 });
+
+test('a task is not followed by a caller who sees only some graphs of its dataset', async () => {
+  const view = await follow(running('1-alice'));
+  const polls = () => server.log.filter((l) => l === 'GET /$/tasks/1-alice').length;
+  await takeOver('read', 'alice');
+  await settle(server);
+  expect(document.body.textContent).toContain('1-alice');
+  const before = polls();
+  server.caller = { name: 'alice', grant: 'read', restricted: true };
+  void auth.recheck();
+  await settle(server);
+  server.answerRead();
+  await settle(server);
+  vi.advanceTimersByTime(5000);
+  await settle(server);
+  expect(polls()).toBe(before);
+  expect(document.body.textContent).not.toContain('1-alice');
+  await view.end();
+});
+
+test('the task list goes with the access to whole datasets', async () => {
+  const view = await open('page', 'activity');
+  await takeOver('read', 'alice');
+  await settle(server);
+  expect(shownNames()).toEqual(['alice']);
+  // the next list waits, so that only the change of the grants can clear the page
+  server.holding = true;
+  server.caller = { name: 'alice', grant: 'read', restricted: true };
+  void auth.recheck();
+  await settle(server);
+  server.answerRead();
+  await settle(server);
+  expect(document.querySelector('.tasks li')).toBeNull();
+  await view.end();
+});
+
+test('a task that is followed is cancelled by administrators of its dataset only', async () => {
+  const view = await follow(running('1-alice'));
+  await takeOver('admin', 'alice');
+  await settle(server);
+  const cancel = named('Cancel') as HTMLButtonElement;
+  expect(cancel.disabled).toBe(false);
+  await takeOver('read', 'alice');
+  // before the button goes, and after
+  cancel.click();
+  await settle(server);
+  cancel.click();
+  await settle(server);
+  expect(document.body.textContent).toContain('1-alice');
+  expect(named('Cancel')).toBeUndefined();
+  expect(server.writes).toEqual([]);
+  await view.end();
+});

@@ -4,7 +4,7 @@
 
 import { untrack } from 'svelte';
 import * as api from './api';
-import { principalKey } from './auth';
+import { graphRestricted, principalKey } from './auth';
 import { auth } from './auth.svelte';
 import { poll, type Poller, type PollRetry } from './poll';
 
@@ -22,24 +22,38 @@ type Listener = (tasks: api.Task[]) => void;
 
 /** Whose tasks a list holds: the caller with the grants that decide what the server lists. */
 export const taskScope = () =>
-  JSON.stringify([principalKey(auth.who), auth.who?.server, auth.who?.datasets]);
+  JSON.stringify([
+    principalKey(auth.who),
+    auth.who?.server,
+    auth.who?.datasets,
+    auth.who?.restricted,
+  ]);
 /** The scope a list can be read for, or null while the caller is read again. */
 const readableScope = () => (auth.rechecking || auth.error !== null ? null : taskScope());
 
 /**
  * Who may see `task`, which the present caller started: the same caller, while they can read
- * its dataset. A task can arrive after its caller lost that grant, and then nobody sees it.
+ * the whole of its dataset. A task can arrive after its caller lost that grant, and then nobody sees it.
  */
 export function taskAudience(task: api.Task): () => boolean {
   const sees = () => {
     if (!task.dataset) return auth.hasServer('server-admin');
+    // a task is about the whole dataset, so nobody who sees only some of its graphs sees it
+    const reads = (ds: string | null | undefined) =>
+      auth.can(ds, 'read') && !graphRestricted(auth.who, ds);
     // whoever reads the dataset that a clone or a restore makes follows the task from there
     const makes = task.kind === 'clone' || task.kind === 'backup-restore';
-    return auth.can(task.dataset, 'read') || (makes && auth.can(task.target, 'read'));
+    return reads(task.dataset) || (makes && reads(task.target));
   };
   const by = untrack(() => principalKey(auth.who));
   return () => principalKey(auth.who) === by && sees();
 }
+
+/** Whether the caller may cancel `t`, which takes admin on its dataset. */
+export const mayCancelTask = (t: api.Task): boolean =>
+  t.cancellable === true &&
+  taskActive(t) &&
+  (t.dataset ? auth.can(t.dataset, 'admin') : auth.hasServer('server-admin'));
 
 type Read = { by: string; tasks: api.Task[]; error: string | null; loaded: boolean };
 
