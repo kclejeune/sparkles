@@ -1,5 +1,6 @@
 <script lang="ts">
   // The resource catalog: its records, the datasets that use them and the running operations.
+  import { onDestroy, untrack } from 'svelte';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { auth } from '$lib/auth.svelte';
@@ -9,47 +10,173 @@
   import { sourceCatalog } from '$lib/source-catalog.svelte';
   import {
     allows,
+    catalogLicenseSuggestions,
+    catalogRegistrySuggestions,
     currentVersion,
     isSourceTask,
+    sourceError,
     storageFigures,
     usageByDataset,
   } from '$lib/sources';
+  import { searchCatalogResources, type Resource } from '$lib/sources-api';
+  import { LatestRun } from '$lib/supersede';
   import { taskActive, taskFeed } from '$lib/tasks.svelte';
   import Icon from '$components/Icon.svelte';
   import PageActions from '$components/PageActions.svelte';
   import SubTabs from '$components/SubTabs.svelte';
   import LoadDialog from '$components/sources/LoadDialog.svelte';
   import RegisterDialog from '$components/sources/RegisterDialog.svelte';
+  import RegistryBrowser from '$components/sources/RegistryBrowser.svelte';
   import SourceFigures from '$components/sources/SourceFigures.svelte';
   import SourceTaskPanel from '$components/sources/SourceTaskPanel.svelte';
 
-  type View = 'resources' | 'datasets' | 'tasks';
+  type View = 'resources' | 'registries' | 'datasets' | 'tasks';
   const view = $derived.by<View>(() => {
     const v = page.url.searchParams.get('view');
-    return v === 'datasets' || v === 'tasks' ? v : 'resources';
+    return v === 'registries' || v === 'datasets' || v === 'tasks' ? v : 'resources';
   });
   const setView = (v: View) =>
     goto(routes.sources({ view: v === 'resources' ? null : v }), { reset: false });
 
-  const PAGE = 50;
-  let filter = $state('');
+  const DEFAULT_PAGE_SIZE = 20;
+  let q = $state('');
+  let registryFilter = $state('');
+  let licenseFilter = $state('');
   let kind = $state<'' | 'source' | 'vocabulary' | 'dataset'>('');
-  let limit = $state(PAGE);
-  const matching = $derived.by(() => {
-    const q = filter.trim().toLowerCase();
-    return sourceCatalog.resources.filter(
-      (r) =>
-        (!kind || r.kind === kind) &&
-        (!q || r.id.toLowerCase().includes(q) || r.title.toLowerCase().includes(q)),
-    );
+  let pageSize = $state(DEFAULT_PAGE_SIZE);
+  let offset = $state(0);
+  let knownRegistries = $state.raw<string[]>([]);
+
+  const registrySuggestions = $derived(
+    catalogRegistrySuggestions(sourceCatalog.resources, knownRegistries),
+  );
+  const licenseSuggestions = $derived(catalogLicenseSuggestions(sourceCatalog.resources));
+
+  const serverQueryActive = $derived(
+    Boolean(q.trim() || registryFilter.trim() || licenseFilter.trim()),
+  );
+  const hasAnyFilter = $derived(serverQueryActive || kind !== '');
+
+  let serverRows = $state.raw<Resource[] | null>(null);
+  let serverHasNext = $state(false);
+  let serverTotal = $state<number | null>(null);
+  let searching = $state(false);
+  let searchError = $state<string | null>(null);
+
+  const searchRuns = new LatestRun();
+  let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+  onDestroy(() => {
+    clearTimeout(debounceTimer);
+    searchRuns.abortAll();
   });
-  const rows = $derived(matching.slice(0, limit));
+
+  async function runServerSearch(nextOffset = offset) {
+    clearTimeout(debounceTimer);
+    if (!serverQueryActive) {
+      searchRuns.abortAll();
+      serverRows = null;
+      serverHasNext = false;
+      serverTotal = null;
+      searching = false;
+      searchError = null;
+      return;
+    }
+    const owns = searchRuns.claim('search');
+    searching = true;
+    searchError = null;
+    const reqOffset = Math.max(0, nextOffset);
+    const reqLimit = pageSize;
+    const reqKind = kind;
+    try {
+      const list = await searchCatalogResources(
+        {
+          q: q.trim() || undefined,
+          registry: registryFilter.trim() || undefined,
+          license: licenseFilter.trim() || undefined,
+          limit: reqKind ? undefined : reqLimit + 1,
+          offset: reqKind ? 0 : reqOffset,
+        },
+        { signal: searchRuns.signal('search') },
+      );
+      if (!owns()) return;
+      if (reqKind) {
+        const filtered = list.resources.filter((r) => r.kind === reqKind);
+        serverTotal = filtered.length;
+        serverHasNext = filtered.length > reqOffset + reqLimit;
+        serverRows = filtered.slice(reqOffset, reqOffset + reqLimit);
+      } else {
+        serverTotal = null;
+        serverHasNext = list.resources.length > reqLimit;
+        serverRows = list.resources.slice(0, reqLimit);
+      }
+    } catch (e) {
+      if (!owns()) return;
+      sourceCatalog.noteFailure(e);
+      searchError = sourceError(e);
+    } finally {
+      if (owns()) searching = false;
+    }
+  }
+
+  function scheduleSearch(immediate = false) {
+    offset = 0;
+    clearTimeout(debounceTimer);
+    if (!serverQueryActive) {
+      void runServerSearch(0);
+      return;
+    }
+    if (immediate) void runServerSearch(0);
+    else debounceTimer = setTimeout(() => void runServerSearch(0), 200);
+  }
+
+  function clearFilters() {
+    q = '';
+    registryFilter = '';
+    licenseFilter = '';
+    kind = '';
+    offset = 0;
+    void runServerSearch(0);
+  }
+
+  function goToOffset(nextOffset: number) {
+    offset = Math.max(0, nextOffset);
+    if (serverQueryActive) void runServerSearch(offset);
+  }
+
+  // Keep active server search results synchronized after catalog refreshes or mutations.
+  $effect(() => {
+    void [sourceCatalog.epoch, sourceCatalog.grants];
+    if (serverQueryActive) untrack(() => void runServerSearch(offset));
+  });
+
+  const localMatching = $derived.by(() =>
+    kind ? sourceCatalog.resources.filter((r) => r.kind === kind) : sourceCatalog.resources,
+  );
+  const rows = $derived(
+    serverQueryActive && serverRows !== null
+      ? serverRows
+      : localMatching.slice(offset, offset + pageSize),
+  );
+  const hasPrev = $derived(offset > 0);
+  const hasNext = $derived(
+    serverQueryActive && serverRows !== null
+      ? serverHasNext
+      : offset + pageSize < localMatching.length,
+  );
+  const knownTotal = $derived(
+    serverQueryActive && serverRows !== null ? serverTotal : localMatching.length,
+  );
+  const pageNumber = $derived(Math.floor(offset / pageSize) + 1);
+  const rangeStart = $derived(rows.length ? offset + 1 : 0);
+  const rangeEnd = $derived(offset + rows.length);
 
   // Each usage read walks the manifests of every dataset. The table asks for the rows it
   // shows, and the figures over all of a large catalog wait for a request.
   const all = $derived(sourceCatalog.resources.map((r) => r.id));
   let everything = $state(false);
-  const wanted = $derived(everything || all.length <= PAGE ? all : rows.map((r) => r.id));
+  const wanted = $derived(
+    everything || all.length <= DEFAULT_PAGE_SIZE ? all : rows.map((r) => r.id),
+  );
   $effect(() => sourceCatalog.readUsage(wanted));
   const usages = $derived(sourceCatalog.usages(all));
   const figures = $derived(storageFigures(usages));
@@ -155,6 +282,7 @@
     onchange={setView}
     items={[
       { id: 'resources', label: 'Resources', count: all.length },
+      { id: 'registries', label: 'External registries' },
       { id: 'datasets', label: 'By dataset' },
       { id: 'tasks', label: 'Tasks', count: active || null },
     ]}
@@ -163,6 +291,8 @@
   <div class="view" role="tabpanel" id="panel-{view}" aria-labelledby="tab-{view}">
     {#if view === 'tasks'}
       <SourceTaskPanel limit={50} />
+    {:else if view === 'registries'}
+      <RegistryBrowser onregistries={(names) => (knownRegistries = names)} />
     {:else}
       <SourceFigures {figures} label="Storage of the sources you can see" />
       {@render coverage()}
@@ -213,27 +343,93 @@
         </section>
       {:else}
         <SourceTaskPanel quiet filter={taskActive} />
-        <div class="page-context">
-          <label class="form-row"
-            >Filter <input
+        <form
+          class="page-context catalog-filters"
+          role="search"
+          aria-label="Search catalog resources"
+          onsubmit={(e) => {
+            e.preventDefault();
+            scheduleSearch(true);
+          }}
+        >
+          <label class="form-row grow"
+            >Search <input
               class="input"
               type="search"
-              bind:value={filter}
-              oninput={() => (limit = PAGE)}
-              placeholder="ID or title"
+              bind:value={q}
+              oninput={() => scheduleSearch(false)}
+              placeholder="ID, title, description, namespace, URL…"
             /></label
           >
           <label class="form-row"
+            >Registry <input
+              class="input"
+              type="search"
+              list="catalog-registry-suggestions"
+              bind:value={registryFilter}
+              oninput={() => scheduleSearch(false)}
+              placeholder="Prefix or URL"
+            /></label
+          >
+          <datalist id="catalog-registry-suggestions">
+            {#each registrySuggestions as r (r)}<option value={r}></option>{/each}
+          </datalist>
+          <label class="form-row"
+            >Licence <input
+              class="input"
+              type="search"
+              list="catalog-license-suggestions"
+              bind:value={licenseFilter}
+              oninput={() => scheduleSearch(false)}
+              placeholder="e.g. CC-BY-4.0"
+            /></label
+          >
+          <datalist id="catalog-license-suggestions">
+            {#each licenseSuggestions as lic (lic)}<option value={lic}></option>{/each}
+          </datalist>
+          <label class="form-row"
             >Kind
-            <select class="select" bind:value={kind} onchange={() => (limit = PAGE)}>
+            <select class="select" bind:value={kind} onchange={() => scheduleSearch(true)}>
               <option value="">All</option>
               <option value="source">Sources</option>
               <option value="vocabulary">Vocabularies</option>
               <option value="dataset">Datasets</option>
             </select></label
           >
-        </div>
+          <label class="form-row"
+            >Per page
+            <select
+              class="select"
+              bind:value={pageSize}
+              onchange={() => {
+                offset = 0;
+                if (serverQueryActive) void runServerSearch(0);
+              }}
+            >
+              <option value={20}>20</option>
+              <option value={50}>50</option>
+              <option value={100}>100</option>
+            </select></label
+          >
+          {#if hasAnyFilter}
+            <button type="button" class="btn sm" onclick={clearFilters}>Clear filters</button>
+          {/if}
+        </form>
+        {#if searchError}
+          <div class="error-box" role="alert">
+            <strong>Catalog search failed.</strong>
+            {searchError}
+            <button type="button" class="btn sm" onclick={() => void runServerSearch(offset)}
+              >Retry</button
+            >
+          </div>
+        {/if}
         <section class="panel" aria-label="Resources">
+          {#if searching}
+            <p class="note faint" role="status">
+              <span class="spinner" aria-hidden="true"></span> Searching catalog…
+            </p>
+          {/if}
           {#if rows.length}
             <div class="table-scroll">
               <table class="data">
@@ -277,15 +473,40 @@
                 </tbody>
               </table>
             </div>
-            {#if matching.length > rows.length}
-              <p class="note">
-                Showing {fmtInt(rows.length)} of {fmtInt(matching.length)}.
-                <button class="btn sm" onclick={() => (limit += PAGE)}>Show more</button>
-              </p>
+            {#if hasPrev || hasNext || (knownTotal !== null && knownTotal > pageSize)}
+              <nav class="pager" aria-label="Catalog pagination">
+                <span class="muted" role="status">
+                  Showing {fmtInt(rangeStart)}–{fmtInt(rangeEnd)}{#if knownTotal !== null}
+                    {' '}of {fmtInt(knownTotal)}{/if} (page {fmtInt(pageNumber)})
+                </span>
+                <div class="pager-buttons">
+                  <button
+                    type="button"
+                    class="btn sm"
+                    disabled={!hasPrev || searching}
+                    onclick={() => goToOffset(offset - pageSize)}>Previous</button
+                  >
+                  <button
+                    type="button"
+                    class="btn sm"
+                    disabled={!hasNext || searching}
+                    onclick={() => goToOffset(offset + pageSize)}>Next</button
+                  >
+                </div>
+              </nav>
             {/if}
-          {:else}
+          {:else if !searching}
             <p class="panel-body faint">
-              {all.length ? 'No resource matches.' : 'The catalog has no resources yet.'}
+              {#if offset > 0}
+                No resources on page {fmtInt(pageNumber)}.
+                <button type="button" class="btn sm" onclick={() => goToOffset(0)}
+                  >Back to first page</button
+                >
+              {:else if hasAnyFilter}
+                No resource matches the current search or filters.
+              {:else}
+                The catalog has no resources yet.
+              {/if}
             </p>
           {/if}
         </section>
@@ -326,5 +547,30 @@
     padding: var(--sp-2) 14px;
     border-top: 1px solid var(--border);
     font-size: var(--fs-sm);
+  }
+  .catalog-filters {
+    align-items: center;
+  }
+  .grow {
+    flex: 1 1 15rem;
+  }
+  .grow > input {
+    min-width: 11rem;
+    flex: 1 1 auto;
+  }
+  .pager {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    padding: var(--sp-2) 14px;
+    border-top: 1px solid var(--border);
+    font-size: var(--fs-sm);
+  }
+  .pager-buttons {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
   }
 </style>

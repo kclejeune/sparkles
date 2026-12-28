@@ -5,6 +5,7 @@ import { render } from 'svelte/server';
 import Layout from '../routes/sources/+layout.svelte';
 import Index from '../routes/sources/+page.svelte';
 import MirrorDialog from './components/sources/MirrorDialog.svelte';
+import RegistryBrowser from './components/sources/RegistryBrowser.svelte';
 import SourceDetail from './components/sources/SourceDetail.svelte';
 import SourceTaskCard from './components/sources/SourceTaskCard.svelte';
 import VersionDetail from './components/sources/VersionDetail.svelte';
@@ -82,6 +83,13 @@ describe('a reader', () => {
     const html = render(SourceTaskCard, { props: { task: sourceTask() } }).body;
     expect(html).toContain('1.0 KiB of 4.0 KiB received');
     expect(buttons(html)).toEqual([]);
+  });
+
+  it('sees a read-only notice on the external registries browser without mutating controls', () => {
+    const html = render(RegistryBrowser).body;
+    expect(html).toContain('read-only');
+    expect(html).toContain('read-write catalog grant');
+    expect(html).toContain('disabled');
   });
 });
 
