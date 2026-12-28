@@ -294,8 +294,8 @@ impl Dataset {
         self.admin_send(request).await
     }
 
-    /// What applying `commit` of the branch `source` to `branch` would do. The target is
-    /// `main` when `branch` is `None`.
+    /// What applying `commit` of the branch `source` to `branch` would do.
+    /// The target defaults to the handle's branch, or `main` for an unqualified handle.
     pub async fn preview_cherry_pick(
         &self,
         source: &str,
@@ -305,7 +305,7 @@ impl Dataset {
     ) -> Result<MergeResult> {
         let mut request = self.admin(&routes::CHERRY_PICK, &[], &options.call)?;
         request.param("source", source);
-        select_commit(&mut request, commit, branch);
+        select_commit(&mut request, commit, branch)?;
         self.merge_preview(request, &options.body()).await
     }
 
@@ -319,12 +319,13 @@ impl Dataset {
     ) -> Result<Req> {
         refuse_dry_run(body.dry_run)?;
         let mut request = self.admin(op, &[], &options.call)?;
-        select_commit(&mut request, commit, branch);
+        select_commit(&mut request, commit, branch)?;
         request.body(json_body(body)?);
         Ok(request)
     }
 
-    /// Apply one commit of the branch `source` to `branch`, `main` when it is `None`.
+    /// Apply one commit of the branch `source` to `branch`.
+    /// The target defaults to the handle's branch, or `main` for an unqualified handle.
     pub async fn cherry_pick(
         &self,
         source: &str,
@@ -361,11 +362,12 @@ impl Dataset {
         options: &PickPreviewOptions,
     ) -> Result<MergeResult> {
         let mut request = self.admin(&routes::REVERT, &[], &options.call)?;
-        select_commit(&mut request, commit, branch);
+        select_commit(&mut request, commit, branch)?;
         self.merge_preview(request, &options.body()).await
     }
 
-    /// Undo one commit with a new commit on `branch`, `main` when it is `None`.
+    /// Undo one commit with a new commit on `branch`.
+    /// The target defaults to the handle's branch, or `main` for an unqualified handle.
     pub async fn revert(
         &self,
         commit: &str,
@@ -391,11 +393,12 @@ impl Dataset {
     }
 }
 
-fn select_commit(request: &mut Req, commit: &str, branch: Option<&str>) {
+fn select_commit(request: &mut Req, commit: &str, branch: Option<&str>) -> Result<()> {
     request.param("commit", commit);
     if let Some(branch) = branch {
-        request.param("branch", branch);
+        request.select_branch(branch)?;
     }
+    Ok(())
 }
 
 impl ConflictReport {

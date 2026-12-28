@@ -34,6 +34,9 @@ impl Deref for Dataset {
 
 impl Client {
     /// A dataset of the server. Nothing is sent until it is used.
+    /// Use `books@review` to select a branch. Operations on the owner or with
+    /// branches named in the body, such as branch creation and merge, require
+    /// the unqualified name `books` and otherwise return [`Error::Config`].
     pub fn dataset(&self, name: impl Into<String>) -> Dataset {
         let name = name.into();
         let url = |op: &routes::Op| {

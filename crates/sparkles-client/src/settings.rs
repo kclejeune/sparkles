@@ -73,7 +73,7 @@ impl Dataset {
         }
         let mut request = self.admin(op, &[("kind", kind)], &options.call)?;
         if let Some(branch) = &options.branch {
-            request.param("branch", branch.clone());
+            request.select_branch(branch)?;
         }
         if let (Some(etag), false) = (&options.if_match, request.safe) {
             request.header("If-Match", etag.clone());

@@ -917,6 +917,75 @@ const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
     .remove(b'~');
 
 impl Op {
+    /// Only operations that select a branch from the query can use a qualified
+    /// handle. For instance, merge takes its target from the body, whereas
+    /// cherry-pick and revert read their target from the query.
+    fn accepts_branch(&self, params: &[(&str, &str)]) -> bool {
+        match self.id {
+            "getSettings" | "putSettings" | "patchSettings" | "resetSettings" => {
+                let kind = params
+                    .iter()
+                    .find(|(key, _)| *key == "kind")
+                    .map(|(_, value)| *value);
+                match kind {
+                    // The inherited codec is branch-specific, but edits affect the owner.
+                    Some("index") => self.method == Method::GET,
+                    Some(
+                        "compaction" | "describe" | "ontology-auto" | "prefixes" | "rdfs"
+                        | "reason-auto" | "reason-query" | "retention" | "validation",
+                    ) => true,
+                    _ => false,
+                }
+            }
+            "explainPost"
+            | "nativePatchPost"
+            | "nativeUpload"
+            | "runStoredQueryPost"
+            | "listCommits"
+            | "getCommit"
+            | "nativeGetDatasetStats"
+            | "getSchema"
+            | "nativeBackupNquads"
+            | "listDatasetBackups"
+            | "nativeCompactDataset"
+            | "getVectorIndex"
+            | "getGeoIndex"
+            | "getTextIndex"
+            | "listSnapshots"
+            | "createSnapshot"
+            | "deleteSnapshot"
+            | "getSnapshot"
+            | "diff"
+            | "changes"
+            | "cloneDataset"
+            | "cherryPick"
+            | "revert"
+            | "textSearch"
+            | "setTextIndex"
+            | "deleteTextIndex"
+            | "rebuildTextIndex"
+            | "getVectorIndexes"
+            | "putVectorIndex"
+            | "deleteVectorIndex"
+            | "rebuildVectorIndex"
+            | "linkEntities"
+            | "recallFacts"
+            | "getReasoning"
+            | "reason"
+            | "clearReasoning"
+            | "explainInference"
+            | "nativeShacl"
+            | "shex"
+            | "getTiering"
+            | "searchOntology"
+            | "diffOntology"
+            | "classifyOntology"
+            | "justifyFinding"
+            | "extractOntologyModule" => true,
+            _ => false,
+        }
+    }
+
     /// Fill each path segment and select the branch in the query on native routes.
     /// The protocol routes accept the entire dataset@branch as their first segment.
     pub fn fill(&self, params: &[(&str, &str)]) -> Result<String, String> {
@@ -942,9 +1011,8 @@ impl Op {
                 if dataset.is_empty() || selected.is_empty() || selected.contains('@') {
                     return Err(format!("{}: invalid dataset@branch", self.id));
                 }
-                // Dataset deletion removes the owner regardless of the selected branch.
-                if self.id == DELETE_DATASET.id {
-                    return Err("dataset deletion requires an unqualified dataset name".into());
+                if !self.accepts_branch(params) {
+                    return Err(format!("{} requires an unqualified dataset name", self.id));
                 }
                 value = dataset;
                 branch = Some(selected);
@@ -978,6 +1046,59 @@ mod tests {
         let text =
             std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("reading {}: {e}", p.display()));
         serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn qualified_handles_follow_the_server_branch_selectors() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../sparkles-runtime/src/http/operations.json");
+        let catalog: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let bindings = catalog["bindings"].as_array().unwrap();
+        for op in ALL
+            .iter()
+            .filter(|op| op.path.starts_with("/api/v1/datasets/{ds}"))
+        {
+            let binding = bindings.iter().find(|b| b["operationId"] == op.id).unwrap();
+            let selector = |id: &Value| {
+                catalog["actions"][id.as_str().unwrap()]["branch"]
+                    .as_str()
+                    .unwrap()
+            };
+            let check = |kind: &str, scope: &str| {
+                let params = [
+                    ("ds", "books@review"),
+                    ("kind", kind),
+                    ("name", "item"),
+                    ("reference", "7"),
+                ];
+                let result = op.fill(&params);
+                let selected = matches!(scope, "query" | "target-query")
+                    || (scope == "query-read-main-owner" && op.method == Method::GET);
+                if selected {
+                    assert!(
+                        result.unwrap().ends_with("?branch=review"),
+                        "{} {kind}",
+                        op.id
+                    );
+                } else {
+                    assert!(
+                        result.unwrap_err().contains("unqualified dataset"),
+                        "{} {kind}",
+                        op.id
+                    );
+                }
+            };
+            match selector(&binding["actionId"]) {
+                "per-kind" => {
+                    for (kind, settings) in catalog["datasetSettings"].as_object().unwrap() {
+                        if let Some(action) = settings["methods"].get(op.method.as_str()) {
+                            check(kind, selector(action));
+                        }
+                    }
+                }
+                scope => check("", scope),
+            }
+        }
     }
 
     #[test]

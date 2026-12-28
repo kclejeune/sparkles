@@ -175,6 +175,18 @@ impl Req {
         self
     }
 
+    /// A dataset@branch handle may already have selected the branch in the URL.
+    pub(crate) fn select_branch(&mut self, branch: &str) -> Result<()> {
+        if let Some((_, selected)) = self.url.query_pairs().find(|(key, _)| key == "branch") {
+            if selected != branch {
+                return Err(Error::config("branch option conflicts with dataset@branch"));
+            }
+        } else {
+            self.param("branch", branch);
+        }
+        Ok(())
+    }
+
     pub(crate) fn header(&mut self, k: &str, v: impl Into<String>) -> &mut Self {
         if let Some(op) = self.op {
             debug_assert!(

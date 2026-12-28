@@ -8,8 +8,8 @@ use axum::response::Response;
 use oxrdf::{Literal, NamedNode, Term, Triple};
 use serde_json::{Value, json};
 use sparkles_client::admin_types::{
-    AutoReasonRequest, BranchPatch, BranchSettings, CloneRequest, CompactionPolicy, ConflictReport,
-    InferenceExplainRequest, InferenceExplainRequestTriple, LinkEntitiesRequest,
+    AutoReasonRequest, BranchCreate, BranchPatch, BranchSettings, CloneRequest, CompactionPolicy,
+    ConflictReport, InferenceExplainRequest, InferenceExplainRequestTriple, LinkEntitiesRequest,
     LinkEntitiesRequestMentionsItem, MergeRequest, PickRequest, QueryReasoningSetting,
     QuotaRequest, RdfTerm, RdfsRequest, RdfsStatus, ReasonRequest, RecallRequest,
     ShexReportResultsItemShape, TextConfig, TextStatus, ValidationConfig, ValidationStatus,
@@ -222,6 +222,91 @@ async fn change_feeds_clones_and_branches() {
         mock.request().line,
         "DELETE /api/v1/datasets/ds/branches/old?releaseHolds=true"
     );
+}
+
+#[tokio::test]
+async fn qualified_handles_refuse_owner_operations_before_dispatch() {
+    let (client, mock) = start().await;
+    let ds = client.dataset("books@review");
+    let options = AdminOptions::new();
+    let settings = SettingsOptions::new();
+    let merge = MergeRequest::new("topic");
+    for error in [
+        ds.merge(&merge, &options).await.unwrap_err(),
+        ds.merge_async(&merge, &options).await.unwrap_err(),
+        ds.preview_merge("topic", &MergePreviewOptions::new())
+            .await
+            .unwrap_err(),
+        ds.create_branch(&BranchCreate::new("draft"))
+            .await
+            .unwrap_err(),
+        ds.delete_branch("draft").await.unwrap_err(),
+        ds.update_branch("draft", &BranchPatch::default(), &options)
+            .await
+            .unwrap_err(),
+        ds.update_branch_settings(&BranchSettings::default(), &options)
+            .await
+            .unwrap_err(),
+        ds.delete_stored_query("report").await.unwrap_err(),
+        ds.clear_quota(&options).await.unwrap_err(),
+        ds.put_settings("index", &json!({}), &settings)
+            .await
+            .unwrap_err(),
+        ds.reset_settings("assistant", None, &settings)
+            .await
+            .unwrap_err(),
+        client.delete_dataset("books@review").await.unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, Error::Config(ref message) if message.contains("unqualified dataset")),
+            "{error:?}"
+        );
+    }
+    assert!(mock.lines().is_empty());
+}
+
+#[tokio::test]
+async fn qualified_handles_reconcile_explicit_branch_selectors() {
+    let (client, mock) = start().await;
+    let ds = client.dataset("books@review");
+    let options = AdminOptions::new();
+    let pick = PickRequest::default();
+    mock.reply(200, MERGED);
+    ds.revert("7", Some("review"), &pick, &options)
+        .await
+        .unwrap();
+    assert_eq!(
+        mock.request().line,
+        "POST /api/v1/datasets/books/revert?branch=review&commit=7"
+    );
+    mock.reply(200, MERGED);
+    ds.cherry_pick("topic", "7", None, &pick, &options)
+        .await
+        .unwrap();
+    assert_eq!(
+        mock.request().line,
+        "POST /api/v1/datasets/books/cherry-pick?branch=review&commit=7&source=topic"
+    );
+    mock.reply(200, SETTINGS);
+    ds.settings_kind("index", &SettingsOptions::new().branch("review"))
+        .await
+        .unwrap();
+    assert_eq!(
+        mock.request().line,
+        "GET /api/v1/datasets/books/settings/index?branch=review"
+    );
+
+    mock.reply(400, "{}");
+    assert!(matches!(
+        ds.revert("7", Some("main"), &pick, &options).await,
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        ds.settings_kind("index", &SettingsOptions::new().branch("main"))
+            .await,
+        Err(Error::Config(_))
+    ));
+    assert!(mock.lines().is_empty());
 }
 
 #[tokio::test]
