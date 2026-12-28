@@ -6,7 +6,10 @@ The [gate](../scripts/check-tla.py) runs each model and a seeded fault with
 everystate and TLC. It checks the generated and distinct state counts and
 search depth, then requires exit 12, the named invariant and the expected
 counterexample from both checkers. Each Rust test records fresh observations
-for `everystate conform`. Missing traces fail the gate.
+for `everystate conform`. The [trace checks](../scripts/check-tla-traces.py)
+require each scenario's action sequence and terminal state before replay.
+For each live trace the gate also checks that every shorter prefix and a
+trace with a wrong terminal state fail those requirements.
 
 ## Running the gate
 

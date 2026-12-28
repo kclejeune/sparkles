@@ -192,4 +192,8 @@ successful ticket despite a failed sync. The [live test](../../../crates/sparkle
 checks a publisher overlapping a two-commit fence. It reopens four images
 covering success, a short write and both outcomes for the dirty suffix
 after a sync error. The gate checks the backup and group traces with
-`everystate conform` without hidden steps.
+`everystate conform` without hidden steps. Before replay, the
+[trace checks](../../../scripts/check-tla-traces.py) require each of the
+twelve scenarios to reach its expected outcome through the prescribed
+actions. The gate tests every shorter prefix and a wrong final observation
+for each scenario.
