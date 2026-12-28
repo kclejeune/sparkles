@@ -818,6 +818,50 @@ class ReleasePreflight(unittest.TestCase):
         for package in ("sparkles", "sparkles-cli", "image", "image-ocr"):
             self.assertRegex(nix, rf"for package in [\w -]*\b{package}\b")
 
+    def test_only_remote_docker_jobs_can_request_namespace_identity(self):
+        workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
+        jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  \S|\Z)", workflow.split("\njobs:\n")[1]))
+        docker = jobs["images"]
+        self.assertEqual(workflow.count("id-token: write"), 1)
+        self.assertIn("contents: read\n      id-token: write", docker)
+        self.assertIn("permissions: *builder-oidc", jobs["images-arm"])
+        self.assertIn("if: *remote-images", jobs["images-arm"])
+        self.assertIn("env: *remote-buildx", jobs["images-arm"])
+        for action in ("nscloud-setup", "nscloud-setup-buildx-action"):
+            self.assertRegex(docker, rf"namespacelabs/{action}@[0-9a-f]{{40}} # v[.0-9]+\n"
+                             r"        if: env.REMOTE_BUILDX == 'true'")
+        self.assertIn("if: env.REMOTE_BUILDX != 'true'", docker)
+        self.assertIn("!inputs.github-hosted && (github.event_name != 'pull_request' || "
+                      "github.event.pull_request.head.repo.full_name == github.repository) && "
+                      "startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')", docker)
+        self.assertIn("inputs.github-hosted || (github.event_name == 'pull_request' && "
+                      "github.event.pull_request.head.repo.full_name != github.repository) || "
+                      "!startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')", jobs["images-local"])
+        self.assertIn("if: *local-images", jobs["images-local-arm"])
+        for suffix, arch, producer in (("", "amd64", "build"), ("-arm", "arm64", "linux")):
+            local = jobs["images-local" + suffix]
+            self.assertIn(f"needs: {producer}", local)
+            self.assertIn(f"strategy: *images-{arch}", local)
+            self.assertIn("steps: *images-steps", local)
+            self.assertNotIn("permissions:", local)
+            self.assertNotIn("remote-buildx", local)
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.nix-image", jobs["nix-image"])
+        self.assertNotIn("schedule", jobs["nix-image"])
+        caller = (ROOT / ".github/workflows/release.yml").read_text().split("\n  candidates:\n")[1].split("\n  images:\n")[0]
+        self.assertIn("github-hosted: true", caller)
+        self.assertIn("id-token: write", caller)
+
+    def test_remote_builder_exports_for_native_smoke_tests(self):
+        workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
+        docker = workflow.split("\n  images:\n")[1].split("\n  images-arm:\n")[0]
+        self.assertEqual(docker.count('docker buildx build --platform "linux/$ARCH"'), 2)
+        commands = ['--output "type=oci,dest=$file"', 'skopeo copy "oci-archive:$file" "docker-daemon:sparkles:test$suffix"',
+                    'scripts/server_image.py "sparkles:test$suffix"', '--load --tag "sparkles:bookworm$suffix"',
+                    'scripts/server_image.py "sparkles:bookworm$suffix"', 'name: server-images-']
+        positions = [docker.index(command) for command in commands]
+        self.assertEqual(positions, sorted(positions))
+        self.assertNotIn("--push", docker)
+
     def test_cargo_target_caches_are_kept_apart_by_debian_release(self):
         stages = re.split(r"(?m)^FROM ", (ROOT / "Dockerfile").read_text())
         caching = [stage for stage in stages if "id=sparkles-target-" in stage]
@@ -1195,7 +1239,7 @@ for arg in sys.argv:
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048'", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}", workflow)
         self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["30", "120", "180", "180", "180",
-                         "10", "10", "10", "10", "330", "180", "20", "30", "30", "330"])
+                         "10", "10", "10", "10", "330", "180", "20", "30", "30", "30", "30", "330"])
         self.assertLess(workflow.index("scripts/server_preflight.py capacity"),
                         workflow.index("actions-rust-lang/setup-rust-toolchain"))
         self.assertLess(workflow.index("scripts/server_preflight.py capacity"),
@@ -1221,7 +1265,6 @@ for arg in sys.argv:
         self.assertNotIn("CARGO_TARGET_DIR", workflow)
         self.assertNotIn("--target-dir", workflow)
         self.assertIn("backend: local", workflow)
-        self.assertNotIn("id-token", workflow)
         self.assertIn("version: 2.5.1", workflow)
 
 

@@ -56,7 +56,14 @@ jobs:
 
   candidates:
     needs: preflight
+    # The reusable workflow declares OIDC for its remote builder jobs.
+    # The local jobs selected here have only contents: read.
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/server-artifacts.yml
+    with:
+      github-hosted: true
 
   images:
     needs: [preflight, candidates, advisories]

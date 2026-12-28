@@ -49,7 +49,11 @@ on:
   workflow_dispatch:
     inputs:
       github-hosted:
-        description: Use GitHub's runner even when SPARKLES_RUNNER_LARGE is set
+        description: Use GitHub runners and local Docker builders
+        type: boolean
+        default: false
+      nix-image:
+        description: Also build and test the Nix binaries and OCI images
         type: boolean
         default: false
 
@@ -419,9 +423,17 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  # Keep each smoke test on the native GitHub runner. Only the remote
+  # builder jobs can request an OIDC token. Release calls select local builds.
   images:
     needs: build
-    strategy:
+    if: &remote-images ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-') }}
+    permissions: &builder-oidc
+      contents: read
+      id-token: write
+    env: &remote-buildx
+      REMOTE_BUILDX: 'true'
+    strategy: &images-amd64
       fail-fast: false
       matrix:
         include:
@@ -435,7 +447,14 @@ jobs:
         with:
           name: server-candidate-${{ matrix.target }}
           path: .artifacts/dist
+      - uses: namespacelabs/nscloud-setup@df198f982fcecfb8264bea3f1274b56a61b6dfdc # v0.0.12
+        if: env.REMOTE_BUILDX == 'true'
+      - uses: namespacelabs/nscloud-setup-buildx-action@d059ed7184f0bc7c8b27e8810cea153d02bcc6dd # v0.0.23
+        if: env.REMOTE_BUILDX == 'true'
+        with:
+          load-to-docker: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        if: env.REMOTE_BUILDX != 'true'
       - name: Build and test both image variants without publishing
         env:
           TARGET: ${{ matrix.target }}
@@ -449,13 +468,13 @@ jobs:
             --checksums .artifacts/dist/SHA256SUMS --version "$version" --target "$TARGET" --out .artifacts/verified
           for suffix in '' -ocr; do
             file=".artifacts/image-$ARCH$suffix.tar"
-            docker buildx build --build-context "server-dist=.artifacts/verified/$stem" \
+            docker buildx build --platform "linux/$ARCH" --build-context "server-dist=.artifacts/verified/$stem" \
               --label "org.opencontainers.image.version=$version" --label "org.opencontainers.image.revision=$GITHUB_SHA" \
               --target "distribution$suffix" --provenance=false --output "type=oci,dest=$file" .
             skopeo copy "oci-archive:$file" "docker-daemon:sparkles:test$suffix"
             python3 scripts/server_image.py "sparkles:test$suffix" "$version" ${suffix:+--ocr}
             # Debian 12 stays a supported base of the Dockerfile. It is tested and not uploaded.
-            docker buildx build --build-context "server-dist=.artifacts/verified/$stem" \
+            docker buildx build --platform "linux/$ARCH" --build-context "server-dist=.artifacts/verified/$stem" \
               --build-arg DEBIAN_RELEASE=bookworm --target "distribution$suffix" --provenance=false \
               --load --tag "sparkles:bookworm$suffix" .
             python3 scripts/server_image.py "sparkles:bookworm$suffix" "$version" ${suffix:+--ocr}
@@ -471,7 +490,10 @@ jobs:
 
   images-arm:
     needs: linux
-    strategy:
+    if: *remote-images
+    permissions: *builder-oidc
+    env: *remote-buildx
+    strategy: &images-arm64
       fail-fast: false
       matrix:
         include:
@@ -480,11 +502,25 @@ jobs:
     timeout-minutes: 30
     steps: *images-steps
 
-  # The flake's release binaries and OCI images. Every event evaluates them for both Linux
-  # systems, which takes minutes and finds a broken packaging change. Only scheduled and
-  # manual runs build them, since a cold build takes most of the time limit. release.yml
-  # publishes the images of the `images` job, never these.
+  images-local:
+    needs: build
+    if: &local-images ${{ inputs.github-hosted || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || !startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-') }}
+    strategy: *images-amd64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps: *images-steps
+
+  images-local-arm:
+    needs: linux
+    if: *local-images
+    strategy: *images-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps: *images-steps
+
+  # Only the Docker archives above feed the release workflow.
   nix-image:
+    if: github.event_name == 'workflow_dispatch' && inputs.nix-image
     strategy:
       fail-fast: false
       matrix:
@@ -513,12 +549,10 @@ jobs:
             echo
           done
       - name: Free disk space
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
           df -h /
       - name: Build and check the release binaries
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
           for package in sparkles sparkles-cli; do
@@ -526,7 +560,6 @@ jobs:
             test "$(".artifacts/nix/$package/bin/sparkles" --version)" = "sparkles $version"
           done
       - name: Build and test both image variants without publishing
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
@@ -538,7 +571,6 @@ jobs:
             python3 scripts/server_image.py "sparkles:$version$suffix" "$version" ${suffix:+--ocr}
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         with:
           name: nix-images-${{ matrix.platform }}
           path: .artifacts/nix-images/*
