@@ -17,12 +17,10 @@ virtual graph or compute on demand. For everyday CLI workflows, see
 
 Five algorithmic optimizations replace redundant derivations across transitive closures,
 property chains, and disjunctive ontologies with condensed reachability, worker-local
-contexts, reduced automata, parallel preparation, and batched link delivery.
-
-![Time saved in five Sparkles comparisons. RL closure operators saved 92.9%, EL classification changes 90.4%, Horn automata reduction 75.3%, parallel EL processing 56.9% and batched Horn links 46.4%.](../../images/owl-reasoning-impact.svg)
-
-Each bar compares two Sparkles builds on the same host and workload (percentages are not
-additive; see linked benchmark reports for full regressions and limits):
+contexts, reduced automata, parallel preparation, and batched link delivery. Peer
+comparisons against ELK, Konclude, Whelk, HermiT, Nemo, and Ontop appear in
+[OWL 2 EL](../../benchmarks/owl-el.md), [OWL 2 DL](../../benchmarks/owl-dl.md), and
+[OWL 2 RL and QL](../../benchmarks/owl-rl-ql.md).
 
 - **Direct reachability and `owl:sameAs` union-find in RL:** overlapping transitive paths
   such as `partOf` cause naive semi-naive joins to re-derive identical pairs. Sparkles

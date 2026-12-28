@@ -8,21 +8,13 @@ Sparkles classifies the Gene Ontology's 51,986 classes in 77 ms (post-parse, 8 t
 
 Reference suites run each engine alone on Forge (Intel Core i5-13500, 16 GiB RAM, NVMe SSD, 12 GiB cap unless noted) with result caches off and verified answers ([reference setup](benchmarks/reference/README.md)). Non-Forge runs and exceptions without isolation or archived commits are labeled explicitly. For engine capabilities and non-measured peers, see [Engine comparison](COMPARISON.md).
 
-## Visual overview
-
-### Warm SPARQL latency at 10.5M triples
+## Warm SPARQL latency at 10.5M triples
 
 ![Warm HTTP query medians across 28 synthetic SPARQL queries at 10.5M triples on Forge on a logarithmic scale where lower is faster: Sparkles holds the lowest plotted median on all 28 plotted queries.](benchmarks/synthetic/figures/10.5m-warm.svg)
 
 On Forge (12 GiB cap, warm HTTP including ~3.5 ms client startup), Sparkles holds the lowest plotted median on all 28 synthetic queries (27 of 28 warm means in the recovered table), ahead of QLever on all 28 (median 3.8x), Fuseki on all 27 default-stack completions and all 28 in the recovered table with a 256 MiB JVM stack, and Oxigraph with 26 wins and 2 ties (median 100x). Sparkles ties Fluree within 10% on recovered `count-all` and `distinct-obj` and ties Oxigraph on `path-plus` and `values-star`.
 
 Omitted points cover Fluree's `count-all` (recovered separately), Fluree's `optional-chain` (OOM-killed at 12 GiB) plus its 14 later unchecked queries, and Fuseki's `knows-reach`, which errored on the default JVM stack in the generated table. See [synthetic methodology](benchmarks/synthetic/README.md), [synthetic results](benchmarks/synthetic/RESULTS.md), and the [1.05M warm chart](benchmarks/synthetic/figures/1.05m-warm.svg).
-
-### Reasoning speedups on OWL workloads
-
-![Percentage of earlier Sparkles wall time saved on five OWL reasoning workloads on Forge and Atlas, from 46.4% on batched Horn links for ORE 8737 saturation at 4 threads to 92.9% on RL closure operators for OWL2Bench U1 query 7.](images/owl-reasoning-impact.svg)
-
-Each bar compares two Sparkles builds on a different EL, Horn, or RL stage, so percentages are not additive and linked reports include regressions ([Reasoning and validation engine](reference/architecture/reasoning-engine.md#core-execution-time-reductions)): [OWL2Bench Q7](benchmarks/reasoning/RESULTS.md#query-time-closure-operators-on-owl2bench) on Forge (117.4 s to 8.39 s), ORE 1559 (8,099 to 781 ms, 8T, Atlas), ChEBI lite (912 to 393 ms, 8T, Forge), [ORE 9654](benchmarks/el-classification/RESULTS.md#reduced-automata-of-the-horn-rules) (3,088 to 762 ms, 1T, Forge), and [ORE 8737](benchmarks/el-classification/RESULTS.md#link-products-in-runs) saturation (25.2 to 13.5 s; 14.0 s full classification, 4T, Atlas). Peer comparisons against ELK 0.6.0, Konclude 0.7.0-1138, HermiT 1.4.5.519, Nemo 0.10.1, and Ontop 5.5.0 follow below.
 
 ## Workload summaries
 

@@ -10,20 +10,13 @@ import DotPlotChart from "./DotPlotChart.astro";
 import { getInlineChart } from "../lib/benchmark-charts";
 import { splitInlineChartHtml } from "../lib/docs-source";
 
-interface Props {
-  entryId: string;
-}
-
-const { entryId } = Astro.props;
 const renderedHtml = await Astro.slots.render("default");
 const parts = splitInlineChartHtml(renderedHtml);
 ---
 
 {parts.map((part) => {
   if (part.kind === "html") return <Fragment set:html={part.html} />;
-  const inline = getInlineChart(part.id, undefined, {
-    includeLinks: !(part.id === "owl-reasoning-impact" && entryId === "internals/reasoning"),
-  });
+  const inline = getInlineChart(part.id);
   return (
     <div class="not-prose my-6">
       {inline.kind === "dotplot" ? (

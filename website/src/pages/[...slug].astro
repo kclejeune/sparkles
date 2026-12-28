@@ -116,7 +116,7 @@ const hasInlineCharts = (entry.rendered?.html ?? "").includes("data-sp-inline-ch
     {entry.id === "features/ui-tour" && <UiGallery />}
   </Fragment>
   {hasInlineCharts ? (
-    <InlineChartContent entryId={entry.id}>
+    <InlineChartContent>
       <Content components={components} />
     </InlineChartContent>
   ) : (

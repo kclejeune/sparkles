@@ -290,7 +290,6 @@ const BENCHMARKS: TopSection = {
       pages: [
         workload("bindings", "Language bindings"),
         workload("natural-language", "Natural language (Ask)"),
-        workload("web-ui-scale", "Web UI at scale"),
       ],
     },
   ],

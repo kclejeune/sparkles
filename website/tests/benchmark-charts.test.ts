@@ -13,7 +13,6 @@ import {
   BENCHMARK_CHART_PAGE_IDS,
   CHART_DATA_SOURCES,
   barWidthPercent,
-  buildOwlReasoningImpactChart,
   buildSyntheticDotPlotChart,
   chartMarkdown,
   getBenchmarkCharts,
@@ -66,7 +65,7 @@ describe("benchmark-charts extraction", () => {
     ).map((p) => p.id);
 
     assert.deepEqual([...BENCHMARK_CHART_PAGE_IDS].sort(), [...chartPages].sort());
-    assert.equal(BENCHMARK_CHART_PAGE_IDS.length, 21);
+    assert.equal(BENCHMARK_CHART_PAGE_IDS.length, 20);
   });
 
   test("extracts valid non-empty charts with finite values and valid links on every page", () => {
@@ -163,7 +162,7 @@ describe("benchmark-charts extraction", () => {
     assert.ok(Math.abs(dlOverviewHorn.bars.find((b) => b.label === "HermiT 1.4.5 (1T)")!.value - 390.63) < 0.1);
 
     const dlOverviewIncr = allOverview.find((c) => c.id === "overview-dl-incremental")!;
-    assert.equal(dlOverviewIncr.bars.find((b) => b.label === "Kept edit (1T)")!.value, 57.43);
+    assert.equal(dlOverviewIncr.bars.find((b) => b.label === "Kept incremental (default, 1T)")!.value, 57.43);
     assert.equal(dlOverviewIncr.bars.find((b) => b.label === "Fresh rebuild (1T)")!.value, 2241.88);
 
     const spatial = getBenchmarkCharts("benchmarks/spatial")!;
@@ -174,7 +173,7 @@ describe("benchmark-charts extraction", () => {
     assert.equal(knn.bars.find((b) => b.label === "Without index")!.value, 492.5);
 
     assert.ok(getBenchmarkCharts("benchmarks/engine"));
-    assert.ok(getBenchmarkCharts("benchmarks/web-ui-scale"));
+    assert.equal(getBenchmarkCharts("benchmarks/web-ui-scale"), undefined);
   });
 
   test("extracts verified OWL 2 EL, OWL 2 DL and OWL 2 RL/QL benchmark charts across the three profile routes", () => {
@@ -273,26 +272,35 @@ describe("benchmark-charts extraction", () => {
     assert.ok(Math.abs(ore10073.bars.find((b) => b.label === "HermiT (1T)")!.value - 3499.7) < 0.5);
 
     const incrTbox = allDlCharts.find((c) => c.id === "dl-incr-horn-tbox")!;
-    assert.equal(incrTbox.bars.find((b) => b.label === "Kept edit (1T)")!.value, 57.43);
+    assert.equal(incrTbox.bars.find((b) => b.label === "Kept incremental (default, 1T)")!.value, 57.43);
     assert.equal(incrTbox.bars.find((b) => b.label === "Fresh rebuild (1T)")!.value, 2241.88);
-    assert.equal(incrTbox.bars.find((b) => b.label === "Kept edit (4T)")!.value, 69.72);
+    assert.equal(incrTbox.bars.find((b) => b.label === "Kept incremental (default, 4T)")!.value, 69.72);
     assert.equal(incrTbox.bars.find((b) => b.label === "Fresh rebuild (4T)")!.value, 881.98);
 
     const incrAbox = allDlCharts.find((c) => c.id === "dl-incr-horn-abox")!;
-    assert.equal(incrAbox.bars.find((b) => b.label === "Kept edit (1T)")!.value, 57.53);
+    assert.equal(incrAbox.bars.find((b) => b.label === "Kept incremental (default, 1T)")!.value, 57.53);
     assert.equal(incrAbox.bars.find((b) => b.label === "Fresh rebuild (1T)")!.value, 2179.25);
 
     const incrCounting = allDlCharts.find((c) => c.id === "dl-incr-counting")!;
-    assert.equal(incrCounting.bars.find((b) => b.label === "ALCHIQ kept")!.value, 2.09);
-    assert.equal(incrCounting.bars.find((b) => b.label === "ALCHIQ fresh")!.value, 10.36);
-    assert.equal(incrCounting.bars.find((b) => b.label === "Tier D kept")!.value, 3.05);
-    assert.equal(incrCounting.bars.find((b) => b.label === "Tier D fresh")!.value, 9.91);
+    assert.equal(incrCounting.bars.find((b) => b.label === "ALCHIQ kept (default)")!.value, 2.09);
+    assert.equal(incrCounting.bars.find((b) => b.label === "ALCHIQ fresh rebuild")!.value, 10.36);
+    assert.equal(incrCounting.bars.find((b) => b.label === "Tier D kept (default)")!.value, 3.05);
+    assert.equal(incrCounting.bars.find((b) => b.label === "Tier D fresh rebuild")!.value, 9.91);
 
     const keptRestart = allDlCharts.find((c) => c.id === "dl-kept-restart")!;
     assert.equal(keptRestart.direction, "lower");
-    assert.ok(keptRestart.bars.find((b) => b.label === "GO reload (52k)")!.value < keptRestart.bars.find((b) => b.label === "GO cold classify")!.value);
-    assert.ok(keptRestart.bars.find((b) => b.label === "ChEBI reload (238k)")!.value < keptRestart.bars.find((b) => b.label === "ChEBI cold classify")!.value);
-    assert.ok(keptRestart.bars.find((b) => b.label === "SNOMED reload (370k)")!.value < keptRestart.bars.find((b) => b.label === "SNOMED cold classify")!.value);
+    assert.ok(
+      keptRestart.bars.find((b) => b.label === "GO · SPKCLSF reload (default)")!.value <
+        keptRestart.bars.find((b) => b.label === "GO · cold classify (uncached)")!.value,
+    );
+    assert.ok(
+      keptRestart.bars.find((b) => b.label === "ChEBI · SPKCLSF reload (default)")!.value <
+        keptRestart.bars.find((b) => b.label === "ChEBI · cold classify (uncached)")!.value,
+    );
+    assert.ok(
+      keptRestart.bars.find((b) => b.label === "SNOMED · SPKCLSF reload (default)")!.value <
+        keptRestart.bars.find((b) => b.label === "SNOMED · cold classify (uncached)")!.value,
+    );
   });
 
   test("every multi-engine comparison chart cites its actual next-best performing peer in its badge", () => {
@@ -415,8 +423,8 @@ describe("benchmark-charts extraction", () => {
     );
     const rlIncr = incrTab.charts.find((c) => c.id === "reas-incr-rl")!;
     assert.equal(rlIncr.scale, "log");
-    assert.equal(rlIncr.bars.find((b) => b.label === "Change (1k)")!.value, 40.5);
-    assert.equal(rlIncr.bars.find((b) => b.label === "Full materialization")!.value, 20800);
+    assert.equal(rlIncr.bars.find((b) => b.label === "Change (1k, incremental default)")!.value, 40.5);
+    assert.equal(rlIncr.bars.find((b) => b.label === "Full materialization (rebuild)")!.value, 20800);
     assert.equal(
       reasoningTabs.flatMap((t) => t.charts).find((c) => c.id === "reas-demand-owl2bench"),
       undefined,
@@ -512,11 +520,12 @@ describe("benchmark-charts extraction", () => {
     );
 
     const nlCharts = getBenchmarkCharts("benchmarks/natural-language")!.tabs!.flatMap((t) => t.charts);
-    for (const id of ["nl-unseen-acc", "nl-unseen-cost", "nl-qald-acc", "nl-global-win"]) {
+    for (const id of ["nl-unseen-acc", "nl-unseen-cost", "nl-qald-acc"]) {
       const chart = nlCharts.find((c) => c.id === id)!;
       const highlighted = chart.bars.filter((b) => b.highlight);
       assert.equal(highlighted.length, 1, `${id} should highlight only its named headline series`);
     }
+    assert.equal(nlCharts.find((c) => c.id === "nl-global-win"), undefined);
 
     // Real unavailable measurements reach charts as missing: true bars sorted last,
     // distinct from measured zero values.
@@ -656,11 +665,12 @@ describe("benchmark-charts extraction", () => {
     assert.ok(CHART_DATA_SOURCES.includes("benchmarks/natural-language/RESULTS.md"));
   });
 
-  test("extracts new Engine Overheads and Web UI at Scale benchmark decks verbatim", () => {
+  test("extracts Engine Overheads deck and omits dead-history self-vs-self benchmark charts", () => {
     const engine = getBenchmarkCharts("benchmarks/engine")!;
     assert.equal(engine.tabs!.length, 4);
     const allEngine = engine.tabs!.flatMap((t) => t.charts);
-    assert.equal(allEngine.length, 14);
+    assert.equal(allEngine.length, 13);
+    assert.equal(allEngine.find((c) => c.id === "eng-fsst-savings"), undefined);
 
     const ablations = allEngine.find((c) => c.id === "eng-ablations")!;
     assert.equal(ablations.bars.length, 14);
@@ -673,32 +683,62 @@ describe("benchmark-charts extraction", () => {
     const bgp = allEngine.find((c) => c.id === "eng-large-bgp")!;
     assert.equal(bgp.bars.length, 12);
 
-    const webUi = getBenchmarkCharts("benchmarks/web-ui-scale")!;
-    assert.equal(webUi.tabs!.length, 2);
-    const allWebUi = webUi.tabs!.flatMap((t) => t.charts);
-    assert.equal(allWebUi.length, 9);
+    const dbp = getBenchmarkCharts("benchmarks/dbpedia")!;
+    const allDbp = dbp.tabs!.flatMap((t) => t.charts);
+    assert.equal(allDbp.find((c) => c.id === "dbp-numcol-warm"), undefined);
+    assert.equal(allDbp.find((c) => c.id === "dbp-numcol-cold"), undefined);
 
-    const firstRow = allWebUi.find((c) => c.id === "ui-open-first-row")!;
-    assert.equal(firstRow.bars.find((b) => b.label === "300k taxonomy (after3)")!.value, 415);
-    assert.equal(firstRow.bars.find((b) => b.label === "ChEBI lite (after3)")!.value, 902);
-    assert.equal(firstRow.bars.find((b) => b.label === "ChEBI lite (baseline)")!.value, 9892);
-    assert.match(firstRow.caption!, /baseline was unmeasured on 1M classes/);
-    assert.doesNotMatch(firstRow.caption!, /did not open/i);
-
-    const scrollDom = allWebUi.find((c) => c.id === "ui-scroll-dom")!;
-    assert.equal(scrollDom.bars.find((b) => b.label === "300k taxonomy (after3)")!.value, 2557);
-    assert.equal(scrollDom.bars.find((b) => b.label === "300k taxonomy (baseline)")!.value, 411869);
-
-    const headCold = allWebUi.find((c) => c.id === "ui-summary-head-cold")!;
-    assert.ok(Math.abs(headCold.bars.find((b) => b.label === "1M ?view=head")!.value - 25.119) < 0.01);
-    assert.ok(Math.abs(headCold.bars.find((b) => b.label === "1M full summary")!.value - 5631.362) < 0.1);
-
-    assert.ok(
-      CHART_DATA_SOURCES.includes("benchmarks/web-ui-scale/runs/2026-11-04-stanley-4ab93ecb-a199a8ae/tables.md"),
+    assert.equal(getBenchmarkCharts("benchmarks/web-ui-scale"), undefined);
+    assert.equal(DOC_PAGES.find((p) => p.id === "benchmarks/web-ui-scale"), undefined);
+    assert.equal(
+      CHART_DATA_SOURCES.some((src) => src.startsWith("benchmarks/web-ui-scale/")),
+      false,
     );
-    assert.ok(
-      CHART_DATA_SOURCES.includes("benchmarks/web-ui-scale/runs/2026-11-21-wally-0779d666-bd3bcea4/raw/runs.txt"),
-    );
+  });
+
+  test("user-toggleable runtime tradeoff charts clearly name flags, runtime modes, and defaults", () => {
+    const memDbp = getBenchmarkCharts("benchmarks/memory")!
+      .tabs!.flatMap((t) => t.charts)
+      .find((c) => c.id === "mem-rss-dbp")!;
+    assert.ok(memDbp.bars.some((b) => b.label === "Sparkles (mmap, default)"));
+    assert.ok(memDbp.bars.some((b) => b.label === "QLever (pread)"));
+    assert.match(memDbp.subtitle, /default/i);
+
+    const prewarm = getBenchmarkCharts("benchmarks/synthetic")!
+      .tabs!.flatMap((t) => t.charts)
+      .find((c) => c.id === "synth-cold-prewarm")!;
+    assert.match(prewarm.title, /--prewarm/i);
+    assert.match(prewarm.title, /default \(off\)/i);
+    assert.match(prewarm.subtitle, /off by default/i);
+    assert.ok(prewarm.bars.every((b) => /off \(default\)/.test(b.detail ?? "")));
+
+    for (const [pageId, chartId] of [
+      ["benchmarks/owl-el", "el-kept-restart"],
+      ["benchmarks/owl-dl", "dl-kept-restart"],
+    ] as const) {
+      const restart = getBenchmarkCharts(pageId)!
+        .tabs!.flatMap((t) => t.charts)
+        .find((c) => c.id === chartId)!;
+      assert.match(restart.title, /SPKCLSF/);
+      assert.match(restart.subtitle, /default/i);
+      assert.ok(restart.bars.some((b) => /GO · SPKCLSF reload \(default\)/.test(b.label)));
+      assert.ok(restart.bars.some((b) => /GO · cold classify \(uncached\)/.test(b.label)));
+    }
+
+    const compact = getBenchmarkCharts("benchmarks/loading")!
+      .tabs!.flatMap((t) => t.charts)
+      .find((c) => c.id === "load-partial-compact")!;
+    assert.match(compact.title, /--partial auto/);
+    assert.match(compact.title, /--partial off/);
+    assert.ok(compact.bars.some((b) => b.label === "Partial (--partial auto, default)"));
+    assert.ok(compact.bars.some((b) => b.label === "Full rebuild (--partial off)"));
+
+    const esMaint = getBenchmarkCharts("benchmarks/entity-search")!
+      .tabs!.flatMap((t) => t.charts)
+      .find((c) => c.id === "es-maintenance")!;
+    assert.match(esMaint.title, /vs full rebuild/i);
+    assert.match(esMaint.subtitle, /default/i);
+    assert.ok(esMaint.bars.every((b) => /\(default,/.test(b.label)));
   });
 
   test("covers full table rows across expanded workload decks (spatial, graph, full-text, sp2bench, bsbm, watdiv, owl-dl, owl-rl-ql, bindings)", () => {
@@ -806,6 +846,53 @@ describe("benchmark-charts extraction", () => {
     }
   });
 
+  test("no chart label, title, subtitle, caption, or footnote references dead-history comparisons ('after3' or 'earlier Sparkles')", () => {
+    const DEAD_HISTORY_RE = /\bafter3\b|earlier sparkles/i;
+
+    for (const pageId of BENCHMARK_CHART_PAGE_IDS) {
+      const section = getBenchmarkCharts(pageId)!;
+      for (const field of [section.eyebrow, section.heading, section.summary, section.footnote]) {
+        if (field) {
+          assert.doesNotMatch(field, DEAD_HISTORY_RE, `${pageId} section text must not reference dead history: "${field}"`);
+        }
+      }
+      for (const tab of section.tabs ?? []) {
+        assert.doesNotMatch(tab.label, DEAD_HISTORY_RE, `${pageId} tab label must not reference dead history: "${tab.label}"`);
+      }
+      const charts = section.tabs ? section.tabs.flatMap((t) => t.charts) : (section.charts ?? []);
+      for (const chart of charts) {
+        for (const text of [chart.title, chart.subtitle, chart.caption, chart.badge, chart.headline]) {
+          if (text) {
+            assert.doesNotMatch(
+              text,
+              DEAD_HISTORY_RE,
+              `${pageId}/${chart.id} must not reference dead history: "${text}"`,
+            );
+          }
+        }
+        for (const bar of chart.bars) {
+          for (const text of [bar.label, bar.detail, bar.note, bar.display]) {
+            if (text) {
+              assert.doesNotMatch(
+                text,
+                DEAD_HISTORY_RE,
+                `${pageId}/${chart.id} bar "${bar.label}" must not reference dead history: "${text}"`,
+              );
+            }
+          }
+        }
+      }
+      const dotPlots = section.tabs ? section.tabs.flatMap((t) => t.dotPlots ?? []) : (section.dotPlots ?? []);
+      for (const dot of dotPlots) {
+        for (const text of [dot.title, dot.subtitle, dot.caption, dot.badge, dot.headline]) {
+          if (text) {
+            assert.doesNotMatch(text, DEAD_HISTORY_RE, `${pageId}/${dot.id} must not reference dead history: "${text}"`);
+          }
+        }
+      }
+    }
+  });
+
   test("returns undefined for non-benchmark pages", () => {
     assert.equal(getBenchmarkCharts("features"), undefined);
     assert.equal(getBenchmarkCharts("benchmarks/methodology"), undefined);
@@ -827,7 +914,7 @@ describe("benchmark-charts parsing and scaling helpers", () => {
     assert.equal(parseRangeMidpoint("63 to 66 MiB"), 64.5);
   });
 
-  test("strictly validates positive plain-decimal latencies across parsers, GraphRAG, and web-ui-scale", () => {
+  test("strictly validates positive plain-decimal latencies across parsers, GraphRAG, SP2Bench, spatial, and OWL tables", () => {
     assert.equal(parsePositivePlainDecimal("17.5 s"), 17.5);
     assert.equal(parsePositivePlainDecimal("0.006 ms"), 0.006);
     assert.equal(parsePositivePlainDecimal("6,117"), 6117);
@@ -854,7 +941,7 @@ describe("benchmark-charts parsing and scaling helpers", () => {
     assert.throws(() => parseTimeUs(`${"9".repeat(305)} s`), /out of finite positive range/i);
     assert.throws(() => parseTimeMs(`0.${"0".repeat(322)}1 ns`), /out of finite positive range/i);
 
-    // End-to-end rejection on GraphRAG, web-ui-scale, SP2Bench, and spatial tables
+    // End-to-end rejection on GraphRAG, SP2Bench, spatial, and OWL tables
     // (verifying negative numbers & -Infinity are NOT swallowed by missing-cell matching).
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sparkles-latency-val-"));
     try {
@@ -865,8 +952,6 @@ describe("benchmark-charts parsing and scaling helpers", () => {
         fs.copyFileSync(path.join(DOCS_DIR, rel), dest);
       };
       const nlRel = "benchmarks/natural-language/RESULTS.md";
-      const uiTablesRel = "benchmarks/web-ui-scale/runs/2026-11-04-stanley-4ab93ecb-a199a8ae/tables.md";
-      const uiWallyRel = "benchmarks/web-ui-scale/runs/2026-11-21-wally-0779d666-bd3bcea4/raw/runs.txt";
       const sp2bRel = "benchmarks/sp2bench/RESULTS.md";
       const spatialRel = "benchmarks/spatial/RESULTS.md";
       const owlElRel = "benchmarks/el-classification/RESULTS.md";
@@ -875,13 +960,8 @@ describe("benchmark-charts parsing and scaling helpers", () => {
       const owlHornKonRel = "benchmarks/el-classification/runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json";
       const owlHornHerRel = "benchmarks/el-classification/runs/2026-12-07-horn-hermit-atlas/record.json";
       const loadingRel = "benchmarks/loading/RESULTS.md";
-      const benchmarksRel = "BENCHMARKS.md";
-      const reasoningOptRel = "reference/architecture/reasoning-engine.md";
-      const reasoningResRel = "benchmarks/reasoning/RESULTS.md";
       for (const rel of [
         nlRel,
-        uiTablesRel,
-        uiWallyRel,
         sp2bRel,
         spatialRel,
         owlElRel,
@@ -890,9 +970,6 @@ describe("benchmark-charts parsing and scaling helpers", () => {
         owlHornKonRel,
         owlHornHerRel,
         loadingRel,
-        benchmarksRel,
-        reasoningOptRel,
-        reasoningResRel,
       ]) {
         copyDoc(rel);
       }
@@ -941,25 +1018,6 @@ describe("benchmark-charts parsing and scaling helpers", () => {
       }
       fs.writeFileSync(spatialPath, origSpatial);
 
-      const uiTablesPath = path.join(tmpDocs, uiTablesRel);
-      const origTables = fs.readFileSync(uiTablesPath, "utf8");
-      fs.writeFileSync(uiTablesPath, origTables.replace("| 415 |", "| 1e-3 |"));
-      invalidateBenchmarkCharts();
-      assert.throws(() => getBenchmarkCharts("benchmarks/web-ui-scale", tmpDocs), /scientific notation/i);
-      fs.writeFileSync(uiTablesPath, origTables.replace("| 415 |", "| 0 |"));
-      invalidateBenchmarkCharts();
-      assert.throws(() => getBenchmarkCharts("benchmarks/web-ui-scale", tmpDocs), /non-positive/i);
-      fs.writeFileSync(uiTablesPath, origTables);
-
-      const uiWallyPath = path.join(tmpDocs, uiWallyRel);
-      const origWally = fs.readFileSync(uiWallyPath, "utf8");
-      fs.writeFileSync(uiWallyPath, origWally.replace(/full1\s+\d+(?:\.\d+)?\s+200/, "full1 1e-3 200"));
-      invalidateBenchmarkCharts();
-      assert.throws(() => getBenchmarkCharts("benchmarks/web-ui-scale", tmpDocs), /scientific notation/i);
-      fs.writeFileSync(uiWallyPath, origWally.replace(/head1\s+\d+(?:\.\d+)?\s+200/, "head1 0 200"));
-      invalidateBenchmarkCharts();
-      assert.throws(() => getBenchmarkCharts("benchmarks/web-ui-scale", tmpDocs), /non-positive/i);
-
       const owlElPath = path.join(tmpDocs, owlElRel);
       const origOwlEl = fs.readFileSync(owlElPath, "utf8");
       fs.writeFileSync(owlElPath, origOwlEl.replace("| | | 8 | **77** |", "| | | 8 | 1e-3 |"));
@@ -973,21 +1031,6 @@ describe("benchmark-charts parsing and scaling helpers", () => {
       fs.writeFileSync(owlElPath, origOwlEl.replace("| `ore_ont_16744` | **4,352** |", "| `ore_ont_16744` | 1e-3 |"));
       invalidateBenchmarkCharts();
       assert.throws(() => getBenchmarkCharts("benchmarks/owl-dl", tmpDocs), /scientific notation/i);
-
-      // Anchored OWL impact pair rejects scientific notation and negative values cleanly.
-      fs.writeFileSync(
-        owlElPath,
-        origOwlEl.replace(/(?<pre>\| 9654 \| )3,088 → (?:\*\*)?762 ms(?:\*\*)?(?<post> \|)/, "$<pre>1e-3 → 762 ms$<post>"),
-      );
-      invalidateBenchmarkCharts();
-      assert.throws(() => buildOwlReasoningImpactChart(tmpDocs), /scientific notation/i);
-
-      fs.writeFileSync(
-        owlElPath,
-        origOwlEl.replace(/(?<pre>\| 9654 \| )3,088 → (?:\*\*)?762 ms(?:\*\*)?(?<post> \|)/, "$<pre>-3,088 → 762 ms$<post>"),
-      );
-      invalidateBenchmarkCharts();
-      assert.throws(() => buildOwlReasoningImpactChart(tmpDocs), /non-positive/i);
       fs.writeFileSync(owlElPath, origOwlEl);
 
       // Full-text build peer parser preserves thousands separators (e.g. Fuseki 1,234.53, QLever 1.88).
@@ -1038,6 +1081,7 @@ describe("benchmark-charts parsing and scaling helpers", () => {
     assert.equal(shortPeerName("HermiT 1.4.5 (1T)"), "HermiT");
     assert.equal(shortPeerName("Nemo 0.10.1"), "Nemo");
     assert.equal(shortPeerName("Fuseki (Lucene)"), "Fuseki");
+    assert.equal(shortPeerName("QLever (pread)"), "QLever");
     assert.equal(shortPeerName("robot reason"), "ROBOT");
 
     const watdivBars = [
@@ -1096,7 +1140,7 @@ describe("benchmark-charts parsing and scaling helpers", () => {
   });
 });
 
-describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
+describe("live Nimbus dot-plot charts", () => {
   const computeMedian = (samples: readonly number[]): number => {
     const sorted = [...samples].sort((a, b) => a - b);
     const mid = Math.floor(sorted.length / 2);
@@ -1221,44 +1265,6 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
     }
   });
 
-  test("buildOwlReasoningImpactChart() extracts all five verified same-host pairs on a linear 0–100% scale", () => {
-    const chart = buildOwlReasoningImpactChart();
-    assert.equal(chart.id, "owl-reasoning-impact");
-    assert.equal(chart.direction, "higher");
-    assert.equal(chart.scale, "linear");
-    assert.equal(chart.maxValue, 100);
-    assert.equal(chart.headline, "46.4–92.9%");
-    assert.equal(chart.badge, "5 same-host pairs");
-    assert.equal(chart.href, "/reference/architecture/reasoning-engine/#core-execution-time-reductions");
-    assert.equal(chart.methodHref, "/benchmarks/methodology/");
-
-    assert.deepEqual(
-      chart.bars.map((b) => [b.label, b.detail, b.value, b.display, Boolean(b.highlight)]),
-      [
-        ["RL closure operators", "OWL2Bench U1, query 7 · Forge", 92.9, "92.9% (117.4 → 8.39 s)", true],
-        ["EL classifier redesign", "ORE 1559, 8 threads · Atlas", 90.4, "90.4% (8,099 → 781 ms)", true],
-        ["Horn automata reduction", "ORE 9654, 1 thread · Forge", 75.3, "75.3% (3,088 → 762 ms)", true],
-        ["Parallel EL processing", "ChEBI lite, 8 threads · Forge", 56.9, "56.9% (912 → 393 ms)", true],
-        ["Batched Horn links", "ORE 8737, 4 threads · Atlas", 46.4, "46.4% (25.2 → 13.5 s)", true],
-      ],
-    );
-
-    const values = chart.bars.map((b) => b.value);
-    for (const bar of chart.bars) {
-      assert.equal(barWidthPercent(bar.value, values, "linear", chart.maxValue), bar.value);
-    }
-
-    const md = inlineChartMarkdown("owl-reasoning-impact").replace(/\\(.)/g, "$1");
-    assert.ok(md.includes(chart.title));
-    assert.ok(md.includes("92.9% (117.4 → 8.39 s)"));
-    assert.ok(md.includes("OWL2Bench U1, query 7 · Forge"));
-    assert.ok(md.includes("46.4% (25.2 → 13.5 s)"));
-    assert.ok(md.includes("(/reference/architecture/reasoning-engine/#core-execution-time-reductions)"));
-
-    const mdNoLinks = inlineChartMarkdown("owl-reasoning-impact", undefined, { includeLinks: false });
-    assert.doesNotMatch(mdNoLinks, /\/reference\/architecture\/reasoning-engine\//);
-  });
-
   test("DotPlotChart.astro uses Nimbus tokens, dark mode, keyboard accessibility, tooltips, and distinct markers", () => {
     const componentPath = path.resolve(
       path.dirname(fileURLToPath(import.meta.url)),
@@ -1341,12 +1347,8 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
         fs.copyFileSync(path.join(DOCS_DIR, rel), dest);
       };
       for (const rel of [
-        "BENCHMARKS.md",
-        "reference/architecture/reasoning-engine.md",
         "benchmarks/synthetic/RESULTS.md",
         "benchmarks/synthetic/RECORDS.md",
-        "benchmarks/reasoning/RESULTS.md",
-        "benchmarks/el-classification/RESULTS.md",
       ]) {
         copyDoc(rel);
       }
@@ -1426,9 +1428,10 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
     try {
       const tmpDocs = path.join(tmpRoot, "docs");
       fs.mkdirSync(path.join(tmpDocs, "images"), { recursive: true });
+      fs.mkdirSync(path.join(tmpDocs, "benchmarks/synthetic/figures"), { recursive: true });
       fs.writeFileSync(path.join(tmpDocs, "images/diagram.svg"), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
       fs.writeFileSync(
-        path.join(tmpDocs, "images/owl-reasoning-impact.svg"),
+        path.join(tmpDocs, "benchmarks/synthetic/figures/10.5m-warm.svg"),
         '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
       );
       fs.writeFileSync(
@@ -1442,31 +1445,36 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
           "",
           "![Architecture diagram](images/diagram.svg)",
           "",
-          "![OWL reasoning impact](images/owl-reasoning-impact.svg)",
+          "![Synthetic 10.5M warm](benchmarks/synthetic/figures/10.5m-warm.svg)",
           "",
         ].join("\n"),
       );
       const pages: DocPage[] = [{ id: "mixed", label: "Mixed", sources: ["mixed.md"] }];
-      const site = createDocsSite({ repoRoot: tmpRoot, docsDir: tmpDocs, pages, assetDirs: ["images"] });
+      const site = createDocsSite({
+        repoRoot: tmpRoot,
+        docsDir: tmpDocs,
+        pages,
+        assetDirs: ["images", "benchmarks/synthetic/figures"],
+      });
       const prep = site.preparePage(pages[0]!);
 
       // Ordinary image stays embedded and tracked; replaced plot SVG is stripped and marked.
       assert.equal(prep.images.length, 1);
       assert.ok(prep.images[0]!.endsWith("/images/diagram.svg"));
       assert.ok(prep.render.includes("![Architecture diagram](images/diagram.svg)"));
-      assert.ok(prep.render.includes(inlineChartMarker("owl-reasoning-impact")));
-      assert.doesNotMatch(prep.render, /owl-reasoning-impact\.svg/);
+      assert.ok(prep.render.includes(inlineChartMarker("synthetic-10.5m-warm")));
+      assert.doesNotMatch(prep.render, /10\.5m-warm\.svg/);
 
       // After Astro's <Content /> resolves the ordinary image into an <img> tag,
       // splitInlineChartHtml still extracts the inline chart while preserving the image.
       const astroResolvedHtml =
         `<p><img src="/_astro/diagram.hash.svg" width="640" height="320" alt="Architecture diagram"></p>` +
-        inlineChartMarker("owl-reasoning-impact") +
+        inlineChartMarker("synthetic-10.5m-warm") +
         `<p>After</p>`;
       const parts = splitInlineChartHtml(astroResolvedHtml);
       assert.deepEqual(parts, [
         { kind: "html", html: `<p><img src="/_astro/diagram.hash.svg" width="640" height="320" alt="Architecture diagram"></p>` },
-        { kind: "chart", id: "owl-reasoning-impact" },
+        { kind: "chart", id: "synthetic-10.5m-warm" },
         { kind: "html", html: `<p>After</p>` },
       ]);
 
@@ -1496,14 +1504,11 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
         fs.copyFileSync(path.join(DOCS_DIR, rel), dest);
       };
       for (const rel of [
-        "BENCHMARKS.md",
-        "reference/architecture/reasoning-engine.md",
         "benchmarks/synthetic/README.md",
         "benchmarks/synthetic/RESULTS.md",
         "benchmarks/synthetic/RECORDS.md",
         "benchmarks/reasoning/RESULTS.md",
         "benchmarks/el-classification/RESULTS.md",
-        "images/owl-reasoning-impact.svg",
         "benchmarks/synthetic/figures/10.5m-warm.svg",
         "benchmarks/synthetic/figures/1.05m-warm.svg",
       ]) {
@@ -1512,7 +1517,6 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
 
       const pages: DocPage[] = [
         { id: "benchmarks/synthetic", label: "Synthetic", sources: ["benchmarks/synthetic/README.md", "benchmarks/synthetic/RESULTS.md"] },
-        { id: "reference/architecture/reasoning-engine", label: "Reasoning and validation engine", sources: ["reference/architecture/reasoning-engine.md"] },
       ];
       const site = createDocsSite({ repoRoot: tmpRoot, docsDir: tmpDocs, pages });
       const entries = new Map<string, { id: string; body?: string; digest?: string; filePath?: string; data: Record<string, unknown> }>();
@@ -1522,10 +1526,7 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
       const loader = docsLoader(
         site,
         (id) => (id === "benchmarks/synthetic" ? chartMarkdown(getBenchmarkCharts(id, tmpDocs)!) : ""),
-        (chartId, pageId) =>
-          inlineChartMarkdown(chartId, tmpDocs, {
-            includeLinks: !(chartId === "owl-reasoning-impact" && pageId === "internals/reasoning"),
-          }),
+        (chartId) => inlineChartMarkdown(chartId, tmpDocs),
       );
 
       await loader.load({
@@ -1567,8 +1568,6 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
         "benchmarks/synthetic/RECORDS.md",
         "benchmarks/reasoning/RESULTS.md",
         "benchmarks/el-classification/RESULTS.md",
-        "BENCHMARKS.md",
-        "reference/architecture/reasoning-engine.md",
       ]) {
         assert.ok(CHART_DATA_SOURCES.includes(rel), `CHART_DATA_SOURCES should list ${rel}`);
         assert.ok(watched.has(path.resolve(tmpDocs, rel)), `watcher should watch ${rel}`);
@@ -1583,19 +1582,6 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
       );
       for (const fn of listeners) await fn(recordsFile);
       assert.ok(entries.get("benchmarks/synthetic")!.body!.includes("4.777 ms"));
-
-      // Updating el-classification/RESULTS.md refreshes the inline OWL reasoning impact chart on reference/architecture/reasoning-engine.
-      const elFile = path.join(tmpDocs, "benchmarks/el-classification/RESULTS.md");
-      assert.ok(entries.get("reference/architecture/reasoning-engine")!.body!.includes("75.3% (3,088 → 762 ms)"));
-      const originalEl = fs.readFileSync(elFile, "utf8");
-      const updatedEl = originalEl.replace(
-        /(?<pre>\| 9654 \| 3,088 → )(?:\*\*)?762 ms(?:\*\*)?(?<post> \|)/,
-        "$<pre>618 ms$<post>",
-      );
-      assert.notEqual(updatedEl, originalEl, "expected to mutate ORE 9654 cell");
-      fs.writeFileSync(elFile, updatedEl);
-      for (const fn of listeners) await fn(elFile);
-      assert.ok(entries.get("reference/architecture/reasoning-engine")!.body!.includes("80.0% (3,088 → 618 ms)"));
     } finally {
       invalidateBenchmarkCharts();
       fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -1608,43 +1594,32 @@ describe("live Nimbus dot-plot and OWL reasoning impact charts", () => {
 
     const benchPrep = docsSite.preparePage(benchmarksPage);
     assert.ok(benchPrep.render.includes(inlineChartMarker("synthetic-10.5m-warm")));
-    assert.ok(benchPrep.render.includes(inlineChartMarker("owl-reasoning-impact")));
     assert.doesNotMatch(benchPrep.render, /10\.5m-warm\.svg/);
-    assert.doesNotMatch(benchPrep.render, /owl-reasoning-impact\.svg/);
+    assert.doesNotMatch(benchPrep.render, /owl-reasoning-impact/);
     assert.equal(benchPrep.images.some((img) => /(10\.5m-warm|1\.05m-warm|owl-reasoning-impact)\.svg$/.test(img)), false);
 
     const benchExport = expandInlineCharts(benchPrep.export, (id) => inlineChartMarkdown(id));
     assert.doesNotMatch(benchExport, /data-sp-inline-chart/);
     assert.ok(benchExport.includes("Synthetic 10.5M warm query medians"));
-    assert.ok(benchExport.includes("Elapsed time saved on OWL reasoning workloads"));
     assert.ok(benchExport.includes("122,804.524 ms"));
-    assert.ok(benchExport.includes("92.9% (117.4 → 8.39 s)"));
+    assert.doesNotMatch(benchExport, /earlier Sparkles/i);
 
     const reasPrep = docsSite.preparePage(reasoningPage);
-    assert.ok(reasPrep.render.includes(inlineChartMarker("owl-reasoning-impact")));
-    assert.doesNotMatch(reasPrep.render, /owl-reasoning-impact\.svg/);
-    assert.equal(reasPrep.images.some((img) => /owl-reasoning-impact\.svg$/.test(img)), false);
-
-    const reasExport = expandInlineCharts(reasPrep.export, (id) =>
-      inlineChartMarkdown(id, undefined, { includeLinks: false }),
-    );
-    assert.doesNotMatch(reasExport, /data-sp-inline-chart/);
-    assert.ok(reasExport.includes("92.9% (117.4 → 8.39 s)"));
-    assert.ok(reasExport.includes("46.4% (25.2 → 13.5 s)"));
+    assert.doesNotMatch(reasPrep.render, /owl-reasoning-impact/);
+    assert.doesNotMatch(reasPrep.render, /data-sp-inline-chart/);
 
     const split = splitInlineChartHtml(
-      `<p>Before</p>${inlineChartMarker("synthetic-10.5m-warm")}<p>Mid</p>${inlineChartMarker("owl-reasoning-impact")}<p>After</p>`,
+      `<p>Before</p>${inlineChartMarker("synthetic-10.5m-warm")}<p>Mid</p>${inlineChartMarker("synthetic-1.05m-warm")}<p>After</p>`,
     );
     assert.deepEqual(split, [
       { kind: "html", html: "<p>Before</p>" },
       { kind: "chart", id: "synthetic-10.5m-warm" },
       { kind: "html", html: "<p>Mid</p>" },
-      { kind: "chart", id: "owl-reasoning-impact" },
+      { kind: "chart", id: "synthetic-1.05m-warm" },
       { kind: "html", html: "<p>After</p>" },
     ]);
 
     assert.equal(getInlineChart("synthetic-10.5m-warm").kind, "dotplot");
     assert.equal(getInlineChart("synthetic-1.05m-warm").kind, "dotplot");
-    assert.equal(getInlineChart("owl-reasoning-impact").kind, "bar");
   });
 });

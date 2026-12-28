@@ -44,13 +44,11 @@ import { DOC_PAGES, PUBLIC_ASSET_DIRS, routeOf, type DocPage } from "./docs-mani
  */
 export type InlineChartId =
   | "synthetic-10.5m-warm"
-  | "synthetic-1.05m-warm"
-  | "owl-reasoning-impact";
+  | "synthetic-1.05m-warm";
 
 export const REPLACED_PLOT_SVGS: Readonly<Record<string, InlineChartId>> = {
   "benchmarks/synthetic/figures/10.5m-warm.svg": "synthetic-10.5m-warm",
   "benchmarks/synthetic/figures/1.05m-warm.svg": "synthetic-1.05m-warm",
-  "images/owl-reasoning-impact.svg": "owl-reasoning-impact",
 };
 
 const INLINE_CHART_MARKER_RE = /<div data-sp-inline-chart="([a-z0-9.-]+)"><\/div>/g;

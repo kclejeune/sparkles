@@ -29,10 +29,7 @@ export const collections = {
         const charts = getBenchmarkCharts(id);
         return charts ? chartMarkdown(charts) : "";
       },
-      (chartId, pageId) =>
-        inlineChartMarkdown(chartId, undefined, {
-          includeLinks: !(chartId === "owl-reasoning-impact" && pageId === "internals/reasoning"),
-        }),
+      (chartId) => inlineChartMarkdown(chartId),
     )),
     schema,
   }),
