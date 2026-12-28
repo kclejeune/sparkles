@@ -25,11 +25,16 @@ runs:
         [[ "$image" =~ @sha256:([0-9a-f]{64})$ ]]
         echo "prefix=linux-release-$KIND-$(uname -m)-$ABI-${BASH_REMATCH[1]}-$TOOLCHAIN-" >> "$GITHUB_OUTPUT"
         echo "image=$image" >> "$GITHUB_OUTPUT"
-        mkdir "$RUNNER_TEMP/release-cache"
+        directory=$RUNNER_TEMP/release-cache
+        if [[ -n ${SPARKLES_NVME:-} ]]; then
+          directory=$SPARKLES_NVME/release-$KIND-$ABI-${BASH_REMATCH[1]}-$TOOLCHAIN
+        fi
+        mkdir -p "$directory"
+        echo "directory=$directory" >> "$GITHUB_OUTPUT"
     # Only main seeds these entries. Tag builds can reuse main's cache.
     - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       id: cache
-      if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
+      if: runner.environment == 'github-hosted' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
       with:
         path: |
           ${{ runner.temp }}/release-cache/cargo/registry/cache
@@ -45,7 +50,7 @@ runs:
         KIND: ${{ inputs.kind }}
         ABI: ${{ inputs.abi }}
         IMAGE: ${{ steps.builder.outputs.image }}
-        SPARKLES_RELEASE_CACHE: ${{ runner.temp }}/release-cache
+        SPARKLES_RELEASE_CACHE: ${{ steps.builder.outputs.directory }}
       run: |
         if [[ "$KIND-$ABI" == node-musl ]]; then
           docker run --rm -e CI=true -e NODE_PROFILE -e MBX_CACHE_LINKS=0 \
@@ -56,11 +61,11 @@ runs:
         else
           scripts/ci-linux-artifact.sh "$KIND" "$ABI"
         fi
-    - if: always() && steps.builder.outcome == 'success'
+    - if: always() && runner.environment == 'github-hosted' && steps.builder.outcome == 'success'
       shell: bash
       run: sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/release-cache"
     - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-      if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.cache.outputs.cache-hit != 'true'
+      if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.cache.outputs.cache-hit != 'true'
       with:
         path: |
           ${{ runner.temp }}/release-cache/cargo/registry/cache

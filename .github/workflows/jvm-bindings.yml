@@ -8,6 +8,7 @@ on:
     branches: [main]
     tags: ['v*', "jvm-v*"]
     paths: &paths
+      - 'scripts/ci-rust-volume.sh'
       - '.github/actions/linux-release/**'
       - ".github/actions/binding-tools/**"
       - "scripts/package_publish.py"
@@ -123,11 +124,15 @@ jobs:
         with: { distribution: microsoft, java-version: "17" }
       # saves Gradle's caches from main only, by default
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+      - name: Configure Namespace Rust cache
+        if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
+        run: scripts/ci-rust-volume.sh jvm
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with: { cache: false, rustflags: "" }
       # The library's workspace shares the root target directory. The cleanup before a save
       # keeps that workspace's dependencies.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           cache-bin: false
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST MBX
@@ -138,6 +143,7 @@ jobs:
       # whose sources and dependencies did not change is not compiled again. Main pushes save
       # the store under the commit, and other runs restore the latest.
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: runner.environment == 'github-hosted'
         id: mbx-store
         with:
           path: &mbx-store |
@@ -173,7 +179,7 @@ jobs:
         run: |
           mbx gc
           du -sh "$(dirname "$(mbx cache dir)")"
-      - if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - if: ${{ runner.environment == 'github-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: *mbx-store

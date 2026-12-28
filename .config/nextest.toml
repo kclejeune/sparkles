@@ -95,7 +95,7 @@ test(=store::branch_tests::a21_random_histories_follow_the_three_way_rule)\
 """
 priority = 100
 
-# The slowest tests start first in two priority tiers so a shard does not end with a
+# The slowest tests start first in two priority tiers so the run does not end with a
 # multi-minute test running alone after the shorter tests have finished. Tier 1 (priority 75)
 # covers tests >= 110 s in CI (and heavy sparkles-reasoner tests that already compile at
 # opt-level = 1) so alphabetical binary ordering cannot delay them behind 40-100 s tests.

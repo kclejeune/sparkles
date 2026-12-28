@@ -9,6 +9,7 @@ on:
     branches: [main]
     tags: ['v*', "py-v*"]
     paths: &paths
+      - 'scripts/ci-rust-volume.sh'
       - ".github/actions/binding-tools/**"
       - "scripts/package_publish.py"
       - "scripts/server_publish.py"
@@ -106,11 +107,15 @@ jobs:
     runs-on: ${{ matrix.target == 'aarch64' && 'ubuntu-24.04-arm' || !inputs.github-hosted && github.ref_type != 'tag' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Configure Namespace Rust cache
+        if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
+        run: scripts/ci-rust-volume.sh python-${{ matrix.libc }}
       # The container builds with its own Boxington into the store under .cache/mbx, which
       # keeps the crates' outputs by the hash of their inputs, so a crate whose sources and
       # dependencies did not change is not compiled again. Main pushes save the store under
       # the commit, and other runs restore the latest.
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: runner.environment == 'github-hosted'
         id: mbx-store
         with:
           path: &mbx-store |
@@ -141,6 +146,7 @@ jobs:
           manylinux: ${{ env.COMPAT }}
           # The container's Boxington builds in local mode, without the link cache.
           docker-options: >-
+            ${{ env.SPARKLES_NVME && format('-e RUSTUP_HOME={0}/.cache/container-rustup', github.workspace) || '' }}
             -e MBX_CACHE_LINKS=0
             -e GITHUB_ACTIONS -e GITHUB_EVENT_NAME -e GITHUB_REF -e GITHUB_REF_TYPE -e GITHUB_REF_PROTECTED
             -e MBX_CACHE_DIR=${{ github.workspace }}/.cache/mbx
@@ -165,7 +171,7 @@ jobs:
         run: |
           mbx gc
           du -sh .cache/mbx
-      - if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - if: ${{ runner.environment == 'github-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: *mbx-store

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build with native compilers on the matching architecture. The container
-# gets a read-only checkout, a fresh managed target and one output directory.
+# gets a read-only checkout, a managed target and one output directory.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 kind=${1:?expected server, jvm or node}
@@ -38,19 +38,23 @@ if [ "${3:-}" = --image ]; then
   exit 0
 fi
 
+memory=(--memory 13g --memory-swap 15g)
 cache=()
 if [ -n "${SPARKLES_RELEASE_CACHE:-}" ]; then
-  # The server shares only crate downloads. Binding builds also reuse
-  # Boxington objects. No host targets or caches enter the runtime below.
+  # Only the builder sees the cache. The smoke test gets just the binary.
   cache=(-v "$SPARKLES_RELEASE_CACHE:/cache" -e CARGO_HOME=/cache/cargo)
-  if [ "$kind" != server ]; then
+  if [[ -n ${SPARKLES_NVME:-} ]]; then
+    memory=(--memory 30g --memory-swap 34g)
+    jobs=$(nproc)
+    cache+=(-e MBX_GC_MAX_SIZE=4GiB -e RUSTUP_HOME=/cache/rustup -e MBX_CACHE_DIR=/cache/mbx -e MBX_CACHE_LINKS=0)
+  elif [ "$kind" != server ]; then
     cache+=(-e MBX_CACHE_DIR=/cache/mbx -e MBX_CACHE_LINKS=0)
   fi
 fi
 out=$PWD/.artifacts/$kind-$target
 mkdir -p .artifacts
 mkdir "$out"
-docker run --rm -i --memory 13g --memory-swap 15g --pids-limit 2048 \
+docker run --rm -i "${memory[@]}" --pids-limit 2048 \
   "${cache[@]}" -v "$PWD:/src:ro" -v "$out:/out" -w /build -e kind="$kind" -e abi="$abi" -e target="$target" -e JVM_PROFILE \
   -e builder="$image" -e CARGO_BUILD_JOBS="$jobs" -e CARGO_INCREMENTAL=0 \
   "$image" sh -ec '
@@ -66,7 +70,9 @@ git -c safe.directory=/src -C /src archive HEAD | tar -x
 SPARKLES_BUILD_COMMIT=$(git -c safe.directory=/src -C /src rev-parse --verify HEAD)
 export SPARKLES_BUILD_COMMIT
 export PATH=/opt/python/cp313-cp313/bin:${CARGO_HOME:-$HOME/.cargo}/bin:$PWD/scripts:$PATH
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path --default-toolchain none
+if ! command -v rustup > /dev/null; then
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path --default-toolchain none
+fi
 # shellcheck source=scripts/install-mbx-container.sh
 source scripts/install-mbx-container.sh
 export MBX_TARGET_VIEWS=1
@@ -101,7 +107,7 @@ case $kind in
   *) exit 2 ;;
 esac
 if [ "${MBX_CACHE_DIR:-}" = /cache/mbx ]; then
-  mbx gc --max-size 512MiB
+  mbx gc --max-size "${MBX_GC_MAX_SIZE:-512MiB}"
 fi
 BUILD
 if [ "$kind" = node ]; then
@@ -116,6 +122,7 @@ elif [ "$kind" = jvm ]; then
   python3 scripts/server-artifact.py audit --arch "$arch" --kind jvm --binary "$out/libsparkles_ffi.so"
   mkdir -p "target/$dir" target/jvm
   cp "$out/libsparkles_ffi.so" "target/$dir/"
+  rm -rf target/jvm/uniffi
   cp -r "$out/uniffi" target/jvm/
 else
   python3 scripts/server-artifact.py audit --arch "$arch" --kind "$abi" --binary "$out/sparkles"

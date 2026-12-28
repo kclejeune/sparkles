@@ -8,6 +8,7 @@ on:
     branches: [main]
     tags: ['v*', 'node-v*']
     paths: &paths
+      - 'scripts/ci-rust-volume.sh'
       - '.github/actions/linux-release/**'
       - ".github/actions/binding-tools/**"
       - "scripts/package_publish.py"
@@ -139,10 +140,14 @@ jobs:
       - name: Check release tag matches package versions
         if: startsWith(github.ref, 'refs/tags/')
         run: node js/scripts/check-version.mjs "$GITHUB_REF_NAME"
+      - name: Configure Namespace Rust cache
+        if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
+        run: scripts/ci-rust-volume.sh node
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with: { cache: false, rustflags: "" }
       # The addon's workspace shares the root target directory.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           cache-bin: false
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST MBX
@@ -153,6 +158,7 @@ jobs:
       # whose sources and dependencies did not change is not compiled again. Main pushes save
       # the store under the commit, and other runs restore the latest.
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: runner.environment == 'github-hosted'
         id: mbx-store
         with:
           path: &mbx-store |
@@ -187,7 +193,7 @@ jobs:
         run: |
           mbx gc
           du -sh "$(dirname "$(mbx cache dir)")"
-      - if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - if: ${{ runner.environment == 'github-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: *mbx-store
@@ -251,6 +257,9 @@ jobs:
           node-version: '24'
           cache: pnpm
           cache-dependency-path: js/pnpm-lock.yaml
+      - name: Configure Namespace Rust cache
+        if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
+        run: scripts/ci-rust-volume.sh client-server
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with: { cache: false, rustflags: "" }
       - name: Identify the standalone server inputs
@@ -270,12 +279,12 @@ jobs:
           echo "digest=${digest%% *}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: server
-        if: env.NODE_PROFILE == 'dev'
+        if: env.NODE_PROFILE == 'dev' && runner.environment == 'github-hosted'
         with:
           path: .artifacts/node-client-server/sparkles
           key: node-client-server-default-dev-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.digest }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.server.outputs.cache-hit != 'true'
+        if: runner.environment == 'github-hosted' && steps.server.outputs.cache-hit != 'true'
         with:
           cache-bin: false
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST MBX
@@ -311,7 +320,7 @@ jobs:
         env: *server-env
         run: *server-test
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.server.outputs.cache-hit != 'true'
+        if: runner.environment == 'github-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.server.outputs.cache-hit != 'true'
         with:
           path: .artifacts/node-client-server/sparkles
           key: ${{ steps.server.outputs.cache-primary-key }}
@@ -328,6 +337,9 @@ jobs:
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || !inputs.github-hosted && github.ref_type != 'tag' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Configure Namespace Rust cache
+        if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
+        run: scripts/ci-rust-volume.sh node-musl
       - name: Build and test the addon on Alpine
         uses: ./.github/actions/linux-release
         with: {kind: node, abi: musl}

@@ -1128,7 +1128,7 @@ for arg in sys.argv:
             for tool in ("docker", "uname"):
                 (scripts / tool).chmod(0o755)
             for arch in ("x86_64", "aarch64"):
-                env = dict(os.environ, ARCH=arch, JVM_PROFILE="dev", SPARKLES_RELEASE_CACHE=temp,
+                env = dict(os.environ, ARCH=arch, JVM_PROFILE="dev", SPARKLES_RELEASE_CACHE=temp, SPARKLES_NVME="",
                            PATH=str(scripts) + os.pathsep + os.environ["PATH"])
                 wrong_abi = subprocess.run(["bash", scripts / "ci-linux-artifact.sh", "node", "musl"],
                                            env=env, capture_output=True, text=True, timeout=10)
@@ -1158,6 +1158,16 @@ for arg in sys.argv:
                             rocky.add(runtime)
                         else:
                             self.assertIn(runtime, calls[0])
+            # The large musl builder uses the volume but the smoke image must stay clean.
+            shutil.rmtree(Path(temp) / ".artifacts/server-x86_64-unknown-linux-musl")
+            result = subprocess.run(["bash", scripts / "ci-linux-artifact.sh", "server", "musl"],
+                                    env=env | {"ARCH": "x86_64", "SPARKLES_NVME": temp},
+                                    capture_output=True, check=True, text=True, timeout=10)
+            build, smoke = [json.loads(line) for line in result.stdout.splitlines()]
+            for arg in ("30g", "34g", "MBX_CACHE_DIR=/cache/mbx", "RUSTUP_HOME=/cache/rustup",
+                        "CARGO_HOME=/cache/cargo", f"{temp}:/cache"):
+                self.assertIn(arg, build)
+                self.assertNotIn(arg, smoke)
             # Resolve the upload path against the archives the script actually wrote.
             workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
             linux = workflow.split("\n  linux:\n", 1)[1].split("\n  installed:\n", 1)[0]
@@ -1165,7 +1175,7 @@ for arg in sys.argv:
             self.assertIn("include-hidden-files: true", upload)
             self.assertIn("if-no-files-found: error", upload)
             path = re.search(r"^ +path: (.+)$", upload, re.M).group(1)
-            targets = re.findall(r"arch: (\w+), runner: [^,]+, abi: (\w+)", linux)
+            targets = re.findall(r"arch: (\w+),(?: runner: [^,]+,)? abi: (\w+)", linux)
             self.assertEqual(len(targets), 3)
             for arch, abi in targets:
                 archive = path.replace("${{ matrix.arch }}", arch).replace("${{ matrix.abi }}", abi)
