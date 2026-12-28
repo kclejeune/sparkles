@@ -31,13 +31,16 @@ fn isolate(cmd: &mut Command, dir: &Path) {
         .env_remove("SPARKLES_SERVER");
 }
 
+fn output(cmd: &mut Command, input: Option<&[u8]>) -> Output {
+    match input {
+        Some(bytes) => common::run_with_stdin_allow_broken_pipe(cmd, bytes),
+        None => cmd.output().unwrap(),
+    }
+}
+
 #[track_caller]
 fn run(dir: &Path, args: &[&str], input: Option<&[u8]>, code: i32) -> Output {
-    let mut cmd = command(dir, args);
-    let out = match input {
-        Some(bytes) => common::run_with_stdin_allow_broken_pipe(&mut cmd, bytes),
-        None => cmd.output().unwrap(),
-    };
+    let out = output(&mut command(dir, args), input);
     check(&out, args, code);
     out
 }
@@ -62,6 +65,28 @@ fn database(data: &str) -> tempfile::TempDir {
         0,
     );
     dir
+}
+
+fn head(dir: &Path) -> sparkles::commit::CommitInfo {
+    sparkles::store::Store::open_existing(&dir.join("db"), Default::default(), None)
+        .unwrap()
+        .head_commit()
+}
+
+#[track_caller]
+fn failed_load(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Output {
+    let before = head(dir);
+    let stage = tempfile::tempdir_in(dir).unwrap();
+    let mut cmd = command(dir, args);
+    cmd.env("TMPDIR", stage.path())
+        .env("TMP", stage.path())
+        .env("TEMP", stage.path());
+    let out = output(&mut cmd, input);
+    check(&out, args, 1);
+    assert!(out.stdout.is_empty(), "unexpected receipt for {args:?}");
+    assert_eq!(fs::read_dir(stage.path()).unwrap().count(), 0, "{args:?}");
+    assert_eq!(head(dir), before, "{args:?}");
+    out
 }
 
 #[track_caller]
@@ -91,20 +116,18 @@ fn broken_compressed_loads_do_not_commit_or_issue_receipts() {
         writer.finish().unwrap();
         let name = format!("new.nt{}", codec.extension());
         fs::write(dir.join(&name), &bytes[..bytes.len() - 1]).unwrap();
-        let out = run(
+        failed_load(
             dir,
             &["load", "--loc", "db", "--receipt", "json", &name],
             None,
-            1,
         );
-        assert!(out.stdout.is_empty(), "{codec}");
 
         // The first member yields a complete triple before the decoder sees
         // the corrupt magic in the second member on stdin.
         let second = bytes.len();
         bytes.extend_from_within(..);
         bytes[second] ^= 1;
-        let out = run(
+        failed_load(
             dir,
             &[
                 "load",
@@ -117,9 +140,7 @@ fn broken_compressed_loads_do_not_commit_or_issue_receipts() {
                 "-",
             ],
             Some(&bytes),
-            1,
         );
-        assert!(out.stdout.is_empty(), "{codec}");
         assert_original(dir);
     }
 }
@@ -133,9 +154,9 @@ fn empty_input_and_failed_pipes_preserve_the_previous_commit_contents() {
     let args = ["load", "--loc", "db", "--format", "nt", "-"];
     run(dir, &args, Some(b""), 0);
     let bad = format!("{NEW}<urn:bad> <urn:p> .\n");
-    run(dir, &args, Some(bad.as_bytes()), 1);
+    failed_load(dir, &args, Some(bad.as_bytes()));
     let limited = [&args[..], &["--check", "--max-stage-bytes", "8"]].concat();
-    let out = run(dir, &limited, Some(NEW.as_bytes()), 1);
+    let out = failed_load(dir, &limited, Some(NEW.as_bytes()));
     assert!(
         stderr(&out).contains("--max-stage-bytes"),
         "{}",
@@ -380,6 +401,7 @@ fn interrupted_load_releases_the_lock_and_leaves_the_old_generation_readable() {
     let tmp = database(OLD);
     let dir = tmp.path();
     let current = fs::read(dir.join("db/CURRENT")).unwrap();
+    let before = head(dir);
     let log = dir.join("load.log");
     let mut cmd = command(dir, &["load", "--loc", "db", "--format", "nt", "-"]);
     cmd.stdin(Stdio::piped());
@@ -409,14 +431,25 @@ fn interrupted_load_releases_the_lock_and_leaves_the_old_generation_readable() {
         "--pattern-memory-mb",
         "0",
     ];
-    let busy = run(dir, &args, None, 1);
-    assert!(stderr(&busy).contains("in use"), "{}", stderr(&busy));
+    // A blocking compact would otherwise wait for the load while we wait
+    // for compact. The guard kills and reaps the probe on timeout.
+    let probe_log = dir.join("compact.log");
+    let probe = common::ServerProcess::spawn(
+        &mut command(dir, &args),
+        fs::File::create(&probe_log).unwrap(),
+    );
+    let status = probe.wait_for_exit(Duration::from_secs(10), &probe_log);
+    let busy = fs::read_to_string(probe_log).unwrap();
+    assert_eq!(status.code(), Some(1), "{busy}");
+    assert!(!busy.contains("panicked at"), "{busy}");
+    assert!(busy.contains("in use"), "{busy}");
     kill_process(Pid::from_child(&child), Signal::INT).unwrap();
     let status = child.wait_for_exit(Duration::from_secs(10), &log);
     let err = fs::read_to_string(log).unwrap();
     assert_eq!(status.signal(), Some(Signal::INT.as_raw()), "{err}");
     assert!(!err.contains("panicked at"), "{err}");
     assert_eq!(fs::read(dir.join("db/CURRENT")).unwrap(), current);
+    assert_eq!(head(dir), before);
     run(dir, &args, None, 0);
     assert_original(dir);
 }
