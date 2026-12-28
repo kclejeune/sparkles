@@ -10,8 +10,12 @@ pub(crate) mod common;
 ))]
 mod diagnostic;
 mod discovery;
+#[cfg(test)]
+mod dispatch;
 pub(crate) mod progress;
 mod report;
+mod routes;
+mod surface;
 pub(crate) mod target;
 mod tls;
 
@@ -128,7 +132,7 @@ pub(crate) fn command() -> clap::Command {
 /// [`command`] without the `help` subcommand, for the man pages, which have no page for
 /// it.
 pub(crate) fn man_command() -> clap::Command {
-    scoped(Cli::command().disable_help_subcommand(true))
+    surface::command(true)
 }
 
 fn scoped(mut cmd: clap::Command) -> clap::Command {

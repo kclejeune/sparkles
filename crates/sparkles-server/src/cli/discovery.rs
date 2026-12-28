@@ -75,7 +75,7 @@ pub(super) fn check(root: &ArgMatches) -> clap::error::Result<()> {
 }
 
 // Some feature-disabled builds retain parsers for compatibility diagnostics.
-fn available(path: &[&str]) -> bool {
+pub(super) fn available(path: &[&str]) -> bool {
     match path {
         ["index", "geo", ..] => cfg!(feature = "geo"),
         ["index", "text", ..] => cfg!(feature = "text"),
@@ -126,7 +126,7 @@ fn walk<'a>(
 }
 
 pub(super) fn run(lines: bool) -> Result<()> {
-    let command = super::command();
+    let command = super::surface::command(false);
     report::read_stdout(|out| {
         if !lines {
             write!(out, r#"{{"version":{},"commands":["#, report::VERSION)?;
