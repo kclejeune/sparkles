@@ -95,6 +95,42 @@ def check(plan):
     )
 
 
+def check_pinned(sparkles, env, compose):
+    # Use the stock packages, without deploy/render.py first copying resolved
+    # values into package options. Stand in for the mounts and Compose defaults.
+    server = {
+        "host": "0.0.0.0",
+        "port": 3030,
+        "data": CATALOG,
+        "watchConfig": False,
+        "timeout": 127,
+        "shutdownGrace": 24,
+    }
+    doc = {"version": 1, "server": server, "pinned": list(server)}
+    sts = helm({"config": doc, "server": {"allowOpenNetwork": True}})
+    unit = nix({"enable": True, "config": doc, "allowOpenNetwork": True})
+    assert unit["timeout"] == 39
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "sparkles.json"
+        path.write_text(json.dumps(doc))
+        command = compose["command"].copy()
+        command[command.index("--log-format") + 1] = "text"
+        for args in (
+            shlex.split(unit["args"])[1:],
+            sts["template"]["spec"]["containers"][0]["args"],
+            command,
+        ):
+            args[args.index("--config") + 1] = str(path)
+            plan = json.loads(
+                subprocess.check_output(
+                    [sparkles, *args, "--dry-run"],
+                    env=dict(env, SPARKLES_ALLOW_OPEN_NETWORK="1"),
+                )
+            )
+            assert all(plan["server"][k] == v for k, v in server.items()), args
+    print("Pinned document settings survive stock Compose, Helm and NixOS arguments")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sparkles", default="sparkles")
@@ -141,6 +177,7 @@ def main():
         )
         assert bad.returncode != 0
     default = json.loads(run("yq", "-o=json", ".services.sparkles", "compose.yaml"))
+    check_pinned(args.sparkles, env, default)
     assert CATALOG in default["command"] and "--config" in default["command"]
     assert default["ports"][0].startswith("127.0.0.1:")
     assert default["environment"]["SPARKLES_ALLOW_OPEN_NETWORK"] == "1"

@@ -2,7 +2,9 @@
 """Check the installed chart, overlays and Compose file without a running server."""
 
 import json
+import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 from render import CATALOG, VOLUME
@@ -51,6 +53,92 @@ def verify(spec):
     return args, volumes
 
 
+def preflight(spec):
+    init = spec["initContainers"][0]
+    assert init["name"] == "catalog-check"
+    assert init["workingDir"] == VOLUME
+    assert init["volumeMounts"] == [
+        {"name": "data", "mountPath": VOLUME, "readOnly": True}
+    ]
+    with tempfile.TemporaryDirectory() as root:
+
+        def check(legacy):
+            proc = subprocess.run(
+                init["command"] + init["args"],
+                cwd=root,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert proc.returncode == int(legacy), proc.stderr
+            if legacy:
+                assert "Migrate" in proc.stderr
+
+        (Path(root) / "lost+found").mkdir()
+        check(False)
+        for name in ("config.json", "secrets.key"):
+            marker = Path(root) / name
+            marker.touch()
+            check(True)
+            marker.unlink()
+        (Path(root) / "databases").mkdir()
+        check(True)
+        (Path(root) / "catalog").mkdir()
+        (Path(root) / "databases").rename(Path(root) / "catalog/databases")
+        check(False)
+
+
+def compose(locked):
+    cmd = ["docker", "compose", "-f", "compose.yaml"]
+    if locked:
+        cmd += ["-f", "deploy/compose.locked.yaml"]
+    with tempfile.TemporaryDirectory() as directory:
+        (Path(directory) / "custom.yaml").write_text(
+            "version: 1\nserver:\n  watchConfig: false\npinned: [watchConfig]\n"
+        )
+        env = dict(
+            os.environ,
+            SPARKLES_CONFIG_DIR=directory,
+            SPARKLES_CONFIG_NAME="custom.yaml",
+            SPARKLES_STOP_GRACE_PERIOD="47s",
+            SPARKLES_SECRET_DIR=directory + "/keys",
+        )
+        services = json.loads(
+            subprocess.check_output(
+                [*cmd, "--profile", "*", "config", "--format", "json"],
+                env=env,
+                cwd=ROOT,
+            )
+        )["services"]
+    for name in ("sparkles", "sparkles-ocr"):
+        service = services[name]
+        assert service["read_only"] and service["stop_grace_period"] == "47s"
+        args = service["command"]
+        assert args[args.index("--data") + 1] == CATALOG
+        assert args[args.index("--config") + 1] == "/etc/sparkles/config/custom.yaml"
+        assert not any(arg.startswith("--watch-config") for arg in args)
+        assert ("--pdf-ocr-models" in args) == (name == "sparkles-ocr")
+        mounts = {v["target"]: v for v in service["volumes"]}
+        assert mounts["/etc/sparkles/config"]["read_only"]
+        assert mounts[VOLUME]["type"] == "volume" and not mounts[VOLUME].get(
+            "read_only"
+        )
+        secrets = "/run/secrets/sparkles"
+        assert (secrets in mounts) == ("--lock-config" in args) == locked
+        assert ("SPARKLES_ALLOW_OPEN_NETWORK" in service["environment"]) != locked
+        if locked:
+            assert mounts[secrets]["source"] == directory + "/keys"
+            assert (
+                mounts[secrets]["read_only"]
+                and not mounts[secrets]["bind"]["create_host_path"]
+            )
+            assert args[args.index("--auth-config") + 1] == secrets + "/auth.toml"
+            assert (
+                args[args.index("--secrets-key") + 1]
+                == "ring-file:" + secrets + "/ring.json"
+            )
+
+
 def main():
     run(KUSTOMIZE / "generate.sh", "--check")
     for directory in ("base", "overlays/dev", "overlays/prod-locked"):
@@ -59,6 +147,10 @@ def main():
         assert args[args.index("--config") + 1] == "/etc/sparkles/config/sparkles.json"
         env = {item["name"] for item in spec["containers"][0]["env"]}
         dev = directory == "overlays/dev"
+        if dev:
+            assert not spec.get("initContainers")
+        else:
+            preflight(spec)
         assert ("SPARKLES_ALLOW_OPEN_NETWORK" in env) == dev
         assert ("--auth-config" in args) == ("auth" in volumes) == (not dev)
         locked = directory == "overlays/prod-locked"
@@ -73,6 +165,8 @@ def main():
     manifest = run(*helm, "-f", CHART / "ci/locked-values.yaml")
     spec = pod(manifest)
     args, volumes = verify(spec)
+    preflight(spec)
+    assert "--watch-config" not in args and "--shutdown-grace" not in args
     assert volumes["plan"]["configMap"]["name"] == "sparkles-plan"
     assert "config" not in volumes and "kind: Secret" not in manifest
     for flag, key in (
@@ -92,7 +186,61 @@ def main():
         "name": "sparkles-repository",
         "key": "master",
     }
+    declared = {
+        "data": CATALOG,
+        "host": "0.0.0.0",
+        "port": 3131,
+        "timeout": 60,
+        "watchConfig": False,
+        "shutdownGrace": 27,
+    }
+    manifest = run(
+        *helm,
+        "-f",
+        "-",
+        data=json.dumps(
+            {
+                "server": {"allowOpenNetwork": True},
+                "config": {"version": 1, "server": declared, "pinned": list(declared)},
+            }
+        ),
+    )
+    server = pod(manifest)["containers"][0]
+    assert server["ports"][0]["containerPort"] == 3131
+    assert "port: 3131" in manifest
+    for flag in (
+        "--data",
+        "--host",
+        "--port",
+        "--timeout",
+        "--shutdown-grace",
+        "--watch-config",
+    ):
+        assert not any(arg.startswith(flag) for arg in server["args"]), flag
+    # --set ports are integers while Helm may decode file values as floats.
+    custom = run(
+        *helm, "--set", "server.allowOpenNetwork=true,bolt.enabled=true,bolt.port=9191"
+    )
+    assert "0.0.0.0:9191" in pod(custom)["containers"][0]["args"]
     for setting in (
+        "podSecurityContext.runAsUser=10002",
+        "securityContext.runAsUser=2000",
+        "existingConfigMap=empty,configKeys.config=",
+        "configKeys.settings=foo",
+        "config.version=1,config.server.watchConfig=false,server.watchConfig=true",
+        "config.version=1,config.server.port=3333,server.port=3030",
+        "config.version=1,config.server.shutdownGrace=36",
+        "config.version=1,config.server.data=/var/lib/sparkles",
+        "config.version=1,config.auth.tokens[0].hash=private",
+        "config.version=1,config.server.secretsKey=private",
+        "config.version=1,config.models.providers.a.apiKey=private",
+        "config.version=1,config.connections.a.password=private",
+        "config.version=1,config.connections.a.kind=s3,config.connections.a.auth=private",
+        "config.version=1,config.connections.a.endpoint=https://user:private@host",
+        "settings.notifications.channels.a.password=private",
+        "models.config.models.providers.gw.apiKey.secret=gw,models.config.models.providers.gw.apiKey.value=private",
+        "settings.nested[0].key=private",
+        "rateLimits.classes.query.token=private",
         "podSecurityContext.fsGroup=0",
         "securityContext.runAsGroup=2000",
         "secretsKey.source=env",
@@ -107,20 +255,8 @@ def main():
             check=False,
         )
         assert bad.returncode != 0, setting
-    services = json.loads(
-        run("docker", "compose", "--profile", "*", "config", "--format", "json")
-    )["services"]
-    for name in ("sparkles", "sparkles-ocr"):
-        service = services[name]
-        assert service["read_only"]
-        args = service["command"]
-        assert args[args.index("--data") + 1] == CATALOG
-        assert args[args.index("--config") + 1].startswith("/etc/sparkles/config/")
-        mounts = {v["target"]: v for v in service["volumes"]}
-        assert mounts["/etc/sparkles/config"]["read_only"]
-        assert mounts[VOLUME]["type"] == "volume" and not mounts[VOLUME].get(
-            "read_only"
-        )
+    compose(False)
+    compose(True)
     print("Helm, Kustomize and Compose packaging checks passed")
 
 

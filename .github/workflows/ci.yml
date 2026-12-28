@@ -116,6 +116,9 @@ jobs:
       - name: shfmt and shellcheck
         if: ${{ !cancelled() }}
         run: mise run lint:shell
+      - name: Helm, Kustomize and Compose packaging
+        if: ${{ !cancelled() }}
+        run: mise run test:packaging
       - name: Cited doc paths (mise run lint:doc-paths)
         if: ${{ !cancelled() }}
         run: python3 scripts/check-doc-paths.py --code
