@@ -1711,7 +1711,7 @@ tags.
 The CLI equivalent prints the complete report without pagination:
 `sparkles graph schema --store DB [--graph default|union|IRI] [--declared-graph G]
 [--no-inferences] [--declared asserted|all] [--subject-classes] [--shapes SOURCE]…
-[--format text|json|void|turtle] [--timeout S] [--max-entries N]`, or `--data FILE…` in
+[--format text|json|void|turtle] [--timeout S] [--max-entries N]`, or `--input FILE…` in
 place of `--store`. `--profiles [--class IRI]…` prints [class profiles](#class-profiles)
 instead, and `--diff FROM [--to TO]` a [schema diff](#schema-diffs), each as `text` or
 `json`. `json` is the `SchemaSummary` with every item and `next: null`. `text`

@@ -1538,9 +1538,8 @@ sparkles branch snapshot history  --store db        # show retained generations,
 sparkles branch snapshot gc       --store db        # expire pins, make scheduled ones, collect, prune
 ```
 
-Configure retention windows, pin schedules and the commit catalog horizon on a running
-server via `PUT /api/v1/datasets/{ds}/settings/retention` (or inspect them offline with
-`sparkles branch snapshot history`):
+Inspect or update retention windows, pin schedules and the commit catalog horizon on a
+running server via `GET` and `PUT /api/v1/datasets/{ds}/settings/retention`:
 
 ```sh
 curl -X PUT http://localhost:3030/api/v1/datasets/db/settings/retention \
@@ -1600,7 +1599,7 @@ commands and servers record digests too. See [API: Commits](API.md#commits).
 
 `sparkles dump` writes N-Quads by default, from one snapshot. `--at` dumps a past state.
 
-The syntax comes from `--format` or the extension of `--out`. The choices are TriG, N-Triples,
+The syntax comes from `--format` or the extension of `--output`. The choices are TriG, N-Triples,
 Turtle, JSON-LD, RDF/XML, TriX, RDF Thrift (`rt`), RDF Protobuf (`rpb`) and RDF/JSON (`rj`). A
 further extension such as `.gz` compresses the output. Turtle, TriG and RDF/XML declare the
 dataset's prefixes.
@@ -1816,7 +1815,7 @@ its SHA-256, compiles it and installs it with its license.
 `sparkles index text dict install-user ja-dict --from words.csv` installs a UTF-8 Kuromoji user
 dictionary. For Nori, the command takes `ko-dict` and a UTF-8 word list.
 
-An install writes `NAME.sdict`, the license and `NAME.json` to `--dir`, to `--data DATA` as
+An install writes `NAME.sdict`, the license and `NAME.json` to `--dir`, to `--data-dir DATA` as
 `DATA/text-dicts`, or to `$SPARKLES_TEXT_DICTS`. Commands look for dictionaries in these places:
 
 - `serve` reads `--text-dicts`, which defaults to `DATA/text-dicts`.
@@ -2111,8 +2110,8 @@ syntax cannot be detected are skipped with a warning. CSV and TSV inputs honor `
 mapping flags (`--mapping`, `--template`, `--key`, `--base`), and sibling
 `-metadata.json` files are read alongside their table rather than converted separately.
 
-Output goes to stdout or to `--output-file` (`-o`), whose extension selects syntax and
-compression unless `--output` (`--out`, `--format`) or `--compress` overrides them.
+Output goes to stdout or to `--output` (`-o`), whose extension selects syntax and
+compression unless `--output-format` (`--format`) or `--compress` overrides them.
 Single-file output writes to a sibling temporary file and swaps atomically on success,
 leaving existing files untouched on error and refusing any output path (including symlinks
 or hard links) that matches an input.
@@ -2148,7 +2147,7 @@ the output:
   `qparse --print=op`. The operators are close to Jena's but not the same, and generated
   names of aggregates and blank nodes print as `?.0` and `_:b0`.
 - `--print plan` prints the physical plan of `query --explain`. It is planned against an
-  empty database unless `--store` or `--data` supplies one with real statistics.
+  empty database unless `--store` or `--input` supplies one with real statistics.
 
 Like Fuseki, `qparse` and `uparse` accept
 [Jena ARQ's syntax extensions](API.md#arq-syntax-extensions) by default.
@@ -2267,12 +2266,11 @@ and `sparkles config set validation` read a file ending in `.shaclc` or `.shc` a
 SHACLC. The database keeps write-time shapes as Turtle whatever syntax they came in
 ([API.md](API.md#shacl-compact-syntax-shaclc)).
 
-`sparkles graph validate shacl --parse-only FILE…` converts shapes files between syntaxes, like Jena's `shacl
-parse`. It checks that each file is well-formed SHACL and prints it in the syntax of
-`--out`, which is `shaclc` by default and can also be `turtle`, `nt`, `jsonld` or
-`rdfxml`. Several files are printed one after another, each after a `# FILE` line. `-`
-reads stdin, which is Turtle unless `--in` names another syntax. A graph with triples that
-SHACLC cannot express, such as labels on shapes, fails with `--out shaclc` and names the
+`sparkles graph validate shacl --parse-only --file FILE` converts a shapes file between syntaxes, like Jena's `shacl
+parse`. It checks that the file is well-formed SHACL and prints it in the syntax of
+`--output`, which is `shaclc` by default and can also be `turtle`, `nt`, `jsonld` or
+`rdfxml`. Passing `-` reads stdin, which is Turtle unless `--in` names another syntax. A graph with triples that
+SHACLC cannot express, such as labels on shapes, fails with `--output shaclc` and names the
 triples. A SHACLC file without `BASE` is read without a base IRI, so the output has no
 `owl:Ontology` triple for the file's location, and `--base` sets one.
 
@@ -3341,8 +3339,7 @@ attach to an existing repository. Manifests are cached in
 `$XDG_CACHE_HOME/sparkles/backup/`. On a terminal, the commands that move or check data draw
 a [progress bar](reference/cli.md#progress-on-stderr) on standard error, also while
 they wait for the task of a remote server, and `--quiet` turns it off. Ctrl-C cancels, and a
-second Ctrl-C quits. The commands that print a result take `--format json` (or
-`--json`). The exit code is 0 on success, 1 on errors, and 2 on warnings only, such as
+second Ctrl-C quits. The commands that print a result take `--format json`. The exit code is 0 on success, 1 on errors, and 2 on warnings only, such as
 orphaned blobs in `backup repo verify`.
 
 ```sh
@@ -3416,7 +3413,7 @@ and retention expiry resumes at the first normal open.
 dataset in the target data directory already has it. `--check quick|full|none` picks the
 integrity check that runs before the restored database is published. `sparkles serve`
 holds a lock on `<data>/sparkles-server.lock`, which allows one server per data
-directory, and `restore --data` refuses while a server holds it.
+directory, and `backup restore --data-dir` refuses while a server holds it.
 
 `backup policy run` opens the data directory of a stopped server and takes the same
 directory lock. It runs the named policy from the TOML file against the repositories
@@ -3790,7 +3787,7 @@ leave those references out.
 
 `sparkles dataset verify --store db` verifies a database directory without modifying it. It takes no
 lock and repairs nothing, so it can run next to a server that holds the database.
-`--data DIR` checks every database in a server's data directory. It leaves out directories
+`--data-dir DIR` checks every database in a server's data directory. It leaves out directories
 whose names start with a dot, which hold unfinished clones and the copies that
 `sparkles dataset migrate` builds or keeps.
 
@@ -4964,7 +4961,7 @@ sparkles ai models list --data-dir ./data
 sparkles ai models verify --data-dir ./data
 ```
 
-`--data DIR` uses `DIR/models`, the server's default store. `--dir` names any other
+`--data-dir DIR` uses `DIR/models`, the server's default store. `--dir` names any other
 directory, and so does `$SPARKLES_MODELS_DIR`. A branch or tag such as `main` is refused
 unless `--allow-unpinned` is given, and then the commit it points to is recorded. A
 snapshot already in the store is not downloaded again. `--manifest FILE` pulls a list
@@ -6043,7 +6040,7 @@ of queries, [reuse the reported commit](#attach-schema-and-query-resources).
 * Each stored query of a dataset is a tool of its own, `<dataset>__<query>`, whose
   arguments are the query's parameters ([below](#stored-queries)). `--no-stored-queries`
   (or `serve --mcp-no-stored-queries`) leaves them out.
-* `search_text` runs BM25 search over a full-text index. `--text` indexes `--data` files.
+* `search_text` runs BM25 search over a full-text index. `--text` indexes `--input` files.
 * `similar_entities` runs exact search over stored `spk:vector` embeddings. It never
   computes embeddings.
 * `search_semantic` embeds a question with the provider of the dataset's vector index,
@@ -6670,7 +6667,7 @@ instead, and the merge is left to a person.
 
 `sparkles ai memory export --sources --to HARNESS --output DIR` writes the files the import
 stored, as a copy, for a backup or a move to another machine or harness. It writes
-only under `--out` and refuses to overwrite a file without `--force`. Transcripts are
+only under `--output` and refuses to overwrite a file without `--force`. Transcripts are
 not exported.
 
 | Target | What is written |
@@ -6689,7 +6686,7 @@ and its original as one source when they weigh corroboration.
 ### Local use and output
 
 `--store DIR` opens a database that no server holds in the process instead, and acts as
-the operating-system user. Every command takes `--json` and prints one JSON document,
+the operating-system user. Every command takes `--format json` and prints one JSON document,
 or one line per sync with `sync --watch`. The exit status is 0 when done, 1 on an
 error, 2 on a usage error, 3 when some files failed, and 75 when the server cannot be
 reached.
@@ -6927,8 +6924,8 @@ sparkles ai ingest --store /data/org org people.csv --format json > draft.json
 ```
 
 `--pair` replaces the dataset's `extract` list and can repeat, in escalation order.
-`--mode`, `--branch`, `--profile`, `--graph`, `--title`, `--format`, `--allow-partial`,
-`--no-extract` and `--base` are the options of the HTTP request, and `--json` prints one
+`--mode`, `--branch`, `--profile`, `--graph`, `--title`, `--allow-partial`,
+`--no-extract` and `--base` are the options of the HTTP request, and `--format json` prints one
 JSON object per file.
 
 `scripts/eval-text2kg` runs Text2KGBench through the server. It takes the directory of
@@ -6985,7 +6982,7 @@ writing, and `--no-wait` prints the task as soon as it starts. `consolidate` tak
 `--mode`, `--min-sources` and `--message`, and `retention` takes `--after`, `--graph`
 patterns and `--require-consolidated` or `--no-require-consolidated`, each in place of
 the memory settings for that pass. `sparkles ai memory maintenance` shows the settings,
-the last scheduled run of each task with its outcome, and the next run. With `--json`
+the last scheduled run of each task with its outcome, and the next run. With `--format json`
 the commands print the task or the server's answer.
 
 The commands call `POST /api/v1/datasets/{ds}/memory/consolidate`, `POST /api/v1/datasets/{ds}/memory/retention`
@@ -7086,11 +7083,11 @@ sparkles ai ask --store ./data/org org "Which team has the most members?" \
 ```
 
 The first argument after the options is the dataset's name and the second is the question.
-`--data FILE…` asks over files loaded into memory instead of a database, and `--text`
+`--input FILE…` asks over files loaded into memory instead of a database, and `--text`
 indexes them for full-text search.
 
 The output gives the query, the explanation and assumptions, the first rows, the summary
-and the tokens used. `--json` prints one JSON object with every attempt, the result and
+and the tokens used. `--format json` prints one JSON object with every attempt, the result and
 the usage of each model call. `--events` prints each step as a JSON line as it happens.
 `--no-run` stops after the check, and `--no-summary` leaves the summary out.
 
@@ -7111,7 +7108,7 @@ wrong policy kinds before any model call.
 |---|---|---|
 | Effect | The summary sees claims about the linked entities and may cite them as `[c1]`. | Linked entities expand across the policy's resolution map. |
 | Text output | A `# claims` section below the summary | A `# resolution` line |
-| `--json` and `--questions` | `claims`, and `summary.claimCitations` when a summary runs | `resolution` |
+| `--format json` and `--questions` | `claims`, and `summary.claimCitations` when a summary runs | `resolution` |
 
 In `--events`, the same members appear on the `summary` event, or on a final `policy`
 event when no summary runs. A `# prefixes` line follows text sections that use compacted
@@ -7440,7 +7437,7 @@ terminal, and otherwise asks for it without echoing it. It never takes the key f
 argument or an environment variable, and it never prints it. `sparkles server secrets list`
 prints each secret with its source, whether it is locked, when its runtime value was
 set, the providers that use it, and whether a runtime value overrides the declared
-source. `--json` prints the server's answer. When the server keeps stored values
+source. `--format json` prints the server's answer. When the server keeps stored values
 without encryption, or seals them with a key it generated, the list ends with a note
 that says so.
 
@@ -7720,7 +7717,7 @@ cache. Each Ask on a dataset reads the system text and the dataset's common pref
 classes and predicates from the cache when another Ask with the same pair ran in the
 last five minutes, and a repair reads its question's grounding too. A cache read costs a
 tenth of the input price and a write 1.25 times it. To check that the cache works, run
-two asks in a row with `--json` and compare `cacheReadInputTokens` in their `usage`.
+two asks in a row with `--format json` and compare `cacheReadInputTokens` in their `usage`.
 Turn caching off for a provider, or keep prefixes for an hour at twice the write price
 when asks on a dataset come more than five minutes apart:
 
