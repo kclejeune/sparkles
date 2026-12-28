@@ -79,7 +79,7 @@ test("the Learn chapter guide links to every chapter and use cases in sidebar or
   ]);
   const groups = learn.groups ?? [];
   assert.deepEqual(groups.map((group) => group.overview?.id), ["learn/use-cases/index"]);
-  const guide = docsSite.preparePage(learn.overview).render.split("## Chapter guide")[1]!;
+  const guide = docsSite.preparePage(learn.overview).render.split("## Chapters")[1]!;
   let previous = -1;
   for (const doc of [...learn.pages, groups[0]!.overview!]) {
     const link = `](${routeOf(doc.id)})`;
