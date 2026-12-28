@@ -1,7 +1,8 @@
-"""Check scripts/check-main-guard.py, and that no tracked Python file has a statement below
+"""Check scripts/check-main-guard.py, and that no project Python file has a statement below
 its __main__ block, where a direct run would not reach it."""
 
 import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,23 @@ class MainGuard(unittest.TestCase):
     def test_every_tracked_file_ends_with_its_block(self):
         r = self.check()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_tracked_scan_skips_only_vendored_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "scripts").mkdir()
+            checker = shutil.copy(CHECK, root / "scripts")
+            tests = root / "crates/sparkles-py/tests"
+            owned = tests / "rdflib_upstream_test.py"
+            for path in (root / "vendor/sample.py", tests / "rdflib_upstream/test/sample.py", owned):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('if __name__ == "__main__": main()\nlater = 1\n')
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            r = subprocess.run([sys.executable, checker], cwd=root, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            reported = [line.partition(":")[0] for line in r.stdout.splitlines()]
+            self.assertEqual(reported, [str(owned.relative_to(root))])
 
     def test_a_statement_below_the_block_is_reported(self):
         for guard in ('if __name__ == "__main__":\n    main()\n', "if '__main__'==__name__:main()\n"):

@@ -5,8 +5,9 @@
 
 A direct run of a file executes the block before it reaches the statements below it. A
 test module whose block calls unittest.main() exits there, so its later test classes never
-run. The check reads the tracked Python files, by suffix or by interpreter line, or the
-given ones. It prints `file:line` for each block that something follows and exits with 1.
+run. The check reads the given files or scans tracked Python files outside vendored
+trees by suffix or interpreter line. It prints `file:line` for each block that something
+follows and exits with 1.
 """
 
 import ast
@@ -49,7 +50,10 @@ def is_python(path):
 
 
 def tracked():
-    listed = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, check=True).stdout
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "--", ":(exclude)vendor/", ":(exclude)crates/sparkles-py/tests/rdflib_upstream/"],
+        cwd=ROOT, capture_output=True, check=True,
+    ).stdout
     paths = (os.path.join(ROOT, os.fsdecode(p)) for p in listed.split(b"\0") if p)
     return [p for p in paths if os.path.isfile(p) and is_python(p)]
 
