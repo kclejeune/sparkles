@@ -67,11 +67,12 @@ jobs:
           shared-key: windows-storage
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: jdx/mr-boxington-action@v1.7.3
+      - uses: jdx/mr-boxington-action@v1.10.2
         with:
           backend: local
-          version: 1.29.1
+          version: 2.5.1
           cache-links: false
+          empty-volume-fallback: false
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@${{ env.NEXTEST_VERSION }}

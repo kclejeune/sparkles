@@ -1176,7 +1176,7 @@ for arg in sys.argv:
         self.assertNotIn("--target-dir", workflow)
         self.assertIn("backend: local", workflow)
         self.assertNotIn("id-token", workflow)
-        self.assertIn("version: 1.29.1", workflow)
+        self.assertIn("version: 2.5.1", workflow)
 
 
 if __name__ == "__main__":

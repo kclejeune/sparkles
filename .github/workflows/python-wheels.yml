@@ -65,11 +65,12 @@ on:
 permissions:
   contents: read
 
-# Main runs have distinct groups so neither running nor pending checks are superseded.
-# Pull request updates supersede earlier checks; tag runs are never cancelled.
+# Every matching main push tests the full development configuration at HEAD.
+# Keep the running push and replace only its queued successor. Manual and
+# tag runs each get their own group, including dispatches from main.
 concurrency:
-  group: python-wheels-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.run_id || 'latest' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref_type != 'tag' }}
+  group: python-wheels-${{ github.ref }}-${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # The saved mbx stores stay small enough for GitHub's 10 GB repository cache.
@@ -115,8 +116,8 @@ jobs:
           path: &mbx-store |
             .cache/mbx
             !.cache/mbx/targets
-          key: mbx-store-python-${{ matrix.libc }}-${{ matrix.target }}-${{ env.PROFILE_ARG == '--release' && 'release' || 'dev' }}-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
-          restore-keys: mbx-store-python-${{ matrix.libc }}-${{ matrix.target }}-${{ env.PROFILE_ARG == '--release' && 'release' || 'dev' }}-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-
+          key: mbx-store-python-${{ matrix.libc }}-${{ matrix.target }}-${{ env.PROFILE_ARG == '--release' && 'release' || 'dev' }}-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: mbx-store-python-${{ matrix.libc }}-${{ matrix.target }}-${{ env.PROFILE_ARG == '--release' && 'release' || 'dev' }}-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
       # The host's Boxington collects that store before a save. The toolchain step runs on
       # every event, since maturin forwards the Cargo settings it exports into the
       # container, and pull requests and main then build the same wheel.
@@ -124,11 +125,12 @@ jobs:
         with: { cache: false, rustflags: "" }
       # local mode: no remote cache, and no link cache, which would add the wheel's
       # library to the saved store
-      - uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           backend: local
-          version: 1.29.1
+          version: 2.5.1
           cache-links: false
+          empty-volume-fallback: false
       - name: Disk space before build
         run: df -h "$GITHUB_WORKSPACE"
       - name: Build the wheel
@@ -238,11 +240,12 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with: { cache: false, rustflags: "" }
       # local mode: no remote cache, and no link cache
-      - uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           backend: local
-          version: 1.29.1
+          version: 2.5.1
           cache-links: false
+          empty-volume-fallback: false
       # This build tool invokes Cargo itself.
       - name: Route build-tool Cargo calls through Boxington
         shell: bash

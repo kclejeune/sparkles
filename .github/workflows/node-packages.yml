@@ -82,11 +82,12 @@ on:
         default: false
 permissions:
   contents: read
-# Main runs have distinct groups so neither running nor pending checks are superseded.
-# Pull request updates supersede earlier checks; tag runs are never cancelled.
+# Every matching main push tests the full development configuration at HEAD.
+# Keep the running push and replace only its queued successor. Manual and
+# tag runs each get their own group, including dispatches from main.
 concurrency:
-  group: node-packages-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.run_id || 'latest' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref_type != 'tag' }}
+  group: node-packages-${{ github.ref }}-${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   # The target is a plain directory in the checkout, which rust-cache saves and restores,
   # rather than a view into mbx's store.
@@ -156,8 +157,8 @@ jobs:
           path: &mbx-store |
             ${{ runner.os == 'macOS' && '~/Library/Caches/mbx' || '~/.cache/mbx' }}
             !${{ runner.os == 'macOS' && '~/Library/Caches/mbx' || '~/.cache/mbx' }}/targets
-          key: mbx-store-node-${{ matrix.platform }}-${{ env.NODE_PROFILE }}-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
-          restore-keys: mbx-store-node-${{ matrix.platform }}-${{ env.NODE_PROFILE }}-${{ runner.os }}-${{ runner.arch }}-mbx1.29.1-${{ hashFiles('rust-toolchain.toml') }}-
+          key: mbx-store-node-${{ matrix.platform }}-${{ env.NODE_PROFILE }}-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: mbx-store-node-${{ matrix.platform }}-${{ env.NODE_PROFILE }}-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
       # local mode: no remote cache, and no link cache, which would add the addon and the
       # server to the saved store
       - uses: ./.github/actions/binding-tools

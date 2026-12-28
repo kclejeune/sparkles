@@ -3,18 +3,19 @@ description: Install Boxington and route Cargo invocations from packaging tools 
 runs:
   using: composite
   steps:
-    - if: (runner.os == 'macOS' && runner.arch == 'X64') || (runner.os == 'Windows' && runner.arch == 'ARM64')
+    - if: runner.os == 'macOS' && runner.arch == 'X64'
       shell: bash
-      run: cargo install --locked --version '=1.29.1' mbx
-    - if: "!((runner.os == 'macOS' && runner.arch == 'X64') || (runner.os == 'Windows' && runner.arch == 'ARM64'))"
-      uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
+      run: cargo install --locked --version '=2.5.1' mbx
+    - if: "!(runner.os == 'macOS' && runner.arch == 'X64')"
+      uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
       with:
         backend: local
-        version: 1.29.1
+        version: 2.5.1
         cache-links: false
+        empty-volume-fallback: false
     - shell: bash
       run: |
-        test "$(mbx --version)" = "mbx 1.29.1"
+        test "$(mbx --version)" = "mbx 2.5.1"
         mbx setup --yes
         case "$RUNNER_OS" in
           Linux) shim="${XDG_DATA_HOME:-$HOME/.local/share}/mbx/bin" ;;

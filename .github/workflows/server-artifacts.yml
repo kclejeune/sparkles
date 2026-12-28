@@ -77,6 +77,8 @@ jobs:
       run:
         shell: bash
     env: &builder-env
+      # Keep mise tasks on the CI action version of Boxington.
+      MISE_DISABLE_TOOLS: mr-boxington
       # The packaging script retains line tables for the server crate.
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       CARGO_BUILD_JOBS: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}
@@ -105,14 +107,15 @@ jobs:
       - &builder-mise
         uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
-          install_args: node pnpm mr-boxington
+          install_args: node pnpm
       # local mode: no remote cache and no link cache
       - &builder-boxington
-        uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
+        uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           backend: local
-          version: 1.29.1
+          version: 2.5.1
           cache-links: false
+          empty-volume-fallback: false
       - name: Packaging regressions and tiny ELF fixture
         run: python3 -m unittest discover -s scripts/bench-tests -p test_server_artifact.py
       - name: Build and validate the production UI and formatter Wasm
@@ -274,11 +277,12 @@ jobs:
         run: python scripts/server-artifact.py ui --verify "$UI_DIGEST"
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with: {cache: false, rustflags: ''}
-      - uses: jdx/mr-boxington-action@88acf2bb50552c7c508cbac13e5f8c576b95b1de # v1.7.3
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           backend: local
-          version: 1.29.1
+          version: 2.5.1
           cache-links: false
+          empty-volume-fallback: false
       - name: Check Windows storage and catalog before packaging
         if: runner.os == 'Windows'
         run: |

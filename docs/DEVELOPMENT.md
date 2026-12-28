@@ -1583,8 +1583,8 @@ Checks and CI result alone. Shared inputs, manifests, workflows, unknown paths a
 selection errors run all ordinary jobs.
 
 On `main` a running CI check finishes and a newer push replaces the one queued
-behind it, while the binding workflows keep both running and queued checks. The run of that
-push compares the API inventory against the last push whose run passed that check.
+behind it. The binding workflows do the same for matching pushes. Each runs its
+full development configuration on the resulting tree. The main CI workflow compares the API inventory against the last push whose run passed that check.
 `scripts/ci-main-base.py` finds this base so the comparison covers replaced pushes.
 The run fails when no such push exists. The repository variable
 `CI_MAIN_ACCEPTED_BASE` names a reviewed commit to compare with instead, for a repository
@@ -1779,8 +1779,9 @@ to `ubuntu-24.04` unless the pull request's head repository is this one.
 ### Caches
 
 GitHub Actions installs the pinned `jdx/mr-boxington-action` after the toolchain from
-`rust-toolchain.toml`. The test builds in `ci.yml` and the doctest and feature jobs that restore
-their caches use Boxington 2.5.1. Every other job uses 1.29.1, the version in `mise.toml`.
+`rust-toolchain.toml`. CI uses Boxington 2.5.1, including the compiler shims and the
+checksum-verified container downloads. Intel macOS builds that version from source.
+The local `mise.toml` default stays at 1.29.1 to match the qualified Boat worker profile.
 
 Every workflow runs Boxington in the action's local mode, with no remote cache and no OIDC
 token. In `ci.yml`, `MBX_TARGET_VIEWS` is 0, so the target is a plain directory in the checkout. Two

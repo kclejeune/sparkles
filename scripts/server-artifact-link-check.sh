@@ -63,8 +63,8 @@ echo "server-artifact-link-check: building $(git rev-parse --short HEAD) in $bui
 podman pull -q "$builder" > /dev/null || fail "could not pull $builder"
 
 # The container script runs in the builder's own Python 3.13, as the workflow does. The
-# toolchain comes from rust-toolchain.toml and Boxington from the pin in mise.toml, which
-# scripts/install-mbx-container.sh installs with a checked digest.
+# toolchain comes from rust-toolchain.toml and scripts/install-mbx-container.sh installs
+# the CI version of Boxington with a checked digest.
 code=0
 podman run --rm -i --security-opt label=disable \
   --memory "$memory" --memory-swap "$memory" --pids-limit 4096 \

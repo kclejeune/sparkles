@@ -130,3 +130,26 @@ class RunnerSelection(unittest.TestCase):
         self.assertIn("run_tests timing -E 'group(=timing)' --test-threads=1", script)
         self.assertNotIn("mbx nextest archive", script)
         self.assertIn("mbx test --locked --workspace --doc", workflow.split("\n  doctests:\n")[1])
+
+
+class BindingWorkflows(unittest.TestCase):
+    def test_main_pushes_coalesce_without_narrowing_the_build(self):
+        for name in ("jvm-bindings", "node-packages", "python-wheels"):
+            workflow = (SCRIPTS.parent / f".github/workflows/{name}.yml").read_text()
+            self.assertIn("group: " + name + "-${{ github.ref }}-${{ (github.ref_type == 'tag' || "
+                          "github.event_name == 'workflow_dispatch') && github.run_id || 'latest' }}",
+                          workflow)
+            self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", workflow)
+            self.assertNotIn("github.event.before", workflow)
+            self.assertNotIn("ci-select.py", workflow)
+            self.assertIn("github.ref_type != 'tag' && github.event_name != 'workflow_dispatch'", workflow)
+
+    def test_ci_boxington_versions_agree_with_container_and_cache_keys(self):
+        import re
+        root = SCRIPTS.parent
+        version = re.search(r"local mbx_version=([\d.]+)", (SCRIPTS / "install-mbx-container.sh").read_text())[1]
+        for path in [*root.glob(".github/workflows/*.yml"), root / ".github/actions/binding-tools/action.yml"]:
+            text = path.read_text()
+            for pin in re.findall(r"mr-boxington-action@[^\n]+\n\s+with:\n\s+backend: local\n\s+version: ([\d.]+)"
+                                  r"|\bmbx([\d.]+)-|--version '=([\d.]+)'", text):
+                self.assertEqual("".join(pin), version, path)
