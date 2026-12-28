@@ -1,14 +1,14 @@
 ---
-description: Visual walkthrough of the Sparkles web workbench across navigation, querying, graph exploration, ontology authoring, history, AI, and administration.
+description: Visual walkthrough of the Sparkles web workbench across navigation, querying, graph exploration, reasoning, ontology authoring, forms, maps, history, AI, and administration.
 ---
 
 # UI tour and gallery
 
-The Sparkles web workbench ships inside the server binary at `/ui/`. Controls appear automatically when enabled in the build and permitted by the caller's grants. Start `sparkles serve` and open `/ui/datasets?demo=ops-demo` to load a populated dataset and try these screens directly.
+The Sparkles web workbench ships inside the server binary at `/ui/`. Controls appear automatically when enabled in the build and permitted by the caller's grants. Start `sparkles serve` and open `/ui/datasets?demo=ops-demo` to load a populated dataset and inspect these screens directly.
 
-## Shell and command palette
+## App shell and command palette
 
-The layout adapts from a desktop sidebar to a tablet icon rail and a phone navigation drawer. Press `/` to focus page search, or press `Ctrl+K` (`Cmd+K`) to open global search with prefix filters:
+The layout adapts from a desktop sidebar to a tablet icon rail and a phone navigation drawer. Outside inputs, `/` focuses page search when present and `Ctrl+K` (`Cmd+K`) opens global search with prefix filters:
 
 - **`@`:** entities.
 - **`#`:** datasets and branches.
@@ -17,66 +17,224 @@ The layout adapts from a desktop sidebar to a tablet icon rail and a phone navig
 
 The top bar switches display modes between labels, prefixes, and full IRIs while preserving full IRIs on copy.
 
-![Global search opened with Ctrl+K filtering matching entities in the top bar](../images/shell-search.png)
+![Top bar search opened with Ctrl+K filtering entities matching org in the results listbox](../images/shell-search.png)
 
-![Command palette filtering page actions to Format query](../images/palette-commands.png)
+![Command palette on the Query page listing page commands, keyboard shortcuts, and navigation entries](../images/palette.png)
 
-## Querying, exploration, and maps
+![Command palette in command mode filtering actions to Format query](../images/palette-commands.png)
 
-The Query workspace pairs a formatted SPARQL editor with a synced visual Pattern pane, execution plan overlays, facet brushing, and on-demand reasoning. Explore renders any resource neighbourhood as an interactive graph with lenses, shortest paths, WebGL scaling past 1,000 nodes, offline GeoSPARQL maps, and 2D embedding scatter plots. See [Query, explore, and analytics](ui-query-and-explore.md).
+![App shell at a 900-pixel viewport showing the compact icon rail beside the Person class in the ontology editor](../images/shell-medium.png)
 
-![SPARQL query editor with grouped results and execution phase timings](../images/query.png)
+![Web UI on a phone with the navigation drawer, dataset switcher, server status, and theme controls open](../images/shell-phone.png)
 
-![Synced Pattern pane mapping triple patterns to SPARQL and result rows](../images/pattern.png)
+![Command palette opened as a full-width sheet on a phone over the ontology workbench](../images/palette-phone.png)
 
-![Plan on pattern comparing estimated and actual rows beside the plan tree](../images/plan-pattern.png)
+## Query and visual patterns
 
-![Explore algorithm lenses sizing nodes by PageRank and colouring Leiden communities](../images/explore-algo-lenses.png)
+The SPARQL editor pairs with synced visual patterns, plan profiling, faceted brushing, path overlays, and on-demand reasoning. See [Query, explore, and analytics](ui-query-and-explore.md#query-and-graphql-editors).
 
-![Explore Paths panel highlighting three shortest paths across a social graph](../images/path-finder.png)
+![SPARQL query editor showing a grouped SELECT query, execution phase timings, and tabular results](../images/query.png)
 
-![Explore Why panel tracing an inferred type through its derivation steps](../images/explore-why.png)
+![CONSTRUCT query results rendered as a highlighted interactive graph](../images/graph.png)
 
-![World map drawing predicate-coloured great-circle arcs between located entities](../images/map-arcs.png)
+![Synced Pattern pane mapping triple patterns to the SPARQL query and its seven result rows](../images/pattern.png)
 
-![Embedding map projecting 6,000 shipment vectors to 2D with lasso selection](../images/embedding-map.png)
+![Pattern pane displaying the schema-fed predicate picker while editing a triple edge](../images/pattern-edit.png)
 
-## Ontologies, thesauri, and shapes
+![Plan on pattern overlaying estimated and actual row counts beside the execution plan tree](../images/plan-pattern.png)
 
-Browse serves read-focused term pages with inline session-branch editing on desktop and mobile. The Workbench groups the OWL 2 ontology editor, SKOS thesaurus editor, visual SHACL shape editor, stored mappings, and shape-driven data entry forms. See [Ontology and schema workbench](ui-ontology-workbench.md).
+![Query result graph shown beside weighted shortest paths between selected nodes](../images/query-paths.png)
 
-![Ontology Diff view marking inferred superclasses beside a Manchester frame](../images/ontology-diff.png)
+![Query page Facets tab brushing join years to insert a triple pattern and FILTER clause](../images/query-facets.png)
 
-![Browse inline edit preview showing removed and added triples before commit](../images/browse-edit-preview.png)
+![Query page Options menu enabling Demand RDFS reasoning with a 322-derived-facts badge](../images/query-reasoning.png)
 
-![Thesaurus editor previewing an atomic drag-and-drop concept move](../images/thesaurus-move.png)
+## Resource explorer and graph analysis
 
-![Visual SHACL shape editor displaying a property path and target classes](../images/shape-editor.png)
+Explore opens any resource as an interactive graph with lenses, graph algorithms, facets, filters, paged groups, WebGL rendering, and shortest paths. See [Query, explore, and analytics](ui-query-and-explore.md#graph-exploration-and-analysis).
+
+![Explore resource view rendering Atlas Open Data Foundation beside its properties and incoming references](../images/explore.png)
+
+![Explore lenses encoding node degree, class membership, and inferred edges across the neighbourhood graph](../images/explore-lenses.png)
+
+![Explore algorithm lenses sizing nodes by PageRank and colouring Leiden communities beside a score legend](../images/explore-algo-lenses.png)
+
+![Explore Facets panel brushing age and employer distributions across drawn resources](../images/explore-facets.png)
+
+![Explore Filters panel showing five of six nodes and four of five edges with the student predicate unchecked](../images/explore-filters.png)
+
+![Group panel beside Logic 101 listing the first 100 of 250 graduate students with Draw this page](../images/explore-group.png)
+
+![WebGL graph rendering Logic 101 and its students with 1,006 nodes and 1,005 edges](../images/explore-webgl.png)
+
+![Explore Paths panel listing three shortest foaf:knows paths across twelve people with numbered edge overlays](../images/path-finder.png)
+
+## Reasoning and proofs
+
+Proof panels trace inferred types to asserted premises, flag stale proofs after new commits, test missing-fact hypotheses, and preview support removal on a branch. See [Reasoning and rules](reasoning-and-rules.md#explanations-diagnostics-and-entailment-diffs).
+
+![Explore Why panel highlighting the two derivation steps from Alice Ng through Manager and Employee to Person](../images/explore-why.png)
+
+![Why panel flagging stale inferences two commits behind the active dataset state](../images/explore-why-stale.png)
+
+![Explore Why-not panel showing a verified hypothesis for a missing type assertion](../images/explore-why-not.png)
+
+![Preview of removing a supporting fact on a branch alongside the resulting reasoning diff](../images/reasoning-support-preview.png)
+
+## Ontology workbench
+
+The ontology editor pairs class, property, and individual trees with Manchester frames, OWL 2 EL classification, DL queries, materialized property views, dry-run diffs, bulk edits, imports, metrics, and discussions. See [Ontology and schema workbench](ui-ontology-workbench.md#owl-2-ontology-editor-and-review).
+
+![Ontology editor showing the expanded class tree beside the Manchester-syntax frame of Professor](../images/ontology-editor.png)
+
+![Ontology editor displaying asserted and OWL 2 EL classifier-inferred class trees side by side](../images/ontology-inferred.png)
+
+![Ontology Diff view marking Professor under Employee and Teacher beside its Manchester frame and inferred parents](../images/ontology-diff.png)
+
+![DL Query tab answering a Manchester class expression beside the Professor frame](../images/ontology-dl-query.png)
+
+![Object property tree showing head of beneath works for with Functional checked in the frame](../images/ontology-properties.png)
+
+![Ontology editor in Individuals mode showing the asserted individuals tree with Ada Lovelace selected](../images/ontology-individuals.png)
+
+![Ontology editor in materialized inferred Object Properties mode showing performs in under related to with completeness notices](../images/ontology-materialized-properties.png)
+
+![Ontology edit preview listing affected axioms and dry-run triple changes before committing](../images/ontology-preview.png)
+
+![Ontology Bulk edits tab showing a find-and-replace over English labels from student to learner](../images/ontology-bulk.png)
+
+![Ontology Imports tab displaying the import map and closure with cycles, unresolved imports, mapped imports, and fetched graphs](../images/ontology-imports.png)
+
+![Ontology Header tab showing computed ontology metrics including the DL expressivity bound](../images/ontology-metrics.png)
+
+![Discussion thread for the Professor class alongside its place in the hierarchy](../images/ontology-discussions.png)
+
+## Ontology browser and inline editing
+
+Browse serves read-focused term pages with cross-dataset lookups and branch-aware inline editing on desktop and mobile. See [Ontology and schema workbench](ui-ontology-workbench.md#ontology-browser-and-inline-editing).
+
+![Browse landing page showing top classes with descriptions and live search results for mitoch](../images/browse-landing.png)
+
+![Browse term page for mitochondrion with its hierarchy rail, definition, and cross-dataset lookup](../images/browse-term.png)
+
+![Browse individual page for Ada showing read-only materialized inferred types Artist and Musician beside object assertions](../images/browse-materialized-individual.png)
+
+![Browse term page in branch-aware inline edit mode with an updated mitochondrion definition ready to preview](../images/browse-edit.png)
+
+![Browse inline edit preview showing six removed triples and six added triples before committing](../images/browse-edit-preview.png)
+
+![Browse term page for mitochondrion on a phone viewport with the hierarchy rail below the definition](../images/browse-phone.png)
+
+![Browse inline edit mode on a phone viewport showing the Definition field and bottom edit toolbar](../images/browse-edit-phone.png)
+
+## SKOS thesaurus
+
+The thesaurus workspace edits polyhierarchical SKOS schemes with multilingual labels, atomic drag-and-drop moves, and integrity checks. See [Ontology and schema workbench](ui-ontology-workbench.md#skos-thesaurus-and-visual-shacl-shapes).
+
+![Thesaurus editor showing a polyhierarchical SKOS concept tree and multilingual preferred and alternative labels](../images/thesaurus-editor.png)
+
+![Thesaurus editor previewing an atomic drag-and-drop move of Bats under Flying animals](../images/thesaurus-move.png)
+
+![Thesaurus validation flagging a SKOS label conflict with an action to install a write guard](../images/thesaurus-checks.png)
+
+## SHACL shapes, forms, and validation
+
+Shape authoring, shape-driven data entry forms, schema browsing, and dataset or graph-overlay validation share one workspace. See [SHACL, ShEx, and write guards](validation-and-guards.md) and [Ontology and schema workbench](ui-ontology-workbench.md#stored-mappings-and-nested-forms).
+
+![Visual SHACL shape editor displaying the Employer shape path from worksFor to organization beside Targets](../images/shape-editor.png)
+
+![SHACL shape edit preview showing a commit-pinned RDF patch before saving](../images/shape-editor-preview.png)
+
+![SHACL data entry form flagging an invalid email address with inline and server validation feedback](../images/forms.png)
+
+![Editing form on a session branch displaying an inline age validation error](../images/forms-branch.png)
 
 ![Nested SKOS label form previewing validated changes before saving](../images/forms-nested.png)
 
-## History, branches, and AI
+![SKOS collection form choosing an ordered member from an sh:or alternative](../images/forms-list.png)
 
-Time sliders move queries and graphs across retained commits, while diff graphs and merge previews visualize changes before publication. Grounded Ask, GraphRAG community treemaps, and agent memory consoles share the active dataset snapshot. See [Versions and branches](versions-and-branches.md) and [MCP server and grounded Ask](mcp-and-ask.md).
+![Schema browser showing a class hierarchy, observed instance counts, and properties of the Person class](../images/schema.png)
 
-![Single-commit diff graph showing added triples in green and removals as dashed ghosts](../images/diff-graph.png)
+![Dataset Validate panel running a ShEx schema and shape map beside OWL 2 RL consistency checks](../images/validate.png)
 
-![Merge preview showing two conflicts with per-conflict resolution choices](../images/merge.png)
+![Resource explorer with SHACL violation badges on drawn nodes, severity legend, and a guard-checked fix preview](../images/validation-overlay.png)
 
-![Ask answering a question with verified SPARQL and highlighted row citations](../images/ask-answer.png)
+## Maps and embeddings
 
-![Memory console displaying cited facts with provenance, quotes, and review status](../images/memory.png)
+Spatial results plot on an offline MapLibre basemap with great-circle arcs, and vector indexes project to 2D scatter maps with lasso selection. See [Query, explore, and analytics](ui-query-and-explore.md#spatial-and-embedding-maps).
+
+![GeoSPARQL query results plotted as points and features on the offline MapLibre basemap](../images/map.png)
+
+![World map drawing predicate-coloured great-circle arcs between located freight offices, partners, and employees](../images/map-arcs.png)
+
+![Query results drawn on the map as labelled great-circle freight routes](../images/result-arcs.png)
+
+![Embedding map projecting 6,000 freight shipment vectors to 2D by cargo class with a 1,055-shipment lasso selection](../images/embedding-map.png)
+
+## History, diffs, and branches
+
+Time sliders move queries and graphs across retained commits, while diff graphs, time-lapse views, entity history, branch graphs, and conflict-checked merge previews visualize changes before publication. See [Versions and branches](versions-and-branches.md).
+
+![Query history highlighting Lea's removed checkout row and added platform row beside unchanged rows](../images/time-slider.png)
+
+![Explore time slider highlighting added edges and dashed ghost edges between two commits](../images/time-slider-graph.png)
+
+![Single-commit diff graph showing added facts in green alongside removed facts as dashed red ghosts](../images/diff-graph.png)
+
+![Multi-commit diff time-lapse stepping through commit additions and removals with running totals](../images/diff-lapse.png)
+
+![Entity history view listing commits that modified Professor with an expanded annotation diff and revert action](../images/entity-history.png)
+
+![Dataset page listing branches above a commit history graph containing a merge commit](../images/branches.png)
+
+![Merge preview showing two per-triple conflicts with per-conflict resolution choices](../images/merge.png)
+
+## Ask, GraphRAG, and agent memory
+
+Ask answers with verified SPARQL and cited rows, while GraphRAG and Memory inspect community hierarchies, source quotes, and supersession timelines. See [MCP server and grounded Ask](mcp-and-ask.md) and [Agent memory, GraphRAG, and ingestion](agent-memory-and-graphrag.md).
+
+![Ask answering a question with verified SPARQL at commit 4 and a citation highlighting Ana's row](../images/ask-answer.png)
+
+![Ask drawer opened with Shift+A beside Browse for Professor with context-aware suggested questions](../images/ask-drawer.png)
+
+![Ask drawer docked beside Query while summarizing results with a Stop control beside the prompt](../images/ask-steps.png)
+
+![Agent query handoff view showing the proposed SPARQL query, stated assumptions, and verified term checks](../images/handoff.png)
+
+![Explore overview drawing seven GraphRAG communities sized by members beside the selected community report](../images/explore-communities.png)
+
+![Dataset Communities tab drawing a GraphRAG hierarchy as a treemap tinted by report status beside the selected report](../images/communities-map.png)
+
+![Memory console showing fact, agent, source, and branch counts over cited fact cards with review status and conflict indicators](../images/memory.png)
+
+![Resource explorer Memory tab for Ana Lima showing predicate provenance cards and a supersession timeline](../images/memory-facts.png)
 
 ## Datasets, sources, and administration
 
-Dataset screens manage uploads, demo presets, running queries, incremental views, write guards, and release boards. Dedicated consoles track the Sources catalog, entity watches, backups, replication, tokens, models, and notifications. See [Datasets, branches, and admin](ui-datasets-and-admin.md).
+Dataset consoles manage uploads, running queries, incremental views, durable jobs, write guards, branch suites, release boards, and demo presets. Dedicated server screens track the Sources catalog, source withdrawals, ontology subtree watches, model allowlists, and notification channels. See [Datasets, branches, and admin](ui-datasets-and-admin.md) and [Limits and tradeoffs](../reference/limits.md#web-workbench).
 
 ![Dataset overview displaying quad statistics, branches, and storage controls](../images/dataset.png)
 
-![Sources catalog showing versioned vocabularies, shared chunk savings, and licences](../images/sources-catalog.png)
+![Sources catalog listing versioned vocabularies and datasets, shared chunk storage savings, and licence badges](../images/sources-catalog.png)
 
-![Load a demo dataset dialog offering four starter presets](../images/ui-demo-presets-dialog.png)
+![Gene Ontology source detail showing catalog metadata, fetch and mirror promotion tasks, and pinned versions](../images/sources-detail.png)
 
-![Server Models configuration form with allowlist order and per-model cards](../images/models-settings.png)
+![Gene Ontology source detail showing upstream check schedule, proposed release version, dataset usage, and mirror status](../images/sources-upstream.png)
 
-For graph rendering caps and editing limits across these screens, see [Limits and tradeoffs](../reference/limits.md).
+![Gene Ontology version 2026-11-15 showing pinned files with SHA-256 digests, licence obligations, imports, and consuming graphs](../images/sources-version.png)
+
+![Dataset Sources tab listing graphs loaded from catalog resources, storage savings, and commit 7 provenance manifest](../images/dataset-sources.png)
+
+![Withdraw a source dialog categorizing dependent facts, inferences, and queries with draft branch comparison and consent](../images/source-withdrawal.png)
+
+![Load a demo dataset dialog offering four starter presets and dataset options](../images/ui-demo-presets-dialog.png)
+
+![Load a demo dataset dialog showing starter queries and guided steps after loading ops-demo](../images/ui-demo-presets-loaded.png)
+
+![Watches page with a subtree watch on Professor expanded to list commits that modified watched terms](../images/watches.png)
+
+![Server Models configuration form with a reorderable allowlist and typed per-model token, timeout, and pricing cards](../images/models-settings.png)
+
+![Server Models configuration form displaying inline validation errors on context tokens and temperature](../images/models-settings-errors.png)
+
+![Server Notifications panel showing ntfy and webhook channels, event routes, conditions, and recent deliveries](../images/notifications-settings.png)

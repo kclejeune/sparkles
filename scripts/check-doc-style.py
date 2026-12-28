@@ -85,12 +85,15 @@ NOT_PUBLIC = (
 LANDING_WORDS = 300
 LEARN_OVERVIEW_WORDS = 600
 TASK_WORDS = 1200
+GALLERY_WORDS = 2500
 CHAPTER_WORDS = 4500
+GALLERY_PAGES = {"docs/features/ui-tour.md"}
 BUDGETS = {
     "docs/README.md": LANDING_WORDS,
     "docs/get-started/README.md": LANDING_WORDS,
     "docs/learn/use-cases/README.md": LANDING_WORDS,
     "docs/features/README.md": LANDING_WORDS,
+    "docs/features/ui-tour.md": GALLERY_WORDS,
     "docs/learn/README.md": LEARN_OVERVIEW_WORDS,
     "docs/deploy/README.md": LANDING_WORDS,
     "docs/reference/README.md": LANDING_WORDS,
@@ -115,6 +118,7 @@ SUBTITLE_WORDS = 12
 PRIVATE = "docs/plans/"
 PAGE_RULES = {"no-title", "outline", "contrast", "budget"}
 MAX_SECTIONS = 5
+GALLERY_MAX_SECTIONS = 12
 CHAPTER_MAX_SECTIONS = 12
 # /home/user and /home/<user> are placeholders. A file:// address in code can be an example.
 HOME_PATH = re.compile(r"(?<![\w.])/(?:home|Users)/(?!(?:user|you|me|username|USER)\b)[\w.-]+")
@@ -489,7 +493,12 @@ def check_text(name, text):
         findings.add((1, "no-title", "no H1"))
 
     if conforming(name):
-        section_limit = CHAPTER_MAX_SECTIONS if is_learn_chapter(name) else MAX_SECTIONS
+        if is_learn_chapter(name):
+            section_limit = CHAPTER_MAX_SECTIONS
+        elif name in GALLERY_PAGES:
+            section_limit = GALLERY_MAX_SECTIONS
+        else:
+            section_limit = MAX_SECTIONS
         for number, message in check_outline(headings, max_sections=section_limit):
             findings.add((number, "outline", message))
         contrasts = len(CONTRAST.findall(readable.replace("\n", " ")))

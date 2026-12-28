@@ -17,18 +17,18 @@ test("features/ui-tour is published with the Web UI and workbench features", () 
   assert.deepEqual(entry.sources, ["features/ui-tour.md"]);
 });
 
-test("docs/features/ui-tour.md embeds valid curated PNG screenshots with alt text", () => {
+test("docs/features/ui-tour.md embeds every PNG screenshot in docs/images/ with alt text", () => {
   const imagesDir = path.join(DOCS_DIR, "images");
-  const diskImages = new Set(
-    fs.readdirSync(imagesDir).filter((name) => name.endsWith(".png")),
-  );
-  assert.ok(diskImages.size > 0, "docs/images/ should contain PNG screenshots");
+  const diskImages = fs
+    .readdirSync(imagesDir)
+    .filter((name) => name.endsWith(".png"))
+    .sort();
+  assert.ok(diskImages.length >= 89, "docs/images/ should contain the full PNG screenshot set");
 
   const tourPath = path.join(DOCS_DIR, "features", "ui-tour.md");
   const markdown = fs.readFileSync(tourPath, "utf8");
 
   const matches = [...markdown.matchAll(/!\[([^\]]*)\]\(\.\.\/images\/([^)]+\.png)\)/g)];
-  assert.ok(matches.length >= 15, "docs/features/ui-tour.md should embed curated screenshots");
   const embedded = matches.map((m) => m[2]!).sort();
   const uniqueEmbedded = [...new Set(embedded)].sort();
 
@@ -37,9 +37,11 @@ test("docs/features/ui-tour.md embeds valid curated PNG screenshots with alt tex
     uniqueEmbedded.length,
     "docs/features/ui-tour.md should not embed duplicate screenshots",
   );
-  for (const name of uniqueEmbedded) {
-    assert.ok(diskImages.has(name), `screenshot ${name} should exist in docs/images/`);
-  }
+  assert.deepEqual(
+    uniqueEmbedded,
+    diskImages,
+    "docs/features/ui-tour.md should embed every PNG screenshot in docs/images/",
+  );
 
   for (const match of matches) {
     assert.ok(match[1]!.trim().length > 0, `screenshot ${match[2]} should have non-empty alt text`);
