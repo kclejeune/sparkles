@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 /// A set of defaults for the memory flags. A flag given on the command line overrides
 /// the profile, and the profile overrides the built-in default.
 #[derive(
+    schemars::JsonSchema,
     clap::ValueEnum,
     serde::Deserialize,
     serde::Serialize,

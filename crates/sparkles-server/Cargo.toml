@@ -36,6 +36,7 @@ sparesults.workspace = true
 oxiri.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+schemars = "1.2.3"
 tokio.workspace = true
 # HTTP/2 next to HTTP/1.1 (negotiated through ALPN over TLS, or with prior knowledge)
 axum = { workspace = true, features = ["http2"] }

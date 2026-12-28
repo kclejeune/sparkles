@@ -6490,6 +6490,7 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-platform-verifier",
+ "schemars",
  "serde",
  "serde_json",
  "sha2",
@@ -6520,6 +6521,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "yaml-rust2",
  "zeroize",
  "zstd",
 ]
@@ -6575,6 +6577,7 @@ dependencies = [
  "rpassword",
  "rust-embed",
  "rustix",
+ "schemars",
  "serde",
  "serde_json",
  "sha2",

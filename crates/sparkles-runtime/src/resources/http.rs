@@ -89,6 +89,10 @@ impl From<Error> for ApiError {
             }
             Error::NotFound(code, m) => err_code(StatusCode::NOT_FOUND, code, m),
             Error::Invalid(m) => err_code(StatusCode::BAD_REQUEST, "bad-resource", m),
+            Error::Conflict("locked-by-config", m) => crate::http::err_body(
+                StatusCode::CONFLICT,
+                serde_json::json!({"code":"locked-by-config","scope":"sources","error":m}),
+            ),
             Error::Conflict(code, m) => err_code(StatusCode::CONFLICT, code, m),
             Error::Precondition(m) => {
                 err_code(StatusCode::PRECONDITION_FAILED, "precondition-failed", m)
@@ -127,7 +131,7 @@ fn store(st: &AppState) -> &Resources {
 }
 
 /// The members a resource's writer gives, and those the catalog sets.
-const RESOURCE_MEMBERS: &[&str] = &[
+pub(super) const RESOURCE_MEMBERS: &[&str] = &[
     "kind",
     "title",
     "description",
@@ -142,7 +146,7 @@ const RESOURCE_MEMBERS: &[&str] = &[
     "dataset",
     "iriPolicy",
 ];
-const VERSION_MEMBERS: &[&str] = &[
+pub(super) const VERSION_MEMBERS: &[&str] = &[
     "version",
     "versionIri",
     "snapshot",

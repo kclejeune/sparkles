@@ -51,7 +51,7 @@ pub const MAX_LIST: usize = 256;
 pub const MAX_FILE_BYTES: usize = 16 << 20;
 
 /// What a resource is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Source,
@@ -70,7 +70,9 @@ impl Kind {
 }
 
 /// Who may change a resource's data. This build keeps owned resources only.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    schemars::JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Ownership {
     #[default]
@@ -80,7 +82,7 @@ pub enum Ownership {
 }
 
 /// Who did something, and when (RFC 3339, milliseconds, UTC).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stamp {
     pub by: String,
@@ -97,7 +99,7 @@ impl Stamp {
 }
 
 /// An administrator's acceptance of a resource's restricted terms.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Acceptance {
     pub by: String,
@@ -107,7 +109,7 @@ pub struct Acceptance {
 }
 
 /// A namespace that a vocabulary owns.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Namespace {
     pub prefix: String,
@@ -115,7 +117,7 @@ pub struct Namespace {
 }
 
 /// A graph of a server dataset.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Location {
     pub dataset: String,
@@ -123,7 +125,9 @@ pub struct Location {
 }
 
 /// A pinned reference to a version of a resource.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    schemars::JsonSchema, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(deny_unknown_fields)]
 pub struct Pin {
     pub resource: String,
@@ -131,7 +135,7 @@ pub struct Pin {
 }
 
 /// A file a version is published as.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Distribution {
     pub url: String,
@@ -145,7 +149,7 @@ pub struct Distribution {
 }
 
 /// A graph of a dataset version and the source versions it was built from.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GraphRecord {
     pub graph: String,
@@ -154,7 +158,7 @@ pub struct GraphRecord {
 }
 
 /// The members of a version that its writer gives.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionInput {
     pub version: String,
@@ -181,7 +185,7 @@ pub struct VersionInput {
 }
 
 /// A version as the catalog keeps it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Version {
     #[serde(flatten)]
@@ -193,7 +197,7 @@ pub struct Version {
 }
 
 /// The descriptive members of a resource that its writer gives.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceInput {
     pub kind: Kind,
@@ -227,7 +231,7 @@ pub struct ResourceInput {
 }
 
 /// A resource as the catalog keeps it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Resource {
     pub id: String,
@@ -325,7 +329,7 @@ impl Resource {
 
 /// The catalog file. Its records flatten their writers' members, so serde cannot deny
 /// unknown members in them. The routes check request bodies member by member instead.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogFile {
     #[serde(default)]
     pub resources: Vec<Resource>,
@@ -853,6 +857,7 @@ fn same_catalog_file(a: &Metadata, b: &Metadata) -> bool {
 
 /// The catalog of a server: its file, or memory for a server without a data directory.
 pub struct Resources {
+    declared: arc_swap::ArcSwapOption<CatalogFile>,
     loads: load::MemoryManifests,
     transfers: load::Transfers,
     manifest_cache: Mutex<load::ExportManifestCache>,
@@ -880,6 +885,7 @@ impl Resources {
     /// A read-only catalog lookup does not own the server's staging area.
     pub fn at_dir(dir: &Path) -> Resources {
         Resources {
+            declared: Default::default(),
             loads: Default::default(),
             transfers: Default::default(),
             manifest_cache: Mutex::new(load::ExportManifestCache::default()),
@@ -893,7 +899,15 @@ impl Resources {
         }
     }
 
+    pub(crate) fn set_declared(&self, catalog: Option<Arc<CatalogFile>>) {
+        let _guard = self.mem.lock();
+        self.declared.store(catalog);
+    }
+
     fn load(&self, mem: &CatalogFile) -> Result<CatalogFile> {
+        if let Some(c) = self.declared.load_full() {
+            return Ok((*c).clone());
+        }
         let Some(path) = &self.path else {
             return Ok(mem.clone());
         };
@@ -922,8 +936,50 @@ impl Resources {
                 path.display()
             )));
         }
-        let mut raw: serde_json::Value = serde_json::from_slice(&bytes)
+        let raw: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| Error::Unreadable(format!("{}: {e}", path.display())))?;
+        Self::decode(path, raw)
+    }
+
+    /// Apply the catalog's format gates and invariants to a declaration.
+    pub fn configured(raw: serde_json::Value) -> anyhow::Result<Arc<CatalogFile>> {
+        use anyhow::ensure;
+        let known = |v: &serde_json::Value, fields: &[&str], extra: &[&str]| {
+            v.as_object().is_some_and(|m| {
+                m.keys()
+                    .all(|k| fields.contains(&k.as_str()) || extra.contains(&k.as_str()))
+            })
+        };
+        ensure!(
+            known(&raw, &["format", "resources"], &[]),
+            "invalid sources document"
+        );
+        ensure!(
+            serde_json::to_vec(&raw)?.len() <= MAX_FILE_BYTES,
+            "oversized sources document"
+        );
+        for record in raw["resources"].as_array().into_iter().flatten() {
+            ensure!(
+                known(
+                    record,
+                    http::RESOURCE_MEMBERS,
+                    &["id", "created", "modified", "versions", "acceptance"]
+                ),
+                "unknown resource field"
+            );
+            for version in record["versions"].as_array().into_iter().flatten() {
+                ensure!(
+                    known(version, http::VERSION_MEMBERS, &["added", "retired"]),
+                    "unknown resource version field"
+                );
+            }
+        }
+        Self::decode(Path::new(FILE), raw)
+            .map(Arc::new)
+            .map_err(|e| anyhow::anyhow!("{}", message(&e)))
+    }
+
+    fn decode(path: &Path, mut raw: serde_json::Value) -> Result<CatalogFile> {
         let found = sparkles::formats::check_settings(FILE, &raw)
             .map_err(|e| Error::Unreadable(format!("{}: {e}", path.display())))?;
         if found < 4 && raw_has_retired(&raw) {
@@ -973,6 +1029,9 @@ impl Resources {
 
     #[doc(hidden)]
     pub fn read_for_export(&self) -> Result<Arc<CatalogFile>> {
+        if let Some(c) = self.declared.load_full() {
+            return Ok(c);
+        }
         static EMPTY: LazyLock<Arc<CatalogFile>> = LazyLock::new(Arc::default);
         let Some(path) = &self.path else {
             let mem = self.mem.lock();
@@ -1014,6 +1073,12 @@ impl Resources {
         prepare: impl FnOnce() -> Result<()>,
     ) -> Result<T> {
         let mut mem = self.mem.lock();
+        if self.declared.load().is_some() {
+            return Err(Error::Conflict(
+                "locked-by-config",
+                "sources are declared in the server configuration".into(),
+            ));
+        }
         let mut c = self.load(&mem)?;
         let out = f(&mut c)?;
         c.resources.sort_by(|a, b| a.id.cmp(&b.id));

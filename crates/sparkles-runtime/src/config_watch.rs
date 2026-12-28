@@ -158,6 +158,32 @@ pub fn spawn_acknowledged(
     timing: Timing,
     on_change: impl Fn(&[PathBuf], tokio::sync::oneshot::Sender<bool>) + Send + 'static,
 ) -> std::io::Result<Watcher> {
+    spawn_dynamic(Paths::new(paths), timing, on_change)
+}
+
+/// Reload replaces the complete watch list after validation. Paths retain
+/// their symlink spelling so projected volume swaps stay visible.
+#[derive(Clone, Default)]
+pub struct Paths(Arc<parking_lot::Mutex<Vec<PathBuf>>>);
+
+impl Paths {
+    pub fn new(paths: Vec<PathBuf>) -> Self {
+        Self(Arc::new(parking_lot::Mutex::new(paths)))
+    }
+    pub fn current(&self) -> Vec<PathBuf> {
+        self.0.lock().clone()
+    }
+    pub(crate) fn replace(&self, paths: Vec<PathBuf>) {
+        *self.0.lock() = paths;
+    }
+}
+
+pub fn spawn_dynamic(
+    watch: Paths,
+    timing: Timing,
+    on_change: impl Fn(&[PathBuf], tokio::sync::oneshot::Sender<bool>) + Send + 'static,
+) -> std::io::Result<Watcher> {
+    let mut paths = watch.current();
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     // the state to compare with is the one when this returns
@@ -179,6 +205,19 @@ pub fn spawn_acknowledged(
                         outcome => pending.acknowledge(outcome.unwrap_or(false)),
                     }
                     reply = None;
+                }
+                let current = watch.current();
+                if current != paths {
+                    // Preserve observations for surviving paths. Recheck new
+                    // paths once to cover edits between staging and publication.
+                    let old: std::collections::HashMap<_, _> =
+                        paths.iter().zip(pending.handled.iter().copied()).collect();
+                    let initial = current
+                        .iter()
+                        .map(|p| old.get(p).copied().flatten())
+                        .collect();
+                    pending = Debounce::new(initial, Instant::now());
+                    paths = current;
                 }
                 if let Some(changed) =
                     pending.observe(fingerprints(&paths), Instant::now(), timing.settle)

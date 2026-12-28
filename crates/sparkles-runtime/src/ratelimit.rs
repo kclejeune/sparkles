@@ -334,10 +334,11 @@ impl<'de> Deserialize<'de> for Rate {
 }
 
 /// The limits of one class (or one class on one dataset). Everything unset: unlimited.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Limit {
     /// sustained request rate per client
+    #[schemars(with = "Option<String>")]
     pub rate: Option<Rate>,
     /// requests a client may send at once after being idle (default: the rate's count)
     pub burst: Option<u32>,
@@ -402,7 +403,7 @@ impl Limit {
 
 /// Rate-limit configuration: the file of `--rate-limit-config` (JSON), then the
 /// `--rate-limit` flags on top.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
     /// per class: `auth`, `query`, `update`, `admin`, `preauth`
@@ -471,8 +472,7 @@ impl Config {
     /// Read a JSON configuration file.
     pub fn read(path: &std::path::Path) -> anyhow::Result<Config> {
         use anyhow::Context as _;
-        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let c: Config = serde_json::from_slice(&bytes)
+        let c: Config = serde_json::from_value(crate::config::read_value(path)?)
             .with_context(|| format!("{}: invalid rate-limit configuration", path.display()))?;
         c.validate()?;
         Ok(c)
@@ -1551,9 +1551,15 @@ impl Sources {
     /// file (no limiter at all, so no overhead). Trusted proxies alone make a limiter
     /// without limits: it still names the client the auth layer's own limits count.
     pub fn load(&self) -> anyhow::Result<Option<Config>> {
-        let mut cfg = match &self.file {
-            Some(f) => Config::read(f)?,
-            None => Config::default(),
+        self.load_with(None)
+    }
+
+    pub fn load_with(&self, inline: Option<&serde_json::Value>) -> anyhow::Result<Option<Config>> {
+        let mut cfg = match (&self.file, inline) {
+            (None, Some(value)) => serde_json::from_value(value.clone())?,
+            (Some(f), None) => Config::read(f)?,
+            (None, None) => Config::default(),
+            _ => anyhow::bail!("conflicting rate limit declarations"),
         };
         for f in &self.flags {
             cfg.apply_flag(f).map_err(anyhow::Error::msg)?;
@@ -1569,7 +1575,10 @@ impl Sources {
             cfg.classes.insert(preauth.to_string(), l);
         }
         cfg.validate()?;
-        let any = self.file.is_some() || !cfg.is_empty() || !cfg.trusted_proxies.is_empty();
+        let any = inline.is_some()
+            || self.file.is_some()
+            || !cfg.is_empty()
+            || !cfg.trusted_proxies.is_empty();
         Ok(any.then_some(cfg))
     }
 }

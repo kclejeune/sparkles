@@ -14,6 +14,7 @@ pub mod backup;
 pub mod clone;
 pub mod compaction;
 pub mod compress;
+pub mod config;
 pub mod config_watch;
 pub mod cpus;
 pub mod evidence;

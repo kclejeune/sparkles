@@ -807,6 +807,10 @@ impl ModelsConfig {
         // untagged enums hide the reason of a failure: try the wrapped form first when
         // the object has a `models` member, and report that form's error
         let v: serde_json::Value = serde_json::from_str(text).context("not JSON")?;
+        Self::parse_document(v)
+    }
+
+    fn parse_document(v: serde_json::Value) -> Result<ModelsConfig> {
         known_members(v.get("models").unwrap_or(&v))?;
         key_references(v.get("models").unwrap_or(&v))?;
         ca_cert_references(v.get("models").unwrap_or(&v))?;
@@ -830,11 +834,9 @@ impl ModelsConfig {
     /// Read and check `path`, and answer the configuration with its JSON object, the
     /// inner object of the wrapped form (the declared layer of spec C19 §11.1).
     pub fn load_value(path: &std::path::Path) -> Result<(ModelsConfig, serde_json::Value)> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("cannot read {}", path.display()))?;
         let read = || -> Result<(ModelsConfig, serde_json::Value)> {
-            let cfg = ModelsConfig::parse(&text)?;
-            let v: serde_json::Value = serde_json::from_str(&text)?;
+            let v = crate::config::read_value(path)?;
+            let cfg = ModelsConfig::parse_document(v.clone())?;
             let inner = match v {
                 serde_json::Value::Object(mut m) if m.contains_key("models") => {
                     m.remove("models").unwrap_or_default()
