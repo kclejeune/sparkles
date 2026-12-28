@@ -6,7 +6,8 @@
 > tracks `0.2.0` delivery, extending [P03](../P03-query-extensions.md) and
 > [item 25](../../ROADMAP-DETAILS.md#tier-3-big-bets).
 >
-> **Landing page:** [README.md](README.md) · **Related specs:** [P03](../P03-query-extensions.md),
+> **Landing page:** [README.md](README.md) · **User docs:** [SPARQL, protocols, and execution](../../features/sparql-and-execution.md),
+> [Libraries and bindings](../../reference/libraries/README.md) · **Related specs:** [P03](../P03-query-extensions.md),
 > [C29](../C29-bounded-view-preparation/README.md), [C12](../C12-graph-access-control.md),
 > [C12b](../C12b-triple-access-control.md), [G06](../G06-arq-query-extensions.md)
 
@@ -14,10 +15,14 @@
 
 Sparkles already executes registered Rust scalar functions, aggregates and property
 functions as well as JVM scalar and aggregate callbacks through
-[P03](../P03-query-extensions.md). Application workloads that embed Sparkles from Python
-or Node.js still have no way to register custom scoring formulas, neural rerankers or
-domain-specific external lookups inside SPARQL queries, and JVM callers still fall back
-to Apache Jena ARQ whenever a query invokes an ARQ-style property function.
+[P03](../P03-query-extensions.md), and executes built-in native ARQ property functions
+(`known.propertyFunctions`) inside the native engine unless overridden in Jena's
+registry. Application workloads that embed Sparkles from Python or Node.js still have no
+way to register custom scoring formulas, neural rerankers or domain-specific external
+lookups inside SPARQL queries, and JVM callers fall back to Apache Jena ARQ whenever a
+query invokes a foreign property function registered in Jena's `PropertyFunctionRegistry`
+outside Sparkles' known native catalog (or overriding an initial Jena factory, as checked
+in `FallbackDetector.kt`).
 
 This preliminary `0.2.0` design unifies custom scalar functions and ARQ-style property
 functions across Rust, Python, Node.js and the JVM under one execution, memory-budget,
@@ -71,19 +76,53 @@ Rust callers implement two primary traits beside the existing `AggregateFactory`
   bounded column batch (`call_batch`) under a read-only `ScalarContext`, returning one
   `Result<Term, ExprError>` per input row. Volatility defaults to `Volatile`, with
   `Stable` and `Immutable` opt-ins governing optimizer lifting and future plan caching.
-- **`PropertyFunction` (`Send + Sync`):** implements ARQ-style magic predicates matching
-  either a single term or an RDF list in subject and object positions (`ArgShape::Term`
-  or `ArgShape::List(min..=max)`), declaring required bound positions and produced
-  variables. `open` receives the input solution bindings and a scoped `PropertyContext`
-  exposing a read-only `GraphView`, and returns a pull-based `PropertyStream` yielding
-  bounded batches of solution extensions.
+- **`PropertyFunction` (`Send + Sync`):** the existing single-input contract in
+  `crates/sparkles-core/src/sparql/extensions.rs` implements ARQ-style magic predicates
+  matching either a single term or an RDF list in subject and object positions
+  (`ArgumentShape::Term` or `ArgumentShape::List(min..=max)`), declaring required bound
+  positions and produced variables. `open` receives one input solution (`PropertyInput`)
+  and a scoped `PropertyContext` exposing a read-only `PropertyView`, and returns a
+  pull-based `PropertyStream` yielding `PropertyRow` extensions for that single input
+  solution.
+- **`BatchedPropertyFunction` (`Send + Sync`, opt-in multi-input adapter contract):**
+  extends `PropertyDescriptor` with an opt-in multi-input execution path (`open_batch`)
+  so foreign and scoring/reranking property functions amortize boundary crossings across
+  many input solutions instead of invoking one crossing per input row:
+  - **Bounded buffering:** the executor buffers up to `max_batch_rows` (default 1,024)
+    upstream input solutions per crossing, bounded by the 1 MiB encoded input byte
+    ceiling and dynamically shrunk to at most one eighth of remaining C29 query memory
+    headroom. Buffered inputs, decoded foreign terms and returned output rows are
+    charged before allocation via C29 `Charge` accounting. When `prefix_output = true`,
+    a streaming cursor dispatches chunks incrementally so an enclosing `LIMIT` stops
+    upstream scans early; when `prefix_output = false`, upstream inputs are collected
+    under C29's budget before dispatching chunks. Duplicate input rows are preserved
+    and never deduplicated or memoized.
+  - **Row correlation:** each input solution in a batch carries a zero-based
+    `input_index: usize` slot. Every output row yielded by `PropertyBatchStream` tags
+    its originating `input_index` (or returns a per-slot row slice) so the executor
+    correlates zero, one or many output extensions back to the exact input solution in
+    deterministic input order, preserving multiplicity and unbound variables. An
+    out-of-range `input_index`, an undeclared produced position or a binding conflicting
+    with an already-bound input variable fails the query with a protocol error.
+  - **Per-row error isolation:** each input slot `i` in a batch may independently report
+    an `ExprError` (expression error), which discards every provisional output row for
+    slot `i` without affecting sibling slots `j != i` in the same batch (matching
+    single-input `PropertyFunction` semantics). Any fatal error, panic or protocol
+    violation aborts the query and poisons any enclosing write transaction.
+  - **Cancellation and deadline polling:** the executor polls cooperative cancellation
+    and monotonic query deadlines before buffering each input chunk, before entering the
+    batch crossing, after each returned batch page, inside every `PropertyView` scan
+    page and before yielding rows downstream. Open `PropertyBatchStream` instances are
+    always destroyed inside the guarded `catch_callback` boundary.
 
-Helper adapters in Rust support two common `0.2.0` workloads without boilerplate:
+Helper adapters in Rust build on `BatchedPropertyFunction` and `PropertyFunction` to
+support two common `0.2.0` workloads without boilerplate:
 
-- **Batched scoring and reranking adapter:** collects up to a configured chunk of
-  candidate rows (capped by the 1 MiB byte ceiling and remaining query memory headroom),
-  invokes the scorer once per chunk, and yields `(entity, score, rank)` bindings in
-  deterministic order.
+- **Batched scoring and reranking adapter:** implements `BatchedPropertyFunction`,
+  collects up to a configured chunk of candidate rows (capped by `max_batch_rows`, the
+  1 MiB byte ceiling and one eighth of remaining query memory headroom), invokes the
+  scorer once per chunk, and yields correlated `(input_index, entity, score, rank)`
+  bindings in deterministic order with per-row error isolation.
 - **Bounded lookup adapter:** validates required bound inputs, forwards query deadline
   and cancellation tokens into host-managed HTTP or cache lookups, and caps maximum
   produced rows per input solution so fan-out stays bounded.
@@ -97,10 +136,13 @@ immutable `ExtensionRegistry` builder (`ExtensionRegistryBuilder`) attachable to
 - `register_scalar(iri, fn, arity=..., volatility="volatile", batched=False)`: accepts a
   callable receiving `sparkles` term objects (or a sequence of argument tuples when
   `batched=True`, avoiding per-row GIL acquisition).
-- `register_property(iri, fn, subject=..., object=..., required=..., produces=...)`:
-  accepts a callable returning an iterator or generator of binding mappings or batched
-  row sequences over a read-only `PropertyView` exposing `match_triples(...)` and
-  `check_cancelled()`.
+- `register_property(iri, fn, subject=..., object=..., required=..., produces=..., batched=False)`:
+  accepts a callable over a read-only `PropertyView` exposing `match_triples(...)` and
+  `check_cancelled()`. When `batched=False`, the callable runs once per input solution
+  under `PropertyFunction`; when `batched=True`, it runs under the multi-input
+  `BatchedPropertyFunction` contract, receiving a sequence of indexed input rows and
+  returning correlated `(input_index, row)` outputs or per-row expression errors in one
+  GIL crossing per chunk.
 - **GIL discipline:** the Rust cursor executor releases the GIL during index scans and
   acquires it once per batch crossing (default up to 1,024 rows or 1 MiB, dynamically
   shrunk when remaining C29 query memory headroom is tight). Between batches the engine
@@ -113,7 +155,9 @@ an environment-bound `ExtensionRegistry`:
 
 - `registerScalar(iri, fn, options)` and `registerProperty(iri, fn, options)` accept
   JavaScript or TypeScript functions operating on RDF/JS terms (`NamedNode`, `BlankNode`,
-  `Literal`, `Quad`).
+  `Literal`, `Quad`). Passing `batched: true` on `registerProperty` binds the multi-input
+  `BatchedPropertyFunction` adapter contract with indexed row correlation and per-row
+  error isolation.
 - **Thread-safe dispatch:** callbacks always execute on the originating Node.js
   environment through napi-rs thread-safe function queues bounded by in-flight batch
   count and byte limits. A registry created on one `Worker` thread is refused on another.
@@ -129,12 +173,14 @@ an environment-bound `ExtensionRegistry`:
 and aggregate callbacks:
 
 - **Native property functions:** register Kotlin/Java `SparklesPropertyFunction`
-  implementations with declared subject/object shapes and required bound variables,
-  called through UniFFI batched pull streams so queries stay inside the Sparkles native
-  executor instead of falling back to ARQ.
+  (single-input) or `SparklesBatchedPropertyFunction` (multi-input `BatchedPropertyFunction`
+  contract) implementations with declared subject/object shapes and required bound
+  variables, called through UniFFI batched pull streams so queries stay inside the
+  Sparkles native executor instead of falling back to ARQ.
 - **Jena compatibility:** Jena `PropertyFunction` classes marked with a deterministic
-  marker interface can dispatch natively; unmarked Jena property functions keep the
-  existing ARQ fallback over `DatasetGraph`.
+  marker interface can dispatch natively; unmarked foreign or overridden Jena property
+  functions keep the existing ARQ fallback over `DatasetGraph` as selected by
+  `FallbackDetector.kt`.
 
 ## 3. ARQ-style property function semantics
 
@@ -199,9 +245,14 @@ lookups or rerankers are immediately visible during profiling.
 
 ## 7. Acceptance examples
 
-- **A1 (Batched Python reranker):** A Python property function `(?q ?cand) ex:rerank (?score ?rank)`
-  registered on a dataset scores 50,000 candidates in at most 50 GIL batch crossings and
-  preserves exact row order and multiplicity under `ORDER BY` and `LIMIT`.
+- **A1 (Batched Python reranker):** A Python property function
+  `(?q ?cand) ex:rerank (?score ?rank)` registered with `batched=True` (the multi-input
+  `BatchedPropertyFunction` contract) under the default 1,024-row / 1 MiB chunk cap,
+  compact input terms (totaling under 1 MiB per 1,024-row chunk) and at least 16 MiB of
+  free C29 query memory headroom scores 50,000 candidates in at most 50 GIL batch
+  crossings (`ceil(50,000 / 1,024) = 49`), preserves exact row correlation, multiplicity
+  and `ORDER BY`/`LIMIT` order, and isolates per-row expression errors to their
+  originating input rows.
 - **A2 (Node.js async lookup cancellation):** A Node.js async property function invoked
   with a 100 ms query timeout receives `AbortSignal` cancellation when an external
   endpoint stalls, aborts the query within the deadline and leaves zero leaked handles
@@ -221,8 +272,13 @@ lookups or rerankers are immediately visible during profiling.
 - **A7 (No HTTP code loading):** Server HTTP routes, settings schemas and SPARQL parsers
   accept no native library paths, scripts or executable callback registrations.
 - **A8 (Overhead parity):** Queries without registered extensions show zero regression
-  on quiet Intel screens, and batched foreign scalar evaluation over 100,000 rows runs
-  with at most 100 foreign crossings in Python, Node.js and the JVM.
+  on quiet Intel screens. Under the default 1,024-row / 1 MiB chunk cap with compact
+  scalar arguments (totaling under 1 MiB per 1,024-row chunk) and at least 16 MiB of
+  free C29 query memory headroom, batched foreign scalar evaluation over 100,000 rows
+  runs with at most 100 foreign crossings (`ceil(100,000 / 1,024) = 98`) in Python,
+  Node.js and the JVM; larger payloads or tighter query memory headroom deterministically
+  shrink chunk sizes and increase crossing counts proportionally without exceeding C29
+  limits.
 
 ## Provenance
 
@@ -234,7 +290,7 @@ This preliminary `0.2.0` design builds directly on [P03](../P03-query-extensions
 |---|---|
 | Core extension registry and guards | `crates/sparkles-core/src/sparql/extensions.rs`, `crates/sparkles-core/src/sparql/arqpf.rs` |
 | Bounded preparation and access views | `crates/sparkles-core/src/access/preparation.rs`, `crates/sparkles-core/src/access/authority.rs` |
-| Python, Node.js and JVM bindings | `crates/sparkles-py/src/query_options.rs`, `crates/sparkles-py/src/terms.rs`, `crates/sparkles-node/src/environment.rs`, `crates/sparkles-node/src/terms.rs`, `crates/sparkles-ffi/src/extensions.rs` |
+| Python, Node.js and JVM bindings | `crates/sparkles-py/src/query_options.rs`, `crates/sparkles-py/src/terms.rs`, `crates/sparkles-node/src/environment.rs`, `crates/sparkles-node/src/terms.rs`, `crates/sparkles-ffi/src/extensions.rs`, `jvm/sparkles-jena/src/main/kotlin/io/github/kclejeune/sparkles/jena/engine/FallbackDetector.kt` |
 
 External semantic references are the W3C SPARQL 1.1 Query extension function rules and
 Apache Jena's public documentation for ARQ custom functions and property functions. This
@@ -246,5 +302,9 @@ This specification is adopted as [P07](README.md) for `0.2.0` (`specified`) and 
 under [roadmap item 1822](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation).
 Core Rust registries, batched scalar and aggregate calls, panic containment and JVM
 scalar/aggregate dispatch already shipped under [P03](../P03-query-extensions.md);
-Python and Node.js adapters, JVM native property functions, reranker/lookup helpers and
-quiet Intel A10 qualification remain planned for `0.2.0`.
+Python and Node.js adapters, multi-input batched property functions, JVM native property
+functions, direct-IRI custom aggregates, reranker/lookup helpers and quiet Intel A10
+qualification are assigned to `1822` for `0.2.0`. Residual Wave G follow-ups under
+[item 25](../../ROADMAP-DETAILS.md#tier-3-big-bets) remain separate and cover only pure
+Jena functions in prepared plans and batched evaluation inside `ORDER BY` keys, join
+conditions, computed targets and registered aggregate arguments.

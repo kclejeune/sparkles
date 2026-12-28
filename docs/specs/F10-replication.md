@@ -1,9 +1,13 @@
 # F10: Applying RDF Patch, replication and read replicas
 
 > **Status:** implemented in part (Phases 1 and 2a). Phases 2b and 3 are specified in
-> [§13](#13-replication-and-high-availability-design) and remain under roadmap item 66.
-> The codecs and the recovery of the ordered stream that Phase 2b builds on exist as library
-> parts, and no store selects them ([§13.9](#139-the-ordered-family-stream)).
+> [§13](#13-replication-and-high-availability-design) and remain under roadmap item 66 in
+> Wave G, except for the `main` ordered-family integration subset of
+> [§13.9](#139-the-ordered-family-stream) assigned to `0.2.0` as the explicit prerequisite
+> to [F30](F30-lease-based-automatic-failover/README.md) (item 1821). The codecs and the
+> recovery of the ordered stream that Phase 2b builds on exist as library parts, and no
+> store selects them yet. [§13.10](#1310-scoped-020-automatic-failover-profile-amendment-f30)
+> records the profile amendment adopted for `0.2.0` automatic failover under F30.
 >
 > **Phases:** Phase 1 applies RDF Patch to a dataset, as Fuseki's `patch` operation does,
 > in the text and binary forms, with `H prev` as an optimistic concurrency check. It is
@@ -3507,12 +3511,50 @@ exchange format 1 records and mirrors them as format 2 records.
 No store selects the ordered formats. This release refuses reader 22 and `wal.log` version 4
 before it changes a file, the lock file included. It refuses version 0 in a `wal.log`
 header or a generation's `commit.json`, and a `wal.log` without a header, in the same way.
-The store's commit, recovery, compaction, capture and adoption paths, the enabling
-operation, and the format 2 stream and captures over HTTP remain for
-[item 66](../ROADMAP-DETAILS.md).
+The `main` ordered-family integration subset, connecting the store's commit, recovery,
+compaction, capture, adoption, enabling operation, HTTP format 2 stream/captures and
+record-hash retention beyond the 4,096-entry cache, is assigned to `0.2.0` as the explicit
+prerequisite to [F30](F30-lease-based-automatic-failover/README.md) (item 1821), while
+broader branch-family and Phase 2b/3 integration stays in Wave G under
+[item 66](../ROADMAP-DETAILS.md#tier-6-later-operational-completion).
 
 Format 1 is stricter than before. A replica refuses a data or bulk record whose position is
 not the applied position plus one, and a record that names another branch than main.
+
+### 13.10 Scoped 0.2.0 automatic failover profile amendment (F30)
+
+[F30](F30-lease-based-automatic-failover/SPEC.md) (roadmap item 1821) is adopted as a
+scoped `0.2.0` failover profile of [§13](#13-replication-and-high-availability-design)
+over a single persistent dataset's `main` branch. Adopting this profile amends §13 solely
+within the opt-in `[ha]` deployment profile defined by F30 without altering or completing
+full F10 Phase 3:
+
+- **Two-node minimum topology:** permits a two-node Sparkles deployment paired with an
+  independent external lease service alongside the recommended three-node topology, with
+  no F10 three-node write-availability claim for a two-node strict pair.
+- **Immutable pinned configuration:** replaces Phase 3's mutable replicated cluster
+  authority state with an immutable manifest pinned independently on each member; online
+  roster, policy or authorization changes remain outside F30 and still require F10
+  Phase 3's authority quorum and revocation rules.
+- **Conditional object-storage lease backends:** admits qualified linearizable
+  compare-and-swap object-storage backends (S3 in Phase 1, with GCS and Azure adapter
+  contracts) alongside Kubernetes `coordination.k8s.io/v1` Leases through F30's
+  `LeaseBackend` contract, keeping embedded Raft and external `etcd` compatibility open
+  for `0.3.0+`.
+- **Per-group commit decisions:** requires an exact-version lease CAS per sealed commit
+  group to hard-fence the logical history of the active term.
+- **Bounded asynchronous loss mode:** adds an opt-in bounded asynchronous failover mode
+  (`ha.max_loss_commits` in 1 through 128) alongside strict zero-RPO semi-synchronous
+  receipts (`--replication-sync=1` / `quorum`), explicitly refusing any zero-RPO claim
+  for asynchronous or manual replication.
+
+The `main` ordered-family integration subset of [§13.9](#139-the-ordered-family-stream)
+(sequencer, recovery, compaction, capture, adoption, HTTP format 2 stream and
+record-hash retention beyond the 4,096-entry cache) is assigned to `0.2.0` as the
+explicit prerequisite to F30 Phase 1. Full F10 Phases 2b and 3, including branch-family
+replication, encrypted captures, continuous archiving, mutable replicated cluster
+authority, cluster-wide multi-dataset leadership and general quorum/failover, remain in
+Wave G under [item 66](../ROADMAP-DETAILS.md#tier-6-later-operational-completion).
 
 ## Provenance
 

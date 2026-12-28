@@ -7,9 +7,11 @@
 > scope referenced under [C21](../C21-outbound-notifications.md#operations-and-streaming-workstream)
 > and [item 467](../../ROADMAP-DETAILS.md#tier-4-worth-doing-not-urgent).
 >
-> **Landing page:** [README.md](README.md) · **Related specs:** [CI](../CI-commit-identity.md),
+> **Landing page:** [README.md](README.md) · **User docs:** [Versions and branches](../../features/versions-and-branches.md#diffs-history-queries-and-change-feeds),
+> [Monitoring and upgrades](../../deploy/monitoring-and-upgrades.md#notifications-and-watches) · **Related specs:** [CI](../CI-commit-identity.md),
 > [F06](../F06-snapshots-and-point-in-time.md), [C21](../C21-outbound-notifications.md),
-> [C26](../C26-durable-jobs-and-delivery.md), [C12](../C12-graph-access-control.md),
+> [C25](../C25-evidence-and-assessments.md), [C26](../C26-durable-jobs-and-delivery.md),
+> [C29](../C29-bounded-view-preparation/README.md), [C12](../C12-graph-access-control.md),
 > [C12b](../C12b-triple-access-control.md)
 
 ## 1. Purpose, goals and non-goals
@@ -67,57 +69,104 @@ records (`crates/sparkles-core/src/history/replay.rs` and `crates/sparkles-http/
 ### 2.1 Versioned checkpoint state (`cdc-state.json`)
 
 Each dataset with enabled CDC connectors persists connector checkpoints in a versioned
-file `<datasetDir>/cdc-state.json` (format 1), written atomically with temp-file sync
-and rename. Older or incompatible readers that encounter an unknown `format` version
-refuse to open the CDC state cleanly with `incompatible-format` instead of resetting
-cursors or dropping deliveries.
+file `<datasetDir>/cdc-state.json` (format 1). Checkpoint replacement writes the complete
+serialized state to a sibling temporary file in `<datasetDir>`, calls `fsync` on the
+temporary file, atomically renames it over `cdc-state.json`, and then calls `fsync` on
+the parent directory `<datasetDir>` so the replaced directory entry survives power loss.
+Older or incompatible readers that encounter an unknown `format` version refuse to open
+the CDC state cleanly with `incompatible-format` instead of resetting cursors or dropping
+deliveries.
 
 Each connector entry records:
 
 - `connectorId`: stable configured connector name.
-- `datasetId` and `branch`: pinned dataset UUID and branch lineage identity.
-- `ackedCommit` and `ackedDigest`: last commit sequence and change digest acknowledged
-  by the sink.
+- `configRevision`: monotonically increasing revision (or canonical config digest) of the
+  connector's graph/predicate filters, visibility mode, projection selector and sink
+  mapping, incremented whenever any of those settings change.
+- `datasetId`, `branch` and `branchLineage`: pinned dataset UUID, branch name and branch
+  lineage digest/origin identity so branch resets, clones and restores are distinguished
+  even when commit sequence numbers overlap.
+- `ackedCommit`: last fully acknowledged commit sequence.
+- `inFlightCommit` and `ackedBatchSeq`: optional partial-batch progress when a large
+  commit spans multiple bounded sub-batches (`null` once `batch.final` is acknowledged
+  and `ackedCommit` advances).
+- `ackedPayloadDigest`: visibility-safe SHA-256 digest of the last acknowledged
+  authorized event payload (computed strictly over the connector's post-filter canonical
+  payload, or `null` when empty), rather than relying on `annotations.bin` store-wide
+  commit digests. Because `StoreOptions::commit_digests` is optional and bulk commits
+  carry no commit digest under [CI](../CI-commit-identity.md), commit continuity relies
+  on `(datasetId, branch, branchLineage, ackedCommit)` in `commits.bin` and branch
+  origin metadata, and unfiltered store digests are never exposed to restricted sinks.
 - `state`: `running`, `paused`, `resync-required` or `faulted`.
 - `consecutiveFailures`, `lastError`, `lastDeliveredAt` and dead-letter sequence cursor.
 - `grantEpoch`: access-policy epoch under which the connector was last authorized.
 
-Checkpoints advance only after the sink acknowledges the whole commit batch (or the
-explicit bounded sub-batch sequence for large commits). On restart, the worker validates
-`datasetId`, branch lineage and `ackedCommit`. If a branch was reset, restored from an
-incompatible lineage or compacted past `ackedCommit` without retained history, the
-connector enters `resync-required`, emits an operator alert through C21 notifications
-and refuses to skip commits silently until an operator triggers a full snapshot resync
-or explicit cursor reset.
+Checkpoints advance only after the sink acknowledges a whole commit batch or an explicit
+bounded sub-batch. Within each commit, authorized quads (or projected subjects) are
+ordered canonically (sorted N-Quads UTF-8 bytes for quad deltas, sorted canonical subject
+IRI for entity projections) and sliced into deterministic chunks by the pinned
+`configRevision`, `maxQuadsPerBatch` and `maxBytesPerBatch`. On crash or restart, the
+worker validates `(datasetId, branch, branchLineage, ackedCommit)` against `commits.bin`
+and branch lineage metadata:
+
+- If a branch was reset, restored from an incompatible lineage or compacted past
+  `ackedCommit` without retained history, the connector enters `resync-required`, emits
+  an operator alert through C21 notifications and refuses to skip commits silently until
+  an operator triggers a full snapshot resync or explicit cursor reset.
+- If `inFlightCommit` is set (`ackedCommit + 1`) and `configRevision` is unchanged,
+  replay reconstructs the exact deterministic chunk boundaries for `inFlightCommit` and
+  resumes from `ackedBatchSeq + 1` (or batch `0` if no sub-batch checkpoint survived),
+  re-emitting identical delivery keys and `payloadDigest` values for any uncheckpointed
+  batch so downstream deduplication absorbs retries without gaps or duplicates.
+- If `configRevision` changed while `inFlightCommit` was partially checkpointed, the
+  worker refuses mid-commit continuation and either replays `inFlightCommit` cleanly from
+  batch `0` under the new `configRevision` (for sink-formatting changes) or transitions to
+  `resync-required` (when filter or projection scope changed).
 
 ### 2.2 Event envelope and idempotency
 
-Every emitted CDC event carries a deterministic delivery key
-`"{datasetId}:{branch}:{commit}:{batchSeq}"` and a canonical JSON envelope compatible
-with CloudEvents and Debezium-style consumers:
+Every emitted CDC event carries a collision-free deterministic delivery key incorporating
+connector identity, configuration revision and lineage:
+`"{connectorId}:{configRevision}:{datasetId}:{branch}:{branchLineage}:{commit}:{batchSeq}"`.
+Including `connectorId`, `configRevision` and `branchLineage` guarantees that differently
+filtered connectors sharing one webhook endpoint, Kafka topic, NATS subject or search
+cluster, as well as filter revisions of the same connector, never collide on idempotency
+keys or deduplicate away each other's deliveries. Events use a canonical JSON envelope
+compatible with CloudEvents and Debezium-style consumers:
 
 ```json
 {
   "version": 1,
-  "id": "3f1c9a2e-7b4d-4c1e-9a55-0c2b8e61d7aa:main:1042:0",
+  "id": "search-public:4:3f1c9a2e-7b4d-4c1e-9a55-0c2b8e61d7aa:main:9c1e7a2b:1042:0",
+  "connectorId": "search-public",
+  "configRevision": 4,
   "dataset": "catalog",
   "datasetId": "3f1c9a2e-7b4d-4c1e-9a55-0c2b8e61d7aa",
   "branch": "main",
+  "branchLineage": "9c1e7a2b",
   "commit": 1042,
   "prevCommit": 1041,
   "time": "2026-12-28T06:00:00Z",
   "kind": "update",
-  "digest": "sha256:...",
+  "payloadDigest": "sha256:...",
   "batch": { "seq": 0, "final": true },
   "added": [],
   "removed": []
 }
 ```
 
-Large commits (such as bulk loads) are streamed in bounded chunks (`maxQuadsPerBatch`,
-default 1,000; `maxBytesPerBatch`, default 1 MiB) so neither the worker nor the remote
-sink allocates unbounded memory. Every chunk carries its deterministic `id` so downstream
-consumers deduplicate retries cleanly.
+`payloadDigest` is computed solely over the authorized, post-filter canonical batch
+payload (`added` and `removed` quads sorted in canonical N-Quads order, together with
+`datasetId`, `branchLineage`, `commit` and `batch.seq`), so bulk commits (which have no
+`annotations.bin` digest in [CI](../CI-commit-identity.md)) and datasets with
+`--commit-digests` disabled still carry a deterministic visibility-safe digest without
+leaking information about hidden triples.
+
+Large commits (such as bulk loads) are streamed in bounded deterministic chunks
+(`maxQuadsPerBatch`, default 1,000; `maxBytesPerBatch`, default 1 MiB) so neither the
+worker nor the remote sink allocates unbounded memory. Every chunk carries its
+deterministic `id` and `payloadDigest` so downstream consumers deduplicate retries
+cleanly across restarts and partial-batch recoveries.
 
 ## 3. Pluggable sinks and index projections
 
@@ -128,11 +177,11 @@ checks, and bounded exponential retry with jitter.
 
 | Sink | Transport and delivery semantics | Idempotency and schema |
 |---|---|---|
-| `webhook` | HTTP `POST` with C21 Standard Webhooks HMAC-SHA256 headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`). | Uses `webhook-id` equal to event `id`; retries `408`, `429`, `5xx` and transport errors. |
-| `kafka` | Asynchronous producer to configured topic with key partitioned by `datasetId`, `branch` or projected subject IRI. | Sets message key and idempotent producer headers (`sparkles-delivery-id`, `sparkles-commit`); commits cursor only on broker ack. |
-| `nats` | NATS JetStream publish with `Nats-Msg-Id` header for server-side stream deduplication. | Subject pattern `<prefix>.<dataset>.<branch>`; confirms JetStream `PubAck` before checkpointing. |
-| `elasticsearch` / `opensearch` | Bulk `_bulk` NDJSON API upserting or deleting projected entity documents from affected subjects. | Document `_id` derived from canonical subject IRI hash; uses external version `commit` (`version_type=external_gte`) so out-of-order retries never regress state. |
-| `qdrant` | Upsert and delete point batches for selected `spk:vector` predicates and projected metadata payloads. | Deterministic UUIDv5 point ID from `(datasetId, subject, predicate)` plus commit payload metadata so replays are idempotent. |
+| `webhook` | HTTP `POST` with C21 Standard Webhooks HMAC-SHA256 headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`). | Uses `webhook-id` equal to the full collision-free event `id`; retries `408`, `429`, `5xx` and transport errors. |
+| `kafka` | Asynchronous producer to configured topic with key partitioned by `datasetId`, `branch` or projected subject IRI. | Sets message key and idempotent producer headers (`sparkles-delivery-id` = event `id`, `sparkles-connector`, `sparkles-config-revision`, `sparkles-commit`); commits cursor only on broker ack. |
+| `nats` | NATS JetStream publish with `Nats-Msg-Id` header for server-side stream deduplication. | Subject pattern `<prefix>.<dataset>.<branch>`; sets `Nats-Msg-Id` to event `id` and confirms JetStream `PubAck` before checkpointing. |
+| `elasticsearch` / `opensearch` | Bulk `_bulk` NDJSON API upserting or deleting projected entity documents from affected subjects. | Scopes documents to a dedicated per-connector index (or connector-prefixed `_id` derived from `(connectorId, datasetId, branchLineage, subject)`); uses monotonic external version combining `configRevision` and `commit` (`version_type=external_gte`) so out-of-order retries never regress state. |
+| `qdrant` | Upsert and delete point batches for selected `spk:vector` predicates and projected metadata payloads. | Deterministic UUIDv5 point ID from `(connectorId, datasetId, branchLineage, subject, predicate)` plus `configRevision` and `commit` payload metadata so differently filtered connectors cannot collide and replays are idempotent. |
 
 ### Entity projection for search and vector sinks
 
@@ -169,9 +218,41 @@ projection:
 
 - Every connector declares a dedicated service principal (or explicit read-only graph
   scope) audited at creation time by a server administrator.
-- Delta reading and entity projection run through the same C12 graph-grant and C12b
-  triple-protection filtered snapshot used by ordinary queries. Triples hidden from the
-  connector's principal are never serialized, hashed into payloads or sent to any sink.
+- **State-independent vs. state-dependent visibility rules:** raw commit deltas cannot
+  detect visibility-only transitions where a commit modifies an `rdf:type` assertion, a
+  pattern-matched triple or a C25 evidence support record and thereby makes an unchanged
+  triple newly visible or newly hidden. Filtering raw commit quads alone would leave
+  newly hidden facts in an external sink or miss newly visible facts. C36 therefore
+  enforces the exact admission rules in `crates/sparkles-core/src/store/changes.rs`
+  (`Store::check_change_feed_triple_admission` and upper-commit-bounded
+  `Store::check_change_feed_evidence_admission`):
+  - **Raw-delta mode (default):** admitted only when the connector principal's C12 graph
+    grants and C12b triple protections are state-independent (graph grants and
+    predicate-only protections) and no C25 support-aware projection visibility applies.
+    A connector whose principal has C12b class-based or SPARQL pattern-based protections
+    (`!state_independent()`) or support-aware projection visibility is refused with
+    `not-permitted` at configuration/open time. Before reading each raw page, the worker
+    bounds the upper commit (`head`) and then rechecks evidence admission so enabling
+    support-aware projection visibility concurrently pauses/refuses raw-delta delivery
+    before any post-enable commit is published.
+  - **Authorized-snapshot diff mode (`visibilityMode: "snapshot-diff"`):** optional
+    explicit mode for principals subject to state-dependent C12b class/pattern
+    protections or C25 support-aware projection visibility. For each commit, the worker
+    prepares consecutive authorized snapshots (`commit - 1` and `commit`) and diffs the
+    authorized views to emit exact `added` and `removed` quads (and corresponding entity
+    document upserts, redactions or deletes) including visibility-only changes where the
+    affected triple itself did not appear in the raw commit delta.
+- **C29 shared preparation limits:** every authorized-snapshot preparation, both in
+  authorized-snapshot diff mode and during entity-projection materialization, executes
+  under one [C29](../C29-bounded-view-preparation/SPEC.md) shared `Preparation` budget,
+  cancellation token and deadline (`Store::snapshot_at_limited` and
+  `GraphAccess::masked_controlled`). Unsupported guard providers or preparation budget
+  exhaustion fail closed without falling back to unbounded preparation, pausing the
+  connector (or transitioning to `resync-required` if retained history expires before a
+  bounded preparation succeeds) and emitting a C21 operator alert rather than delivering
+  partial or unfiltered data.
+- Triples hidden from the connector's principal are never serialized, hashed into
+  `payloadDigest` or sent to any sink.
 - When a principal's grants are narrowed or revoked (increasing `grantEpoch`), the
   connector pauses immediately (`state: "paused"`, reason `grants-changed`) until an
   administrator confirms whether existing external index entries require a full resync
@@ -211,10 +292,12 @@ projection:
 
 ## 7. Acceptance examples
 
-- **A1 (Crash and restart durability):** A connector delivers commits 1 through 50 to a
-  webhook sink, the server stops abruptly during commit 51, and on restart delivery
-  resumes at commit 51 with identical deterministic `id` headers and zero skipped
-  commits.
+- **A1 (Crash, partial-batch and restart durability):** A connector delivers commits 1
+  through 50 and sub-batches `0..=2` of a multi-batch commit 51 to a webhook sink, the
+  server stops abruptly during sub-batch 3 after atomic temp-sync/rename/parent-dir-`fsync`
+  checkpoint updates, and on restart delivery resumes deterministically at sub-batch 3 of
+  commit 51 with identical `id` and `payloadDigest` headers and zero skipped commits or
+  duplicate gaps.
 - **A2 (MVCC write-path decoupling):** Stopping or blackholing a Kafka or Elasticsearch
   sink causes zero increase in writer p99 commit latency under sustained group-commit
   load, and resuming the sink drains the backlog in commit order.
@@ -240,17 +323,34 @@ projection:
   snapshot-consistent entity projections to Elasticsearch/OpenSearch and Qdrant under
   bounded memory while concurrent writes continue, then hands off without gaps to delta
   streaming from the snapshot's commit sequence.
+- **A9 (Visibility-only change safety and C29 bounds):** A raw-delta connector bound to
+  a principal with C12b class/pattern protections or C25 support-aware projection
+  visibility is refused with `not-permitted` (matching `Store::change_feed_admits`), and
+  enabling support-aware visibility concurrently pauses raw-delta delivery before any
+  post-enable commit is emitted. Under `visibilityMode: "snapshot-diff"`, a commit that
+  only adds a protected `rdf:type` or retracts evidence support, making an unchanged
+  triple hidden without altering that triple, emits a `removed` delta (and deletes or
+  redacts the projected external index document), while restoring visibility emits an
+  `added` delta; exhausting the C29 shared preparation budget fails closed without
+  leaking unauthorized facts.
+- **A10 (Multi-connector idempotency and bulk commits without store digests):** Two
+  differently filtered connectors reading the same dataset and branch into one shared
+  webhook or Kafka sink emit distinct delivery keys (`connectorId` + `configRevision` +
+  `branchLineage`) without colliding, and a bulk-load commit (which has no
+  `annotations.bin` commit digest under CI) checkpoints and replays cleanly via
+  `(datasetId, branch, branchLineage, commit)` and visibility-safe `payloadDigest`.
 
 ## Provenance
 
 This preliminary `0.2.0` design builds on [CI](../CI-commit-identity.md),
 [F06](../F06-snapshots-and-point-in-time.md), [C21](../C21-outbound-notifications.md),
-[C26](../C26-durable-jobs-and-delivery.md), [C12](../C12-graph-access-control.md),
+[C25](../C25-evidence-and-assessments.md), [C26](../C26-durable-jobs-and-delivery.md),
+[C29](../C29-bounded-view-preparation/SPEC.md), [C12](../C12-graph-access-control.md),
 [C12b](../C12b-triple-access-control.md) and the following Sparkles sources:
 
 | Area | Source |
 |---|---|
-| Change feeds and history replay | `crates/sparkles-http/src/changes.rs`, `crates/sparkles-core/src/history/replay.rs` |
+| Change feeds, admission and history replay | `crates/sparkles-core/src/store/changes.rs`, `crates/sparkles-http/src/changes.rs`, `crates/sparkles-core/src/history/replay.rs` |
 | Outbound signing, HTTP delivery and retries | `crates/sparkles-runtime/src/notify/mod.rs`, `crates/sparkles-runtime/src/notify/sign.rs`, `crates/sparkles-runtime/src/notify/http.rs` |
 | Durable jobs and checkpoints | `crates/sparkles-core/src/jobs.rs` |
 

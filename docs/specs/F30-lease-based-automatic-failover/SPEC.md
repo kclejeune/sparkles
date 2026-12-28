@@ -29,13 +29,15 @@ service. The service arbitrates ownership and remembers hashes. It holds no RDF
 data and never counts as a data voter. Three promotable nodes in separate failure
 domains are the recommended topology for continued writes after one loss.
 
-This is a proposed profile of [F10 §13](../F10-replication.md#13-replication-and-high-availability-design)
-under [item 66](../../ROADMAP-DETAILS.md), with its own four implementation
-phases. F10 specifies a three-node production topology, replicated cluster
-authority and Kubernetes, etcd or Consul. Adopting this profile requires an
-explicit amendment for two nodes, immutable configuration in place of mutable
-cluster state, conditional object storage, a commit decision per group and the
-bounded asynchronous mode. It does not complete F10 Phase 3.
+This is an adopted `0.2.0` profile of
+[F10 §13](../F10-replication.md#13-replication-and-high-availability-design) under
+[item 1821](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation),
+with its own four implementation phases. F10 specifies a three-node production topology,
+replicated cluster authority and Kubernetes, etcd or Consul.
+[F10 §13.10](../F10-replication.md#1310-scoped-020-automatic-failover-profile-amendment-f30)
+records the explicit profile amendment for two nodes, immutable pinned configuration in
+place of mutable cluster state, conditional object storage, a commit decision per group
+and the bounded asynchronous mode. It does not complete F10 Phase 3.
 
 ### Recovery objectives
 
@@ -303,10 +305,12 @@ activating, its successor must still exclude the last active writer.
 The core currently accepts WAL versions 1 through 3 and reader 21. The ordered
 family library already defines reader 22, WAL version 4, format 2 replication
 records and a version 1 family journal. The store refuses those ordered datasets
-today. Connecting the sequencer, recovery, compaction, capture, adoption and
-HTTP paths in [F10 §13.9](../F10-replication.md#139-the-ordered-family-stream)
-is a prerequisite to enabling HA. No implementation may infer a term from the
-current manual role or a format 1 commit number.
+today. Connecting the `main` sequencer, recovery, compaction, capture, adoption,
+HTTP format 2 stream and record-hash retention beyond the 4,096-entry cache in
+[F10 §13.9](../F10-replication.md#139-the-ordered-family-stream) is scheduled in
+`0.2.0` as the explicit prerequisite to item `1821` (while broader F10 Phases 2b
+and 3 remain in Wave G under item `66`). No implementation may infer a term from
+the current manual role or a format 1 commit number.
 
 | File | Proposed HA representation | Recovery rule |
 |---|---|---|
@@ -938,10 +942,11 @@ mise run test:tla
 
 Implement the backend contract, S3 and Kubernetes adapters, deterministic clock
 and conditional store simulator under runtime replication. Add HA configuration
-validation and a closed-by-default permit to the core family gate. Connect the
-ordered format prerequisite or explicitly depend on its delivery under item
-66. Update the central format registry, WAL stamp readers, checkpoint codec,
-replication metadata, group coordinator, publication and recovery together.
+validation and a closed-by-default permit to the core family gate. Build directly
+on the `0.2.0` [F10 §13.9](../F10-replication.md#139-the-ordered-family-stream)
+`main` ordered-family integration prerequisite (scheduled in `0.2.0` ahead of
+item `1821`). Update the central format registry, WAL stamp readers, checkpoint
+codec, replication metadata, group coordinator, publication and recovery together.
 
 Deliver the full X20 model including strict receipts before enabling a writer.
 Require checker parity, seeded counterexamples and live traces for the
@@ -1048,11 +1053,13 @@ for this protocol. The proposal adopts no third-party implementation code.
 
 ## Outcome
 
-This specification is adopted as [F30](README.md) for `0.2.0` (`specified`) and
-tracked under [roadmap item 1821](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation).
+This specification is adopted as [F30](README.md) for `0.2.0` (`specified`) under
+the [F10 §13.10 profile amendment](../F10-replication.md#1310-scoped-020-automatic-failover-profile-amendment-f30)
+and tracked under [roadmap item 1821](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation),
+with the [F10 §13.9](../F10-replication.md#139-the-ordered-family-stream) `main`
+ordered-family integration subset scheduled as its explicit `0.2.0` prerequisite.
 No automatic failover, format migration, new lease backend, model result or
-recovery measurement has been implemented. The existing
+recovery measurement has been implemented. Broader F10 Phases 2b and 3
 [replication work](../../ROADMAP-DETAILS.md#tier-6-later-operational-completion)
-and [formal verification work](../X20-formal-verification/README.md) remain open,
-and implementation follows the four phases above once the F10 ordered family stream
-prerequisite is connected.
+and [formal verification work](../X20-formal-verification/README.md) remain open in
+Wave G.

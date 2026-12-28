@@ -130,8 +130,9 @@ and derived indexes.
 
 | Item | Capability | Scope | Spec |
 |---|---|---|---|
-| `1821` | **Lease-based automatic primary failover** | Opt-in automatic failover for `main` using CAS external leases, fencing epochs, `PrimaryFailover.tla`, bounded-RPO backpressure and optional zero-RPO semi-sync receipts. | [F30](specs/F30-lease-based-automatic-failover/README.md) |
-| `1822` | **Custom SPARQL scalar and property functions** | Cross-language UDF and ARQ-style property function hooks across Rust, Python, Node.js and JVM preserving C29 budgets, cancellation and ACL isolation. | [P07](specs/P07-custom-sparql-udfs-and-property-functions/README.md) |
+| `66` *(§13.9 prerequisite)* | **Ordered-family stream integration for `main`** | Connect F10 §13.9 reader 22, WAL v4, format 2 records, `family.log` and hash retention past 4,096 entries for `main` ahead of item `1821`. | [F10 §13.9](specs/F10-replication.md#139-the-ordered-family-stream) |
+| `1821` | **Lease-based automatic primary failover** | Opt-in automatic failover for `main` over the §13.9 prerequisite using CAS leases, fencing epochs, `PrimaryFailover.tla`, bounded-RPO backpressure and optional semi-sync receipts. | [F30](specs/F30-lease-based-automatic-failover/README.md) |
+| `1822` | **Custom SPARQL scalar and property functions** | Cross-language UDF and batched ARQ-style property function hooks across Rust, Python, Node.js and JVM preserving C29 budgets, cancellation and ACL isolation. | [P07](specs/P07-custom-sparql-udfs-and-property-functions/README.md) |
 | `1823` | **CDC and external index sync connectors** | Durable cursor-checkpointed RDF delta streams with asynchronous webhook, Kafka, NATS, Elasticsearch/OpenSearch and Qdrant sinks preserving MVCC and ACL isolation. | [C36](specs/C36-cdc-and-external-index-sync/README.md) |
 | `65` (Phases 3–4) | **Encryption at rest for live datasets and indexes** | Sealed dataset generations, WAL frames and decrypted-page caches (Phase 3), followed by encrypted Tantivy, vector and spatial indexes (Phase 4). | [F11](specs/F11-encryption-at-rest.md#7-encryption-at-rest-phases-3-and-4) |
 

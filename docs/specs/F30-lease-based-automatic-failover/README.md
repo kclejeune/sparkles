@@ -6,9 +6,13 @@ This spec defines opt-in automatic primary failover for a persistent dataset's `
 branch using a compare-and-swap external lease, monotonic fencing epochs, bounded
 asynchronous loss and optional zero-loss semi-synchronous follower receipts. It builds on
 the replication architecture in [F10 §13](../F10-replication.md#13-replication-and-high-availability-design)
-and the formal verification gate in [X20](../X20-formal-verification/README.md).
+(under the recorded [F10 §13.10 profile amendment](../F10-replication.md#1310-scoped-020-automatic-failover-profile-amendment-f30)
+and the `0.2.0` [F10 §13.9](../F10-replication.md#139-the-ordered-family-stream) `main`
+ordered-family integration prerequisite) and the formal verification gate in
+[X20](../X20-formal-verification/README.md).
 [Roadmap item 1821](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation)
-tracks delivery for `0.2.0` alongside [item 66](../../ROADMAP-DETAILS.md#tier-6-later-operational-completion).
+tracks delivery for `0.2.0`, while broader F10 Phases 2b and 3 stay in Wave G under
+[item 66](../../ROADMAP-DETAILS.md#tier-6-later-operational-completion).
 
 | Phase | Scope | Status |
 |---|---|---|

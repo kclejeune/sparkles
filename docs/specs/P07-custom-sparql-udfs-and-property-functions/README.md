@@ -24,4 +24,9 @@ over HTTP.
 Read the [design](SPEC.md), its [Rust and binding hooks](SPEC.md#2-rust-traits-and-binding-registration-hooks),
 its [resource and isolation guarantees](SPEC.md#4-memory-budgets-cancellation-and-visibility-isolation)
 and its [acceptance examples](SPEC.md#7-acceptance-examples). Its
-[Provenance](SPEC.md#provenance) records the design sources.
+[Provenance](SPEC.md#provenance) records the design sources. Existing SPARQL execution
+and embedded binding guides live in
+[SPARQL, protocols, and execution](../../features/sparql-and-execution.md) and
+[Libraries and bindings](../../reference/libraries/README.md)
+([Rust](../../reference/libraries/rust.md), [Python](../../reference/libraries/python.md),
+[Node.js](../../reference/libraries/node.md) and [JVM and Apache Jena](../../reference/libraries/jvm.md)).

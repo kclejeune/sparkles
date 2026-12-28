@@ -24,4 +24,8 @@ External sink outages never stall writers, group commit or MVCC readers.
 Read the [design](SPEC.md), its [durable cursor and format contract](SPEC.md#2-durable-cdc-streams-and-checkpoint-format),
 its [pluggable sinks](SPEC.md#3-pluggable-sinks-and-index-projections) and its
 [acceptance examples](SPEC.md#7-acceptance-examples). Its
-[Provenance](SPEC.md#provenance) records the design sources.
+[Provenance](SPEC.md#provenance) records the design sources. Existing change feeds,
+outbound webhook channels and access-control boundaries are documented in
+[Versions and branches](../../features/versions-and-branches.md#diffs-history-queries-and-change-feeds),
+[Monitoring and upgrades](../../deploy/monitoring-and-upgrades.md#notifications-and-watches)
+and [Access control](../../deploy/access-control.md).
