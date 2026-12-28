@@ -5,7 +5,6 @@
  * `<Content />` component has resolved any ordinary local images (`__ASTRO_IMAGE_`)
  * on the same page.
  */
-import BenchmarkChart from "./BenchmarkChart.astro";
 import DotPlotChart from "./DotPlotChart.astro";
 import { getInlineChart } from "../lib/benchmark-charts";
 import { splitInlineChartHtml } from "../lib/docs-source";
@@ -19,11 +18,7 @@ const parts = splitInlineChartHtml(renderedHtml);
   const inline = getInlineChart(part.id);
   return (
     <div class="not-prose my-6">
-      {inline.kind === "dotplot" ? (
-        <DotPlotChart chart={inline.chart} />
-      ) : (
-        <BenchmarkChart chart={inline.chart} wide />
-      )}
+      <DotPlotChart chart={inline.chart} />
     </div>
   );
 })}

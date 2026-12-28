@@ -1509,7 +1509,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
               ],
               "lower",
             ),
-            caption: `150/150 removals & returns exact · kept state is reused by default on live edits; fresh rebuild runs uncached or after cold start (${fmtRatio(dlData.restartChebi.speedup)}–${fmtRatio(dlData.restartGo.speedup)} SPKCLSF restart reload).`,
+            caption: `150/150 removals & returns exact · kept state is reused by default on live edits; fresh rebuild runs uncached or after cold start (${fmtRatio(dlData.restartChebi.speedup)}–${fmtRatio(dlData.restartGo.speedup)} direct SPKCLSF v1 read vs cold classify).`,
             href: "/benchmarks/owl-dl/",
             hrefLabel: "OWL 2 DL report",
             methodHref: "/benchmarks/methodology/",
@@ -3462,24 +3462,24 @@ function buildOwlElCharts(docsDir: string): BenchmarkChartSection {
           makeIncrElkCompare("el-incr-chebi-edit", /^ChEBI lite/i, "4", "ChEBI lite incremental edit vs ELK (4T, tradeoff)", "edit"),
           {
             id: "el-kept-restart",
-            title: "Cached SPKCLSF restart reload vs cold classify (8T, Atlas)",
-            subtitle: "Lower is better · log scale · persistent server cache (default) vs uncached cold classify",
+            title: "Direct cached SPKCLSF v1 read vs cold classify (8T, Atlas)",
+            subtitle: "Lower is better · log scale · direct SPKCLSF v1 kept read on restart vs cold classify() (distinct from reopened classify())",
             direction: "lower",
             scale: "log",
             headline: fmtMs(elDlData.restartGo.reloadMs),
             badge: `${fmtRatio(elDlData.restartChebi.speedup)}–${fmtRatio(elDlData.restartGo.speedup)} vs cold`,
             bars: sortBars(
               [
-                { label: "GO · SPKCLSF reload (default)", note: "52k classes", value: elDlData.restartGo.reloadMs, display: fmtMs(elDlData.restartGo.reloadMs), highlight: true },
-                { label: "ChEBI · SPKCLSF reload (default)", note: "238k classes", value: elDlData.restartChebi.reloadMs, display: fmtMs(elDlData.restartChebi.reloadMs), highlight: true },
-                { label: "SNOMED · SPKCLSF reload (default)", note: "370k classes", value: elDlData.restartSnomed.reloadMs, display: fmtMs(elDlData.restartSnomed.reloadMs), highlight: true },
-                { label: "GO · cold classify (uncached)", value: elDlData.restartGo.coldMs, display: fmtMs(elDlData.restartGo.coldMs) },
-                { label: "ChEBI · cold classify (uncached)", value: elDlData.restartChebi.coldMs, display: fmtMs(elDlData.restartChebi.coldMs) },
-                { label: "SNOMED · cold classify (uncached)", value: elDlData.restartSnomed.coldMs, display: fmtMs(elDlData.restartSnomed.coldMs) },
+                { label: "GO · direct SPKCLSF v1 read", note: "52k classes", value: elDlData.restartGo.reloadMs, display: fmtMs(elDlData.restartGo.reloadMs), highlight: true },
+                { label: "ChEBI lite · direct SPKCLSF v1 read", note: "238k classes", value: elDlData.restartChebi.reloadMs, display: fmtMs(elDlData.restartChebi.reloadMs), highlight: true },
+                { label: "Synthetic SNOMED-scale EL · direct SPKCLSF v1 read", note: "370k classes", value: elDlData.restartSnomed.reloadMs, display: fmtMs(elDlData.restartSnomed.reloadMs), highlight: true },
+                { label: "GO · cold classify()", value: elDlData.restartGo.coldMs, display: fmtMs(elDlData.restartGo.coldMs) },
+                { label: "ChEBI lite · cold classify()", value: elDlData.restartChebi.coldMs, display: fmtMs(elDlData.restartChebi.coldMs) },
+                { label: "Synthetic SNOMED-scale EL · cold classify()", value: elDlData.restartSnomed.coldMs, display: fmtMs(elDlData.restartSnomed.coldMs) },
               ],
               "lower",
             ),
-            caption: "Persistent datasets save checksummed SPKCLSF classifications on disk by default so restarts reload without reclassifying; cold classify runs on first classification or transient stores.",
+            caption: "Persistent datasets save checksummed SPKCLSF v1 classifications by default; bars measure direct kept-cache reads (with SHA-256 and taxonomy validation) against cold classify(), distinct from reopened classify() which still opens the ontology. The 370k-class ontology is a synthetic SNOMED-scale EL benchmark.",
           },
         ],
       },
@@ -3885,24 +3885,24 @@ function buildOwlDlCharts(docsDir: string): BenchmarkChartSection {
           },
           {
             id: "dl-kept-restart",
-            title: "Cached SPKCLSF restart reload vs cold classify (8T, Atlas)",
-            subtitle: "Lower is better · log scale · persistent server cache (default) vs uncached cold classify",
+            title: "Direct cached SPKCLSF v1 read vs cold classify (8T, Atlas)",
+            subtitle: "Lower is better · log scale · direct SPKCLSF v1 kept read on restart vs cold classify() (distinct from reopened classify())",
             direction: "lower",
             scale: "log",
             headline: fmtMs(dlData.restartGo.reloadMs),
             badge: `${fmtRatio(dlData.restartChebi.speedup)}–${fmtRatio(dlData.restartGo.speedup)} vs cold`,
             bars: sortBars(
               [
-                { label: "GO · SPKCLSF reload (default)", note: "52k classes", value: dlData.restartGo.reloadMs, display: fmtMs(dlData.restartGo.reloadMs), highlight: true },
-                { label: "ChEBI · SPKCLSF reload (default)", note: "238k classes", value: dlData.restartChebi.reloadMs, display: fmtMs(dlData.restartChebi.reloadMs), highlight: true },
-                { label: "SNOMED · SPKCLSF reload (default)", note: "370k classes", value: dlData.restartSnomed.reloadMs, display: fmtMs(dlData.restartSnomed.reloadMs), highlight: true },
-                { label: "GO · cold classify (uncached)", value: dlData.restartGo.coldMs, display: fmtMs(dlData.restartGo.coldMs) },
-                { label: "ChEBI · cold classify (uncached)", value: dlData.restartChebi.coldMs, display: fmtMs(dlData.restartChebi.coldMs) },
-                { label: "SNOMED · cold classify (uncached)", value: dlData.restartSnomed.coldMs, display: fmtMs(dlData.restartSnomed.coldMs) },
+                { label: "GO · direct SPKCLSF v1 read", note: "52k classes", value: dlData.restartGo.reloadMs, display: fmtMs(dlData.restartGo.reloadMs), highlight: true },
+                { label: "ChEBI lite · direct SPKCLSF v1 read", note: "238k classes", value: dlData.restartChebi.reloadMs, display: fmtMs(dlData.restartChebi.reloadMs), highlight: true },
+                { label: "Synthetic SNOMED-scale EL · direct SPKCLSF v1 read", note: "370k classes", value: dlData.restartSnomed.reloadMs, display: fmtMs(dlData.restartSnomed.reloadMs), highlight: true },
+                { label: "GO · cold classify()", value: dlData.restartGo.coldMs, display: fmtMs(dlData.restartGo.coldMs) },
+                { label: "ChEBI lite · cold classify()", value: dlData.restartChebi.coldMs, display: fmtMs(dlData.restartChebi.coldMs) },
+                { label: "Synthetic SNOMED-scale EL · cold classify()", value: dlData.restartSnomed.coldMs, display: fmtMs(dlData.restartSnomed.coldMs) },
               ],
               "lower",
             ),
-            caption: `Persistent datasets reload checksummed SPKCLSF classifications by default (${fmtRatio(dlData.restartGo.speedup)} GO, ${fmtRatio(dlData.restartSnomed.speedup)} SNOMED, ${fmtRatio(dlData.restartChebi.speedup)} ChEBI vs uncached cold classify on first load or transient stores).`,
+            caption: `Persistent datasets save checksummed SPKCLSF v1 classifications by default; bars measure direct kept-cache reads (${fmtRatio(dlData.restartGo.speedup)} GO, ${fmtRatio(dlData.restartSnomed.speedup)} synthetic SNOMED-scale EL, ${fmtRatio(dlData.restartChebi.speedup)} ChEBI lite vs cold classify()), distinct from reopened classify() which still opens the ontology.`,
           },
           {
             id: "dl-incr-memory",
@@ -4866,22 +4866,22 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
           makeLoad("load-1m-rss", /^1\.05M triples, peak RSS/i, "Synthetic 1.05M load · peak RSS", "Lower is better · MiB", true),
           {
             id: "load-partial-compact",
-            title: "Partial vs full compaction: --partial auto vs --partial off (10.5M, 1k delta)",
-            subtitle: "Lower is better · log scale · --partial auto (default) rewrites touched blocks; pass --partial off to force a full rebuild and reclaim unused terms",
+            title: "Partial vs full compaction: --partial always vs --partial off (10.5M, 1k delta)",
+            subtitle: "Lower is better · log scale · measured arms --partial always vs --partial off (--partial auto is the default policy)",
             direction: "lower",
             scale: "log",
             headline: fmtSec(part1k),
             badge: `${fmtRatio(speedupRatio(part1k, full1k, "lower"))} faster`,
             bars: [
-              { label: "Partial (--partial auto, default)", note: "102/2,254 blocks", value: part1k, display: fmtSec(part1k), highlight: true },
+              { label: "Partial (--partial always)", note: "102/2,254 blocks", value: part1k, display: fmtSec(part1k), highlight: true },
               { label: "Full rebuild (--partial off)", note: "2,254 blocks", value: full1k, display: fmtSec(full1k) },
             ],
-            caption: "sparkles compact defaults to --partial auto so small deltas skip rewriting unchanged blocks; pass --partial off when reclaiming unused vocabulary terms.",
+            caption: "Measured arms compare --partial always against --partial off; sparkles compact defaults to --partial auto to choose partial or full compaction automatically (pass --partial off to reclaim unused vocabulary terms).",
           },
           {
             id: "load-compact-all",
-            title: "Partial compaction (--partial auto, default) across 6 delta shapes (10.5M)",
-            subtitle: "Lower is better · --partial auto (default) vs --partial off full rebuild (12–66× faster)",
+            title: "Partial compaction (--partial always) across 6 delta shapes (10.5M)",
+            subtitle: "Lower is better · --partial always vs --partial off full rebuild (12–66× faster; --partial auto is the default policy)",
             direction: "lower",
             headline: compactAllBars[0]!.display,
             badge: "1k concentrated",
@@ -4970,7 +4970,7 @@ function buildLoadingCharts(docsDir: string): BenchmarkChartSection {
           {
             id: "load-bulk-sparql",
             title: "SPARQL LOAD mode: bulk rebuild (default) vs transactional · 1M quads (Boat)",
-            subtitle: "Lower is better · bulk rebuild (default) wall time (s); transactional mode keeps concurrent writes at higher RSS",
+            subtitle: "Lower is better · bulk rebuild (default) wall time (s); transactional LOAD stages boundedly and acquires the writer lock on commit",
             direction: "lower",
             headline: bulkSparqlBars[0]!.display,
             badge: "1.3–1.8× faster · ~45% less RSS",
@@ -6006,7 +6006,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
     },
   ];
 
-  // ---- 3. DBpedia Baselines & GraphRAG Baseline ------------------------------
+  // ---- 3. DBpedia Baselines --------------------------------------------------
   const providerTables = tables.filter(
     (t) => /Ask across providers/i.test(t.heading) && t.headers.includes("Macro-F1"),
   );
@@ -6619,7 +6619,7 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
           {
             id: "mem-cache-lat",
             title: "28-query total latency vs --cache-mb (10.5M)",
-            subtitle: "Lower is better · 1024 MiB default; 256 MiB in --memory-profile small matches default within 1%",
+            subtitle: "Lower is better · automatic profile ceilings (scaled to available memory): 1024 MiB (default) and 256 MiB (--memory-profile small); 256 MiB matches 1024 MiB within 1%",
             direction: "lower",
             headline: fmtMs(cacheLatBars.find((b) => /256/.test(b.label))!.value),
             badge: `256 MiB · ${fmtRatio(speedupRatio(cacheLatBars.find((b) => /256/.test(b.label))!.value, cacheLatBars[0]!.value, "lower"))} vs uncached`,
@@ -6628,7 +6628,7 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
           {
             id: "mem-cache-rss",
             title: "Server RSS after suite vs --cache-mb (10.5M)",
-            subtitle: "Lower is better · 1024 MiB default; lower --cache-mb or use --memory-profile small on tight RAM",
+            subtitle: "Lower is better · 1024 MiB (default) and 256 MiB (small) are automatic profile ceilings scaled to available memory; override with --cache-mb on tight RAM",
             direction: "lower",
             headline: cacheRssBars[0]!.display,
             badge: "547 MiB saved at 0 MiB",
@@ -6638,7 +6638,7 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
           {
             id: "mem-cache-tput",
             title: "16-client star-join throughput vs --cache-mb (10.5M)",
-            subtitle: "Higher is better · queries/s · 1024 MiB default; 0 MiB trades 46% throughput for minimal RSS",
+            subtitle: "Higher is better · queries/s · 1024 MiB (default) and 256 MiB (small) are automatic profile ceilings scaled to available memory; 0 MiB trades 46% throughput for minimal RSS",
             direction: "higher",
             headline: cacheTputBars.find((b) => /256/.test(b.label))!.display,
             badge: "256 MiB matches 1 GiB",
@@ -6651,8 +6651,8 @@ function buildMemoryCharts(docsDir: string): BenchmarkChartSection {
         charts: [
           {
             id: "mem-stream-rss",
-            title: "Full scan (LIMIT 10) · streaming (default) vs eager RSS",
-            subtitle: "Lower is better · 10.5M triples · streaming reads are default to bound RAM on truncated scans",
+            title: "Full scan (send=10) · streaming (default) vs eager RSS",
+            subtitle: "Lower is better · 10.5M triples · full scan with send=10 (first 10 rows); streaming reads are default to bound RAM",
             direction: "lower",
             headline: "63–66 MiB",
             badge: `${fmtRatio(speedupRatio(autoRss, eagerRss, "lower"))} less RSS`,
@@ -7500,9 +7500,7 @@ export function buildSyntheticDotPlotChart(
   };
 }
 
-export type InlineChart =
-  | { readonly kind: "dotplot"; readonly chart: DotPlotChart }
-  | { readonly kind: "bar"; readonly chart: BenchmarkChart };
+export type InlineChart = { readonly kind: "dotplot"; readonly chart: DotPlotChart };
 
 interface CachedChartEntry<T> {
   readonly value: T;
@@ -7685,8 +7683,7 @@ export function inlineChartMarkdown(
   options: { includeLinks?: boolean } = {},
 ): string {
   const inline = getInlineChart(chartId, docsDir, options);
-  const parts = inline.kind === "dotplot" ? formatDotPlotMarkdown(inline.chart) : formatBenchmarkChartMarkdown(inline.chart);
-  return parts.join("\n\n");
+  return formatDotPlotMarkdown(inline.chart).join("\n\n");
 }
 
 /** Keep the chart's scope, displayed values and caveats in both Nimbus exports. */

@@ -290,16 +290,16 @@ describe("benchmark-charts extraction", () => {
     const keptRestart = allDlCharts.find((c) => c.id === "dl-kept-restart")!;
     assert.equal(keptRestart.direction, "lower");
     assert.ok(
-      keptRestart.bars.find((b) => b.label === "GO · SPKCLSF reload (default)")!.value <
-        keptRestart.bars.find((b) => b.label === "GO · cold classify (uncached)")!.value,
+      keptRestart.bars.find((b) => b.label === "GO · direct SPKCLSF v1 read")!.value <
+        keptRestart.bars.find((b) => b.label === "GO · cold classify()")!.value,
     );
     assert.ok(
-      keptRestart.bars.find((b) => b.label === "ChEBI · SPKCLSF reload (default)")!.value <
-        keptRestart.bars.find((b) => b.label === "ChEBI · cold classify (uncached)")!.value,
+      keptRestart.bars.find((b) => b.label === "ChEBI lite · direct SPKCLSF v1 read")!.value <
+        keptRestart.bars.find((b) => b.label === "ChEBI lite · cold classify()")!.value,
     );
     assert.ok(
-      keptRestart.bars.find((b) => b.label === "SNOMED · SPKCLSF reload (default)")!.value <
-        keptRestart.bars.find((b) => b.label === "SNOMED · cold classify (uncached)")!.value,
+      keptRestart.bars.find((b) => b.label === "Synthetic SNOMED-scale EL · direct SPKCLSF v1 read")!.value <
+        keptRestart.bars.find((b) => b.label === "Synthetic SNOMED-scale EL · cold classify()")!.value,
     );
   });
 
@@ -719,19 +719,46 @@ describe("benchmark-charts extraction", () => {
       const restart = getBenchmarkCharts(pageId)!
         .tabs!.flatMap((t) => t.charts)
         .find((c) => c.id === chartId)!;
-      assert.match(restart.title, /SPKCLSF/);
-      assert.match(restart.subtitle, /default/i);
-      assert.ok(restart.bars.some((b) => /GO · SPKCLSF reload \(default\)/.test(b.label)));
-      assert.ok(restart.bars.some((b) => /GO · cold classify \(uncached\)/.test(b.label)));
+      assert.match(restart.title, /direct cached SPKCLSF v1 read/i);
+      assert.match(restart.subtitle, /distinct from reopened classify\(\)/i);
+      assert.match(restart.caption ?? "", /SPKCLSF v1/);
+      assert.ok(restart.bars.some((b) => b.label === "GO · direct SPKCLSF v1 read"));
+      assert.ok(restart.bars.some((b) => b.label === "GO · cold classify()"));
+      assert.ok(restart.bars.some((b) => b.label === "Synthetic SNOMED-scale EL · direct SPKCLSF v1 read"));
+      assert.ok(restart.bars.some((b) => b.label === "Synthetic SNOMED-scale EL · cold classify()"));
     }
 
     const compact = getBenchmarkCharts("benchmarks/loading")!
       .tabs!.flatMap((t) => t.charts)
       .find((c) => c.id === "load-partial-compact")!;
-    assert.match(compact.title, /--partial auto/);
+    assert.match(compact.title, /--partial always/);
     assert.match(compact.title, /--partial off/);
-    assert.ok(compact.bars.some((b) => b.label === "Partial (--partial auto, default)"));
+    assert.match(compact.subtitle, /--partial auto is the default policy/i);
+    assert.ok(compact.bars.some((b) => b.label === "Partial (--partial always)"));
     assert.ok(compact.bars.some((b) => b.label === "Full rebuild (--partial off)"));
+
+    const compactAll = getBenchmarkCharts("benchmarks/loading")!
+      .tabs!.flatMap((t) => t.charts)
+      .find((c) => c.id === "load-compact-all")!;
+    assert.match(compactAll.title, /--partial always/);
+    assert.match(compactAll.subtitle, /--partial auto is the default policy/i);
+
+    const bulkLoad = getBenchmarkCharts("benchmarks/loading")!
+      .tabs!.flatMap((t) => t.charts)
+      .find((c) => c.id === "load-bulk-sparql")!;
+    assert.doesNotMatch(bulkLoad.subtitle, /concurrent writes/i);
+    assert.match(bulkLoad.subtitle, /stages boundedly.*writer lock on commit/i);
+
+    const memCharts = getBenchmarkCharts("benchmarks/memory")!.tabs!.flatMap((t) => t.charts);
+    for (const cacheId of ["mem-cache-lat", "mem-cache-rss", "mem-cache-tput"]) {
+      const chart = memCharts.find((c) => c.id === cacheId)!;
+      assert.match(chart.subtitle, /automatic profile ceilings/i);
+      assert.match(chart.subtitle, /scaled to available memory/i);
+    }
+    const streamRss = memCharts.find((c) => c.id === "mem-stream-rss")!;
+    assert.match(streamRss.title, /send=10/);
+    assert.doesNotMatch(streamRss.title, /LIMIT 10/i);
+    assert.match(streamRss.subtitle, /send=10/);
 
     const esMaint = getBenchmarkCharts("benchmarks/entity-search")!
       .tabs!.flatMap((t) => t.charts)
@@ -804,45 +831,106 @@ describe("benchmark-charts extraction", () => {
     assert.equal(bindings.tabs![2]!.charts.length, 14);
   });
 
-  test("no chart tab label, title, subtitle, caption, or footnote contains calendar/progress dates", () => {
-    const CALENDAR_DATE_RE = /(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d|202\d-\d{2}-\d{2}/i;
+  test("no chart text, bar annotation, or dot plot contains calendar/progress dates", () => {
+    const CALENDAR_DATE_RE =
+      /\b(?:(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)(?:\.(?!\w)|\b(?!\.\w))\s+\d{1,4}\b|\d{1,2}\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)(?:\.(?!\w)|\b(?!\.\w))|(?:19|20)\d{2}-\d{2}-\d{2}\b)/i;
+
+    // Regex fixture assertions: positive date forms must match, non-date words must not.
+    for (const positive of [
+      "Dec 24",
+      "Dec. 24",
+      "24 Dec",
+      "24 Dec.",
+      "December 24",
+      "24 December",
+      "Sept. 3",
+      "2026-10-17",
+      "2030-01-01",
+      "Snapshot (Oct 2026)",
+    ]) {
+      assert.match(positive, CALENDAR_DATE_RE, `CALENDAR_DATE_RE should match "${positive}"`);
+    }
+    for (const negative of [
+      "separate 24",
+      "24 separate",
+      "margin 12",
+      "decimal 10",
+      "octal 8",
+      "24 dec.rs",
+      "10.5M triples",
+      "commit d51f1c0d",
+    ]) {
+      assert.doesNotMatch(negative, CALENDAR_DATE_RE, `CALENDAR_DATE_RE must not match "${negative}"`);
+    }
+
+    const assertNoDate = (text: string | undefined, location: string) => {
+      if (text) {
+        assert.doesNotMatch(
+          text,
+          CALENDAR_DATE_RE,
+          `${location} must not contain a calendar/progress date: "${text}"`,
+        );
+      }
+    };
+
+    const assertDotPlotNoDate = (dot: ReturnType<typeof getInlineChart>["chart"], prefix: string) => {
+      for (const [field, value] of [
+        ["title", dot.title],
+        ["subtitle", dot.subtitle],
+        ["caption", dot.caption],
+        ["badge", dot.badge],
+        ["headline", dot.headline],
+        ["hrefLabel", dot.hrefLabel],
+        ["methodLabel", dot.methodLabel],
+      ] as const) {
+        assertNoDate(value, `${prefix} ${field}`);
+      }
+      for (const series of dot.series) {
+        assertNoDate(series.label, `${prefix} series "${series.id}" label`);
+      }
+      for (const row of dot.rows) {
+        assertNoDate(row.query, `${prefix} row query`);
+        for (const pt of row.points) {
+          assertNoDate(pt.label, `${prefix} row "${row.query}" point label`);
+          assertNoDate(pt.display, `${prefix} row "${row.query}" point display`);
+          assertNoDate(pt.status, `${prefix} row "${row.query}" point status`);
+        }
+      }
+    };
 
     for (const pageId of BENCHMARK_CHART_PAGE_IDS) {
       const section = getBenchmarkCharts(pageId)!;
-      if (section.footnote) {
-        assert.doesNotMatch(
-          section.footnote,
-          CALENDAR_DATE_RE,
-          `${pageId} footnote must not contain a calendar/progress date: "${section.footnote}"`,
-        );
-      }
+      assertNoDate(section.eyebrow, `${pageId} eyebrow`);
+      assertNoDate(section.heading, `${pageId} heading`);
+      assertNoDate(section.summary, `${pageId} summary`);
+      assertNoDate(section.footnote, `${pageId} footnote`);
       for (const tab of section.tabs ?? []) {
-        assert.doesNotMatch(
-          tab.label,
-          CALENDAR_DATE_RE,
-          `${pageId} tab label must not contain a calendar/progress date: "${tab.label}"`,
-        );
+        assertNoDate(tab.label, `${pageId} tab label`);
       }
       const charts = section.tabs ? section.tabs.flatMap((t) => t.charts) : (section.charts ?? []);
       for (const chart of charts) {
-        assert.doesNotMatch(
-          chart.title,
-          CALENDAR_DATE_RE,
-          `${pageId}/${chart.id} title must not contain a calendar/progress date: "${chart.title}"`,
-        );
-        assert.doesNotMatch(
-          chart.subtitle,
-          CALENDAR_DATE_RE,
-          `${pageId}/${chart.id} subtitle must not contain a calendar/progress date: "${chart.subtitle}"`,
-        );
-        if (chart.caption) {
-          assert.doesNotMatch(
-            chart.caption,
-            CALENDAR_DATE_RE,
-            `${pageId}/${chart.id} caption must not contain a calendar/progress date: "${chart.caption}"`,
-          );
+        assertNoDate(chart.title, `${pageId}/${chart.id} title`);
+        assertNoDate(chart.subtitle, `${pageId}/${chart.id} subtitle`);
+        assertNoDate(chart.caption, `${pageId}/${chart.id} caption`);
+        assertNoDate(chart.badge, `${pageId}/${chart.id} badge`);
+        assertNoDate(chart.headline, `${pageId}/${chart.id} headline`);
+        assertNoDate(chart.hrefLabel, `${pageId}/${chart.id} hrefLabel`);
+        assertNoDate(chart.methodLabel, `${pageId}/${chart.id} methodLabel`);
+        for (const bar of chart.bars) {
+          assertNoDate(bar.label, `${pageId}/${chart.id} bar label`);
+          assertNoDate(bar.detail, `${pageId}/${chart.id} bar "${bar.label}" detail`);
+          assertNoDate(bar.note, `${pageId}/${chart.id} bar "${bar.label}" note`);
+          assertNoDate(bar.display, `${pageId}/${chart.id} bar "${bar.label}" display`);
         }
       }
+      const dotPlots = section.tabs ? section.tabs.flatMap((t) => t.dotPlots ?? []) : (section.dotPlots ?? []);
+      for (const dot of dotPlots) {
+        assertDotPlotNoDate(dot, `${pageId}/${dot.id}`);
+      }
+    }
+
+    for (const inlineId of ["synthetic-10.5m-warm", "synthetic-1.05m-warm"] as const) {
+      assertDotPlotNoDate(getInlineChart(inlineId).chart, `inline/${inlineId}`);
     }
   });
 
