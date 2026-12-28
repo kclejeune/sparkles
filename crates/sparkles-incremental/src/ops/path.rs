@@ -1005,15 +1005,8 @@ impl PathOp {
         Ok(out)
     }
 
-    pub(super) fn depends_on_default_existence(&self) -> bool {
-        self.zero && self.fixed.program.start.is_some() && matches!(self.scope(), Scope::Default)
-    }
-
     pub fn delta_a(&mut self, p: &mut Pass, schema: &[u32]) -> Result<AChanges> {
-        if p.added.is_empty()
-            && p.removed.is_empty()
-            && !(p.new.union_default_graph && self.depends_on_default_existence())
-        {
+        if p.added.is_empty() && p.removed.is_empty() {
             return Ok(Vec::new());
         }
         self.fixed.program.begin(p);
@@ -1137,12 +1130,8 @@ impl PathOp {
         Ok(found)
     }
 
-    /// Whether the active graph `g` exists for the circuit's reader at `w`, as the query
-    /// engine decides it for a zero-length path from a constant end. A named graph
-    /// exists while it holds a quad the reader may read, so a graph whose triples a
-    /// protection hides does not. The default graph exists when the reader may read it,
-    /// and the union default graph unless some named graph holds a quad and the reader
-    /// may read none of those that do.
+    /// The default graph is always present, even when the reader sees no triples.
+    /// A named graph needs at least one visible quad to match GRAPH.
     fn graph_exists(&self, p: &Pass, w: Which, g: Id) -> Result<bool> {
         let snap = p.snap(w);
         let access = p.access.as_ref().filter(|a| !a.reads_all());
@@ -1157,17 +1146,7 @@ impl PathOp {
             Ok(found)
         };
         match self.scope() {
-            Scope::Default => {
-                let Some(a) = access else {
-                    return Ok(true);
-                };
-                if !p.new.union_default_graph {
-                    return Ok(a.read.default_graph());
-                }
-                let graphs = snap.graph_ids()?;
-                let seen = graphs.iter().filter(|&&g| a.readable_id(snap, g)).count();
-                Ok(seen == graphs.len() || seen > 0)
-            }
+            Scope::Default => Ok(true),
             Scope::Graph(t) => match p.constant(t) {
                 Some(id) => Ok(readable(id) && holds(id)?),
                 None => Ok(false),
@@ -1299,17 +1278,10 @@ impl PathOp {
         Ok(())
     }
 
-    /// The active graphs with a quad at the new snapshot, for a constant end.
+    /// The active graphs for a constant end at the new snapshot.
     fn graphs(&self, p: &Pass) -> Result<Vec<Id>> {
         Ok(match self.scope() {
-            Scope::Default => {
-                if self.graph_exists(p, Which::New, Id::UNDEF)? {
-                    vec![Id::UNDEF]
-                } else {
-                    vec![]
-                }
-            }
-            Scope::Graph(_) => {
+            Scope::Default | Scope::Graph(_) => {
                 if self.graph_exists(p, Which::New, Id::UNDEF)? {
                     vec![Id::UNDEF]
                 } else {
@@ -1338,18 +1310,13 @@ impl PathOp {
         out_lease: &mut ScratchLease,
     ) -> Result<()> {
         let constant = self.fixed.program.start.is_some();
-        // the default graph's existence changes only with the named graphs of the union
-        if constant && matches!(self.scope(), Scope::Default) && !p.new.union_default_graph {
+        // A constant's identity in the default graph never depends on a quad.
+        if constant && matches!(self.scope(), Scope::Default) {
             return Ok(());
         }
         let key_sz = std::mem::size_of::<(Id, Id)>();
         let mut keys_lease = p.scratch_lease();
-        // The union has a single existence bit even when no visible edge
-        // changed. Compare the snapshots without passing hidden quads.
-        let keys = if self.depends_on_default_existence() {
-            keys_lease.try_reserve(key_sz as u64)?;
-            vec![(Id::UNDEF, Id::UNDEF)]
-        } else {
+        let keys = {
             let mut seen_lease = p.scratch_lease();
             let mut seen: FxHashSet<(Id, Id)> = FxHashSet::default();
             for q in p.added.iter().chain(p.removed.iter()) {

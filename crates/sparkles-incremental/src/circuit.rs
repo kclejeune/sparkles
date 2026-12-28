@@ -3173,9 +3173,6 @@ impl Circuit {
         }
         if let Some((index, subscriptions)) = index
             && !index.routes(self.resolved.as_mut().unwrap(), subscriptions)
-            && (!snap.union_default_graph
-                || vis.everything()
-                || !self.root.depends_on_default_existence())
         {
             return self.skip_to(snap);
         }
@@ -3206,17 +3203,7 @@ impl Circuit {
             .as_ref()
             .expect("resolved above")
             .touches(added.iter().chain(removed.iter()));
-        // Constant ends of `*` depend on whether the union exists, even
-        // when no named quad from this commit passed the reader's filter.
-        let check_union = !touched
-            && snap.union_default_graph
-            && !vis.everything()
-            && self.root.depends_on_default_existence()
-            && d.added
-                .iter()
-                .chain(&d.removed)
-                .any(|q| q[3] != Id::DEFAULT_GRAPH);
-        if !touched && !check_union {
+        if !touched {
             return self.skip_to(snap);
         }
         let old = d.old_with(control)?;

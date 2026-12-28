@@ -468,15 +468,6 @@ impl Node {
         Ok(())
     }
 
-    pub(crate) fn depends_on_default_existence(&self) -> bool {
-        matches!(&self.op, Op::Path(o) if o.depends_on_default_existence())
-            || matches!(&self.op, Op::Recompute(o) if o.depends_on_default_existence())
-            || self
-                .children()
-                .iter()
-                .any(|c| c.depends_on_default_existence())
-    }
-
     pub(crate) fn finish_paths(&mut self, commit: bool, budget: &super::budget::BudgetHandle) {
         if let Op::Path(path) = &mut self.op {
             path.finish_delta(commit, budget);

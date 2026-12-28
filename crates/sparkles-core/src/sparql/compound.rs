@@ -478,6 +478,37 @@ mod tests {
     }
 
     #[test]
+    fn empty_default_keeps_constant_paths_but_hidden_named_graphs_do_not_match() {
+        let s = store(DATA);
+        for union in [false, true] {
+            let opts = QueryOptions {
+                graphs: Some(Arc::new(GraphAccess::graphs(
+                    Graphs::none(),
+                    Graphs::none(),
+                ))),
+                union_default_graph: Some(union),
+                no_cache: true,
+                ..Default::default()
+            };
+            for cursor in [false, true] {
+                let identity = answer(&s, "SELECT ?x { VALUES ?x { :a } }", &opts, cursor);
+                for path in [":p*", ":p?", ":p{0,1}", "(:p/:q)*", "(:p?|:q*)+"] {
+                    let q = format!("SELECT ?x {{ :a {path} ?x }}");
+                    assert_eq!(answer(&s, &q, &opts, cursor), identity, "{q}");
+                }
+                for q in [
+                    "ASK { :a :p+ ?x }",
+                    "ASK { ?x :p* ?y }",
+                    "ASK { GRAPH :g { :a :p* :a } }",
+                    "ASK { GRAPH ?g { :a (:p/:q)* :a } }",
+                ] {
+                    assert!(!answer(&s, q, &opts, cursor).0, "{q}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn star_includes_disconnected_graph_terms_and_constant_identity() {
         let opts = QueryOptions {
             no_cache: true,

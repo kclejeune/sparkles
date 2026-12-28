@@ -664,9 +664,8 @@ fn hiding(pred: &str) -> std::sync::Arc<sparkles_core::access::GraphAccess> {
     ))
 }
 
-/// Zero-length rows from a constant end depend on whether the reader can read the
-/// active graph, and on the triples that protections hide in it, with the union default
-/// graph and without.
+/// A constant matches itself in an empty default graph. Named graphs and
+/// variable endpoints range only over the reader's visible data.
 #[test]
 fn zero_length_rows_follow_access_and_the_union_graph() {
     use sparkles_core::access::{GraphAccess, GraphRule, Graphs};
@@ -796,7 +795,7 @@ fn zero_length_rows_follow_access_and_the_union_graph() {
 }
 
 #[test]
-fn recomputed_star_observes_hidden_graph_creation_and_removal() {
+fn recomputed_star_ignores_hidden_graph_creation_and_removal() {
     use sparkles_core::access::{GraphAccess, GraphRule, Graphs};
     let s = Store::in_memory(StoreOptions {
         union_default_graph: true,
@@ -813,12 +812,37 @@ fn recomputed_star_observes_hidden_graph_creation_and_removal() {
     let mut c = Circuit::new(compile(&parsed, None).unwrap(), Some(access));
     assert!(c.root.has_recompute());
     c.build(s.snapshot(), &Control::none()).unwrap();
-    assert_eq!(c.result.total(), 1);
-    let hidden = [(1, 1, 2, 1)];
-    apply(&s, &[], &hidden);
-    step(&s, &mut c);
-    assert_eq!(c.result.total(), 0);
-    apply(&s, &hidden, &[]);
-    step(&s, &mut c);
-    assert_eq!(c.result.total(), 1);
+    assert_eq!(result(&c), ["<http://ex/n0>"]);
+    let hidden = [(0, 0, 1, 1)];
+    for (del, ins) in [(&[][..], &hidden[..]), (&hidden[..], &[][..])] {
+        apply(&s, del, ins);
+        let delta = DeltaSet::read(&s, c.applied, &Control::none());
+        assert!(matches!(
+            c.advance(&delta, &Control::none()).unwrap(),
+            Advance::Skipped
+        ));
+        assert_eq!(result(&c), ["<http://ex/n0>"]);
+    }
+}
+
+/// A hidden edge may introduce both the constant and the first named graph
+/// into the store. Neither change affects the reader's empty default graph.
+#[test]
+fn hidden_edges_do_not_change_constant_identities() {
+    use sparkles_core::access::{GraphAccess, Graphs};
+    let access = std::sync::Arc::new(GraphAccess::graphs(Graphs::none(), Graphs::none()));
+    for union in [false, true] {
+        let s = Store::in_memory(StoreOptions {
+            union_default_graph: union,
+            ..Default::default()
+        });
+        apply(&s, &[], &[(0, 0, 1, u8::from(union))]);
+        for path in [":p*", ":p?", ":p{0,1}"] {
+            let text = format!("{PREFIX}SELECT ?y WHERE {{ :n0 {path} ?y }}");
+            let parsed = sparql::parse_query(&text, None, &[]).unwrap();
+            let mut c = Circuit::new(compile(&parsed, None).unwrap(), Some(access.clone()));
+            c.build(s.snapshot(), &Control::none()).unwrap();
+            assert_eq!(result(&c), ["<http://ex/n0>"], "union {union}, {path}");
+        }
+    }
 }

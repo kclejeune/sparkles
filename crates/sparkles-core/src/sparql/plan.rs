@@ -7280,12 +7280,12 @@ impl<'a> Planner<'a> {
         let const_end = matches!(p.s, PT::C(_)) || matches!(p.o, PT::C(_));
         let (gf, gvar) = match self.graph_filter(&p.graph)? {
             Some(filter) => filter,
-            // FROM NAMED alone leaves the default graph empty. A constant
-            // can still match itself without reading a triple.
+            // FROM NAMED or access rules can leave the default graph empty.
+            // A constant can still match itself without reading a triple,
+            // including through a nullable first step of a `+` path.
             None if matches!(p.graph, ActiveGraph::Default)
                 && const_end
-                && !max_one
-                && count.is_none() =>
+                && (min == 0 || matches!(p.path, PP::OneOrMore(_))) =>
             {
                 (GraphFilter::Set(Vec::new()), None)
             }

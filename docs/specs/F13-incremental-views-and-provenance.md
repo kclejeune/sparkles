@@ -1467,9 +1467,10 @@ reasoner's own maintenance on it in exact mode.
   from it at both snapshots, so the step relation is probed from the store's
   permutations and never copied. The walks a pass memoizes count against the budget
   and are released when the pass ends. `*` adds the zero-length rows without state. They are
-  the nodes of the active graph for two variable ends, and for a constant end the
-  constant itself in each graph that exists under the reader's access, as the query
-  engine evaluates them, so a graph whose triples a protection hides does not exist. A path with `?`, a negated property set, a nested `*` or `+`, or
+  the nodes of the active graph for two variable ends. A constant end matches itself
+  even when the reader's default graph is empty, including an empty union. A named
+  graph needs a visible quad to match `GRAPH`.
+  A path with `?`, a negated property set, a nested `*` or `+`, or
   a blank node end is still a `recompute` node, and `explain` names the reason.
 - **Reasoner plug-in.** `RuleProgram` runs the forward Jena rules whose bodies are
   triple patterns over at most four variables and whose heads use only body variables,
@@ -2218,9 +2219,10 @@ Wave D7 (`b38dc82ea`: `329b2b1e3`, `ad519cf43`) closed items 224, 430, 507, 545,
   stream library `ViewRows` reads in bounded chunks under memory admission without
   materializing the full result table at once.
 - **Checkpoint fingerprinting and zero-length `*` paths (items 507, 545).** View
-  checkpoint fingerprints now cover `union_default_graph` in both directions, and
-  `crates/sparkles-incremental/src/ops/path.rs` propagates graph-existence changes to
-  zero-length `*` paths without disclosing hidden named-graph data.
+  checkpoint fingerprints cover `union_default_graph` in both directions. A constant
+  end of `*` matches itself independently of hidden graph creation or removal, as
+  [C12 §4](C12-graph-access-control.md#4-the-filtered-dataset-view) requires.
+  Compiler `f13-phase2-10` rebuilds older checkpoints that could omit this row.
 - **Exact IRI-pattern, snapshot and detached containment (items 1346, 1347, 1348).**
   `crates/sparkles-incremental/src/runtime/contain.rs` implements a bounded glob
   containment automaton verified against enumeration for multi-wildcard patterns and
