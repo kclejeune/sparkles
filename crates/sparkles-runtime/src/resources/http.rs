@@ -518,8 +518,9 @@ async fn withdraw(State(st): St, Path(id): Path<String>, p: Extension<Principal>
 }
 
 /// The licence report of a version for one caller. The licence of a graph applies to
-/// everyone who reads it, so a reader of the dataset that a resource describes gets the
-/// obligations of the graphs it may read whole, although the catalog hides the resource.
+/// everyone who reads it, so a caller who may query or download whole graphs of the dataset
+/// that a resource describes gets the obligations of those graphs, although the catalog
+/// hides the resource. A grant for the dataset's description alone reads no graph.
 fn license_report(
     st: &AppState,
     p: &Principal,
@@ -539,18 +540,22 @@ fn license_report(
     } else {
         let ds = find(&c, id)
             .and_then(|r| r.input.dataset.as_deref())
-            .filter(|ds| p.can_at(ds, Endpoint::Query, Level::Read))
             .ok_or_else(|| super::no_such(id))?;
-        let graphs = p.view(ds, Endpoint::Query);
+        // what each endpoint that reads whole graphs shows, where `None` is every graph
+        let views: Vec<_> = [Endpoint::Query, Endpoint::GspR, Endpoint::GspRw]
+            .into_iter()
+            .filter(|e| p.can_at(ds, *e, Level::Read))
+            .map(|e| p.view(ds, e))
+            .collect();
+        let every = views.iter().any(Option::is_none);
         let whole = |graph: &str| {
-            graphs
-                .as_ref()
-                .is_none_or(|v| !v.hides_triples() && v.read.allows_named_iri(graph))
+            let mut shown = views.iter().flatten();
+            every || shown.any(|v| !v.hides_triples() && v.read.allows_named_iri(graph))
         };
         let rep = report::license_report_of(&c, id, version, st.license_policy, whole);
         match rep {
-            Ok(rep) if graphs.is_none() || !rep.graphs.is_empty() => rep,
-            Err(e) if graphs.is_none() => return Err(e.into()),
+            Ok(rep) if every || !rep.graphs.is_empty() => rep,
+            Err(e) if every => return Err(e.into()),
             _ => return Err(super::no_such(id).into()),
         }
     };

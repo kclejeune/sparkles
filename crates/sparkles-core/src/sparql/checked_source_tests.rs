@@ -5470,6 +5470,164 @@ fn checked_root_refuses_standalone_storage_before_allocation() {
     }
 }
 
+/// A group whose nested EXISTS names `names` below a sub-select, with every name bound by
+/// the request, and the bytes that a copy of the names takes.
+fn initial_bindings_below_nested_exists(names: usize) -> (String, Vec<String>, usize) {
+    let vars: Vec<String> = (0..names)
+        .map(|i| format!("{}{i}", "v".repeat(200)))
+        .collect();
+    let values = vars.iter().map(|v| format!("?{v} ")).collect::<String>();
+    let group =
+        format!("?q <urn:p> ?r FILTER EXISTS {{ {{ SELECT ?z {{ VALUES ({values}) {{}} }} }} }}");
+    let bytes = vars.iter().map(String::len).sum();
+    (group, vars, bytes)
+}
+
+fn assert_memory_refusal<T>(result: Result<T>) {
+    assert!(matches!(
+        result.err(),
+        Some(Error::BudgetExceeded(crate::error::Budget {
+            kind: crate::error::BudgetKind::Memory,
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn ordinary_exists_admits_initial_bindings_before_allocating_them() {
+    use plan::ActiveGraph;
+    use sparkles_budget::sizes::{table_bytes, table_capacity};
+
+    let store = store();
+    let (group, names, name_bytes) = initial_bindings_below_nested_exists(600);
+    let Query::Select { pattern, .. } =
+        parse_query(&format!("SELECT * WHERE {{ {group} }}"), None, &[]).unwrap()
+    else {
+        unreachable!()
+    };
+    let syntax = super::checked_layout::pattern_bytes(&pattern);
+    let table = table_bytes(table_capacity(names.len()), size_of::<table::VarId>());
+    // The room beside the syntax copy. The first is too small for the set of the bindings,
+    // the second for the vectors of the finished EXISTS, and the last holds everything.
+    let vectors = names.len() * size_of::<(table::VarId, crate::id::Id)>();
+    for (room, fits) in [
+        (table / 2, false),
+        (table * 3 / 2 + 1024, false),
+        (4 * (table + vectors), true),
+    ] {
+        let mut ctx = ctx::Ctx::new(store.snapshot());
+        let mut subst = rustc_hash::FxHashMap::default();
+        for name in &names {
+            subst.insert(ctx.var(name), crate::id::Id::UNDEF);
+        }
+        // the visible variables have their names before the measured part
+        for name in ["q", "r", "z"] {
+            ctx.var(name);
+        }
+        ctx.mem_limit = ctx.live_bytes() + syntax + room as u64;
+        let base = ctx.live_bytes();
+        let admission = ctx.charge(0).unwrap();
+        let mut result = None;
+        let largest = crate::test_alloc::record_largest(|| {
+            result = Some(expr::ExistsSpec::compile_ordinary_with_admission(
+                &ctx,
+                &pattern,
+                None,
+                ActiveGraph::Default,
+                &subst,
+                &Default::default(),
+                Some(&admission),
+            ));
+        });
+        let result = result.unwrap();
+        assert!(
+            largest <= room && largest < name_bytes,
+            "{largest} bytes with room for {room}"
+        );
+        if fits {
+            let spec = result.unwrap();
+            assert_eq!(spec.initial().len(), names.len());
+            assert!(spec.initial().is_sorted_by_key(|b| b.0));
+            assert!(spec.hides_initial());
+        } else {
+            assert_memory_refusal(result);
+        }
+        drop(admission);
+        assert_eq!(ctx.live_bytes(), base);
+    }
+}
+
+#[test]
+fn checked_exists_admits_initial_bindings_before_allocating_them() {
+    use plan::{ActiveGraph, Planner};
+    use spargebra::algebra::GraphPattern;
+
+    let data = physical_default(&store());
+    let (group, names, name_bytes) = initial_bindings_below_nested_exists(600);
+    let text = format!("SELECT * WHERE {{ ?s <urn:p> ?o FILTER EXISTS {{ {group} }} }}");
+    let Query::Select { pattern, .. } = parse_query(&text, None, &[]).unwrap() else {
+        unreachable!()
+    };
+    let mut root = &pattern;
+    while let GraphPattern::Project { inner, .. } = root {
+        root = inner;
+    }
+    let GraphPattern::Filter { expr, .. } = root else {
+        panic!("{root:?}")
+    };
+    let idle = idle_source_bytes(&data);
+    let ctx = validation_query_context(&data, opts()).unwrap();
+    let prep = ctx.source_preparation.as_ref().unwrap().clone();
+    let mut planner = Planner::new(&ctx);
+    let one = crate::id::Id::from_i64(1).unwrap();
+    for name in &names {
+        let v = ctx.var_prepared(name, &prep).unwrap();
+        planner.subst.insert(v, one);
+    }
+    planner.check_exists_of(&pattern).unwrap();
+    // The first compilation pays for the copy of the syntax and the names, so the later
+    // ones measure the storage of the variables and the bindings alone.
+    let compile = || planner.compile_in_branch(expr, &ActiveGraph::Default);
+    let first = compile().unwrap();
+    let base = prep.inner_used();
+    let mut kept = None;
+    let excess = crate::test_alloc::record_unadmitted(&prep, || kept = Some(compile().unwrap()));
+    assert!(excess.iter().all(|&bytes| bytes <= 1024), "{excess:?}");
+    drop(kept);
+    assert_eq!(prep.inner_used(), base);
+
+    // Each budget below the one that suffices refuses without a larger allocation.
+    let mut refused = 0;
+    for room in (1..).map(|step| step * 2048) {
+        let filler = prep.reserve(prep.room() - room).unwrap();
+        let mut result = None;
+        let largest = crate::test_alloc::record_largest(|| result = Some(compile()));
+        let result = result.unwrap();
+        assert!(
+            largest as u64 <= room && largest < name_bytes,
+            "{largest} bytes with room for {room}"
+        );
+        let done = result.is_ok();
+        if done {
+            drop(result);
+        } else {
+            assert_memory_refusal(result);
+            refused += 1;
+        }
+        drop(filler);
+        assert_eq!(prep.inner_used(), base, "outstanding credit, room {room}");
+        if done {
+            break;
+        }
+        assert!(refused < 200, "no budget suffices");
+    }
+    assert!(refused > 1);
+    drop(first);
+    drop(planner);
+    drop(ctx);
+    assert_eq!(prep.inner_used(), idle);
+}
+
 #[test]
 fn checked_closure_path_admits_construction() {
     use plan::{ActiveGraph, Planner};

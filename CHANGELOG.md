@@ -50,8 +50,9 @@
 - A record, its header report and its licence report leave out the graphs that the caller's
   dataset grants hide. They named them before to a caller with a catalog grant and access to
   some graphs of the dataset. Writing such a record back keeps the graphs left out.
-- A reader of a whole dataset may read its load manifests, and the licence report and NOTICE
-  of a dataset resource, without a catalog grant. The URL, title and size of a hidden source
+- A reader of a whole dataset may read its load manifests without a catalog grant. A reader
+  of whole graphs through `query`, `gsp-r` or `gsp-rw` may read the licence report and NOTICE
+  of a dataset resource for those graphs. The URL, title and size of a hidden source
   are left out. The NOTICE and the licence report now list SHA-256 digests.
 - `GET /$/resources/{id}/usage` reports the graphs loaded from a resource and its logical and
   stored bytes, and `GET /$/sources/storage` reports the totals, savings, pinned and

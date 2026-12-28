@@ -101,83 +101,58 @@ impl RetainedViewPatterns {
     }
 }
 
-/// The substitutions that a planner made where an EXISTS appears.
-pub(super) struct Substituted {
-    /// The request's own bindings that the pattern reads anywhere. They replace their
-    /// variable everywhere in the query, also where a sub-select hides it.
-    initial: Vec<(VarId, Id)>,
-    /// Whether some of `initial` can stand where the pattern's own variables do not show
-    /// them, so that only a plan with the substitution answers the EXISTS.
-    hidden: bool,
+/// Call `mark` with each of the request's own bindings that `pattern` reads anywhere, once
+/// for each time it names the variable, and return whether `pattern` has a sub-select.
+/// These bindings replace their variable everywhere in the query, also where a sub-select
+/// hides it. `scoped` holds the variables of `subst` whose value comes from an outer
+/// solution instead. The walk borrows the pattern and allocates nothing, so the storage
+/// that `mark` fills is all that a caller admits. `check` polls for cancellation.
+pub(super) fn visit_initial(
+    ctx: &Ctx,
+    pattern: &GraphPattern,
+    subst: &FxHashMap<VarId, Id>,
+    scoped: &FxHashSet<VarId>,
+    check: &dyn Fn() -> Result<()>,
+    mark: &mut dyn FnMut(VarId) -> Result<()>,
+) -> Result<bool> {
+    use super::walk::{Algebra, Visit, visit_algebra_in_order};
+    let mut sub_select = false;
+    if subst.keys().all(|v| scoped.contains(v)) {
+        return Ok(sub_select);
+    }
+    let mut steps = 0usize;
+    visit_algebra_in_order(Algebra::Pattern(pattern), |item| {
+        sub_select |= matches!(item, Algebra::Pattern(GraphPattern::Project { .. }));
+        let mut status = Ok(());
+        super::enhancer::node_vars(item, &mut |name| {
+            if status.is_err() {
+                return;
+            }
+            steps += 1;
+            if steps.is_multiple_of(256) {
+                status = check();
+            }
+            if status.is_ok()
+                && let Some(v) = ctx.find_var(name.as_str())
+                && subst.contains_key(&v)
+                && !scoped.contains(&v)
+            {
+                status = mark(v);
+            }
+        });
+        status.map(|()| Visit::Continue)
+    })?;
+    Ok(sub_select)
 }
 
-impl Substituted {
-    /// `vars` are the variables of `pattern` that an outer solution can substitute, and
-    /// `scoped` those of `subst` whose value comes from an outer solution.
-    pub(super) fn of(
-        ctx: &Ctx,
-        pattern: &GraphPattern,
-        vars: &[VarId],
-        subst: &FxHashMap<VarId, Id>,
-        scoped: &FxHashSet<VarId>,
-    ) -> Self {
-        let mut named: Vec<(String, VarId, Id, bool)> = subst
-            .iter()
-            .filter(|(v, _)| !scoped.contains(v))
-            .map(|(v, id)| (ctx.var_name(*v), *v, *id, false))
-            .collect();
-        let mut hidden = false;
-        if !named.is_empty() {
-            named.sort_unstable_by_key(|n| n.1);
-            super::enhancer::walk_in(
-                pattern,
-                &mut |v| {
-                    if let Some(n) = named.iter_mut().find(|n| n.0 == v.as_str()) {
-                        n.3 = true;
-                    }
-                },
-                &mut || hidden = true,
-            );
-        }
-        let initial: Vec<(VarId, Id)> = named
-            .into_iter()
-            .filter(|n| n.3)
-            .map(|n| (n.1, n.2))
-            .collect();
-        hidden = !initial.is_empty() && (hidden || initial.iter().any(|b| !vars.contains(&b.0)));
-        Substituted { initial, hidden }
-    }
-
-    /// The number of substitutions of an EXISTS with the variables `vars`.
-    pub(super) fn count(
-        &self,
-        vars: &[VarId],
-        subst: &FxHashMap<VarId, Id>,
-        scoped: &FxHashSet<VarId>,
-    ) -> usize {
-        let outer = |v: &&VarId| scoped.contains(v) && subst.contains_key(v);
-        self.initial.len() + vars.iter().filter(outer).count()
-    }
-
-    /// Fill `bound` with the initial bindings and then the values of outer solutions.
-    pub(super) fn fill(
-        &self,
-        vars: &[VarId],
-        subst: &FxHashMap<VarId, Id>,
-        scoped: &FxHashSet<VarId>,
-        bound: &mut Vec<(VarId, Id)>,
-    ) {
-        bound.extend_from_slice(&self.initial);
-        let outer = vars.iter().filter(|v| scoped.contains(v));
-        bound.extend(outer.filter_map(|v| subst.get(v).map(|id| (*v, *id))));
-    }
-
-    pub(super) fn initial(&self) -> Initial {
-        Initial {
-            count: self.initial.len(),
-            hidden: self.hidden,
-        }
-    }
+/// The values of outer solutions among `subst`, for the variables `vars` of an EXISTS.
+pub(super) fn outer_values<'a>(
+    vars: impl IntoIterator<Item = &'a VarId>,
+    subst: &FxHashMap<VarId, Id>,
+    scoped: &FxHashSet<VarId>,
+) -> impl Iterator<Item = (VarId, Id)> {
+    let outer = vars.into_iter().filter(|v| scoped.contains(v));
+    outer.filter_map(|v| subst.get(v).map(|id| (*v, *id)))
 }
 
 /// The request's own bindings among the substitutions of an [`ExistsSpec`].
@@ -185,8 +160,23 @@ impl Substituted {
 pub(super) struct Initial {
     /// They are the first `count` of [`ExistsSpec::bound`].
     count: usize,
-    /// See [`Substituted::hidden`].
+    /// Whether some of them can stand where the pattern's own variables do not show them,
+    /// so that only a plan with the substitution answers the EXISTS.
     hidden: bool,
+}
+
+impl Initial {
+    /// `marked` are the distinct variables that [`visit_initial`] found, `sub_select` is
+    /// its answer, and `shown` tells whether an outer solution can substitute a variable.
+    pub(super) fn new<'a>(
+        mut marked: impl ExactSizeIterator<Item = &'a VarId>,
+        sub_select: bool,
+        shown: impl Fn(&VarId) -> bool,
+    ) -> Self {
+        let count = marked.len();
+        let hidden = count > 0 && (sub_select || marked.any(|v| !shown(v)));
+        Initial { count, hidden }
+    }
 }
 
 enum ExistsPattern {
@@ -341,11 +331,13 @@ impl ExistsSpec {
             }
             seen.insert(ctx.var(name))
         })?;
+        let mut marked = super::exists::VarSet::new(scratch.as_ref());
+        let sub_select = visit_initial(ctx, pattern, subst, scoped, &|| ctx.check(), &mut |v| {
+            marked.insert(v)
+        })?;
+        let initial = Initial::new(marked.ids.iter(), sub_select, |v| seen.ids.contains(v));
         let vars_len = seen.ids.len();
-        let mut vars = Vec::with_capacity(vars_len);
-        vars.extend(seen.ids.iter().copied());
-        let substituted = Substituted::of(ctx, pattern, &vars, subst, scoped);
-        let bound_len = substituted.count(&vars, subst, scoped);
+        let bound_len = initial.count + outer_values(&seen.ids, subst, scoped).count();
         let spec_bytes = Self::spec_bytes(vars_len, bound_len);
         let spec_charge = ctx.retained_charge(spec_bytes)?;
         let spec_admission = if spec_charge.is_none()
@@ -357,11 +349,15 @@ impl ExistsSpec {
         } else {
             None
         };
+        let mut vars = Vec::with_capacity(vars_len);
+        vars.extend(seen.ids.iter().copied());
         drop(seen);
         vars.sort_unstable();
         let mut bound = Vec::with_capacity(bound_len);
-        substituted.fill(&vars, subst, scoped, &mut bound);
-        let initial = substituted.initial();
+        bound.extend(marked.ids.iter().map(|v| (*v, subst[v])));
+        drop(marked);
+        bound.sort_unstable_by_key(|b: &(VarId, Id)| b.0);
+        bound.extend(outer_values(&vars, subst, scoped));
         drop(scratch);
         let actual_spec_bytes = Self::spec_bytes(vars.capacity(), bound.capacity());
         if actual_spec_bytes > spec_bytes {

@@ -9108,12 +9108,14 @@ administrators and stays unchanged until a `PUT` replaces it, and `GET` answers
 loads that were authorized before it without a commit.
 
 Licence obligations apply to everyone who reads the data. A caller who may read whole graphs
-of a dataset therefore gets the licence report, NOTICE and load manifest of those graphs
-even when their sources are hidden. They name the id, version, licence and SHA-256 digests
-of a hidden source and leave out its title, URL, attribution, size and acceptance. IRI
-minting, `owl:imports` resolution and linked-data publishing follow the grants of the
-dataset that holds the vocabulary, so they can disclose a vocabulary id and its namespaces
-to a reader of that dataset.
+of a dataset with queries or Graph Store requests therefore gets the licence report and
+NOTICE of those graphs without a catalog grant. A grant for any of the endpoints `query`,
+`gsp-r` and `gsp-rw` is enough, and a grant for the dataset's description alone is not. A
+caller who may query a whole dataset also gets its load manifests. These documents name the
+id, version, licence and SHA-256 digests of a hidden source and leave out its title, URL,
+attribution, size and acceptance. IRI minting, `owl:imports` resolution and linked-data
+publishing follow the grants of the dataset that holds the vocabulary, so they can disclose
+a vocabulary id and its namespaces to a reader of that dataset.
 
 `storage` is reserved and cannot name a new dataset. A dataset that already has the name
 keeps it.

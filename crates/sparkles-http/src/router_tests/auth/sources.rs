@@ -391,6 +391,8 @@ async fn a_catalog_grant_leaves_out_no_licence_of_a_graph_the_caller_reads() {
         [
             user("lquery", &[("query", "urn:g1")]),
             user("lgsp", &[("gsp-r", "urn:g1")]),
+            user("lgsprw", &[("gsp-rw", "urn:g1")]),
+            user("lsplit", &[("query", "urn:g1"), ("gsp-r", "urn:g2")]),
             user("linfo", &[("info", "urn:g1")]),
             user("lboth", &[("query", "urn:g1"), ("info", "urn:g2")]),
             user("lshacl", &[("shacl", "urn:g1")]),
@@ -422,9 +424,16 @@ async fn a_catalog_grant_leaves_out_no_licence_of_a_graph_the_caller_reads() {
     // the graphs of the licence report without a catalog grant, those with one, and those
     // whose header is read, which takes a query
     let none: Graphs = &[];
-    let cases: [(&str, Option<Graphs>, Graphs, Graphs); 5] = [
+    let cases: [(&str, Option<Graphs>, Graphs, Graphs); 7] = [
         ("lquery", Some(&["urn:g1"]), &["urn:g1"], &["urn:g1"]),
-        ("lgsp", None, &["urn:g1"], none),
+        ("lgsp", Some(&["urn:g1"]), &["urn:g1"], none),
+        ("lgsprw", Some(&["urn:g1"]), &["urn:g1"], none),
+        (
+            "lsplit",
+            Some(&["urn:g1", "urn:g2"]),
+            &["urn:g1", "urn:g2"],
+            &["urn:g1"],
+        ),
         ("linfo", None, &["urn:g1"], none),
         (
             "lboth",
@@ -454,6 +463,15 @@ async fn a_catalog_grant_leaves_out_no_licence_of_a_graph_the_caller_reads() {
             let (graphs, srcs) = reported(&get(user, "built/license").await);
             assert_eq!(graphs, *want, "{user}");
             assert_eq!(srcs, sources(want), "{user}");
+            let notice = get(user, "built/notice").await.text();
+            for n in 1..=2 {
+                let there = want.contains(&format!("urn:g{n}").as_str());
+                assert_eq!(
+                    notice.contains(&format!("src{n}")),
+                    there,
+                    "{user}: {notice}"
+                );
+            }
         }
     }
     let grants: Vec<(String, &str)> = cases

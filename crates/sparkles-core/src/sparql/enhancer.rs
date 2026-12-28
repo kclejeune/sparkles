@@ -25,6 +25,7 @@ use super::plan::{ActiveGraph, Kind, Node, Planner, collect_pattern_vars};
 use super::query_memory::QueryMemoryLease;
 use super::svccache::{self, Rows};
 use super::table::{Table, VarId};
+use super::walk::{Algebra, Visit, visit_algebra_in_order};
 use crate::error::{Error, Result};
 use crate::id::Id;
 use oxrdf::{Literal, NamedNode, Term, Variable};
@@ -271,47 +272,6 @@ pub(super) fn is_loop(gp: &GraphPattern) -> bool {
 
 // ------------------------------------------------------------ variables ------
 
-fn expr_walk(e: &Expression, f: &mut dyn FnMut(&Variable), p: &mut dyn FnMut(&GraphPattern)) {
-    use Expression as E;
-    match e {
-        E::Variable(v) | E::Bound(v) => f(v),
-        E::NamedNode(_) | E::Literal(_) => {}
-        E::Or(a, b)
-        | E::And(a, b)
-        | E::Equal(a, b)
-        | E::SameTerm(a, b)
-        | E::Greater(a, b)
-        | E::GreaterOrEqual(a, b)
-        | E::Less(a, b)
-        | E::LessOrEqual(a, b)
-        | E::Add(a, b)
-        | E::Subtract(a, b)
-        | E::Multiply(a, b)
-        | E::Divide(a, b) => {
-            expr_walk(a, f, p);
-            expr_walk(b, f, p);
-        }
-        E::In(a, bs) => {
-            expr_walk(a, f, p);
-            for b in bs {
-                expr_walk(b, f, p);
-            }
-        }
-        E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => expr_walk(a, f, p),
-        E::Exists(g) => p(g),
-        E::If(a, b, c) => {
-            expr_walk(a, f, p);
-            expr_walk(b, f, p);
-            expr_walk(c, f, p);
-        }
-        E::Coalesce(es) | E::FunctionCall(_, es) => {
-            for a in es {
-                expr_walk(a, f, p);
-            }
-        }
-    }
-}
-
 fn term_vars(t: &TermPattern, f: &mut dyn FnMut(&Variable)) {
     match t {
         TermPattern::Variable(v) => f(v),
@@ -329,30 +289,29 @@ fn term_vars(t: &TermPattern, f: &mut dyn FnMut(&Variable)) {
 /// Every variable `gp` mentions, in sub-selects, expressions and `EXISTS` too.
 pub(super) fn all_vars(gp: &GraphPattern) -> Vec<String> {
     let mut out = FxHashSet::default();
-    walk_in(
-        gp,
-        &mut |v| {
-            out.insert(v.as_str().to_string());
-        },
-        &mut || (),
-    );
+    let _ = visit_algebra_in_order(Algebra::Pattern(gp), |item| {
+        node_vars(item, &mut |v| {
+            if !out.contains(v.as_str()) {
+                out.insert(v.as_str().to_string());
+            }
+        });
+        Ok::<_, std::convert::Infallible>(Visit::Continue)
+    });
     let mut v: Vec<String> = out.into_iter().collect();
     v.sort_unstable();
     v
 }
 
-/// Call `f` with each variable of `gp`, nested patterns and sub-selects included, and
-/// `sub` for each sub-select.
-pub(super) fn walk_in(gp: &GraphPattern, f: &mut dyn FnMut(&Variable), sub: &mut dyn FnMut()) {
+/// Call `f` with each variable that one node names itself. The variables of its children
+/// are left to [`visit_algebra_in_order`], which borrows the algebra and allocates nothing.
+pub(super) fn node_vars(item: Algebra<'_>, f: &mut dyn FnMut(&Variable)) {
     use GraphPattern as GP;
-    let exprs = |e: &Expression, f: &mut dyn FnMut(&Variable), sub: &mut dyn FnMut()| {
-        let mut pats = Vec::new();
-        expr_walk(e, f, &mut |g| pats.push(g.clone()));
-        for g in &pats {
-            walk_in(g, f, sub);
-        }
+    let pattern = match item {
+        Algebra::Pattern(pattern) => pattern,
+        Algebra::Expr(Expression::Variable(v) | Expression::Bound(v)) => return f(v),
+        Algebra::Expr(_) | Algebra::Aggregate(_) => return,
     };
-    match gp {
+    match pattern {
         GP::Bgp { patterns } => {
             for t in patterns {
                 term_vars(&t.subject, f);
@@ -368,111 +327,43 @@ pub(super) fn walk_in(gp: &GraphPattern, f: &mut dyn FnMut(&Variable), sub: &mut
             term_vars(subject, f);
             term_vars(object, f);
         }
-        GP::Join { left, right }
-        | GP::Lateral { left, right }
-        | GP::Union { left, right }
-        | GP::Minus { left, right }
-        | GP::SemiJoin { left, right }
-        | GP::AntiJoin { left, right } => {
-            walk_in(left, f, sub);
-            walk_in(right, f, sub);
-        }
-        GP::LeftJoin {
-            left,
-            right,
-            expression,
-        } => {
-            walk_in(left, f, sub);
-            walk_in(right, f, sub);
-            if let Some(e) = expression {
-                exprs(e, f, sub);
-            }
-        }
-        GP::Filter { expr, inner } => {
-            exprs(expr, f, sub);
-            walk_in(inner, f, sub);
-        }
-        GP::Graph { name, inner } | GP::Service { name, inner, .. } => {
+        GP::Graph { name, .. } | GP::Service { name, .. } => {
             if let NamedNodePattern::Variable(v) = name {
                 f(v);
             }
-            walk_in(inner, f, sub);
         }
-        GP::Extend {
-            inner,
-            variable,
-            expression,
-        }
-        | GP::Assign {
-            inner,
-            variable,
-            expression,
-        } => {
-            f(variable);
-            exprs(expression, f, sub);
-            walk_in(inner, f, sub);
-        }
+        GP::Extend { variable, .. } | GP::Assign { variable, .. } => f(variable),
         GP::Unfold {
-            inner,
-            expression,
-            variable,
-            second,
+            variable, second, ..
         } => {
             f(variable);
-            if let Some(s) = second {
-                f(s);
+            if let Some(v) = second {
+                f(v);
             }
-            exprs(expression, f, sub);
-            walk_in(inner, f, sub);
         }
-        GP::Values { variables, .. } => variables.iter().for_each(&mut *f),
-        GP::OrderBy { inner, expression } => {
-            for o in expression {
-                let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = o;
-                exprs(e, f, sub);
-            }
-            walk_in(inner, f, sub);
-        }
-        GP::Project { inner, variables } => {
-            sub();
-            variables.iter().for_each(&mut *f);
-            walk_in(inner, f, sub);
-        }
-        GP::Distinct { inner } | GP::Reduced { inner } | GP::Slice { inner, .. } => {
-            walk_in(inner, f, sub)
+        GP::Values { variables, .. } | GP::Project { variables, .. } => {
+            variables.iter().for_each(f)
         }
         GP::Group {
-            inner,
             variables,
             aggregates,
+            ..
         } => {
             variables.iter().for_each(&mut *f);
-            for (v, a) in aggregates {
-                f(v);
-                match a {
-                    AggregateExpression::CountSolutions { .. } => {}
-                    AggregateExpression::FunctionCall { expr, .. } => exprs(expr, f, sub),
-                    AggregateExpression::Call { args, .. } => {
-                        for arg in args {
-                            exprs(arg, f, sub);
-                        }
-                    }
-                    AggregateExpression::Fold {
-                        expr, value, order, ..
-                    } => {
-                        exprs(expr, f, sub);
-                        if let Some(v) = value {
-                            exprs(v, f, sub);
-                        }
-                        for o in order {
-                            let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = o;
-                            exprs(e, f, sub);
-                        }
-                    }
-                }
-            }
-            walk_in(inner, f, sub);
+            aggregates.iter().for_each(|(v, _)| f(v));
         }
+        GP::Join { .. }
+        | GP::Lateral { .. }
+        | GP::Union { .. }
+        | GP::Minus { .. }
+        | GP::SemiJoin { .. }
+        | GP::AntiJoin { .. }
+        | GP::LeftJoin { .. }
+        | GP::Filter { .. }
+        | GP::OrderBy { .. }
+        | GP::Distinct { .. }
+        | GP::Reduced { .. }
+        | GP::Slice { .. } => {}
     }
 }
 

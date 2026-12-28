@@ -1403,6 +1403,15 @@ impl<'a> Planner<'a> {
         Ok(descriptor.cloned())
     }
 
+    /// Compile the expressions of `gp` as the plan of a checked source does.
+    #[cfg(test)]
+    pub(super) fn check_exists_of(&self, gp: &GraphPattern) -> Result<()> {
+        let preparation = self.ctx.source_preparation.as_ref().expect("checked");
+        let sources = super::checked_syntax::Sources::new(gp, preparation)?;
+        self.checked_exists.replace(Some(sources));
+        Ok(())
+    }
+
     pub(super) fn compile_in_branch(&self, e: &Expression, graph: &ActiveGraph) -> Result<Expr> {
         if self.checked_exists.borrow().is_none() {
             return self.compile(e, graph);
@@ -1433,8 +1442,21 @@ impl<'a> Planner<'a> {
             sort_by_prepared(&mut ids, preparation, |a, b| Ok(a.cmp(b)))?;
             ids.dedup();
             let scoped = &self.scoped;
-            let substituted = super::expr::Substituted::of(ctx, p, &ids, subst, scoped);
-            let bound_len = substituted.count(&ids, subst, scoped);
+            let mut marked = PreparationBuffer::new(preparation)?;
+            let sub_select = super::expr::visit_initial(
+                ctx,
+                p,
+                subst,
+                scoped,
+                &|| preparation.check(),
+                &mut |v| marked.push(v),
+            )?;
+            sort_by_prepared(&mut marked, preparation, |a, b| Ok(a.cmp(b)))?;
+            marked.dedup();
+            let initial = super::expr::Initial::new(marked.iter(), sub_select, |v| {
+                ids.binary_search(v).is_ok()
+            });
+            let bound_len = marked.len() + super::expr::outer_values(&*ids, subst, scoped).count();
             let held = ExistsSpec::reserve_checked(preparation, ids.len(), bound_len)?;
             let view_patterns = match self.view_patterns {
                 Some(vp) => vp.project_checked(p, &pattern.syntax, preparation)?.map(
@@ -1452,13 +1474,14 @@ impl<'a> Planner<'a> {
                 preparation.check()?;
                 vars.push(id);
             }
-            substituted.fill(&vars, subst, scoped, &mut bound);
+            bound.extend(marked.iter().map(|v| (*v, subst[v])));
+            bound.extend(super::expr::outer_values(&vars, subst, scoped));
             Ok(Arc::new(ExistsSpec::new_checked(
                 pattern,
                 graph.clone(),
                 vars,
                 bound,
-                substituted.initial(),
+                initial,
                 view_patterns,
                 held,
             )))

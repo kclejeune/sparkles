@@ -640,12 +640,13 @@ the caller may take now, with these restrictions applied.
 
 A reader of a dataset may read a whole graph whose source is hidden from them, and the
 licence obligations of that graph still apply to them. The NOTICE, the licence report and
-the provenance of a dataset therefore name the resource id, version, licence and digest of
-a source to every caller who may read the whole graph. They give no URL, upstream state,
+the provenance of a dataset therefore name the resource id, version, licence and digest of a
+source to every caller who may read the whole graph. They give no URL, upstream state,
 title, consumer list or storage figure, which need the catalog tier. This is the only
-exception to the hidden tier for sources. A catalog grant only adds to it. A caller who sees
-the record of the dataset gets the obligations of every graph that its dataset grants show
-it, also when they cover a single endpoint such as `query`.
+exception to the hidden tier for sources. A grant for `query`, `gsp-r` or `gsp-rw` lets a
+caller read whole graphs, and one for `info` alone does not. A catalog grant only adds to
+it. A caller who sees the record of the dataset gets the obligations of every graph that its
+dataset grants show it, also when they cover a single endpoint such as `query`.
 
 Minting, `owl:imports` resolution and linked-data publishing keep the dataset grants of
 Phase 2 and C32. They disclose a vocabulary only to a caller who may read the dataset graphs
