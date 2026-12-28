@@ -12,7 +12,7 @@ details and [Limits and tradeoffs](reference/limits.md) for subsystem caps.
 
 ## Standards conformance
 
-| Standard or protocol | Support level | Verification evidence and scope |
+| Standard | Status | Scope and evidence |
 |---|---|---|
 | RDF 1.1 and RDF 1.2 | Complete | Turtle, TriG, N-Triples, and N-Quads syntax corpus, differential, and RDF 1.2 tests pass; RDF/XML, Thrift, and JSON-LD I/O are supported ([limits](reference/limits.md#storage-and-durability)). |
 | SPARQL 1.0, 1.1, and 1.2 | Complete | 482 SPARQL 1.0, 328 Query, 157 Update, and 269 SPARQL 1.2 W3C tests pass; query evaluation also runs in cursor and forced-spill modes ([limits](reference/limits.md#querying-and-execution)). |
@@ -37,7 +37,7 @@ Sparkles is built from source as an experimental release. On-disk format version
 public APIs may change across commits; inspect any installed binary with
 `sparkles version --verbose`.
 
-| Subsystem | Maturity | Notes and canonical guide |
+| Subsystem | Status | Scope and guide |
 |---|---|---|
 | Storage, versioned WAL, compaction, history | Implemented | Durable commits, Format 6 default (`flat` and Unix `lsm` opt-in), snapshots, and branches ([Storage](features/storage-and-loading.md), [limits](reference/limits.md#storage-and-durability)). |
 | SPARQL execution and incremental views | Implemented with restrictions | Streaming cursors, disk spill, table and graph views, and SSE/WebSocket live streams ([SPARQL](features/sparql-and-execution.md), [limits](reference/limits.md#querying-and-execution)). |
@@ -47,23 +47,23 @@ public APIs may change across commits; inspect any installed binary with
 | MCP, Ask, agent memory, and GraphRAG | Implemented with restrictions | Cited memory needs no LLM; Ask accuracy varies by model; durable jobs omit batch mode ([MCP and Ask](features/mcp-and-ask.md), [limits](reference/limits.md#ai-agents-and-ingestion)). |
 | Language bindings (Rust, Python, Node, JVM) | Implemented from source | Embedded libraries and HTTP clients with API differences; no browser WebAssembly database build ([Libraries](reference/libraries/README.md), [limits](reference/limits.md#libraries-server-and-deployment)). |
 
-## Compatibility boundaries with peer engines
+## Engine compatibility
 
 Detailed migration steps live in [Migrating to Sparkles](get-started/migration/README.md), and
 measured performance comparisons live in [Engine comparison](COMPARISON.md).
 
 ### Apache Jena and Fuseki
 
-- **Carries over directly:** SPARQL Query, SPARQL Update, Graph Store Protocol, RDF Patch,
+- **Direct compatibility:** SPARQL Query, SPARQL Update, Graph Store Protocol, RDF Patch,
   RDF Thrift, standard Jena `RDFConnectionFuseki` clients, tested `/$/` admin routes, and
   supported `config.ttl` or `shiro.ini` settings imported with `sparkles config`.
-- **Intentional defaults and divergences:** Sparkles keeps lexical term identity distinct
+- **Default differences:** Sparkles keeps lexical term identity distinct
   from computed decimal serialization (which can omit trailing `.0`), uses Jena aggregate
   error semantics by default (configurable via `--aggregate-errors`), includes RDF 1.2
   reifiers in `DESCRIBE` by default, writes materialized inferences to
   `urn:x-sparkles:inferred`, defaults GeoSPARQL to WGS 84 geodesics over spherical
   haversine, and defaults applicable language analyzers to Snowball stemming.
-- **Not supported:** native `sparkles serve` does not load Java servlets, Fuseki Java
+- **Excluded features:** native `sparkles serve` does not load Java servlets, Fuseki Java
   modules, JavaScript or context ARQ extensions, or raw TDB2 and Lucene directories.
   Dump TDB2 to N-Quads to migrate, or embed `sparkles-jena` in Java for `DatasetGraph`
   with configurable AUTO, NEVER, or ALWAYS ARQ fallback.
@@ -78,6 +78,6 @@ measured performance comparisons live in [Engine comparison](COMPARISON.md).
   byte budgets ([`vendor/spargebra/PATCHED.md`](../vendor/spargebra/PATCHED.md)). It does
   not use RocksDB, `sparopt`, or `spareval`, and does not open Oxigraph storage files or
   compile the database engine to browser WebAssembly.
-- **Conceptual extension mapping:** QLever `ql:has-predicate`, `ql:contains-word`, and
+- **Extension mapping:** QLever `ql:has-predicate`, `ql:contains-word`, and
   `SERVICE spatialSearch:` correspond to Sparkles predicate patterns, `text:query`, and
   GeoSPARQL spatial queries.

@@ -6,7 +6,7 @@ description: Install Sparkles with Nix, Docker Compose, or a Cargo source build,
 
 One `sparkles` binary ships the Fuseki-compatible HTTP server, the `/ui/` browser workbench, and standalone storage commands such as bulk loading, backups, dumps, and integrity checks. Sparkles is experimental and built from source, so verify format compatibility before upgrading an existing data directory.
 
-## Container and Nix packages
+## Nix and containers
 
 ### Nix
 
@@ -56,9 +56,9 @@ export PATH="$PWD/target/release:$PATH"
 sparkles --help
 ```
 
-Skip the `pnpm` step if the host does not need the browser workbench; the server compiles cleanly and serves a placeholder page at `/ui/`. Contributors working inside this repository use `mbx` in place of raw `cargo` to share the host build cache.
+Skip the `pnpm` step if the host does not need the browser workbench; the server compiles without the UI and serves a placeholder page at `/ui/`. Contributors working inside this repository use `mbx` in place of raw `cargo` to share the host build cache.
 
-## Cargo feature selection
+## Cargo features
 
 The default `sparkles-server` build enables every standard subsystem, including OWL 2 reasoning, SHACL and ShEx validation, full-text and GeoSPARQL indexes, GraphQL, read-only openCypher and Bolt, MCP, encrypted backups, TLS, `embed-local` for in-process Candle embeddings, and `pdf-ocr` for scanned PDF ingestion. Local embeddings and OCR stay idle until an operator supplies model files and runtime configuration.
 
@@ -73,16 +73,16 @@ The Docker build accepts the same controls through `--build-arg NO_DEFAULT_FEATU
 
 For embedded Rust applications, the `sparkles` library crate enables no optional features by default. Enable `full` or individual Cargo features such as reasoning, ontology, search, or backups in `Cargo.toml`; see the [Rust library](../reference/libraries/rust.md) reference for the complete feature list.
 
-## Libraries and HTTP clients
+## Language libraries
 
 Applications that own a local database directory embed the engine in process, while multi-client services connect to a running server over HTTP. All packages build from this repository; see [Libraries overview](../reference/libraries/README.md) for concurrency rules and feature parity.
 
-| Language | Packages | Reference |
-|---|---|---|
-| Rust | `sparkles` (embedded), `sparkles-client` (HTTP) | [Rust library](../reference/libraries/rust.md) |
-| Python | `sparkles-rdf` (`sparkles`, `sparkles.aio`, `rdflib` store; CPython 3.10+) | [Python library](../reference/libraries/python.md) |
-| Node.js and TypeScript | `@sparkles-rdf/engine` (Node.js 22.12+ native addon), `@sparkles-rdf/client` (HTTP) | [Node.js library](../reference/libraries/node.md) |
-| JVM and Apache Jena | `sparkles-jena` (`DatasetGraph` over JNI, Java 17+) | [JVM library](../reference/libraries/jvm.md) |
+| Language | Packages |
+|---|---|
+| [Rust](../reference/libraries/rust.md) | `sparkles` (embedded), `sparkles-client` (HTTP) |
+| [Python](../reference/libraries/python.md) | `sparkles-rdf` (`sparkles`, `sparkles.aio`, `rdflib` store; CPython 3.10+) |
+| [Node.js and TypeScript](../reference/libraries/node.md) | `@sparkles-rdf/engine` (Node.js 22.12+ native addon), `@sparkles-rdf/client` (HTTP) |
+| [JVM and Apache Jena](../reference/libraries/jvm.md) | `sparkles-jena` (`DatasetGraph` over JNI, Java 17+) |
 
 ## Next steps
 

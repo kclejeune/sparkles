@@ -4,11 +4,11 @@ description: Plan a migration to Sparkles from Fuseki, QLever, Oxigraph, Blazegr
 
 # Migration to Sparkles
 
-Migrating a graph database transfers four layers at different costs: asserted RDF data, query workloads, reasoning or validation rules, and server policy. Build a parallel Sparkles store from an export, verify answers and recovery drills against the live system, and cut over traffic only after every check matches.
+Migrating a graph database involves asserted RDF data, query workloads, reasoning or validation rules, and server policy. Build a parallel Sparkles store from an export, verify answers and recovery drills against the live system, and cut over traffic only after every check matches.
 
-## Shared cutover workflow
+## Cutover workflow
 
-Exporting to standard RDF or tabular formats decouples data transfer from vendor storage layouts, while server policy and vendor extensions are configured cleanly on the new instance.
+Exporting to standard RDF or tabular formats separates data transfer from source storage layouts, while server policy and engine extensions are configured on the new instance.
 
 1. Export the source store or relational tables to N-Quads, CSV, or Parquet.
 2. Bulk load the export offline into a fresh Sparkles store.
@@ -41,7 +41,7 @@ POST /{dataset}/shacl
 
 Use `POST /{dataset}/update?dryRun=true` to test application write paths under real user credentials and active write guards without modifying committed data. See [HTTP and protocol API](../../reference/http-api.md) for authentication headers, error codes, and media types.
 
-## Source-system playbooks
+## Source-engine guides
 
 - **Apache Jena and Fuseki:** convert `config.ttl` and `shiro.ini`, dump TDB2 stores, and adopt Fuseki HTTP clients or the JVM library in [Apache Jena and Fuseki](fuseki-and-jena.md).
 - **QLever and Oxigraph:** reload source RDF, verify numeric lexical identity, translate `ql:` extensions, and compare embedded runtimes in [QLever and Oxigraph](qlever-and-oxigraph.md).
@@ -50,7 +50,7 @@ Use `POST /{dataset}/update?dryRun=true` to test application write paths under r
 - **Property graphs and Neo4j:** map nodes and edge properties to RDF 1.2, connect read-only openCypher and Bolt clients, and translate writes to SPARQL in [Property graphs and Neo4j](property-graphs.md).
 - **Fluree:** export RDF data, review unsigned commits and single-writer boundaries in [Engine comparison](../../COMPARISON.md) and [Versions and branches](../../features/versions-and-branches.md), and rewrite JSON-LD queries in SPARQL.
 
-## Rollback and readiness checklist
+## Readiness and rollback
 
 1. Compare default and named graph triple counts between the source store and Sparkles.
 2. Diff SPARQL JSON result bags on representative queries for both term spelling and numeric equality.

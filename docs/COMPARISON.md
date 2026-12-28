@@ -6,31 +6,31 @@ description: Honest comparison of Sparkles against open-source RDF stores, comme
 
 Sparkles combines SPARQL 1.0 to 1.2, versioned RDF, OWL 2 reasoning, SHACL and ShEx validation, and hybrid search in one single-writer Rust engine. Choosing between Sparkles and a peer depends on which guarantees matter most: Fuseki compatibility, multi-billion-triple read scale, managed cloud operations, SQL virtual graphs, cryptographic signing, or distributed clustering.
 
-## Positioning overview
+## Overview
 
 ![Sparkles combines Apache Jena and Fuseki protocols, QLever-style columnar indexes, Fluree-inspired version history and Oxigraph RDF crates in one single-writer Rust store with optional async read replicas.](images/sparkles-positioning.svg)
 
 See [Benchmarks](BENCHMARKS.md) for measured numbers, [known tradeoffs](BENCHMARKS.md#known-tradeoffs) where peers lead, [Feature index](FEATURES.md) for scope, and [Migration overview](get-started/migration/README.md) for the shared transfer workflow.
 
-## Category comparisons
+## Engine categories
 
 ### Open-source RDF and SPARQL stores
 
-| Engine | Focus | Reasoning and shapes | Runtime and topology | Distinct strength |
+| Engine | Primary workload | Reasoning and shapes | Runtime and topology | Strength |
 |---|---|---|---|---|
 | Sparkles | Columnar RDF and workbench | OWL 2 EL/DL/RL/QL, SHACL, ShEx | Single-writer Rust, read replicas | Integrated reasoning, branches, UI |
-| Apache Jena / Fuseki | Standard JVM RDF server | RDFS, OWL rules, SHACL | Single-writer TDB2, JVM | Mature Java and ARQ ecosystem |
+| Apache Jena / Fuseki | Standard JVM RDF server | RDFS, OWL rules, SHACL | Single-writer TDB2, JVM | Mature Java and ARQ libraries |
 | Oxigraph | Compact embedded RDF store | None built in | Embedded RocksDB, Rust, WASM | Browser WASM, tiny lookups |
 | QLever | Analytical SPARQL reads | None built in | Single-node C++ | Multi-billion-triple read scale |
 | Virtuoso Open Source | Hybrid RDF and SQL | Custom rules, partial RDFS | Single-node C | Combined SQL and RDF server |
-| Eclipse RDF4J | Modular Java RDF toolkit | RDFS, custom rules, SHACL | Pluggable Java stores | SAIL storage-layer ecosystem |
+| Eclipse RDF4J | Modular Java RDF toolkit | RDFS, custom rules, SHACL | Pluggable Java stores | Pluggable SAIL storage interface |
 | MillenniumDB | Hybrid graph query engine | None built in | Single-node C++ | Hybrid RDF and LPG queries |
 
 ### Commercial and managed knowledge graphs
 
-| Engine | Deployment model | Reasoning and virtual data | Clustering and cloud | Distinct strength |
+| Engine | Deployment | Reasoning and virtual data | Clustering | Strength |
 |---|---|---|---|---|
-| Sparkles | Self-hosted binary, Apache-2.0 | OWL 2 EL/DL/RL/QL, mapped loads | Single writer, read replicas | Open-source all-in-one binary |
+| Sparkles | Self-hosted binary, Apache-2.0 | OWL 2 EL/DL/RL/QL, mapped loads | Single writer, read replicas | Single Apache-2.0 binary |
 | GraphDB (Ontotext) | Commercial and free editions | RDFS, OWL-Horst/RL, Ontop SQL | Multi-node cluster, connectors | Ontop SQL, Kafka and ES connectors |
 | Stardog | Commercial server and cloud | OWL 2 profiles, virtual SQL | Multi-node HA cluster | Live SQL virtual graphs |
 | Amazon Neptune | Managed AWS service | None built in | Managed multi-AZ, replicas | Managed multi-AZ AWS operations |
@@ -38,7 +38,7 @@ See [Benchmarks](BENCHMARKS.md) for measured numbers, [known tradeoffs](BENCHMAR
 
 ### Property-graph and multi-model databases
 
-| Engine | Data model | Query languages | Execution and topology | Distinct strength |
+| Engine | Data model | Query languages | Execution and topology | Strength |
 |---|---|---|---|---|
 | Sparkles | RDF 1.2 quads, IRIs | SPARQL 1.2, read-only Cypher | Disk-backed Rust, single writer | Standards, OWL 2, SHACL guards |
 | Neo4j | Labeled property graph | Native Cypher and GQL | Disk-backed JVM, HA cluster | Native Cypher, GDS, clustering |
@@ -47,22 +47,22 @@ See [Benchmarks](BENCHMARKS.md) for measured numbers, [known tradeoffs](BENCHMAR
 
 ### Versioned and typed-schema knowledge stores
 
-| Engine | Versioning model | Schema and inference | Distribution | Distinct strength |
+| Engine | Versioning | Schema and inference | Distribution | Strength |
 |---|---|---|---|---|
-| Sparkles | Commits, zero-copy branches | OWL 2, SHACL, ShEx | Single writer, async replicas | Fast SPARQL with versioned branches |
+| Sparkles | Commits, zero-copy branches | OWL 2, SHACL, ShEx | Single writer, async replicas | Columnar SPARQL and branches |
 | Fluree | Immutable signed ledger | SHACL, JSON-LD contexts | Multi-writer consensus option | Cryptographic signed ledger |
 | TerminusDB | Git-like commits, push and pull | JSON-LD document schema | Distributed clone, push, pull | Distributed Git-like graph sync |
 | TypeDB | Transactional graph store | Polymorphic type theory, rules | Server and cloud cluster | Polymorphic schema and inference |
 
-## Engine takeaways and migration
+## Engine notes and migration
 
-Start with the [Migration overview](get-started/migration/README.md) for the shared export, bulk-load, verification, and rollback workflow, then review the engine-specific takeaways below.
+Start with the [Migration overview](get-started/migration/README.md) for the shared export, bulk-load, verification, and rollback workflow, then check the engine-specific notes below.
 
-- **Apache Jena and Fuseki:** standard SPARQL Query, Update, Graph Store, RDF Patch, and RDF Thrift clients carry over directly. TDB2 directories dump and reload as N-Quads, and custom Java handlers move to the [JVM library](reference/libraries/jvm.md) or external services; Jena TIM stays faster on tiny single-JVM lookups because Sparkles crosses JNI. See [Apache Jena and Fuseki migration](get-started/migration/fuseki-and-jena.md).
+- **Apache Jena and Fuseki:** standard SPARQL Query, Update, Graph Store, RDF Patch, and RDF Thrift clients work unchanged. TDB2 directories dump and reload as N-Quads, and custom Java handlers move to the [JVM library](reference/libraries/jvm.md) or external services; Jena TIM stays faster on tiny single-JVM lookups because Sparkles crosses JNI. See [Apache Jena and Fuseki migration](get-started/migration/fuseki-and-jena.md).
 - **QLever:** QLever targets multi-billion-triple analytical read endpoints (100B+ triples) and used less peak RSS under 16 concurrent readers at 1.05M and 10.5M triples. Reference QLever held updates in memory and folds distinct lexical forms of equal floats, while Sparkles syncs WAL writes, compacts deltas online, and preserves exact RDF 1.1 lexical identity. See [QLever and Oxigraph migration](get-started/migration/qlever-and-oxigraph.md).
 - **Oxigraph:** Sparkles reuses [Oxigraph](https://github.com/oxigraph/oxigraph) parsing crates over its own columnar engine. Oxigraph wins tiny single-call lookups, unsynced serial commits, and browser WebAssembly deployments; Sparkles leads joins, aggregations, and unblocked concurrent reads beside synced writes. See [QLever and Oxigraph migration](get-started/migration/qlever-and-oxigraph.md).
 - **Eclipse RDF4J:** RDF4J centers on its Java SAIL storage and inference interface, which commercial engines such as GraphDB implement directly. Its built-in `NativeStore` uses B-tree indexes with tuple-at-a-time evaluation, and its servlet-based Workbench (running on Tomcat or Jetty) provides query, repository, and resource-graph pages without ontology authoring or merge review. RDF4J omits built-in branching, time-travel queries, OWL 2 EL and DL classification, hybrid vector search, and MCP tooling, whereas Sparkles ships a single columnar Rust binary with those features and an integrated workbench outside a Java SAIL plugin stack.
-- **Virtuoso and MillenniumDB:** Virtuoso combines relational SQL and RDF in one server, and MillenniumDB evaluates hybrid RDF and labeled property-graph models in one engine. Sparkles focuses on a single self-contained RDF 1.2 engine without a relational SQL engine or native LPG write store.
+- **Virtuoso and MillenniumDB:** Virtuoso combines relational SQL and RDF in one server, and MillenniumDB evaluates hybrid RDF and labeled property-graph models in one engine. Sparkles implements an RDF 1.2 engine without a relational SQL engine or native LPG write store.
 - **GraphDB, Blazegraph, and Stardog:** Ontotext GraphDB adds clustering, Kafka and Elasticsearch connectors, and Ontop virtual SQL; Stardog adds live SQL virtual graphs, BI SQL endpoints, and multi-node HA clusters; Blazegraph remains a legacy RDF store without newer SHACL support. Sparkles replaces virtual SQL with batch [R2RML, RML, and YARRRML mappings](features/storage-and-loading.md) and ships OWL 2 EL and DL classification, branches, and Tantivy, HNSW, and GeoSPARQL indexes in one Apache-2.0 binary. See [Blazegraph and GraphDB migration](get-started/migration/blazegraph-and-graphdb.md) and [Stardog migration](get-started/migration/stardog.md).
 - **Amazon Neptune and AllegroGraph:** Amazon Neptune provides managed multi-AZ AWS operations, automated failover, and cloud IAM integration without built-in OWL reasoning; AllegroGraph offers a commercial neuro-symbolic platform with multi-master replication, Prolog rules, and sharding. Sparkles is self-hosted with one writer and optional async read replicas.
 - **Neo4j, Memgraph, and SurrealDB:** Neo4j provides native read/write Cypher and GQL, a standalone Graph Data Science library, and multi-node clusters; Memgraph focuses on in-memory real-time streaming and MAGE algorithms; SurrealDB combines document, relational, and graph models with SurrealQL and WebAssembly builds. Sparkles offers a read-only [openCypher](API.md#cypher) subset over HTTP and [Bolt](API.md#bolt), RDF 1.2 triple terms for edge properties, OWL 2 reasoning, and SHACL write guards. See [Property graphs and Neo4j migration](get-started/migration/property-graphs.md).

@@ -1,9 +1,8 @@
 # Sparkles ✨
 
-Sparkles is a high-performance RDF database, OWL 2 reasoner, and ontology workbench
-written in Rust and shipped as a single binary. It combines ontology authoring and
-management with modern database performance, SHACL and ShEx validation, hybrid search,
-and git-like graph versioning in one cohesive toolset.
+Sparkles is an RDF database, OWL 2 reasoner, and ontology workbench written in Rust and
+shipped as a single binary. It combines columnar quad storage, SHACL and ShEx validation,
+hybrid search, Git-like graph versioning, and ontology authoring in one engine.
 
 [Get started](#getting-started) · [Documentation](https://sparkles.kclj.io/) · [Benchmarks](docs/BENCHMARKS.md) · [Web UI gallery](https://sparkles.kclj.io/features/ui-tour/)
 
@@ -18,35 +17,34 @@ and git-like graph versioning in one cohesive toolset.
 
 ## Starting paths
 
-Pick a focused path to try one part of Sparkles, or follow the [quick start](docs/get-started/quick-start.md) and [Learn the Semantic Web](docs/learn/README.md) to connect queries, reasoning, proofs, and validation on one dataset.
+Start with the path that matches the task, or follow the [quick start](docs/get-started/quick-start.md) and [Learn the Semantic Web](docs/learn/README.md) to combine queries, reasoning, proofs, and validation on one dataset.
 
 | Reader | First task | Next step |
 |---|---|---|
-| Ontology curators | Tour the [ontology workbench](docs/features/ui-ontology-workbench.md) and [UI tour](docs/features/ui-tour.md) to edit OWL 2 classes, SKOS vocabularies, and SHACL shapes on branches. | Run [OWL 2 reasoning](docs/features/reasoning-and-rules.md) and gate merges with [SHACL and ShEx](docs/features/validation-and-guards.md). |
+| Ontology curators | Open the [ontology workbench](docs/features/ui-ontology-workbench.md) and [UI tour](docs/features/ui-tour.md) to edit OWL 2 classes, SKOS vocabularies, and SHACL shapes on branches. | Run [OWL 2 reasoning](docs/features/reasoning-and-rules.md) and gate merges with [SHACL and ShEx](docs/features/validation-and-guards.md). |
 | Application developers | Follow the [quick start](docs/get-started/quick-start.md) or run the [local and HTTP quickstart](#getting-started) below, then check [installation options](docs/get-started/install.md). | Configure production servers in [Deploy](docs/deploy/README.md) or embed a library from [language libraries](docs/reference/libraries/README.md). |
 | AI developers | Connect cited memory and scoped MCP tools in [MCP server and grounded Ask](docs/features/mcp-and-ask.md) and read the [agent memory use case](docs/learn/use-cases/agent-memory.md). | Review [document QA and GraphRAG](docs/learn/use-cases/document-qa-graphrag.md) and check memory grants before enabling writes. |
 
 ## Design principles
 
-Sparkles pairs semantic web standards with modern database engineering across storage,
-querying, reasoning, and authoring:
+Sparkles implements W3C Semantic Web standards on a single Rust engine:
 
 - **Shared core across CLI, server, and bindings:** storage, querying, reasoning,
   validation, search, and versioning run in one Jena-inspired Rust core, giving the CLI,
   [Fuseki-compatible HTTP server](docs/get-started/migration/fuseki-and-jena.md), MCP
   server, and [Apache Jena, rdflib, and RDF/JS libraries](docs/reference/libraries/README.md)
   identical semantics.
-- **Performance as a foundation:** compressed columnar storage, streaming execution with
-  disk spill, and native Rust classification keep queries, reasoning, diffs, and search
-  fast enough to run live while authoring.
+- **Columnar storage and streaming execution:** compressed quad indexes, streaming
+  execution with disk spill, and native Rust classification keep queries, reasoning,
+  diffs, and search fast enough to run during interactive editing.
 - **Data and schemas versioned together:** named branches, pinned commits, and graph
   diffs treat class axioms, validation shapes, and RDF data as one unit so teams inspect
   inferred effects and test application queries before merging.
-- **First-class developer and curator tooling:** the formatter, linter,
+- **Bundled developer and curator tools:** the formatter, linter,
   [language server](docs/features/editor-integration.md), and browser workbench ship in the same binary as
   the database, keeping ontology authors and application engineers on the same live graph.
 
-## Highlights
+## Capabilities
 
 - **Native OWL 2 reasoning and proofs:** classifies OWL 2 EL, Horn-SHIQ, and DL
   ontologies, materializes OWL 2 RL incrementally, rewrites OWL 2 QL queries, and
@@ -116,8 +114,8 @@ drilldowns, and merge release boards:
 | ![SHACL-generated resource editing form reporting inline and server validation errors](docs/images/forms.png) | ![Ontology editor comparing asserted and OWL 2 EL inferred class hierarchies side by side](docs/images/ontology-inferred.png) |
 | Edit resources with SHACL-generated forms checked inline and on the server. | Compare asserted and EL-inferred OWL class hierarchies side by side. |
 
-Explore the curated gallery in the
-[interactive Web UI tour](https://sparkles.kclj.io/features/ui-tour/) or read
+See the full screenshot gallery in the
+[Web UI tour](https://sparkles.kclj.io/features/ui-tour/) or read
 [Datasets, branches, and admin](docs/features/ui-datasets-and-admin.md).
 
 ## Getting started
@@ -200,7 +198,7 @@ SPARQL, targets [Jena and Fuseki](https://jena.apache.org/) protocols, and draws
 and branching design. [ELK](https://github.com/liveontologies/elk-reasoner), Sequoia,
 [ROBOT](https://robot.obolibrary.org/), [HermiT](http://www.hermit-reasoner.com/), and
 [Nemo](https://github.com/knowsys/nemo) inform ontology workflows and benchmarks;
-[Tantivy](https://github.com/quickwit-oss/tantivy) powers text search and
+[Tantivy](https://github.com/quickwit-oss/tantivy) backs text search and
 [GeoRust](https://georust.org/) supports GeoSPARQL. See the
 [provenance index](docs/specs/PROVENANCE.md).
 

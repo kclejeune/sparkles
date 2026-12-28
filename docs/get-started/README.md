@@ -8,9 +8,9 @@ Sparkles is an Apache-2.0 Rust RDF database that bundles a columnar quad store, 
 
 Sparkles is experimental and built from source. On-disk formats and APIs can change across releases without an automatic upgrade path, so retain source data and rebuild steps. Start with [Why Sparkles](why-sparkles.md), [Installation](install.md), and the [Quick start](quick-start.md), or inspect the [Feature index](../FEATURES.md) and [Limits and tradeoffs](../reference/limits.md).
 
-## Fast paths
+## Entry points
 
 - **Apache Jena and Fuseki migrators:** inspect existing server configs in [Apache Jena and Fuseki](migration/fuseki-and-jena.md), check endpoint coverage in [HTTP and protocol API](../reference/http-api.md), or embed directly with the [JVM library](../reference/libraries/jvm.md).
-- **AI, agent, and GraphRAG builders:** wire coding and research agents through [MCP server and grounded Ask](../features/mcp-and-ask.md), store cited facts with [Agent memory, GraphRAG, and ingestion](../features/agent-memory-and-graphrag.md), and call the store from [Python](../reference/libraries/python.md) or [Node.js](../reference/libraries/node.md).
+- **AI, agent, and GraphRAG builders:** connect coding and research agents through [MCP server and grounded Ask](../features/mcp-and-ask.md), store cited facts with [Agent memory, GraphRAG, and ingestion](../features/agent-memory-and-graphrag.md), and call the store from [Python](../reference/libraries/python.md) or [Node.js](../reference/libraries/node.md).
 - **Ontology and knowledge engineers:** curate classes and shapes in the [Ontology and schema workbench](../features/ui-ontology-workbench.md), compare inference modes in [Reasoning and rules](../features/reasoning-and-rules.md) and [OWL 2 classification](../features/owl-classification.md), and enforce write contracts in [SHACL, ShEx, and write guards](../features/validation-and-guards.md).
 - **Self-hosting and operations engineers:** select a packaging target in [Choose a deployment](../deploy/choose-a-deployment.md), lock down network listeners in [Access control and security](../deploy/access-control.md), and set up recovery drills in [Backup, restore, and replication](../deploy/backup-and-replication.md).

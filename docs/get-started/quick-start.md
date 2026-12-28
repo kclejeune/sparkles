@@ -4,7 +4,7 @@ description: Load a Turtle dataset, start the Sparkles server, run SPARQL over H
 
 # Quick start
 
-This walkthrough loads a small service-dependency graph into a local dataset, starts the Sparkles HTTP server, queries the graph with SPARQL, previews a change before committing it, and opens an interactive demo in the browser workbench. Complete [Installation](install.md) first so `sparkles` is available on `PATH`, or start the server with `nix run` or `docker compose`.
+Load a service-dependency graph into a local dataset, start the Sparkles HTTP server, query the graph with SPARQL, preview a change before committing, and open a demo preset in the browser workbench. Complete [Installation](install.md) first so `sparkles` is available on `PATH`, or start the server with `nix run` or `docker compose`.
 
 ## Dataset load and server startup
 
@@ -42,7 +42,7 @@ In a second terminal, confirm that the `ops` dataset reports ready.
 curl -fsS http://localhost:3030/$/ready/ops
 ```
 
-The examples below call four standard endpoints on the running server:
+The following requests call these HTTP endpoints on the running server:
 
 ```http
 GET  /$/ready/{dataset}
@@ -79,7 +79,7 @@ Checkout,Commerce
 
 The same `/ops/sparql` endpoint works with Apache Jena HTTP clients, `sparkles-client`, `@sparkles-rdf/client`, and any standard SPARQL client.
 
-## Write previews before commit
+## Write previews and commits
 
 Every committed write advances a gap-free commit number on the dataset. Before mutating live data, send a SPARQL Update with `dryRun=true` to check net quad changes, storage quotas, and active SHACL or ShEx write guards without advancing the head commit.
 
@@ -117,7 +117,7 @@ curl -fsS -X POST http://localhost:3030/ops/update \
 
 Re-running the SPARQL query now returns three services: `Billing API`, `Checkout`, and `Refund Worker`. For larger edits, isolate work on a zero-copy branch and preview the merge before publishing to `main` ([Versions and branches](../features/versions-and-branches.md)).
 
-## Browser workbench and demo datasets
+## Browser workbench demos
 
 When running a container image, a Nix build, or a source build with the UI bundle enabled, open `http://localhost:3030/ui/datasets?demo=ops-demo` in a browser. The link opens the **Load a demo dataset** dialog on the service-operations preset, which combines service dependencies, named monitoring graphs, an OWL deployment policy, and cited agent claims.
 

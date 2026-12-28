@@ -22,7 +22,7 @@ sparkles config import fuseki /srv/fuseki/run --out sparkles-config/
 
 Review `report.txt` and `auth.toml` before loading data. Pre-hashed passwords in `shiro.ini` stay commented out until replaced with argon2id hashes from `sparkles auth hash`, and partial URL rules narrow grants so callers never gain wider access than Fuseki allowed.
 
-Stop Fuseki so TDB2 flushes cleanly, run the generated loader to dump via `tdb2.tdbdump` and bulk-load into Sparkles, verify store integrity, and start the server:
+Stop Fuseki so TDB2 flushes pending writes, run the generated loader to dump via `tdb2.tdbdump` and bulk-load into Sparkles, verify store integrity, and start the server:
 
 ```sh
 sh sparkles-config/load.sh
@@ -32,7 +32,7 @@ sh sparkles-config/serve.sh
 
 To trial a Fuseki directory without generating scripts first, pass `--fuseki-config` to `sparkles serve`. Startup stops immediately if the conversion report contains any unsupported entry.
 
-## Protocol and endpoint parity
+## Protocol and endpoint coverage
 
 Sparkles exposes Fuseki's dataset endpoints, RDF Thrift serialization, and core `/$/` administration routes so existing scripts and monitoring keep working:
 
@@ -50,9 +50,9 @@ POST /$/validate/query
 
 When clients read or write graphs directly at `/{dataset}/{path}`, opt in to direct Graph Store naming with `--gsp-direct-naming` on `sparkles serve`. When Prometheus dashboards expect `fuseki_requests` counters, add `--metrics-fuseki-names`. Direct naming keeps the union graph read-only and executes each HTTP request as its own transaction. See [HTTP and protocol API](../../reference/http-api.md) for the full route list.
 
-## Feature and ARQ translation
+## Feature and ARQ mapping
 
-| Fuseki or Jena feature | Sparkles equivalent | Migration note |
+| Fuseki or Jena feature | Sparkles equivalent | Notes |
 |---|---|---|
 | `jena-text` indexes | [Text, vector, entity, and spatial search](../../features/search-and-spatial.md) | Snowball analyzers are default; verify language tags and stop-word queries. |
 | GeoSPARQL (Apache SIS) | [Text, vector, entity, and spatial search](../../features/search-and-spatial.md) | WGS 84 geodesics are default; set `"distance": "haversine"` in `geo.json` for spherical distance. |
@@ -67,7 +67,7 @@ Java applications that call Jena's `DatasetGraph` directly can open `DatasetGrap
 
 Inspect `dsg.stats()` during testing to separate native Sparkles queries from ARQ fallbacks. The default `AUTO` policy routes custom `java:` functions and small lookups to ARQ, while `NEVER` rejects unsupported queries immediately so gaps surface before cutover. Jena TIM remains faster on microsecond single-call lookups because Sparkles crosses JNI on each call, while Sparkles leads joins, aggregations, and bulk loads ([Benchmarks](../../BENCHMARKS.md)).
 
-## Rollback and cutover checks
+## Cutover and rollback
 
 1. Compare default and named graph counts against TDB2 before retiring the original directory.
 2. Diff SPARQL JSON result bags on representative queries, checking decimal formatting and `DESCRIBE` reifier settings ([Engine comparison](../../COMPARISON.md)).

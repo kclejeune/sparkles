@@ -1,14 +1,14 @@
 # Documentation
 
-Sparkles stores an RDF graph together with what the graph means, so that people and agents
-can query it, reason over it, and check a change before it lands. It ships as one binary
+Sparkles stores an RDF graph alongside its schema and rules, letting people and agents
+query data, run inference, and validate changes before commit. It ships as one binary
 with a database, an OWL 2 reasoner, and an ontology workbench. The same pages are
 [published on the site](https://sparkles.kclj.io/).
 
 > **Sparkles is experimental.** Formats and APIs can change without a migration path. Keep
 > the original data, the rebuild steps, and a compatible build.
 
-## Documentation sections
+## Sections
 
 ### Get started
 
