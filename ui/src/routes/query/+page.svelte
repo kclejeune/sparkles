@@ -276,13 +276,18 @@
     app.queryAt = params.get('at') ?? '';
   }
 
-  let scopeKey = $state(draftKey(app.current, app.queryBranch));
+  // The layout mounts only for a confirmed reader. Never restore an unowned
+  // browser draft (which may contain a private saved query) into a signed-in session.
+  const draftOwner = auth.caller!;
+  let scopeKey = $state(draftKey(app.current, app.queryBranch, draftOwner));
   type QuerySettings = {
     limit?: number;
     editorH?: number;
   };
   const legacyOptions = load<QuerySettings>('sparkles.queryTabs', {});
-  const initial = untrack(() => readDrafts(scopeKey, previousDataset === app.current));
+  const initial = untrack(() =>
+    readDrafts(scopeKey, draftOwner === 'local' && previousDataset === app.current),
+  );
   let closed = $state(initial.closed);
   const STORE_KEY = 'sparkles.querySettings';
   const FORMAT_ON_RUN_KEY = 'sparkles.formatOnRun';
@@ -804,11 +809,11 @@
 
   let lastBranch = app.queryBranch;
   $effect(() => {
-    const next = draftKey(ds, app.queryBranch);
+    const next = draftKey(ds, app.queryBranch, draftOwner);
     if (next !== scopeKey) {
       untrack(() => {
         const restored = readDrafts(next);
-        const sameDataset = scopeKey === draftKey(ds, lastBranch);
+        const sameDataset = scopeKey === draftKey(ds, lastBranch, draftOwner);
         if (sameDataset) {
           // Reloading drafts replaces the tab objects. Retire their pending reads
           // before a restored tab can reuse an id, keeping the last completed rows.
@@ -869,17 +874,15 @@
   let forms = $state<Record<string, Record<string, FormValue>>>({});
   const canAdmin = $derived(!!auth.who && !auth.error && !!ds && auth.can(ds, 'admin'));
 
-  let listRequest = 0;
-  async function loadSaved(name: string) {
-    const request = ++listRequest;
+  async function loadSaved(name: string, signal: AbortSignal) {
     try {
-      const list = await api.storedQueries(name);
-      if (request === listRequest && ds === name) {
+      const list = await api.storedQueries(name, signal);
+      if (!signal.aborted && ds === name) {
         savedList = list;
         savedError = null;
       }
     } catch (e) {
-      if (request === listRequest && ds === name) {
+      if (!signal.aborted && ds === name) {
         savedList = [];
         // servers without stored queries answer 404
         savedError = e instanceof api.ApiError && e.status === 404 ? null : api.errorMessage(e);
@@ -890,7 +893,11 @@
     const name = ds;
     void app.libraryVersion;
     savedList = [];
-    if (name) void loadSaved(name);
+    savedError = null;
+    if (!name) return;
+    const ctl = new AbortController();
+    void loadSaved(name, ctl.signal);
+    return () => ctl.abort();
   });
 
   /** The definition behind the active tab, when it was opened from a stored query. */
@@ -902,17 +909,15 @@
     const stored = active.stored;
     const tab = active;
     if (!name || !stored || storedDefs[`${name}/${stored}`]) return;
-    let current = true;
-    api.storedQuery(name, stored).then(
+    const ctl = new AbortController();
+    api.storedQuery(name, stored, { signal: ctl.signal }).then(
       (d) => {
-        if (current && active === tab && tab.stored === stored && ds === name)
+        if (!ctl.signal.aborted && active === tab && tab.stored === stored && ds === name)
           storedDefs[`${name}/${stored}`] ??= d;
       },
       () => {},
     );
-    return () => {
-      current = false;
-    };
+    return () => ctl.abort();
   });
 
   // a tab whose definition is known gets its parameter form
@@ -930,7 +935,7 @@
     const draft = captureDraft();
     const current = () => owns() && isCurrentDraft(draft);
     try {
-      const d = await api.storedQuery(ds, item.name);
+      const d = await api.storedQuery(ds, item.name, { signal: savedReads.signal('open') });
       if (!current()) return;
       storedDefs[`${ds}/${item.name}`] = d;
       const cur = active;
@@ -2273,6 +2278,18 @@
       controller,
       live,
     };
+    // Cancel must also retire an answer already queued by the transport. The
+    // live plan's Stop action has its own settlement path below.
+    const cancelled = () => {
+      if (!live || live.stopping) return;
+      live.close();
+      if (!owns()) return;
+      claim(tabId);
+      restoreShown();
+      if (rollback && historyRead && tabId === activeId && !slider?.previewing())
+        restoreHistory(rollback.selection);
+    };
+    controller.signal.addEventListener('abort', cancelled, { once: true });
     try {
       if (k === 'UPDATE') {
         const result = reviewed
@@ -2430,6 +2447,7 @@
           void diagnose(tabId, started, dsTarget, text, resultState(result) ?? at, reasoning);
       }
     } catch (e) {
+      controller.signal.removeEventListener('abort', cancelled);
       controller.abort();
       if (!canFinish()) return;
       if (live?.stopping && live.progress) {
@@ -2510,6 +2528,7 @@
       )
         editor?.showError(e.line, e.column);
     } finally {
+      controller.signal.removeEventListener('abort', cancelled);
       live?.close();
     }
   }
@@ -3059,9 +3078,29 @@
   // the slider's state is in the address while the bar is open, so that a link reproduces it
   // the router takes a new address once the first navigation has finished
   let mounted = $state(false);
+  function openSavedLink(name: string) {
+    const url = new URL(page.url.href);
+    url.searchParams.delete('saved');
+    replaceAddress(url);
+    void openSaved({ name } as api.StoredQuery);
+  }
+  // The access check can finish after the router has already called afterNavigate.
+  onMount(() => {
+    let current = true;
+    void tick().then(() => {
+      if (!current || mounted) return;
+      mounted = true;
+      const savedName = urlParams.get('saved');
+      if (savedName) openSavedLink(savedName);
+    });
+    return () => {
+      current = false;
+    };
+  });
   // The router reuses this page on Back, Forward and links to other query scopes.
   // Shallow changes from the controls below do not trigger afterNavigate.
   afterNavigate(({ from, to }) => {
+    const first = !mounted;
     mounted = true;
     if (!to) return;
     // On Back, `to.url` is the address as the effect below last wrote it, which can already name
@@ -3081,11 +3120,8 @@
       if (reused && timeOpen) void tick().then(readHistoryLink);
       return;
     }
-    const url = new URL(page.url.href);
-    url.searchParams.delete('saved');
-    replaceAddress(url);
     // Let the scope effect restore the destination tabs before capturing the draft.
-    void tick().then(() => openSaved({ name: savedName } as api.StoredQuery));
+    if (first || reused) void tick().then(() => openSavedLink(savedName));
   });
   $effect(() => {
     if (!mounted) return;

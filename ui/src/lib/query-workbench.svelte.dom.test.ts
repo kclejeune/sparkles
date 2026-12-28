@@ -1,0 +1,493 @@
+import { gen, property } from '@anomaly/tear/pbt';
+import { propTest } from '@anomaly/tear/pbt/vitest';
+import { EditorView } from '@codemirror/view';
+import { expect, test, vi } from 'vitest';
+import { app } from './app.svelte';
+import { auth } from './auth.svelte';
+import { draftKey, readDrafts } from './query-drafts';
+import { button, reply, simOptions } from './auth-sim';
+import { openWorkspace, useWorkspace, WorkspaceServer } from './workspace-sim';
+import Layout from '../routes/query/+layout.svelte';
+import Page from '../routes/query/+page.svelte';
+
+vi.mock('$app/navigation', () => ({
+  afterNavigate: vi.fn(),
+  goto: vi.fn(),
+  replaceState: async () => {},
+}));
+const route = { url: new URL('http://localhost/ui/query') };
+vi.mock('$app/state', () => ({
+  page: {
+    get url() {
+      return route.url;
+    },
+  },
+}));
+useWorkspace();
+
+// The transport can still deliver a whole response, a suffix or an error after abort.
+class Run {
+  readonly opened = Promise.withResolvers<Response>();
+  stream?: ReadableStreamDefaultController<Uint8Array>;
+  done = false;
+  constructor(
+    readonly marker: string,
+    readonly signal: AbortSignal,
+    readonly text: string,
+    readonly path: string,
+  ) {}
+
+  chunk() {
+    if (this.stream || this.done) return;
+    const body = new ReadableStream<Uint8Array>({
+      start: (c) => {
+        this.stream = c;
+      },
+    });
+    this.opened.resolve(new Response(body, { headers: { 'Sparkles-Query-Digest': 'digest' } }));
+    this.stream!.enqueue(
+      new TextEncoder().encode(
+        `{"queryType":"SELECT","vars":["x"],"rows":[[{"type":"literal","value":"${this.marker}"}]]`,
+      ),
+    );
+  }
+
+  finish(status = 200) {
+    if (this.done) return;
+    if (status === 200) {
+      this.chunk();
+      this.stream!.enqueue(new TextEncoder().encode(',"meta":{"sentRows":1,"totalRows":1}}'));
+      this.stream!.close();
+    } else if (this.stream) this.stream.error(new Error('interrupted'));
+    else this.opened.resolve(reply({ error: 'failed-' + this.marker }, status));
+    this.done = true;
+  }
+}
+
+class QueryServer extends WorkspaceServer {
+  runs: Run[] = [];
+  catalogStatus?: number;
+  catalogReads = 0;
+  saved = Promise.withResolvers<void>();
+  holdDefinition = false;
+  definitionSignal?: AbortSignal | null;
+  read(url: URL, text: string, signal: AbortSignal | null) {
+    if (/^\/[^$/]+\/(sparql|queries\/[^$/]+)$/.test(url.pathname)) {
+      const run = new Run('row-' + (this.runs.length + 1) + '-end', signal!, text, url.pathname);
+      this.runs.push(run);
+      return run.opened.promise;
+    }
+    if (url.pathname.startsWith('/$/queries/')) {
+      const saved = {
+        name: 'private-' + this.caller.name,
+        query: `SELECT * { <urn:${this.caller.name}> ?p ?o }`,
+        kind: 'SELECT',
+        parameters: {},
+        version: { version: 1, digest: 'digest' },
+      };
+      if (url.pathname.split('/').length === 4) {
+        this.catalogReads++;
+        return Promise.resolve(
+          this.catalogStatus
+            ? reply({ error: 'refused' }, this.catalogStatus)
+            : reply({ queries: [saved] }),
+        );
+      }
+      this.definitionSignal = signal;
+      return this.holdDefinition
+        ? this.saved.promise.then(() => reply(saved))
+        : Promise.resolve(reply(saved));
+    }
+  }
+}
+
+function edit(text: string) {
+  const editor = EditorView.findFromDOM(document.querySelector('.cm-content')!)!;
+  editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: text } });
+}
+const results = () => document.querySelector('.results')?.textContent ?? '';
+const runButton = () => document.querySelector<HTMLButtonElement>('button.primary:has(.kbd)');
+const add = () =>
+  document.querySelector<HTMLButtonElement>('[aria-label="New query tab"]')!.click();
+
+async function open(params = '', server = new QueryServer()) {
+  route.url = new URL('http://localhost/ui/query' + params);
+  const close = await openWorkspace(Layout, Page, server);
+  return { server, close };
+}
+
+test('Cancel retires a streaming result even when the response ignores abort', async () => {
+  const { server, close } = await open();
+  try {
+    edit('SELECT * WHERE { ?s ?p ?o }');
+    await server.settle();
+    runButton()!.click();
+    await server.settle();
+    const [run] = server.runs;
+    run.chunk();
+    await server.settle();
+    button('Cancel')!.click();
+    await server.settle();
+    expect(run.signal.aborted).toBe(true);
+    run.finish();
+    await server.settle();
+    expect(results()).not.toContain(run.marker);
+    expect(runButton()?.disabled).toBe(false);
+  } finally {
+    await close();
+  }
+});
+
+test('a recheck clears saved results, including inactive tabs and closed private drafts', async () => {
+  const { server, close } = await open();
+  try {
+    button('Library')!.click();
+    await server.settle();
+    const saved = [...document.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('private-alice'),
+    )!;
+    saved.click();
+    await server.settle();
+    button('Run saved query')!.click();
+    await server.settle();
+    expect(server.runs[0].path).toBe('/wiki/queries/private-alice');
+    server.runs[0].finish();
+    await server.settle();
+    expect(results()).toContain(server.runs[0].marker);
+    add();
+    await server.settle();
+    edit('SELECT * { <urn:private-note> ?p ?o }');
+    await server.settle();
+    document.querySelector<HTMLButtonElement>('.qtab.active .qtab-x')!.click();
+    await server.settle();
+    server.caller = { name: 'bob', grant: 'read' };
+    await server.recheck();
+    expect(results()).not.toContain(server.runs[0].marker);
+    await server.confirm();
+    button('Library')!.click();
+    await server.settle();
+    expect(document.body.textContent).toContain('private-bob');
+    expect(document.body.innerHTML).not.toMatch(/private-alice|private-note|urn:alice/);
+  } finally {
+    await close();
+  }
+});
+
+test('losing access aborts the background tab and retires its late failure', async () => {
+  const { server, close } = await open();
+  try {
+    runButton()!.click();
+    await server.settle();
+    add();
+    await server.settle();
+    server.caller = { name: 'alice', grant: 'none' };
+    await server.recheck();
+    await server.confirm();
+    expect(server.runs[0].signal.aborted).toBe(true);
+    server.runs[0].finish(403);
+    await server.settle();
+    expect(runButton()).toBeNull();
+    expect(document.body.textContent).not.toContain('failed-row');
+  } finally {
+    await close();
+  }
+});
+
+test('finishing two tabs in reverse order keeps each result and the mid-run edit', async () => {
+  const { server, close } = await open();
+  try {
+    edit('SELECT ?x WHERE { ?x ?p ?o }');
+    await server.settle();
+    const btn = runButton()!;
+    btn.click();
+    btn.click();
+    await server.settle();
+    expect(server.runs).toHaveLength(1);
+    const [first] = server.runs;
+    first.chunk();
+    edit('SELECT ?y WHERE { ?y ?p ?o }');
+    await server.settle();
+    add();
+    await server.settle();
+    edit('SELECT ?z WHERE { ?z ?p ?o }');
+    await server.settle();
+    runButton()!.click();
+    await server.settle();
+    const second = server.runs[1];
+    second.finish();
+    await server.settle();
+    first.finish();
+    await server.settle();
+    expect(results()).toContain(second.marker);
+    expect(results()).not.toContain(first.marker);
+    document.querySelector<HTMLButtonElement>('.qtab-btn')!.click();
+    await server.settle();
+    expect(results()).toContain(first.marker);
+    expect(first.text).toContain('SELECT ?x');
+    expect(document.querySelector('.cm-content')?.textContent).toContain('SELECT ?y');
+  } finally {
+    await close();
+  }
+});
+
+test('a late refusal of a cancelled request cannot interrupt a replacement run', async () => {
+  const { server, close } = await open();
+  try {
+    runButton()!.click();
+    await server.settle();
+    button('Cancel')!.click();
+    await server.settle();
+    runButton()!.click();
+    await server.settle();
+    server.runs[0].finish(401);
+    await server.settle();
+    expect(server.heldReads).toHaveLength(0);
+    expect(server.runs[1].signal.aborted).toBe(false);
+    server.runs[1].finish();
+    await server.settle();
+    expect(results()).toContain(server.runs[1].marker);
+  } finally {
+    await close();
+  }
+});
+
+test('a saved link opens after the access check, and a delayed definition ends with its caller', async () => {
+  const server = new QueryServer();
+  server.holdDefinition = true;
+  const { close } = await open('?saved=private-alice', server);
+  try {
+    expect(server.definitionSignal?.aborted).toBe(false);
+    server.caller = { name: 'bob', grant: 'read' };
+    await server.recheck();
+    expect(server.definitionSignal?.aborted).toBe(true);
+    route.url = new URL('http://localhost/ui/query');
+    await server.confirm();
+    server.saved.resolve();
+    await server.settle();
+    expect(document.body.innerHTML).not.toMatch(/private-alice|urn:alice/);
+  } finally {
+    await close();
+  }
+});
+
+test('repeated refusals of the saved catalog respect reader backoff and stop on grant loss', async () => {
+  const server = new QueryServer();
+  server.catalogStatus = 401;
+  const { close } = await open('', server);
+  try {
+    await server.confirm();
+    await server.confirm();
+    expect(server.catalogReads).toBe(2);
+    vi.advanceTimersByTime(999);
+    await server.settle();
+    expect(server.catalogReads).toBe(2);
+    vi.advanceTimersByTime(1);
+    await server.settle();
+    expect(server.catalogReads).toBe(3);
+    server.caller = { name: 'alice', grant: 'none' };
+    await server.recheck(true);
+    await server.confirm();
+    vi.advanceTimersByTime(60_000);
+    await server.settle();
+    expect(server.catalogReads).toBe(3);
+  } finally {
+    await close();
+  }
+});
+
+test('cancelling a historical read restores its completed rows and selector despite a late error', async () => {
+  const { server, close } = await open('?ds=wiki&at=commit:2');
+  try {
+    const [initial] = server.runs;
+    initial.finish();
+    await server.settle();
+    expect(results()).toContain(initial.marker);
+    app.queryAt = 'commit:1';
+    await server.settle();
+    runButton()!.click();
+    await server.settle();
+    const next = server.runs[1];
+    next.chunk();
+    await server.settle();
+    button('Cancel')!.click();
+    await server.settle();
+    expect(next.signal.aborted).toBe(true);
+    expect(app.queryAt).toBe('commit:2');
+    next.finish(504);
+    await server.settle();
+    expect(results()).toContain(initial.marker);
+    expect(results()).not.toContain('interrupted');
+  } finally {
+    await close();
+  }
+});
+
+const texts = [
+  'SELECT * WHERE { ?s ?p ?o }',
+  'SELECT ?x WHERE { VALUES ?x { "edited" } }',
+  // The workbench submits even non-SPARQL drafts to the SPARQL endpoint.
+  'MATCH (n) RETURN n',
+  'SELECT name FROM people',
+];
+
+const actions = gen.array(
+  gen.constantFrom(
+    'run',
+    'run',
+    'double',
+    'cancel',
+    'chunk',
+    'chunk',
+    'finish',
+    'finish',
+    'oldest',
+    'timeout',
+    '401',
+    '403',
+    'edit',
+    'edit',
+    'add',
+    'switch',
+    'switch',
+    'close',
+    'branch',
+    'dataset',
+    'alice',
+    'bob',
+    'revoke',
+    'confirm',
+  ),
+  { minLength: 8, maxLength: 30 },
+);
+
+// Keep tab state independently of the page. Each run belongs to the tab at dispatch.
+// A branch switch may keep already displayed, labelled history, never a pending reply.
+type Tab = { pending?: Run; shown?: string; last?: string };
+propTest(
+  'only the owning tab can publish a query response',
+  { ...simOptions, maxRuns: 40 },
+  property(actions, gen.int(0, 3), async (steps, start, cx) => {
+    const { server, close } = await open();
+    // Read only the ids from the draft store. The expected results and the
+    // ownership of pending requests come entirely from the actions below.
+    const states = new Map<string, Tab>();
+    const drafts = () => readDrafts(draftKey(app.current, app.queryBranch, auth.caller!));
+    let nextText = start;
+    try {
+      for (const action of ['edit', 'double', ...steps]) {
+        const ready = !!document.querySelector('.qtabs');
+        const { active, tabs } = drafts();
+        const tab = states.get(active) ?? {};
+        if (ready) states.set(active, tab);
+        const previous = server.runs.length;
+        const waiting = server.runs.filter((r) => !r.done);
+        const run = action === 'oldest' ? waiting[0] : waiting.at(-1);
+        let submitted: string | undefined;
+        if (action === 'confirm') {
+          await server.confirm();
+        } else if (action === 'alice' || action === 'bob' || action === 'revoke') {
+          server.caller =
+            action === 'revoke'
+              ? { name: 'alice', grant: 'none' }
+              : { name: action, grant: 'read' };
+          await server.recheck(true);
+          states.clear();
+        } else if (action === 'chunk') run?.chunk();
+        else if (['finish', 'oldest', 'timeout', '401', '403'].includes(action) && run) {
+          const owner = [...states.values()].find((t) => t.pending === run);
+          const status = action === 'timeout' ? 504 : Number(action) || 200;
+          if (owner) {
+            delete owner.pending;
+            if (status === 200) {
+              owner.shown = owner.last = run.marker;
+              cx.collect('published');
+            } else {
+              delete owner.last;
+              if (status === 401 && !run.stream) states.clear();
+            }
+          }
+          run.finish(status);
+        } else if (ready) {
+          switch (action) {
+            case 'run':
+            case 'double': {
+              if (tab.pending) break;
+              const btn = runButton()!;
+              submitted = EditorView.findFromDOM(
+                document.querySelector('.cm-content')!,
+              )!.state.doc.toString();
+              btn.click();
+              if (action === 'double') btn.click();
+              break;
+            }
+            case 'edit':
+              edit(texts[nextText++ % texts.length]);
+              break;
+            case 'cancel':
+              if (tab.pending) {
+                button('Cancel')!.click();
+                delete tab.pending;
+                cx.collect('cancelled');
+              }
+              break;
+            case 'add':
+              add();
+              break;
+            case 'switch': {
+              const index = (tabs.findIndex((t) => t.id === active) + 1) % tabs.length;
+              document.querySelectorAll<HTMLButtonElement>('.qtab-btn')[index].click();
+              break;
+            }
+            case 'close':
+              document.querySelector<HTMLButtonElement>('.qtab.active .qtab-x')!.click();
+              states.delete(active);
+              break;
+            case 'dataset':
+              app.setDataset(app.current === 'wiki' ? 'notes' : 'wiki');
+              states.clear();
+              break;
+            case 'branch':
+              for (const t of states.values())
+                if (t.pending) {
+                  delete t.pending;
+                  t.shown = t.last;
+                }
+              app.queryBranch = app.queryBranch ? '' : 'dev';
+              break;
+          }
+        }
+        await server.settle();
+        expect(server.runs.length).toBe(previous + Number(submitted !== undefined));
+        if (submitted !== undefined) {
+          const sent = server.runs[previous];
+          expect(sent.text).toBe(submitted);
+          expect(sent.path).toBe('/' + app.current + (app.queryBranch ? '@dev' : '') + '/sparql');
+          tab.pending = sent;
+          delete tab.shown;
+        }
+        if (!document.querySelector('.qtabs')) {
+          expect(results()).toBe('');
+          states.clear();
+        }
+        for (const r of server.runs)
+          if (!r.done)
+            expect(r.signal.aborted, r.marker).toBe(
+              ![...states.values()].some((t) => t.pending === r),
+            );
+        const current = states.get(drafts().active);
+        const shown = results().match(/(?<!failed-)row-\d+-end/g) ?? [];
+        expect(shown).toEqual(current?.shown ? [current.shown] : []);
+        expect(!!button('Cancel')).toBe(!!current?.pending);
+      }
+    } finally {
+      await close();
+      for (const run of server.runs.filter((r) => !r.done)) {
+        expect(run.signal.aborted).toBe(true);
+        run.finish();
+      }
+      await server.settle();
+    }
+  })
+    .cover('published', 1)
+    .cover('cancelled', 1),
+);

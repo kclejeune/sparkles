@@ -1531,6 +1531,10 @@ export async function queryWithReplay(
         },
         body: payload,
         signal,
+        // A queued refusal of a retired read must not reset its replacement's workspace.
+        onUnauthorized: () => {
+          if (!signal?.aborted) return authHooks.unauthorized();
+        },
         beforeSend: opts.beforeSend,
       },
       maxBytes,

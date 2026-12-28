@@ -3,8 +3,10 @@ import type { TabQuestion } from './ask';
 
 export type QTab = { id: string; title: string; query: string; stored?: string; ask?: TabQuestion };
 export type Drafts = { tabs: QTab[]; active: string; closed: QTab[] };
-export const draftKey = (dataset: string | null, branch: string) =>
-  'sparkles.queryTabs.v1.' + JSON.stringify([dataset, branch]);
+export const draftKey = (dataset: string | null, branch: string, caller = 'local') =>
+  caller === 'local'
+    ? 'sparkles.queryTabs.v1.' + JSON.stringify([dataset, branch])
+    : 'sparkles.queryTabs.v2.' + JSON.stringify([caller, dataset, branch]);
 
 function validTabs(value: unknown): QTab[] {
   if (!Array.isArray(value)) return [];
