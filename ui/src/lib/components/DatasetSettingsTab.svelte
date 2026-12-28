@@ -16,6 +16,7 @@
   import { DATASET_FIELDS, KIND_TITLES } from '$lib/settings-fields';
   import Icon from './Icon.svelte';
   import MaintenanceJob from './MaintenanceJob.svelte';
+  import PanelBoundary from './PanelBoundary.svelte';
   import PrefixesSettings from './PrefixesSettings.svelte';
   import SettingsKindPanel from './SettingsKindPanel.svelte';
 
@@ -93,42 +94,46 @@
     {/if}
   </p>
   {#each DATASET_KINDS as kind (kind)}
-    <SettingsKindPanel
-      title={KIND_TITLES[kind].title}
-      text={KIND_TITLES[kind].text}
-      url={datasetKindUrl(name, kind)}
-      fields={DATASET_FIELDS[kind]}
-      canEdit={canAdmin}
-      onchange={kind === 'memory' && (maintenance || maintenanceError)
-        ? () => void loadMaintenance()
-        : undefined}
-    >
-      {#snippet groupExtra(group: string)}
-        {#if kind === 'memory' && maintenanceError !== null && group === 'Consolidation'}
-          <p class="error-box" role="alert">
-            <strong>Could not read the state of memory maintenance.</strong>
-            {maintenanceError}
-            <button class="btn sm" type="button" onclick={() => void loadMaintenance()}
-              >Retry</button
-            >
-          </p>
-        {/if}
-        {#if kind === 'memory' && maintenance && (group === 'Consolidation' || group === 'Retention')}
-          {@const job = group === 'Consolidation' ? 'consolidation' : 'retention'}
-          <MaintenanceJob
-            ds={name}
-            {job}
-            entry={maintenance[job]}
-            last={last[job] ?? null}
-            {canAdmin}
-            {readOnly}
-            onchanged={loadMaintenance}
-          />
-        {/if}
-      {/snippet}
-    </SettingsKindPanel>
+    <PanelBoundary title={KIND_TITLES[kind].title}>
+      <SettingsKindPanel
+        title={KIND_TITLES[kind].title}
+        text={KIND_TITLES[kind].text}
+        url={datasetKindUrl(name, kind)}
+        fields={DATASET_FIELDS[kind]}
+        canEdit={canAdmin}
+        onchange={kind === 'memory' && (maintenance || maintenanceError)
+          ? () => void loadMaintenance()
+          : undefined}
+      >
+        {#snippet groupExtra(group: string)}
+          {#if kind === 'memory' && maintenanceError !== null && group === 'Consolidation'}
+            <p class="error-box" role="alert">
+              <strong>Could not read the state of memory maintenance.</strong>
+              {maintenanceError}
+              <button class="btn sm" type="button" onclick={() => void loadMaintenance()}
+                >Retry</button
+              >
+            </p>
+          {/if}
+          {#if kind === 'memory' && maintenance && (group === 'Consolidation' || group === 'Retention')}
+            {@const job = group === 'Consolidation' ? 'consolidation' : 'retention'}
+            <MaintenanceJob
+              ds={name}
+              {job}
+              entry={maintenance[job]}
+              last={last[job] ?? null}
+              {canAdmin}
+              {readOnly}
+              onchanged={loadMaintenance}
+            />
+          {/if}
+        {/snippet}
+      </SettingsKindPanel>
+    </PanelBoundary>
   {/each}
-  <PrefixesSettings {name} canEdit={canAdmin} />
+  <PanelBoundary title="Prefixes">
+    <PrefixesSettings {name} canEdit={canAdmin} />
+  </PanelBoundary>
 </div>
 
 <style>

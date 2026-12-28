@@ -315,8 +315,7 @@
         Facts, sources and activity that agents recorded in {#if ds}<span class="mono"
             >{target}</span
           >{#if graph || at}
-            · {graph ?? 'visible graphs'} · {at ?? 'head'}{/if}
-          >{:else}this dataset{/if}.
+            · {graph ?? 'visible graphs'} · {at ?? 'head'}{/if}{:else}this dataset{/if}.
       </p>
     </div>
   </header>

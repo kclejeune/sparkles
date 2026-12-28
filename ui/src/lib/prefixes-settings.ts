@@ -54,7 +54,7 @@ export function prefixRows(k: PrefixesKind): PrefixRow[] {
       const path = pathString([name]);
       const info = fieldInfo(k, path);
       // a lock of the whole kind is the empty path
-      if (k.locked.includes('') || info.source === 'locked') info.locked = true;
+      if ((k.locked ?? []).includes('') || info.source === 'locked') info.locked = true;
       const eff = k.effective?.[name];
       const removed = !isString(eff) && runtime[name] === null && !info.locked;
       const d = declared[name];

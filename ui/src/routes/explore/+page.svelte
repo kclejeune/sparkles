@@ -2888,9 +2888,10 @@
       >
     </div>
     {#if ds && (branchNames.length || overviewBranch)}
-      <label class="row small"
-        >Branch
+      <label class="form-row branch-pick"
+        ><span>Branch</span>
         <select
+          class="select sm"
           value={overviewBranch ?? 'main'}
           onchange={(event) => {
             const params = new URLSearchParams(page.url.search);
@@ -4451,10 +4452,31 @@
   }
   .bar {
     display: flex;
-    align-items: flex-end;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-1) var(--sp-3);
     padding: var(--sp-1) var(--gutter) 0;
     border-bottom: 1px solid var(--border);
     background: var(--surface);
+  }
+  .bar > .tabs {
+    flex: 1 1 auto;
+  }
+  .branch-pick {
+    flex: none;
+    padding-bottom: var(--sp-1);
+  }
+  @media (max-width: 760px) {
+    .bar {
+      padding-bottom: var(--sp-1);
+    }
+    .bar > .tabs {
+      flex: 1 0 100%;
+    }
+    .branch-pick {
+      padding: var(--sp-1) 0;
+    }
   }
   .diff-host {
     flex: 1;

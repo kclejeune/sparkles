@@ -13,6 +13,7 @@
   import ReportHistory from '$components/ReportHistory.svelte';
   import { type ValidationRun, sameInputs, downloadValidation } from '$lib/validation-queue';
   import PageActions from '$components/PageActions.svelte';
+  import PanelBoundary from '$components/PanelBoundary.svelte';
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
   import { page } from '$app/state';
@@ -1100,13 +1101,17 @@ ex:PersonShape a sh:NodeShape ;
   {#if tab === 'settings'}
     <div class="tabpanel" role="tabpanel" id="ds-panel-settings" aria-labelledby="ds-tab-settings">
       {#key name}
-        <DatasetSettingsTab {name} {branch} {readOnly} canAdmin={auth.can(name, 'admin')} />
+        <PanelBoundary title="Settings">
+          <DatasetSettingsTab {name} {branch} {readOnly} canAdmin={auth.can(name, 'admin')} />
+        </PanelBoundary>
       {/key}
     </div>
   {:else if tab === 'sources'}
     <div class="tabpanel" role="tabpanel" id="ds-panel-sources" aria-labelledby="ds-tab-sources">
       {#key JSON.stringify([name, branch])}
-        <DatasetSources ds={name} prefixes={app.prefixes(name)} onchanged={refreshAll} />
+        <PanelBoundary title="Sources">
+          <DatasetSources ds={name} prefixes={app.prefixes(name)} onchanged={refreshAll} />
+        </PanelBoundary>
       {/key}
     </div>
   {:else if tab === 'communities'}
@@ -1116,15 +1121,17 @@ ex:PersonShape a sh:NodeShape ;
       id="ds-panel-communities"
       aria-labelledby="ds-tab-communities"
     >
-      <CommunitiesPanel
-        ds={name}
-        {branch}
-        initial={page.url.searchParams.get('community')}
-        {readOnly}
-        {prefixes}
-        canAdmin={auth.can(name, 'admin')}
-        canWrite={auth.can(name, 'write')}
-      />
+      <PanelBoundary title="Communities">
+        <CommunitiesPanel
+          ds={name}
+          {branch}
+          initial={page.url.searchParams.get('community')}
+          {readOnly}
+          {prefixes}
+          canAdmin={auth.can(name, 'admin')}
+          canWrite={auth.can(name, 'write')}
+        />
+      </PanelBoundary>
     </div>
   {:else if stats}
     <!-- headline numbers, as the chips of the Browse pages -->
@@ -2013,80 +2020,92 @@ ex:PersonShape a sh:NodeShape ;
 
           <!-- ingest (C18 §7.10) -->
           {#key name}
-            <IngestPanel
-              ds={name}
-              canWrite={auth.can(name, 'write') && !readOnly}
-              canAdmin={auth.can(name, 'admin')}
-            />
+            <PanelBoundary title="Document ingestion">
+              <IngestPanel
+                ds={name}
+                canWrite={auth.can(name, 'write') && !readOnly}
+                canAdmin={auth.can(name, 'admin')}
+              />
+            </PanelBoundary>
           {/key}
 
           <!-- reasoning -->
-          <ReasoningPanel
-            graphs={namedGraphs}
-            {name}
-            {branch}
-            canWrite={auth.can(name, 'write') && !readOnly}
-            {info}
-            {prefixes}
-            {explore}
-            readOnly={readOnly || !auth.can(name, 'admin')}
-            busy={acting != null}
-            onstart={startTask}
-            onchanged={refreshAll}
-          />
+          <PanelBoundary title="Reasoning">
+            <ReasoningPanel
+              graphs={namedGraphs}
+              {name}
+              {branch}
+              canWrite={auth.can(name, 'write') && !readOnly}
+              {info}
+              {prefixes}
+              {explore}
+              readOnly={readOnly || !auth.can(name, 'admin')}
+              busy={acting != null}
+              onstart={startTask}
+              onchanged={refreshAll}
+            />
+          </PanelBoundary>
 
           <!-- full-text search -->
-          <FullTextPanel
-            {name}
-            {branch}
-            {prefixes}
-            predicates={stats.predicates.map((p) => p.iri)}
-            readOnly={readOnly || !auth.can(name, 'admin')}
-            busy={acting != null}
-            refreshKey={refreshKick}
-            onstart={startTask}
-            onstarted={() => taskKick++}
-            onchanged={refreshAll}
-          />
+          <PanelBoundary title="Full-text search">
+            <FullTextPanel
+              {name}
+              {branch}
+              {prefixes}
+              predicates={stats.predicates.map((p) => p.iri)}
+              readOnly={readOnly || !auth.can(name, 'admin')}
+              busy={acting != null}
+              refreshKey={refreshKick}
+              onstart={startTask}
+              onstarted={() => taskKick++}
+              onchanged={refreshAll}
+            />
+          </PanelBoundary>
 
           <!-- spatial index -->
-          <SpatialIndexPanel
-            {name}
-            {branch}
-            {prefixes}
-            readOnly={readOnly || !auth.can(name, 'admin')}
-            busy={acting != null}
-            refreshKey={refreshKick}
-            onstart={startTask}
-            onstarted={() => taskKick++}
-            onchanged={refreshAll}
-          />
+          <PanelBoundary title="Spatial index">
+            <SpatialIndexPanel
+              {name}
+              {branch}
+              {prefixes}
+              readOnly={readOnly || !auth.can(name, 'admin')}
+              busy={acting != null}
+              refreshKey={refreshKick}
+              onstart={startTask}
+              onstarted={() => taskKick++}
+              onchanged={refreshAll}
+            />
+          </PanelBoundary>
 
           <!-- vector indexes -->
-          <VectorIndexPanel
-            {name}
-            {branch}
-            {prefixes}
-            predicates={stats.predicates.map((p) => p.iri)}
-            canAdmin={auth.can(name, 'admin')}
-            {readOnly}
-            busy={acting != null}
-            refreshKey={refreshKick}
-            onstart={startTask}
-            onstarted={() => taskKick++}
-            onchanged={refreshAll}
-          />
+          <PanelBoundary title="Vector indexes">
+            <VectorIndexPanel
+              {name}
+              {branch}
+              {prefixes}
+              predicates={stats.predicates.map((p) => p.iri)}
+              canAdmin={auth.can(name, 'admin')}
+              {readOnly}
+              busy={acting != null}
+              refreshKey={refreshKick}
+              onstart={startTask}
+              onstarted={() => taskKick++}
+              onchanged={refreshAll}
+            />
+          </PanelBoundary>
 
           <!-- backups in repositories -->
-          <BackupsPanel
-            {name}
-            {branch}
-            {info}
-            {readOnly}
-            refreshKey={refreshKick}
-            onstarted={() => taskKick++}
-            onchanged={refreshAll}
-          />
+          <PanelBoundary title="Backups">
+            <BackupsPanel
+              {name}
+              {branch}
+              {info}
+              {readOnly}
+              refreshKey={refreshKick}
+              onstarted={() => taskKick++}
+              onchanged={refreshAll}
+            />
+          </PanelBoundary>
         {/if}
         <!-- graphs -->
         <section class="panel">
@@ -2134,43 +2153,49 @@ ex:PersonShape a sh:NodeShape ;
         </section>
 
         {#if !revision}<!-- tasks -->
-          {#key name}<DatasetOperations
-              {name}
-              head={branch ? undefined : info?.head}
-              admin={auth.can(name, 'admin')}
-              {readOnly}
-            />{/key}
-          <section class="panel">
-            <div class="panel-head"><h2>Tasks</h2></div>
-            <div class="panel-body">
-              <TaskList
-                dataset={target}
-                refreshKey={taskKick}
-                ondone={(t) => {
-                  if (t.state === 'failed') toasts.push('error', `${t.kind} failed`, t.message);
-                  else if (t.state === 'cancelled')
-                    toasts.push('info', `${t.kind} cancelled`, t.message);
-                  else if (t.kind === 'clone' && t.target) {
-                    const d = cloneDetail(t);
-                    clonedHow = d ? cloneResultText(d) : null;
-                    toasts.push(
-                      'success',
-                      `Cloned into /${t.target}`,
-                      [t.message, clonedHow].filter(Boolean).join('; '),
-                    );
-                    cloned = t.target;
-                  } else if (t.kind === 'text-rebuild')
-                    toasts.push('success', 'Full-text index built', t.message);
-                  else if (t.kind === 'geo-index')
-                    toasts.push('success', 'Spatial index built', t.message);
-                  else if (t.kind === 'vector-index')
-                    toasts.push('success', 'Vector index built', t.message);
-                  else toasts.push('success', `${t.kind} finished`, t.message);
-                  refreshAll();
-                }}
+          {#key name}
+            <PanelBoundary title="Operations">
+              <DatasetOperations
+                {name}
+                head={branch ? undefined : info?.head}
+                admin={auth.can(name, 'admin')}
+                {readOnly}
               />
-            </div>
-          </section>{/if}
+            </PanelBoundary>
+          {/key}
+          <PanelBoundary title="Tasks">
+            <section class="panel">
+              <div class="panel-head"><h2>Tasks</h2></div>
+              <div class="panel-body">
+                <TaskList
+                  dataset={target}
+                  refreshKey={taskKick}
+                  ondone={(t) => {
+                    if (t.state === 'failed') toasts.push('error', `${t.kind} failed`, t.message);
+                    else if (t.state === 'cancelled')
+                      toasts.push('info', `${t.kind} cancelled`, t.message);
+                    else if (t.kind === 'clone' && t.target) {
+                      const d = cloneDetail(t);
+                      clonedHow = d ? cloneResultText(d) : null;
+                      toasts.push(
+                        'success',
+                        `Cloned into /${t.target}`,
+                        [t.message, clonedHow].filter(Boolean).join('; '),
+                      );
+                      cloned = t.target;
+                    } else if (t.kind === 'text-rebuild')
+                      toasts.push('success', 'Full-text index built', t.message);
+                    else if (t.kind === 'geo-index')
+                      toasts.push('success', 'Spatial index built', t.message);
+                    else if (t.kind === 'vector-index')
+                      toasts.push('success', 'Vector index built', t.message);
+                    else toasts.push('success', `${t.kind} finished`, t.message);
+                    refreshAll();
+                  }}
+                />
+              </div>
+            </section>
+          </PanelBoundary>{/if}
       </div>
     </div>
   {:else}

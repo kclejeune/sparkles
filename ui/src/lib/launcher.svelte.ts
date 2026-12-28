@@ -34,6 +34,8 @@ export interface LauncherItem {
   shortcut?: string;
   /** An icon name of `Icon.svelte`, shown before the title. */
   icon?: string;
+  /** Whether running this item writes or deletes data; never preselected for Enter. */
+  writes?: boolean;
 }
 
 /** The prefixes that show one kind of item only. */
@@ -115,11 +117,15 @@ export interface LauncherProvider {
 export interface LauncherCommand {
   /** Stable across visits, such as `query.run`: recent picks find the command by it. */
   id: string;
-  label: string;
+  label: string | (() => string);
   /** "This page" for a page's commands, "Commands" for the shell's; default `page`. */
   group?: 'page' | 'global';
   icon?: string;
   shortcut?: string;
+  /** A short tag at the end of the row. */
+  tag?: string | (() => string | undefined);
+  /** Whether running this command writes or deletes data; never preselected for Enter. */
+  writes?: boolean | (() => boolean);
   /** More words the command answers to, matched at the start of a word. */
   keywords?: string[];
   subtitle?: string;
@@ -127,6 +133,31 @@ export interface LauncherCommand {
   active?: () => boolean;
   /** Runs the command. A string sets the field instead, such as `#` to list datasets. */
   run: (() => void | Promise<void>) | { query: string };
+}
+
+/** Resolve a command's current label. */
+export function commandLabel(c: Pick<LauncherCommand, 'label'>): string {
+  return typeof c.label === 'function' ? c.label() : c.label;
+}
+
+/** Whether a command currently mutates or deletes data. */
+export function commandWrites(c: Pick<LauncherCommand, 'writes'>): boolean {
+  return typeof c.writes === 'function' ? c.writes() : !!c.writes;
+}
+
+/** Resolve a command's optional tag. */
+export function commandTag(c: Pick<LauncherCommand, 'tag'>): string | undefined {
+  return typeof c.tag === 'function' ? c.tag() : c.tag;
+}
+
+/**
+ * The default active row index for a list of launcher items. Returns `-1` (no row
+ * preselected) when the list is empty or when the first row is a write/mutating action,
+ * so pressing Enter without explicit selection never dispatches a write.
+ */
+export function defaultActiveIndex(items: readonly Pick<LauncherItem, 'writes'>[]): number {
+  if (!items.length || items[0].writes) return -1;
+  return 0;
 }
 
 export interface LauncherGroup {

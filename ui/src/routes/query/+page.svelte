@@ -3679,10 +3679,16 @@
   useCommands(() => [
     {
       id: 'query.run',
-      label: 'Run query',
+      label: () =>
+        paletteSource === 'editor' && kind === 'UPDATE'
+          ? target
+            ? `Run update on ${target}`
+            : 'Run update'
+          : 'Run query',
       icon: 'play',
       shortcut: keymap['query.run'],
-      keywords: ['execute'],
+      keywords: ['execute', 'update'],
+      writes: () => paletteSource === 'editor' && kind === 'UPDATE',
       active: () => canRun(paletteSource) && !!active.query.trim(),
       run: () => runCommand(paletteSource),
     },
@@ -3824,6 +3830,17 @@
   });
 
   const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
+  let qtabsEl: HTMLDivElement | undefined = $state();
+  // Keep the active query tab scrolled into view when switching or adding tabs.
+  $effect(() => {
+    void activeId;
+    void tabs.length;
+    void tick().then(() => {
+      qtabsEl
+        ?.querySelector<HTMLElement>('.qtab.active')
+        ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+  });
   const completion = {
     prefixes: () => app.prefixes(app.current),
     vocab: () => (app.current ? (app.vocab[app.current] ?? []) : []),
@@ -3849,59 +3866,63 @@
 
 <div class="page" style:--editor-h="{editorH}px">
   <!-- query tabs -->
-  <div class="qtabs" role="tablist" aria-label="Query tabs">
-    {#each tabs as t (t.id)}
-      <div class="qtab" class:active={t.id === activeId} role="presentation">
-        {#if renaming === t.id}
-          <input
-            class="rename"
-            aria-label="Query tab name"
-            value={t.title}
-            onblur={(e) => {
-              t.title = e.currentTarget.value.trim() || t.title;
-              renaming = null;
-            }}
-            onkeydown={(e) => {
-              if (e.key === 'Enter') e.currentTarget.blur();
-              if (e.key === 'Escape') renaming = null;
-            }}
-            {@attach (el) => el.select()}
-          />
-        {:else}
-          <button
-            class="qtab-btn"
-            role="tab"
-            aria-selected={t.id === activeId}
-            onclick={() => selectTab(t.id)}
-            ondblclick={() => (renaming = t.id)}
-            title="Double-click to rename"
+  <div class="qtabs-bar">
+    <div class="qtabs" role="tablist" aria-label="Query tabs" bind:this={qtabsEl}>
+      {#each tabs as t (t.id)}
+        <div class="qtab" class:active={t.id === activeId} role="presentation">
+          {#if renaming === t.id}
+            <input
+              class="rename"
+              aria-label="Query tab name"
+              value={t.title}
+              onblur={(e) => {
+                t.title = e.currentTarget.value.trim() || t.title;
+                renaming = null;
+              }}
+              onkeydown={(e) => {
+                if (e.key === 'Enter') e.currentTarget.blur();
+                if (e.key === 'Escape') renaming = null;
+              }}
+              {@attach (el) => el.select()}
+            />
+          {:else}
+            <button
+              class="qtab-btn"
+              role="tab"
+              aria-selected={t.id === activeId}
+              onclick={() => selectTab(t.id)}
+              ondblclick={() => (renaming = t.id)}
+              title="Double-click to rename"
+            >
+              {#if outcomes[t.id]?.status === 'running'}<span
+                  class="spinner"
+                  role="img"
+                  aria-label="Running"
+                ></span>{/if}
+              {#if outcomes[t.id]?.status === 'error'}<span
+                  class="err-dot"
+                  role="img"
+                  aria-label="Query failed"
+                ></span>{/if}
+              {t.title}
+            </button>
+          {/if}
+          <button class="qtab-x" aria-label="Close {t.title}" onclick={() => closeTab(t.id)}
+            ><Icon name="x" size={12} /></button
           >
-            {#if outcomes[t.id]?.status === 'running'}<span
-                class="spinner"
-                role="img"
-                aria-label="Running"
-              ></span>{/if}
-            {#if outcomes[t.id]?.status === 'error'}<span
-                class="err-dot"
-                role="img"
-                aria-label="Query failed"
-              ></span>{/if}
-            {t.title}
-          </button>
-        {/if}
-        <button class="qtab-x" aria-label="Close {t.title}" onclick={() => closeTab(t.id)}
-          ><Icon name="x" size={12} /></button
-        >
-      </div>
-    {/each}
-    <button
-      class="btn ghost icon sm add"
-      aria-label="New query tab"
-      title="New query tab"
-      onclick={() => addTab()}
-    >
-      <Icon name="plus" size={14} />
-    </button>
+        </div>
+      {/each}
+    </div>
+    <div class="qtabs-end">
+      <button
+        class="btn ghost icon sm add"
+        aria-label="New query tab"
+        title="New query tab"
+        onclick={() => addTab()}
+      >
+        <Icon name="plus" size={14} />
+      </button>
+    </div>
   </div>
 
   <!-- the question of the tab, between the tab strip and the editor -->
@@ -6002,18 +6023,36 @@
     min-height: 0;
     height: 100%;
   }
-  .qtabs {
+  .qtabs-bar {
     display: flex;
     align-items: flex-end;
-    gap: 2px;
+    min-width: 0;
     padding: var(--sp-2) var(--gutter) 0;
     background: var(--bg);
     border-bottom: 1px solid var(--border);
+  }
+  .qtabs {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    align-items: flex-end;
+    gap: var(--sp-half);
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
   }
+  .qtabs::-webkit-scrollbar {
+    display: none;
+  }
+  .qtabs-end {
+    flex: none;
+    display: flex;
+    align-items: center;
+    padding-left: var(--sp-1);
+    background: var(--bg);
+  }
   .qtab {
+    flex: none;
     display: flex;
     align-items: center;
     height: var(--ctl-h);
@@ -6066,12 +6105,12 @@
   }
   .qtab-btn:focus-visible,
   .qtab-x:focus-visible,
-  .qtabs .add:focus-visible {
+  .qtabs-end .add:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: -2px;
   }
   @media (pointer: coarse), (max-width: 760px) {
-    .qtabs {
+    .qtabs-bar {
       --ctl-h: calc(var(--target-size) + 1px);
       --ctl-h-sm: var(--target-size);
     }
@@ -6081,7 +6120,7 @@
     .qtab {
       flex: none;
     }
-    .qtabs .add {
+    .qtabs-end .add {
       margin-bottom: 0;
     }
   }
@@ -6114,7 +6153,7 @@
     background: var(--danger);
   }
   .add {
-    margin: 0 0 3px 4px;
+    margin: 0 0 var(--sp-1) 0;
   }
   .toolstack {
     min-width: 0;

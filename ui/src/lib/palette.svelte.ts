@@ -10,6 +10,9 @@ import * as api from './api';
 import { iriForm } from './iri-form.svelte';
 import { app } from './app.svelte';
 import {
+  commandLabel,
+  commandTag,
+  commandWrites,
   launcher,
   type LauncherCommand,
   type LauncherItem,
@@ -31,13 +34,17 @@ export const LIST_MAX = 50;
 /** A command as a row. */
 export function commandItem(c: LauncherCommand, highlight?: [number, number][]): LauncherItem {
   const run = c.run;
+  const writes = commandWrites(c);
+  const tag = commandTag(c);
   return {
     id: c.id,
-    title: c.label,
+    title: commandLabel(c),
     highlight,
     subtitle: c.subtitle,
+    tag: tag ?? (writes ? 'write' : undefined),
     icon: c.icon ?? 'zap',
     shortcut: c.shortcut,
+    writes,
     ...(typeof run === 'function' ? { run } : { query: run.query }),
   };
 }
@@ -54,14 +61,24 @@ export function commandProvider(group: 'page' | 'global'): LauncherProvider {
     order: pageGroup ? 5 : 15,
     modes: ['>'],
     perDataset: false,
-    watch: () => launcher.activeCommands().filter((c) => (c.group ?? 'page') === group).length,
+    watch: () =>
+      launcher
+        .activeCommands()
+        .filter((c) => (c.group ?? 'page') === group)
+        .map((c) => `${c.id}\u0000${commandLabel(c)}\u0000${commandWrites(c) ? 1 : 0}`)
+        .join('\u0001'),
     async search(q, { mode, recent }) {
       const list = launcher.activeCommands().filter((c) => (c.group ?? 'page') === group);
       if (!q) {
         if (mode === '>') return list.slice(0, LIST_MAX).map((c) => commandItem(c));
         return pageGroup ? list.slice(0, SUGGEST).map((c) => commandItem(c)) : [];
       }
-      return rank(list, q, (c) => ({ id: c.id, title: c.label, keywords: c.keywords }), recent)
+      return rank(
+        list,
+        q,
+        (c) => ({ id: c.id, title: commandLabel(c), keywords: c.keywords }),
+        recent,
+      )
         .slice(0, 8)
         .map(({ item, match }) => commandItem(item, match.ranges));
     },

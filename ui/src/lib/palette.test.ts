@@ -4,6 +4,9 @@ vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 
 import { app } from './app.svelte';
 import {
+  commandLabel,
+  commandWrites,
+  defaultActiveIndex,
   launcher,
   parseMode,
   shortcutKeys,
@@ -11,7 +14,7 @@ import {
   type LauncherItem,
   type RecentEntry,
 } from './launcher.svelte';
-import { commandProvider, pageProvider, shellCommands } from './palette.svelte';
+import { commandItem, commandProvider, pageProvider, shellCommands } from './palette.svelte';
 import { addRecent, loadRecent, RECENT_KEY, RECENT_MAX, recordRecent } from './recents';
 
 const ctx = (mode: '>' | null = null) => ({
@@ -156,6 +159,45 @@ describe('ranking real commands', () => {
     expect(all.slice(0, 6)).toEqual(queryPage.slice(0, 6).map((c) => c.label));
     expect(all).not.toContain('Theme: dark');
     expect(await titles('', '>')).toContain('Theme: dark');
+  });
+
+  it('never preselects a write command and resolves dynamic labels and badges', async () => {
+    expect(defaultActiveIndex([])).toBe(-1);
+    expect(defaultActiveIndex([{ writes: false }])).toBe(0);
+    expect(defaultActiveIndex([{ writes: true }, { writes: false }])).toBe(-1);
+
+    let isUpdate = false;
+    const cmd: LauncherCommand = {
+      id: 'test.write',
+      label: () => (isUpdate ? 'Run update on scratch' : 'Run query'),
+      writes: () => isUpdate,
+      run: () => {},
+    };
+    expect(commandLabel(cmd)).toBe('Run query');
+    expect(commandWrites(cmd)).toBe(false);
+    expect(commandItem(cmd)).toMatchObject({
+      title: 'Run query',
+      writes: false,
+      tag: undefined,
+    });
+
+    isUpdate = true;
+    expect(commandLabel(cmd)).toBe('Run update on scratch');
+    expect(commandWrites(cmd)).toBe(true);
+    expect(commandItem(cmd)).toMatchObject({
+      title: 'Run update on scratch',
+      writes: true,
+      tag: 'write',
+    });
+
+    const off = launcher.command(cmd);
+    try {
+      const found = await commandProvider('page').search('update', ctx('>'));
+      expect(found.map((i) => i.id)).toContain('test.write');
+      expect(defaultActiveIndex(found)).toBe(-1);
+    } finally {
+      off();
+    }
   });
 
   it('a recent command is revived only while it is registered and active', () => {

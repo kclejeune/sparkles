@@ -189,7 +189,7 @@
 <section class="panel kind" aria-label="Prefixes settings" data-testid="settings-prefixes">
   <div class="panel-head">
     <h2>Prefixes</h2>
-    {#if k && !k.status.valid}
+    {#if k && k.status?.valid === false}
       <span class="badge danger" title={k.status.error}
         ><Icon name="alert" size={11} /> not valid</span
       >
@@ -211,7 +211,7 @@
     {:else if !k}
       <p class="faint"><span class="spinner"></span> Loading…</p>
     {:else}
-      {#if !k.status.valid}
+      {#if k.status?.valid === false}
         <div class="error-box" role="alert">
           <strong>The effective prefixes are not valid.</strong>
           {k.status.error ?? ''}

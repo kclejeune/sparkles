@@ -18,6 +18,7 @@
   import { auth } from '$lib/auth.svelte';
   import { entityProvider } from '$lib/entity-search';
   import {
+    defaultActiveIndex,
     highlightParts,
     isLauncherKey,
     isPaletteKey,
@@ -53,7 +54,7 @@
   let groups = $state<LauncherGroup[]>([]);
   /** The dataset and query that `groups` answer. */
   let groupsFor = $state('');
-  let active = $state(0);
+  let active = $state(-1);
   let busy = $state(false);
   let recents = $state<RecentEntry[]>(loadRecent());
   /**
@@ -236,10 +237,11 @@
         if (partial) {
           groups = ready;
           groupsFor = key;
-          active = 0;
+          const partialItems = ready.flatMap((g) => g.items);
+          active = defaultActiveIndex(partialItems);
           if (pendingKey === key && launcher.open) {
             pendingKey = null;
-            void pick(ready[0], 0);
+            if (active >= 0) void pickFlat(active);
             return;
           }
         }
@@ -267,12 +269,14 @@
         }
         groups = partial ? [...ready, ...next.filter((g) => !local.has(g.provider))] : next;
         groupsFor = key;
-        if (!partial) active = 0;
+        const allItems = groups.flatMap((g) => g.items);
+        if (!partial) active = defaultActiveIndex(allItems);
+        else if (active >= 0 && allItems[active]?.writes) active = -1;
         busy = false;
         if (pendingKey === key && launcher.open) {
           pendingKey = null;
-          const g = groups.find((x) => x.items.length);
-          if (g) pick(g, 0);
+          const idx = defaultActiveIndex(allItems);
+          if (idx >= 0) void pickFlat(idx);
         }
       },
       q ? 140 : 0,
@@ -288,7 +292,7 @@
     const it = g.items[j];
     const pid = g.from?.[j] ?? g.provider;
     const p = launcher.providers.find((x) => x.id === pid);
-    if (!p || p.recent === false || it.query !== undefined) return;
+    if (!p || p.recent === false || it.query !== undefined || it.writes) return;
     recents = recordRecent(recents, {
       provider: pid,
       id: it.id,
@@ -377,10 +381,11 @@
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       launcher.open = true;
-      if (items.length) active = (active + 1) % items.length;
+      if (items.length) active = active < 0 ? 0 : (active + 1) % items.length;
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      if (items.length) active = (active - 1 + items.length) % items.length;
+      if (items.length)
+        active = active < 0 ? items.length - 1 : (active - 1 + items.length) % items.length;
     } else if (e.key === 'Tab' && showResults && !e.altKey && !e.ctrlKey && !e.metaKey) {
       // Tab moves between groups; past the last (or first) one the focus leaves as usual
       const to = groupStep(e.shiftKey ? -1 : 1);
@@ -390,9 +395,10 @@
       }
     } else if (pickKey(e)) {
       e.preventDefault();
-      // rows of an earlier query or dataset are not picked; the first row of this one is
-      if (fresh) pickFlat(active);
-      else if (launcher.query.trim()) pendingKey = searchKey;
+      // rows of an earlier query or dataset are not picked; a write row requires explicit selection
+      if (fresh) {
+        if (active >= 0) pickFlat(active);
+      } else if (launcher.query.trim()) pendingKey = searchKey;
     } else if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -409,7 +415,7 @@
 
   // the active row stays in view as the arrow keys move it
   $effect(() => {
-    if (!showResults || !items.length) return;
+    if (!showResults || active < 0 || !items.length) return;
     document.getElementById(optionId(active))?.scrollIntoView({ block: 'nearest' });
   });
 
@@ -475,7 +481,9 @@
         aria-expanded={showResults}
         aria-controls={listId}
         aria-autocomplete="list"
-        aria-activedescendant={launcher.open && items.length ? optionId(active) : undefined}
+        aria-activedescendant={launcher.open && active >= 0 && active < items.length
+          ? optionId(active)
+          : undefined}
         autocomplete="off"
         spellcheck="false"
         {placeholder}
@@ -531,11 +539,19 @@
                       >{:else}{p.text}{/if}{/each}</span
                 >
                 {#if it.subtitle}<span class="sub">{it.subtitle}</span>{/if}
-                {#if it.shortcut}{@const keys = shortcutKeys(it.shortcut, mac)}<span class="sr-only"
-                    >, shortcut {keys.join(' ')}</span
-                  ><span class="keys" aria-hidden="true"
-                    >{#each keys as k, ki (ki)}<kbd>{k}</kbd>{/each}</span
-                  >{:else if it.tag}<span class="count-badge tag">{it.tag}</span>{/if}
+                {#if it.writes || it.shortcut || it.tag}
+                  <span class="hit-end">
+                    {#if it.writes}
+                      <span class="badge danger">{it.tag ?? 'write'}</span>
+                    {/if}
+                    {#if it.shortcut}{@const keys = shortcutKeys(it.shortcut, mac)}<span
+                        class="sr-only">, shortcut {keys.join(' ')}</span
+                      ><span class="keys" aria-hidden="true"
+                        >{#each keys as k, ki (ki)}<kbd>{k}</kbd>{/each}</span
+                      >{:else if it.tag && !it.writes}<span class="count-badge tag">{it.tag}</span
+                      >{/if}
+                  </span>
+                {/if}
               </div>
             {/each}
           </div>
@@ -709,9 +725,15 @@
   .hit[aria-selected='true'] .ic {
     color: var(--spark-ink);
   }
-  .keys {
+  .hit-end {
     grid-row: 1 / 3;
     grid-column: 3;
+    align-self: center;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1-5);
+  }
+  .keys {
     display: inline-flex;
     gap: 3px;
   }
@@ -738,8 +760,6 @@
     white-space: nowrap;
   }
   .tag {
-    grid-row: 1 / 3;
-    grid-column: 3;
     align-self: center;
   }
   .note {
