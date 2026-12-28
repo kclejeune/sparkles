@@ -55,11 +55,11 @@ jobs:
     uses: ./.github/workflows/advisories.yml
 
   candidates:
-    needs: [preflight, advisories]
+    needs: preflight
     uses: ./.github/workflows/server-artifacts.yml
 
   images:
-    needs: [preflight, candidates]
+    needs: [preflight, candidates, advisories]
     if: needs.preflight.outputs.publish == 'true'
     environment: server-release
     runs-on: ubuntu-24.04

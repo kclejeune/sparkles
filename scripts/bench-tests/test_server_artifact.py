@@ -757,7 +757,7 @@ class ReleasePreflight(unittest.TestCase):
         release = (ROOT / ".github/workflows/release.yml").read_text()
         for required in ("--draft", "--verify-tag", "merge-base --is-ancestor", "actions/attest@",
                          "push-to-registry: true", "gh attestation verify", "--source-digest",
-                         "vars.SERVER_PUBLISH", "needs: [preflight, candidates]"):
+                         "vars.SERVER_PUBLISH", "needs: [preflight, candidates, advisories]"):
             self.assertIn(required, release)
 
     def test_all_native_jobs_depend_only_on_the_production_ui(self):
@@ -776,7 +776,34 @@ class ReleasePreflight(unittest.TestCase):
                 self.assertIn("needs.production-ui.outputs.tools", block)
             else:
                 self.assertIn('ui --verify "$UI_DIGEST"', block)
-        self.assertIn("collect:\n    needs: [installed, desktop]", workflow)
+        self.assertLess(producer.index("SPARKLES_ARTIFACT_STAGE: ui"),
+                        producer.index("Reject changes made by UI generation"))
+        self.assertLess(producer.index("Reject changes made by UI generation"), producer.index("name: server-ui"))
+        self.assertIn('status=$(git status --porcelain --untracked-files=normal)', producer)
+
+    def test_linux_consumers_wait_only_for_their_producer(self):
+        workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
+        jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  \S|\Z)", workflow.split("\njobs:\n")[1]))
+        for producer, suffix, target in [
+            ("build", "", "x86_64-unknown-linux-gnu"),
+            ("linux", "-arm", "aarch64-unknown-linux-gnu"),
+            ("linux-musl-arm", "-musl-arm", "aarch64-unknown-linux-musl"),
+            ("linux-musl-x64", "-musl-x64", "x86_64-unknown-linux-musl"),
+        ]:
+            self.assertIn("needs: production-ui", jobs[producer])
+            consumers = ["installed" + suffix]
+            if target.endswith("gnu"):
+                consumers.append("images" + suffix)
+            for name in consumers:
+                self.assertIn(f"needs: {producer}\n", jobs[name])
+                self.assertIn(f"target: {target}", jobs[name])
+        self.assertIn("needs: [installed, installed-arm, installed-musl-x64, installed-musl-arm, "
+                      "desktop, windows-validation]", jobs["collect"])
+        self.assertNotIn("needs:", jobs["windows-validation"])
+        for command in ("mbx check --locked --workspace", "--lib -- store:: disk::", "--lib catalog::",
+                        "-p sparkles-backup --lib"):
+            self.assertIn(command, jobs["windows-validation"])
+            self.assertNotIn(command, jobs["desktop"])
 
     def test_images_are_uploaded_and_checked_on_every_supported_base(self):
         workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
@@ -1149,7 +1176,8 @@ for arg in sys.argv:
         self.assertIn("|| '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }}", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048'", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}", workflow)
-        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["30", "120", "180", "10", "330", "20", "30", "330"])
+        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["30", "120", "180", "180", "180",
+                         "10", "10", "10", "10", "330", "180", "20", "30", "30", "330"])
         self.assertLess(workflow.index("scripts/server_preflight.py capacity"),
                         workflow.index("actions-rust-lang/setup-rust-toolchain"))
         self.assertLess(workflow.index("scripts/server_preflight.py capacity"),

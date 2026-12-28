@@ -105,7 +105,9 @@ class Advisories(unittest.TestCase):
         self.assertIn(f"version: {pnpm} ", workflow)
         release = (ROOT / ".github/workflows/release.yml").read_text()
         self.assertIn("uses: ./.github/workflows/advisories.yml", release)
-        self.assertIn("needs: [preflight, advisories]", release)
+        for job in ("advisories", "candidates"):
+            self.assertIn(f"  {job}:\n    needs: preflight\n", release)
+        self.assertIn("  images:\n    needs: [preflight, candidates, advisories]", release)
 
     def test_publishing_a_package_waits_for_the_scan(self):
         for name in ("python-wheels", "jvm-bindings", "node-packages"):

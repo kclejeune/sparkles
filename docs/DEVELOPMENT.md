@@ -1975,7 +1975,12 @@ changes to the packaging files. Changes to the engine, the UI and the Cargo and 
 files wait for the daily run. New pushes to `main` cancel superseded candidate builds of earlier pushes. Tag and
 manual runs each have a separate concurrency group. The six archives cover GNU
 and static musl on x86_64 and arm64 Linux, Apple silicon macOS and Windows x64. A dedicated manylinux x86_64 job
-builds the UI and formatter Wasm once. All six native builds can then start in parallel.
+builds the UI and formatter Wasm once and checks that generation left the checkout
+clean. All six native builds can then start in parallel. Linux installation and image
+checks start as soon as their own archive is ready. Windows validation runs alongside
+packaging. Collection waits for all six targets and Windows validation. Release
+preflight starts the advisory scan and candidate builds together. Both must pass
+before publication.
 Each verifies the digest of the downloaded assets before compilation. The GNU x86_64
 builder also checks the UI tool versions against the producer before recording them.
 Native builders package the same UI, generate

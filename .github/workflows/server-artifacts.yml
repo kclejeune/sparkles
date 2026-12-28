@@ -123,6 +123,13 @@ jobs:
         env:
           SPARKLES_ARTIFACT_STAGE: ui
         run: mise run server:artifact
+      - name: Reject changes made by UI generation
+        run: |
+          status=$(git status --porcelain --untracked-files=normal)
+          if [[ -n "$status" ]]; then
+            printf 'UI generation left a dirty checkout\n%s\n' "$status" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: server-ui
@@ -174,6 +181,7 @@ jobs:
           path: .artifacts/server-candidate/*
           if-no-files-found: error
 
+  # Give each installed check and image build a single producer to wait for.
   linux:
     needs: production-ui
     strategy:
@@ -181,11 +189,9 @@ jobs:
       matrix:
         include:
           - {arch: aarch64, runner: ubuntu-24.04-arm, abi: gnu}
-          - {arch: aarch64, runner: ubuntu-24.04-arm, abi: musl}
-          - {arch: x86_64, runner: ubuntu-24.04, abi: musl}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
-    steps:
+    steps: &linux-steps
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -202,8 +208,30 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
 
+  linux-musl-arm:
+    needs: production-ui
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: aarch64, runner: ubuntu-24.04-arm, abi: musl}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps: *linux-steps
+
+  linux-musl-x64:
+    needs: production-ui
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04, abi: musl}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps: *linux-steps
+
   installed:
-    needs: [build, linux]
+    needs: build
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     strategy:
@@ -212,10 +240,7 @@ jobs:
         include:
           - {runtime: rocky8, target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04}
           - {runtime: debian11, target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04}
-          - {runtime: rocky8-arm64, target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm}
-          - {runtime: alpine, target: x86_64-unknown-linux-musl, runner: ubuntu-24.04}
-          - {runtime: alpine, target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm}
-    steps:
+    steps: &installed-steps
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -241,6 +266,39 @@ jobs:
           name: installed-server-${{ matrix.runtime }}-${{ matrix.target }}
           path: .artifacts/smoke-${{ matrix.runtime }}
           if-no-files-found: error
+
+  installed-arm:
+    needs: linux
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runtime: rocky8-arm64, target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm}
+    steps: *installed-steps
+
+  installed-musl-x64:
+    needs: linux-musl-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runtime: alpine, target: x86_64-unknown-linux-musl, runner: ubuntu-24.04}
+    steps: *installed-steps
+
+  installed-musl-arm:
+    needs: linux-musl-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runtime: alpine, target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm}
+    steps: *installed-steps
 
   desktop:
     needs: production-ui
@@ -283,13 +341,6 @@ jobs:
           version: 2.5.1
           cache-links: false
           empty-volume-fallback: false
-      - name: Check Windows storage and catalog before packaging
-        if: runner.os == 'Windows'
-        run: |
-          mbx check --locked --workspace
-          mbx test --locked -p sparkles-core --lib -- store:: disk::
-          mbx test --locked -p sparkles --lib catalog::
-          mbx test --locked -p sparkles-backup --lib
       - name: Package and exercise the installed native archive
         run: |
           mbx build --locked --release -p sparkles-server --bin sparkles --target "$TARGET"
@@ -308,8 +359,26 @@ jobs:
           path: .artifacts/dist/*
           if-no-files-found: error
 
+  windows-validation:
+    runs-on: windows-2025
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - *builder-checkout
+      - *builder-rust
+      - *builder-boxington
+      - name: Check Windows storage and catalog
+        run: |
+          mbx check --locked --workspace
+          mbx test --locked -p sparkles-core --lib -- store:: disk::
+          mbx test --locked -p sparkles --lib catalog::
+          mbx test --locked -p sparkles-backup --lib
+
   collect:
-    needs: [installed, desktop]
+    needs: [installed, installed-arm, installed-musl-x64, installed-musl-arm, desktop, windows-validation]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -326,16 +395,15 @@ jobs:
           compression-level: 0
 
   images:
-    needs: [build, linux]
+    needs: build
     strategy:
       fail-fast: false
       matrix:
         include:
           - {arch: amd64, target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04}
-          - {arch: arm64, target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    steps:
+    steps: &images-steps
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -375,6 +443,17 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           compression-level: 0
+
+  images-arm:
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: arm64, target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps: *images-steps
 
   # The flake's release binaries and OCI images. Every event evaluates them for both Linux
   # systems, which takes minutes and finds a broken packaging change. Only scheduled and
