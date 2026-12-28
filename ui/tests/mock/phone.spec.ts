@@ -21,18 +21,27 @@ async function open(page: Page, name: string | RegExp, role: 'button' | 'tab' = 
   await page.getByRole(role, { name }).first().click();
   await settle(page);
   await expectNoSidewaysScroll(page, `${page.url()} after ${name}`);
+  if ((await page.locator('dialog[open][aria-labelledby^="modal-title"]').count()) > 0) {
+    await expectSheet(page, `${page.url()} after ${name}`);
+  }
+}
+
+/** Clicks `name` to open a Modal.svelte dialog and verifies it docks as a full-width bottom sheet. */
+async function openDialog(page: Page, name: string | RegExp) {
+  await page.getByRole('button', { name }).first().click();
+  await settle(page);
+  await expectNoSidewaysScroll(page, `${page.url()} after ${name}`);
   await expectSheet(page, `${page.url()} after ${name}`);
 }
 
 /** An open dialog (Modal.svelte) docks at the bottom of a phone's screen, full width. */
 async function expectSheet(page: Page, where: string) {
-  const box = await page.evaluate(() => {
-    const d = document.querySelector('dialog[open][aria-labelledby="modal-title"]');
-    if (!d) return null;
+  const dialog = page.locator('dialog[open][aria-labelledby^="modal-title"]').last();
+  await expect(dialog, `${where}: expected an open modal dialog`).toBeVisible();
+  const box = await dialog.evaluate((d) => {
     const r = d.getBoundingClientRect();
     return { left: r.left, width: r.width, bottom: r.bottom, vw: innerWidth, vh: innerHeight };
   });
-  if (!box) return;
   expect(Math.abs(box.left), `${where}: the dialog's left edge`).toBeLessThanOrEqual(1);
   expect(Math.abs(box.width - box.vw), `${where}: the dialog's width`).toBeLessThanOrEqual(1);
   expect(Math.abs(box.bottom - box.vh), `${where}: the dialog's bottom`).toBeLessThanOrEqual(1);
@@ -56,6 +65,7 @@ test('the query page, each result view and its menus', async ({ page }, info) =>
   await open(page, 'Library');
   await page.getByRole('menuitem', { name: /Save this query/ }).click();
   await expectNoSidewaysScroll(page, 'the save dialog');
+  await expectSheet(page, 'the save dialog');
   await page.keyboard.press('Escape');
   await open(page, 'Format options');
   await open(page, /^Options$/);
@@ -95,7 +105,7 @@ test('the explorer: graph, schema and text search', async ({ page }) => {
     `/ui/explore?ds=foaf&iri=${encodeURIComponent('http://example.org/people/alice')}`,
   );
   await visit(page, '/ui/explore?ds=foaf&tab=schema');
-  await open(page, 'Draft shapes');
+  await openDialog(page, 'Draft shapes');
   await page
     .getByRole('dialog')
     .getByRole('button', { name: /^Draft$/ })
@@ -111,25 +121,25 @@ test('the explorer: graph, schema and text search', async ({ page }) => {
 
 test('the dataset list and a dataset with its panels and dialogs', async ({ page }) => {
   await visit(page, '/ui/datasets');
-  await open(page, 'New dataset');
+  await openDialog(page, 'New dataset');
   await page.keyboard.press('Escape');
 
   // (the mock validates SHACL only; tests/e2e/phone.spec.ts has the ShEx tab)
   await visit(page, '/ui/datasets/foaf');
   for (const dialog of ['Clone', /^Delete$/]) {
-    await open(page, dialog);
+    await openDialog(page, dialog);
     await page.keyboard.press('Escape');
     await expect(page.locator('dialog[open]')).toHaveCount(0);
   }
   await visit(page, '/ui/datasets/foaf?tab=ops');
   for (const dialog of [/^Restore…$/, 'Back up now']) {
-    await open(page, dialog);
+    await openDialog(page, dialog);
     await page.keyboard.press('Escape');
     await expect(page.locator('dialog[open]')).toHaveCount(0);
   }
   await visit(page, '/ui/datasets/foaf?tab=views');
   for (const dialog of [/^(Configure|Enable)…$/, 'New index…', /^Edit…$/]) {
-    await open(page, dialog);
+    await openDialog(page, dialog);
     await page.keyboard.press('Escape');
     await expect(page.locator('dialog[open]')).toHaveCount(0);
   }
@@ -146,7 +156,7 @@ test('a branch: the selector, the Branches panel and its dialogs', async ({ page
   await expect(page.getByRole('combobox', { name: 'Branch' })).toHaveValue('phone-check');
   await open(page, 'New branch');
   for (const dialog of ['Merge phone-check', 'Delete branch phone-check']) {
-    await open(page, dialog);
+    await openDialog(page, dialog);
     await page.keyboard.press('Escape');
     await expect(page.locator('dialog[open]')).toHaveCount(0);
   }
@@ -175,10 +185,10 @@ test('backups: every tab, the drawer and the dialogs', async ({ page }) => {
   await open(page, 'foaf-before-reload');
   await page.keyboard.press('Escape');
   await open(page, /Repositories/, 'tab');
-  await open(page, 'Add repository');
+  await openDialog(page, 'Add repository');
   await page.keyboard.press('Escape');
   await open(page, /Policies/, 'tab');
-  await open(page, 'New policy');
+  await openDialog(page, 'New policy');
   await page.keyboard.press('Escape');
   await open(page, /Activity/, 'tab');
 });

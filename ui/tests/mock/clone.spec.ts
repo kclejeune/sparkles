@@ -30,6 +30,8 @@ test('a full clone shares the index files by hard links', async ({ page }) => {
   const banner = page.locator('.cloned');
   await expect(banner).toContainText('Cloned into /foaf-linked', { timeout: 15_000 });
   await expect(banner).toContainText('The clone hard-linked the source’s index files.');
+
+  await page.getByRole('tab', { name: 'Governance & Operations' }).click();
   await expect(page.getByRole('listitem').filter({ hasText: 'into /foaf-linked' })).toContainText(
     '(hard-linked the source’s index files)',
   );

@@ -383,12 +383,15 @@
     if (at === revision) void loadStats();
     else
       void goto(
-        withParams({
-          at: at || null,
-          tab: tab === 'overview' ? null : tab,
-          commit: null,
-          task: null,
-        }),
+        withParams(
+          {
+            at: at || null,
+            tab: tab === 'overview' ? null : tab,
+            commit: null,
+            task: null,
+          },
+          page.url.hash,
+        ),
         { reset: false },
       );
   }
@@ -437,9 +440,12 @@
   });
 
   $effect(() => {
-    const ds = target;
+    const ds = name;
+    const scoped = target;
     if (!ds) return;
-    return untrack(() => followTasks(handleTaskDone, (t) => t.dataset === ds));
+    return untrack(() =>
+      followTasks(handleTaskDone, (t) => t.dataset === ds || t.dataset === scoped),
+    );
   });
 
   function refreshAll() {

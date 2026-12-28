@@ -172,7 +172,14 @@ function installMockFetch() {
       });
     }
     if (path.includes('/branches')) return jsonResponse(branchesBody);
-    if (path.includes('/stats')) return jsonResponse(stats);
+    if (path.includes('/stats')) {
+      const at = u.searchParams.get('at');
+      if (at) {
+        const commit = at.startsWith('commit:') ? Number(at.slice(7)) : stats.commit;
+        return jsonResponse({ ...stats, at, commit });
+      }
+      return jsonResponse(stats);
+    }
     if (path.includes('/prefixes')) {
       return jsonResponse({
         foaf: 'http://xmlns.com/foaf/0.1/',
@@ -486,6 +493,109 @@ describe('P1-3: Dataset Overview shadcn-svelte Tabs, URL persistence, and primar
     await settle(60);
 
     expect(host.querySelector('.cloned')?.textContent).toContain('Cloned into /foaf-copy');
+  });
+
+  it('matches bare dataset task completions and TaskList entries while viewing a named branch', async () => {
+    const { taskFeed } = await import('./tasks.svelte');
+    const fetchMock = vi.mocked(fetch);
+    mockTasks = [
+      {
+        id: 'clone-branch-1',
+        kind: 'clone',
+        dataset: 'foaf',
+        target: 'foaf-dev-copy',
+        state: 'running',
+        startedAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'compact-branch-1',
+        kind: 'compact',
+        dataset: 'foaf@dev',
+        state: 'done',
+        startedAt: '2026-01-01T00:00:01Z',
+        finishedAt: '2026-01-01T00:00:02Z',
+        message: 'Compacted dev',
+      },
+      {
+        id: 'compact-other-branch',
+        kind: 'compact',
+        dataset: 'foaf@staging',
+        state: 'done',
+        startedAt: '2026-01-01T00:00:03Z',
+        finishedAt: '2026-01-01T00:00:04Z',
+        message: 'Compacted staging',
+      },
+    ];
+    navState.url = new URL('http://localhost/ui/datasets/foaf?branch=dev');
+    navState.params = { name: 'foaf' };
+    const host = mountComp(DatasetPageHost);
+    await settle(60);
+    expect(host.querySelector('#ds-tab-overview')?.getAttribute('aria-selected')).toBe('true');
+
+    const statsCallsBefore = fetchMock.mock.calls.filter(([input]) =>
+      String(input).includes('/stats'),
+    ).length;
+
+    mockTasks = [
+      {
+        id: 'clone-branch-1',
+        kind: 'clone',
+        dataset: 'foaf',
+        target: 'foaf-dev-copy',
+        state: 'done',
+        startedAt: '2026-01-01T00:00:00Z',
+        finishedAt: '2026-01-01T00:00:05Z',
+        message: 'Done',
+      },
+      ...mockTasks.slice(1),
+    ];
+    await taskFeed.refresh();
+    await settle(60);
+
+    expect(host.querySelector('.cloned')?.textContent).toContain('Cloned into /foaf-dev-copy');
+    const statsCallsAfter = fetchMock.mock.calls.filter(([input]) =>
+      String(input).includes('/stats'),
+    ).length;
+    expect(statsCallsAfter).toBeGreaterThan(statsCallsBefore);
+
+    // Switching to Governance & Operations shows both bare-dataset and `foaf@dev` tasks,
+    // without leaking tasks from another branch (`foaf@staging`).
+    host.querySelector<HTMLButtonElement>('#ds-tab-ops')!.click();
+    await settle(60);
+    const opsText = host.querySelector('#ds-panel-ops')?.textContent ?? '';
+    expect(opsText).toContain('clone');
+    expect(opsText).toContain('Compacted dev');
+    expect(opsText).not.toContain('Compacted staging');
+  });
+
+  it('preserves active #history hash when changing statistics revision and returning to head', async () => {
+    navState.url = new URL('http://localhost/ui/datasets/foaf#history');
+    navState.params = { name: 'foaf' };
+    const host = mountComp(DatasetPageHost);
+    await settle(60);
+    expect(host.querySelector('#ds-tab-data')?.getAttribute('aria-selected')).toBe('true');
+
+    const form = host.querySelector<HTMLFormElement>('form.stats-at')!;
+    const input = form.querySelector<HTMLInputElement>('input')!;
+    input.value = 'commit:3';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await settle(60);
+
+    expect(navState.url.searchParams.get('at')).toBe('commit:3');
+    expect(navState.url.hash).toBe('#history');
+    expect(host.querySelector('#ds-tab-data')?.getAttribute('aria-selected')).toBe('true');
+
+    const backToHead = [...form.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.textContent?.trim() === 'Back to head',
+    )!;
+    expect(backToHead).toBeTruthy();
+    backToHead.click();
+    await settle(60);
+
+    expect(navState.url.searchParams.get('at')).toBeNull();
+    expect(navState.url.hash).toBe('#history');
+    expect(host.querySelector('#ds-tab-data')?.getAttribute('aria-selected')).toBe('true');
   });
 });
 

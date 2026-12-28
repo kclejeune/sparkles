@@ -70,8 +70,9 @@ test('task links survive list eviction and a slow detail cannot replace a new se
   };
   await page.route('**/api/v1/server/tasks', (r) => r.fulfill({ json: [task] }));
   await page.goto('/ui/datasets/foaf');
+  await page.getByRole('tab', { name: 'Governance & Operations' }).click();
   const link = page.getByRole('link', { name: 'compact', exact: true });
-  await expect(link).toHaveAttribute('href', /foaf\?task=old#tasks/);
+  await expect(link).toHaveAttribute('href', /foaf\?(?:.*&)?task=old#tasks/);
   const gate = Promise.withResolvers<void>();
   await page.route('**/api/v1/server/tasks/*', async (r) => {
     const id = r.request().url().split('/').pop();
