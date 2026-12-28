@@ -28,6 +28,11 @@ x-build-args: &build-args
   DEBIAN_RELEASE:
 
 x-server: &server
+  depends_on:
+    volume-init:
+      condition: service_completed_successfully
+  read_only: true
+  tmpfs: [/tmp]
   environment:
     RUST_LOG: ${RUST_LOG:-sparkles=info,sparkles_server=info,tower_http=warn}
     # Without --auth-config, every client that reaches the port may read, write and
@@ -64,6 +69,26 @@ x-server: &server
   # Qwen3-Embedding-0.6B in bf16.
 
 services:
+  # Docker creates an empty volume as root. Only grant ownership of its
+  # mount point, leaving all catalog files and their permissions intact.
+  volume-init:
+    image: busybox:1.37
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    volumes:
+      - sparkles-data:/var/lib/sparkles
+    command:
+      - sh
+      - -ec
+      - |
+        cd /var/lib/sparkles
+        if test -e config.json || test -d databases || test -e secrets.key; then
+          echo "Migrate the old volume into catalog before starting Sparkles" >&2
+          exit 1
+        fi
+        chown 10001:10001 .
   sparkles:
     <<: *server
     build:
@@ -72,7 +97,10 @@ services:
     command:
       - serve
       - --data
-      - /data
+      - /var/lib/sparkles/catalog
+      - --config
+      - /etc/sparkles/config/${SPARKLES_CONFIG_NAME:-sparkles.json}
+      - --watch-config
       - --host
       - 0.0.0.0
       - --port
@@ -86,10 +114,9 @@ services:
       # (without --auth-config, other names than IP addresses and localhost get 421):
       # - --public-host
       # - sparql.example.org
-      # Reload the files above when they change, as on SIGHUP:
-      # - --watch-config
     volumes:
-      - sparkles-data:/data
+      - sparkles-data:/var/lib/sparkles
+      - ${SPARKLES_CONFIG_DIR:-./deploy/config}:/etc/sparkles/config:ro
       # Authentication and per-dataset authorization (docs/API.md#configuration):
       # - ./auth.toml:/etc/sparkles/auth.toml:ro
       # A backup repository on the host, and its configuration
@@ -112,7 +139,10 @@ services:
     command:
       - serve
       - --data
-      - /data
+      - /var/lib/sparkles/catalog
+      - --config
+      - /etc/sparkles/config/${SPARKLES_CONFIG_NAME:-sparkles.json}
+      - --watch-config
       - --host
       - 0.0.0.0
       - --port
@@ -122,7 +152,8 @@ services:
       - --pdf-ocr-models
       - /ocr-models
     volumes:
-      - sparkles-data:/data
+      - sparkles-data:/var/lib/sparkles
+      - ${SPARKLES_CONFIG_DIR:-./deploy/config}:/etc/sparkles/config:ro
       - ./ocr-models:/ocr-models:ro
       - sparkles-models:/models:ro
 

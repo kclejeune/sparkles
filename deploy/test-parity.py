@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from render import render
+from render import CATALOG, VOLUME, render
 
 ROOT = Path(__file__).resolve().parents[1]
 CHART = ROOT / "deploy/helm/sparkles"
@@ -55,8 +55,10 @@ def check(plan):
     port, grace = srv["port"], int(srv["shutdownGrace"])
     addr = f"127.0.0.1:{port}"
     compose = packages["compose"]["services"]
-    assert list(compose) == ["sparkles"]
+    assert set(compose) == {"volume-init", "sparkles"}
     service = compose["sparkles"]
+    assert service["read_only"] and service["tmpfs"] == ["/tmp"]
+    assert f"sparkles-data:{VOLUME}" in service["volumes"]
     assert service["ports"] == [f"{addr}:{port}"]
     assert service["stop_grace_period"] == f"{grace + 15}s"
     assert service["restart"] == "unless-stopped" and "deploy" not in service
@@ -73,12 +75,12 @@ def check(plan):
     assert unit["timeout"] == grace + 15 and unit["restart"] == "on-failure"
     assert unit["probe"].endswith(addr)
     for args in (service["command"], container["args"], shlex.split(unit["args"])):
+        assert args[args.index("--data") + 1] == CATALOG
+        assert "--settings" not in args
         assert args[args.index("--host") + 1] == srv["host"]
         assert args[args.index("--port") + 1] == str(port)
         assert args[args.index("--shutdown-grace") + 1] == str(grace)
-        assert (
-            args[args.index("--deployment") + 1] == "/etc/sparkles/plan/deployment.json"
-        )
+        assert args[args.index("--config") + 1] == "/etc/sparkles/plan/deployment.json"
         assert args.count("--watch-config") == int(srv["watchConfig"])
         assert args.count("--watch-config=false") == int(not srv["watchConfig"])
         for flag in (
@@ -102,7 +104,7 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         path = Path(d) / "deployment.json"
         doc = json.loads((ROOT / "deploy/deployment.json").read_text())
-        cmd = [args.sparkles, "serve", "--dry-run", "--deployment", str(path)]
+        cmd = [args.sparkles, "serve", "--dry-run", "--config", str(path)]
         for watch in (False, True):
             doc["server"]["watchConfig"] = watch
             path.write_text(json.dumps(doc))
@@ -139,6 +141,7 @@ def main():
         )
         assert bad.returncode != 0
     default = json.loads(run("yq", "-o=json", ".services.sparkles", "compose.yaml"))
+    assert CATALOG in default["command"] and "--config" in default["command"]
     assert default["ports"][0].startswith("127.0.0.1:")
     assert default["environment"]["SPARKLES_ALLOW_OPEN_NETWORK"] == "1"
     for file in ("Dockerfile", "nix/image.nix"):

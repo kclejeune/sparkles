@@ -9,12 +9,14 @@ import sys
 from pathlib import Path
 
 CONFIG = "/etc/sparkles/plan"
-DEPLOYMENT = CONFIG + "/deployment.json"
+VOLUME = "/var/lib/sparkles"
+CATALOG = VOLUME + "/catalog"
 AUTH = "/etc/sparkles/auth/auth.toml"
 
 
-def render(plan, image="sparkles:latest"):
+def render(plan, image="sparkles:latest", filename="deployment.json"):
     """Keep the versioned input mounted. The server revalidates it on restart."""
+    deployment = f"{CONFIG}/{filename}"
     if plan["version"] != 1:
         raise ValueError("unsupported plan version")
     server = plan["server"]
@@ -28,8 +30,8 @@ def render(plan, image="sparkles:latest"):
         or server["metricsAddr"]
     ):
         raise ValueError("packages need one TCP listener on 0.0.0.0 with a fixed port")
-    if server["data"] != "/data":
-        raise ValueError("packages store their data under /data")
+    if server["data"] != CATALOG:
+        raise ValueError(f"packages store their data under {CATALOG}")
     if not float(grace).is_integer() or not float(timeout).is_integer() or timeout <= 0:
         raise ValueError("NixOS needs whole seconds and a positive query timeout")
     grace, timeout = int(grace), int(timeout)
@@ -51,21 +53,23 @@ def render(plan, image="sparkles:latest"):
     for ds in plan["datasets"].values():
         storage = ds["storage"]
         if isinstance(storage, dict):
-            mounted(storage["persistent"], "/data")
+            mounted(storage["persistent"], CATALOG)
         for kind in ("text", "geo", "guard"):
             setting = ds.get(kind)
             if isinstance(setting, dict):
                 file = setting["file"]
-                if "fusekiConfig" in refs and file.startswith("/data/fuseki/"):
+                if "fusekiConfig" in refs and file.startswith(CATALOG + "/fuseki/"):
                     continue
                 mounted(file, CONFIG)
 
     watch = "--watch-config" if server["watchConfig"] else "--watch-config=false"
-    common = ["--deployment", DEPLOYMENT]
     stop = grace + 15
     command = [
         "serve",
-        *common,
+        "--config",
+        deployment,
+        "--data",
+        CATALOG,
         "--host",
         server["host"],
         "--port",
@@ -74,14 +78,37 @@ def render(plan, image="sparkles:latest"):
         str(grace),
         watch,
     ]
-    volumes = ["sparkles-data:/data", f"./plan:{CONFIG}:ro"]
+    volumes = [f"sparkles-data:{VOLUME}", f"./plan:{CONFIG}:ro"]
     if server["auth"]:
         volumes.append("./auth:/etc/sparkles/auth:ro")
     if server["allowOpenNetwork"]:
         command.append("--allow-open-network")
     compose = {
         "services": {
+            "volume-init": {
+                "image": "busybox:1.37",
+                "network_mode": "none",
+                "read_only": True,
+                "cap_drop": ["ALL"],
+                "cap_add": ["CHOWN"],
+                "volumes": [volumes[0]],
+                "command": [
+                    "sh",
+                    "-ec",
+                    (
+                        f"cd {VOLUME}\n"
+                        "if test -e config.json || test -d databases || test -e secrets.key; then\n"
+                        '  echo "Migrate the old volume into catalog before starting Sparkles" >&2\n'
+                        "  exit 1\nfi\nchown 10001:10001 .\n"
+                    ),
+                ],
+            },
             "sparkles": {
+                "depends_on": {
+                    "volume-init": {"condition": "service_completed_successfully"}
+                },
+                "read_only": True,
+                "tmpfs": ["/tmp"],
                 "image": image,
                 "command": command,
                 "ports": [f"127.0.0.1:{port}:{port}"],
@@ -102,7 +129,7 @@ def render(plan, image="sparkles:latest"):
                     "timeout": "5s",
                     "start_period": "5m",
                 },
-            }
+            },
         },
         "volumes": {"sparkles-data": {}},
     }
@@ -112,26 +139,23 @@ def render(plan, image="sparkles:latest"):
             "shutdownGrace": grace,
             "watchConfig": server["watchConfig"],
             "allowOpenNetwork": server["allowOpenNetwork"],
-            "extraArgs": [*common, watch],
         },
         "service": {"port": port},
         "terminationGracePeriodSeconds": stop,
-        "extraVolumes": [{"name": "plan", "secret": {"secretName": "sparkles-plan"}}],
-        "extraVolumeMounts": [{"name": "plan", "mountPath": CONFIG, "readOnly": True}],
+        "existingConfigMap": "sparkles-plan",
+        "configKeys": {"config": filename},
     }
     nix = {
         "enable": True,
-        "dataDir": "/data",
+        "dataDir": CATALOG,
         "listenAddress": server["host"],
         "port": port,
         "watchConfig": server["watchConfig"],
         "allowOpenNetwork": server["allowOpenNetwork"],
         "queryTimeout": timeout,
         "shutdownGrace": grace,
-        "extraArgs": common,
+        "configFile": deployment,
     }
-    if "settings" in refs:
-        nix["settingsFile"] = refs["settings"]
     if server["auth"]:
         helm["auth"] = {
             "enabled": True,
@@ -151,7 +175,7 @@ def main():
     )
     parser.add_argument("--allow-open-network", action="store_true")
     args = parser.parse_args()
-    cmd = [args.sparkles, "serve", "--dry-run", "--deployment", str(args.deployment)]
+    cmd = [args.sparkles, "serve", "--dry-run", "--config", str(args.deployment)]
     if args.allow_open_network:
         cmd.append("--allow-open-network")
     # Do not bake the render host's environment or memory profile into the packages.
@@ -160,7 +184,7 @@ def main():
     if result.returncode:
         return result.returncode
     try:
-        output = render(json.loads(result.stdout), args.image)
+        output = render(json.loads(result.stdout), args.image, args.deployment.name)
     except (KeyError, ValueError) as e:
         parser.error(str(e))
     json.dump(output, sys.stdout, indent=2)
