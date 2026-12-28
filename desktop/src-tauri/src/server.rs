@@ -295,7 +295,12 @@ mod tests {
         let session = &server.session;
         assert!(session.origin.starts_with("http://127.0.0.1:"));
         assert_eq!(session.token.len(), 64);
-        for path in ["/$/whoami", "/$/datasets", "/main/data", "/main/live/ws"] {
+        for path in [
+            "/api/v1/auth/me",
+            "/api/v1/datasets",
+            "/main/data",
+            "/api/v1/datasets/main/live/ws",
+        ] {
             let url = format!("{}{path}", session.origin);
             assert_eq!(client.get(&url).send()?.status(), StatusCode::UNAUTHORIZED);
             assert_eq!(
@@ -304,7 +309,7 @@ mod tests {
             );
         }
         let who = client
-            .get(format!("{}/$/whoami", session.origin))
+            .get(format!("{}/api/v1/auth/me", session.origin))
             .bearer_auth(&session.token)
             .send()?
             .error_for_status()?
@@ -320,7 +325,7 @@ mod tests {
         assert_ne!(old.token, reopened.session.token);
         assert_eq!(
             client
-                .get(format!("{}/$/datasets", reopened.session.origin))
+                .get(format!("{}/api/v1/datasets", reopened.session.origin))
                 .bearer_auth(old.token)
                 .send()?
                 .status(),
@@ -387,7 +392,7 @@ mod tests {
         runtime.block_on(server.session.import("main", &file))?;
         let client = reqwest::blocking::Client::builder().no_proxy().build()?;
         let url = format!(
-            "{}/$/ontology/main/term?iri=http%3A%2F%2Fexample.com%2FProfessor&format=ttl",
+            "{}/api/v1/datasets/main/ontology/term?iri=http%3A%2F%2Fexample.com%2FProfessor&format=ttl",
             server.session.origin
         );
         assert_eq!(client.get(&url).send()?.status(), StatusCode::UNAUTHORIZED);
@@ -417,7 +422,7 @@ mod tests {
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         write!(
             socket,
-            "GET /main/live/ws HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\
+            "GET /api/v1/datasets/main/live/ws HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\
             Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: sparkles, {}\r\n\r\n",
             server.session.token

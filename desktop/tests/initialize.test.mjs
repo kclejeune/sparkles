@@ -35,7 +35,7 @@ function webview(href = origin + '/ui/', framed = false, response) {
 
 test('workbench fetch preserves headers and authenticates only the runtime origin', () => {
   const { window, calls } = webview();
-  window.fetch(new Request(origin + '/$/whoami', { headers: { Accept: 'application/json' } }));
+  window.fetch(new Request(origin + '/api/v1/auth/me', { headers: { Accept: 'application/json' } }));
   window.fetch('/main/data', { method: 'POST', body: 'rdf' });
   window.fetch('http://127.0.0.1:1235/other');
   window.fetch('https://example.com/');
@@ -53,14 +53,14 @@ test('XHR and live queries keep the token on the same port', () => {
   assert.equal(xhr.headers.get('Authorization'), 'Bearer sample');
   xhr.open('POST', '//127.0.0.1:4567/main/upload');
   assert.equal(xhr.headers.has('Authorization'), false);
-  const ws = new window.WebSocket('ws://127.0.0.1:1234/main/live/ws');
+  const ws = new window.WebSocket('ws://127.0.0.1:1234/api/v1/datasets/main/live/ws');
   assert.deepEqual([...ws.protocols], ['sparkles', 'sample']);
   assert.equal(new window.WebSocket('ws://127.0.0.1:4567/').protocols, undefined);
 });
 
 test('foreign pages, API documents and subframes receive no credentials', () => {
   for (const { window, calls } of [webview('https://example.com/ui/'), webview(origin + '/main/data'), webview(undefined, true)]) {
-    window.fetch(origin + '/$/whoami');
+    window.fetch(origin + '/api/v1/auth/me');
     assert.equal(calls[0][1], undefined);
   }
 });
@@ -72,7 +72,7 @@ test('entity anchors save the authenticated RDF bytes with the server filename',
     'Content-Disposition': 'attachment; filename="subject.ttl"',
   } });
   const { window, calls } = webview(undefined, false, response);
-  const href = origin + '/$/ontology/main/term?iri=urn%3As&format=ttl';
+  const href = origin + '/api/v1/datasets/main/ontology/term?iri=urn%3As&format=ttl';
   let prevented = false;
   await window.document.click({
     target: { closest: () => ({ href, dataset: { format: 'ttl' } }) },
