@@ -8,8 +8,19 @@ helm template sparkles ../helm/sparkles --namespace default \
   --set auth.enabled=true,auth.existingSecret=sparkles-auth,config.version=1 \
   --output-dir "$work" > /dev/null
 for name in serviceaccount service configmap statefulset; do
-  file="$work/sparkles/templates/$name.yaml"
-  sed -i 's/managed-by: Helm/managed-by: Kustomize/;s/ *$//;${ /^$/d; }' "$file"
+  file="$work/$name.yaml"
+  # Helm 4 adds a blank line after each document. Keep it between
+  # documents on both Helm 3 and 4, and omit it at the end of the file.
+  awk '
+    NR > 1 { print previous }
+    NR > 1 && /^---$/ && previous != "" { print "" }
+    {
+      sub(/managed-by: Helm/, "managed-by: Kustomize")
+      sub(/ *$/, "")
+      previous = $0
+    }
+    END { if (previous != "") print previous }
+  ' "$work/sparkles/templates/$name.yaml" > "$file"
   if [[ ${1:-} == --check ]]; then
     diff -u "base/$name.yaml" "$file"
   else

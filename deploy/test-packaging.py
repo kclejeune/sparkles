@@ -141,7 +141,8 @@ def compose(locked):
 
 
 def main():
-    run(KUSTOMIZE / "generate.sh", "--check")
+    # Leave the generator's diff visible in CI when the base drifts.
+    subprocess.run([KUSTOMIZE / "generate.sh", "--check"], cwd=ROOT, check=True)
     for directory in ("base", "overlays/dev", "overlays/prod-locked"):
         spec = pod(run("kubectl", "kustomize", KUSTOMIZE / directory))
         args, volumes = verify(spec)
