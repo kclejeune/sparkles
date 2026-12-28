@@ -37,6 +37,32 @@ it('streams split UTF-8, escapes and nested metadata with progress', async () =>
   expect(progress).toHaveBeenLastCalledWith({ rows: 2, bytes: encoder.encode(json).length });
 });
 
+it('flags a missing requested receipt only when the browser cuts the preview', async () => {
+  const readReceipt = { version: 1, commit: 41 };
+  const meta = { ...answer.meta, readReceipt };
+  const trailing = { ...answer, meta };
+  const leading = { queryType: 'SELECT', meta, rows: answer.rows };
+  const preview = (body: object, rows: number, receiptRequested = true, bytes = 1024) =>
+    readPreview(chunks(JSON.stringify(body), 7).response, { rows, bytes, receiptRequested });
+
+  const cut = await preview(trailing, 1);
+  expect(cut.rows).toEqual([row]);
+  expect(cut.meta).toMatchObject({ truncated: 'rows', missingPreviewReceipt: true });
+  expect(cut.meta.readReceipt).toBeUndefined();
+
+  const bytes = encoder.encode(JSON.stringify(trailing)).length - 1;
+  const cutTail = await preview(trailing, 2, true, bytes);
+  expect(cutTail.meta).toMatchObject({ truncated: 'bytes', missingPreviewReceipt: true });
+  expect(cutTail.meta.readReceipt).toBeUndefined();
+
+  const retained = await preview(leading, 1);
+  expect(retained.meta).toMatchObject({ truncated: 'rows', readReceipt });
+  expect(retained.meta.missingPreviewReceipt).toBeUndefined();
+  expect((await preview(trailing, 1, false)).meta.missingPreviewReceipt).toBeUndefined();
+  expect(await preview(trailing, 2)).toEqual(trailing);
+  expect(await preview(answer, 2)).toEqual(answer);
+});
+
 it('cancels a huge literal and keeps only completed rows, including a zero-row prefix', async () => {
   for (const first of [[], [row]]) {
     const { response, cancel } = chunks(

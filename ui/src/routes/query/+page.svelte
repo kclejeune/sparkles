@@ -4924,6 +4924,9 @@
                 : 'The row limit was reached.'}
               Narrow the query or download the original run.
             {/if}
+            {#if m.truncated && m.missingPreviewReceipt}
+              The browser stopped reading before it received the requested read receipt.
+            {/if}
           </div>
         {:else if api.totalUnknown(m)}
           <div class="notice">

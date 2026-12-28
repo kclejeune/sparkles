@@ -7,6 +7,7 @@ export type Preview = {
   rows: number;
   bytes: number;
   progress?: (p: Progress) => void;
+  receiptRequested?: boolean;
 };
 
 type Field = 'rows' | 'triples' | 'quads';
@@ -115,6 +116,9 @@ export async function readPreview(res: Response, limit: Preview): Promise<Sparkl
         sentRows: rows,
         totalRows: result.meta?.totalRows ?? null,
         truncated: cut,
+        ...(limit.receiptRequested && result.meta?.readReceipt === undefined
+          ? { missingPreviewReceipt: true }
+          : {}),
       };
     }
     return result;

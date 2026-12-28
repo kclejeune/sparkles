@@ -543,9 +543,11 @@ export type SparklesResult = {
     datasetId?: string;
     /**
      * The read receipt of a query with `receipt`, for `answeredRead` to check. A server
-     * that predates receipts sends none, and neither does an answer the browser cut.
+     * that predates receipts sends none. A browser cutoff can drop trailing metadata.
      */
     readReceipt?: unknown;
+    /** The browser cut the preview before it received a requested read receipt. */
+    missingPreviewReceipt?: boolean;
     /** Sparkles-Graph-Scope binds the union setting and the selected graphs to this run. */
     graphScope?: string;
   };
@@ -1572,6 +1574,7 @@ export async function queryWithReplay(
     opts.preview
       ? await readPreview(res, {
           ...opts.preview,
+          receiptRequested: opts.receipt,
           bytes: Math.min(opts.preview.bytes, opts.maxResponseBytes ?? Infinity),
         })
       : opts.maxResponseBytes == null
