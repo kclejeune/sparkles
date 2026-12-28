@@ -73,7 +73,13 @@
 
   async function create() {
     const signal = lifetime;
-    if (creating || !caller?.canMintTokens || !signal || signal.aborted) return;
+    if (creating || !createOpen || !caller?.canMintTokens || !signal || signal.aborted) return;
+    const lease = auth.lease(
+      null,
+      null,
+      () => !signal.aborted && createOpen && !!caller?.canMintTokens,
+    );
+    if (!lease) return;
     writeError = null;
     creating = true;
     try {
@@ -84,7 +90,7 @@
           server: scope.server,
           expiresIn,
         },
-        tokenRequest(signal, 'mint'),
+        { ...tokenRequest(signal, 'mint'), beforeSend: lease.beforeSend },
       );
       if (signal.aborted) return;
       created = result;
@@ -107,11 +113,21 @@
     const t = revoking;
     const signal = lifetime;
     if (!t || revokeBusy || !caller || !signal || signal.aborted) return;
+    const all = showAll;
+    const lease = auth.lease(
+      null,
+      all ? 'admin' : null,
+      () => !signal.aborted && revoking === t && showAll === all,
+    );
+    if (!lease) return;
     writeError = null;
     revokeBusy = true;
     revokeError = null;
     try {
-      await authApi.revokeToken(t.id, tokenRequest(signal, 'revoke'));
+      await authApi.revokeToken(t.id, {
+        ...tokenRequest(signal, 'revoke'),
+        beforeSend: lease.beforeSend,
+      });
       if (signal.aborted) return;
       toasts.push('success', `Token ${t.name} revoked`);
       if (revoking === t) revoking = null;

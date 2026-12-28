@@ -48,7 +48,11 @@ export type TokenInfo = {
   grants?: string;
 };
 
-type TokenRequestOptions = { signal?: AbortSignal; onUnauthorized?: () => void };
+type TokenRequestOptions = {
+  signal?: AbortSignal;
+  onUnauthorized?: () => void;
+  beforeSend?: () => void;
+};
 
 export async function listTokens(
   all = false,

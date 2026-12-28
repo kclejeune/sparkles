@@ -7,6 +7,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import Tokens from '../routes/admin/tokens/+page.svelte';
 import { toasts } from './app.svelte';
 import { auth } from './auth.svelte';
+import { choose } from './auth-sim';
 
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 vi.mock('$app/state', () => ({ page: { url: new URL('http://localhost/ui/admin/tokens') } }));
@@ -19,7 +20,7 @@ const caller = (name: string) =>
     principal: { kind: 'user', name },
     method: 'session',
     server: name === 'alice' ? ['server-admin'] : [],
-    datasets: { wiki: 'read' },
+    datasets: { wiki: 'read', notes: 'write' },
     canMintTokens: name === 'alice',
     csrfToken: name,
     logout: true,
@@ -410,3 +411,236 @@ propTest(
     .cover('late revoke success', 1)
     .cover('late revoke failure', 1),
 );
+
+for (const op of writes) {
+  test(`a caller check between ${op} and fetch stops the request`, async () => {
+    const page = await open();
+    try {
+      page.requests[0].resolve(reply({ tokens: [{ id: 'a', name: 'old' }] }));
+      await settle();
+      button(op === 'mint' ? 'New token' : 'Revoke')!.click();
+      flushSync();
+      document
+        .querySelector<HTMLButtonElement>(
+          'dialog[open] .actions .primary, dialog[open] .actions .solid',
+        )!
+        .click();
+      const answer = page.recheck();
+      await settle();
+      expect(page.requests).toHaveLength(1);
+      checkLocked();
+      answer(caller('bob'));
+      await settle();
+      expect(page.requests[1].url).toBe(path);
+    } finally {
+      await page.close();
+    }
+  });
+}
+
+test.each([401, 403])(
+  'a persistent %i leaves a manual retry, and a new grant recovers',
+  async (status) => {
+    const page = await open();
+    try {
+      for (let i = 0; i < 4; i++) {
+        page.requests[i].resolve(reply({ error: 'refused' }, status));
+        await settle();
+        expect(page.requests).toHaveLength(i + 1);
+        expect(page.checks()).toBe(status === 401 ? i + 1 : 0);
+        expect(row()).toBeUndefined();
+        button('Refresh')!.click();
+        await settle();
+      }
+      page.requests[4].resolve(reply({ tokens: [{ id: 'ok', name: 'returned' }] }));
+      await settle();
+      expect(row()).toBe('returned');
+    } finally {
+      await page.close();
+    }
+  },
+);
+
+// Each request carries the generation of the caller who started it. Answers may
+// arrive after any number of replacements, even after returning to that name.
+const grantSteps = [
+  'edit',
+  'level',
+  'metrics',
+  'save',
+  'revoke',
+  'all',
+  'answer',
+  'refuse',
+  'switch',
+  'recheck',
+] as const;
+propTest(
+  'custom token grants and revocations stay with the administrator who chose them',
+  { seed: 20261229, maxRuns: 60, timeout: 30000, failureDir: 'none' },
+  property(
+    gen.array(
+      gen.record({
+        action: gen.constantFrom(...grantSteps),
+        nth: gen.int(0, 3),
+        latest: gen.bool(),
+      }),
+      { minLength: 8, maxLength: 30 },
+    ),
+    async (steps, cx) => {
+      const page = await open();
+      const { requests } = page;
+      let admin = true;
+      let generation = 0;
+      let all = false;
+      let latestList = 0;
+      let expected: string | undefined;
+      let secret: string | undefined;
+      let levels: Record<string, string> = {};
+      let metrics = false;
+      const pending = [{ index: 0, generation }];
+      const dialog = () => document.querySelector('dialog[open]');
+      function edit() {
+        button('New token')!.click();
+        flushSync();
+        document.querySelector<HTMLInputElement>('input[value=custom]')!.click();
+        flushSync();
+        levels = {};
+        metrics = false;
+      }
+      try {
+        edit();
+        for (const { action, nth, latest } of steps) {
+          const before = requests.length;
+          let write: string | undefined;
+          if (action === 'switch' || action === 'recheck') {
+            const answer = page.recheck();
+            await settle();
+            checkLocked();
+            generation++;
+            if (action === 'switch') admin = !admin;
+            all = false;
+            expected = secret = undefined;
+            answer(caller(admin ? 'alice' : 'bob'));
+          } else if (action === 'answer' || action === 'refuse') {
+            if (!pending.length) continue;
+            const { index, generation: by } = pending.splice(latest ? -1 : 0, 1)[0];
+            const request = requests[index];
+            const name = 'row-' + index;
+            const token = 'secret-' + index;
+            const ok = action === 'answer';
+            request.resolve(
+              ok
+                ? reply({ tokens: [{ name, id: name }], token, id: name })
+                : reply({ error: 'refused' }, 403),
+            );
+            if (by === generation && ok) {
+              if (index === latestList) expected = name;
+              if (request.init.method === 'POST') secret = token;
+            }
+            if (by !== generation) cx.collect('late');
+          } else if (action === 'edit' && admin && !dialog()) edit();
+          else if (action === 'level' && button('Create token')) {
+            const ds = latest ? 'wiki' : 'notes';
+            choose(document.querySelector(`select[aria-label="Level on ${ds}"]`), nth);
+            if (nth) levels[ds] = ['', 'read', 'write', 'admin'][nth];
+            else delete levels[ds];
+          } else if (action === 'metrics' && button('Create token')) {
+            document.querySelector<HTMLInputElement>('dialog[open] .perms input')!.click();
+            metrics = !metrics;
+          } else if (action === 'all' && admin && !dialog()) {
+            all = !all;
+            toggle()!.click();
+          } else if (
+            action === 'save' &&
+            button('Create token') &&
+            !button('Create token')!.disabled
+          ) {
+            write = 'POST';
+            button('Create token')!.click();
+            button('Create token')!.click();
+          } else if (action === 'revoke' && !dialog() && expected) {
+            button('Revoke')!.click();
+            flushSync();
+            const confirm = document.querySelector<HTMLButtonElement>('dialog[open] button.solid')!;
+            write = 'DELETE';
+            confirm.click();
+            confirm.click();
+          } else if (secret && action === 'edit') {
+            button('Done')!.click();
+            secret = undefined;
+          }
+          await settle();
+          const added = requests.slice(before);
+          expect(
+            added.filter((r) => r.init.method && r.init.method !== 'GET').map((r) => r.init.method),
+          ).toEqual(write ? [write] : []);
+          for (const [offset, r] of added.entries()) {
+            const index = before + offset;
+            pending.push({ index, generation });
+            if (write) {
+              expect(new Headers(r.init.headers).get('X-Sparkles-CSRF')).toBe(
+                admin ? 'alice' : 'bob',
+              );
+              if (write === 'POST') {
+                cx.collect('saved');
+                expect(admin).toBe(true);
+                const body = JSON.parse(String(r.init.body));
+                expect(body.datasets).toEqual(levels);
+                expect(body.server).toEqual(metrics ? ['metrics'] : []);
+              } else expect(r.url).toBe(path + '/' + expected);
+            } else {
+              latestList = index;
+              expected = undefined;
+              expect(r.url).toBe(path + (all ? '?all=true' : ''));
+            }
+          }
+          expect(row()).toBe(expected);
+          expect(document.querySelector('.secret code')?.textContent).toBe(secret);
+          expect(!!button('New token')).toBe(admin);
+          expect(toggle()?.checked).toBe(admin ? all : undefined);
+        }
+      } finally {
+        await page.close();
+      }
+    },
+  )
+    .cover('saved', 5)
+    .cover('late', 5),
+);
+
+test('a returning caller with reduced grants chooses a fresh, bounded scope', async () => {
+  const page = await open();
+  try {
+    button('New token')!.click();
+    flushSync();
+    document.querySelector<HTMLInputElement>('input[value=custom]')!.click();
+    flushSync();
+    choose(document.querySelector('select[aria-label="Level on wiki"]'), 3);
+    document.querySelector<HTMLInputElement>('.perms input')!.click();
+    await settle();
+    const answer = page.recheck();
+    await settle();
+    checkLocked();
+    const restricted = await caller('alice').json();
+    answer(reply({ ...restricted, server: [] }));
+    await settle();
+    expect(toggle()).toBeNull();
+    button('New token')!.click();
+    flushSync();
+    document.querySelector<HTMLInputElement>('input[value=custom]')!.click();
+    flushSync();
+    const wiki = document.querySelector<HTMLSelectElement>('select[aria-label="Level on wiki"]')!;
+    expect([...wiki.options].map((o) => o.value)).toEqual(['', 'read']);
+    expect(document.querySelector('.perms')).toBeNull();
+    choose(document.querySelector('select[aria-label="Level on notes"]'), 2);
+    await settle();
+    button('Create token')!.click();
+    await settle();
+    const body = JSON.parse(String(page.requests.at(-1)!.init.body));
+    expect(body.datasets).toEqual({ notes: 'write' });
+    expect(body.server).toEqual([]);
+  } finally {
+    await page.close();
+  }
+});
