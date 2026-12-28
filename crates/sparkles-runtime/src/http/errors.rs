@@ -394,6 +394,20 @@ fn internal_engine_error(e: &Error, context: impl std::fmt::Display) -> ApiError
     }
 }
 
+impl From<crate::config::Refusal> for ApiError {
+    fn from(reason: crate::config::Refusal) -> Self {
+        use crate::config::Refusal;
+        let mut body = json!(reason);
+        body["error"] = match reason {
+            Refusal::ServerReadOnly => "server is read-only",
+            Refusal::LockedByConfig { .. } => "configuration is locked",
+            Refusal::StorageReadOnly => "storage is read-only",
+        }
+        .into();
+        Self(reason.status(), body)
+    }
+}
+
 impl From<Error> for ApiError {
     #[track_caller]
     fn from(e: Error) -> Self {

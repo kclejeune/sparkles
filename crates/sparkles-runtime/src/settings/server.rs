@@ -701,6 +701,9 @@ pub async fn write(
         }
         let stored = st.settings.server.store_runtime(kind, &r.runtime);
         stored.map_err(|e| {
+            if let Some(reason) = crate::config::Refusal::storage(&e) {
+                return reason.into();
+            }
             err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("cannot store {}: {e}", kind.file),

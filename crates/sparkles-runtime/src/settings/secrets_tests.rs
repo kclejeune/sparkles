@@ -533,6 +533,32 @@ fn values_are_read_without_being_quoted() {
     }
 }
 
+#[test]
+fn only_read_only_storage_before_publication_is_a_refusal() {
+    let erofs = || std::io::Error::from(std::io::ErrorKind::ReadOnlyFilesystem);
+    let (status, body) = internal("example", erofs()).into_parts();
+    assert_eq!(status, 503);
+    assert_eq!(body["code"], "storage-read-only");
+    assert!(body.get("scope").is_none());
+    for error in [
+        publication_error(erofs()),
+        std::io::ErrorKind::PermissionDenied.into(),
+    ] {
+        let (status, body) = internal("example", error).into_parts();
+        assert_eq!(status, 500);
+        assert_ne!(body["code"], "storage-read-only");
+        assert_ne!(body["code"], "locked-by-config");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("example");
+    FAIL_DIR_SYNC.with(|flag| flag.set(true));
+    let result = write_atomic(&path, b"published", 0o600);
+    FAIL_DIR_SYNC.with(|flag| flag.set(false));
+    assert_eq!(std::fs::read(path).unwrap(), b"published");
+    assert_eq!(internal("example", result.unwrap_err()).status(), 500);
+}
+
 #[cfg(unix)]
 #[test]
 fn files_are_private() {

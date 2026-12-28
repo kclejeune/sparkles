@@ -1046,7 +1046,13 @@ pub fn write_atomic(path: &FsPath, bytes: &[u8], mode: u32) -> std::io::Result<(
         let _ = std::fs::remove_file(&tmp);
     }
     written?;
-    sync_dir(dir)
+    // The rename published the new value. Even EROFS here means the durability
+    // of that publication is uncertain, so it cannot be reported as a refusal.
+    sync_dir(dir).map_err(publication_error)
+}
+
+fn publication_error(error: std::io::Error) -> std::io::Error {
+    std::io::Error::other(format!("file replaced but directory sync failed: {error}"))
 }
 
 /// All runtime-secret names, or an error. Opening and destructive verification must
@@ -1318,6 +1324,7 @@ async fn put_secret(
                 json!({
                     "error": format!("the settings file locks {field}; its declared source applies"),
                     "code": "locked-by-config",
+                    "scope": crate::config::Domain::Secrets,
                     "fields": [field],
                 }),
             ));
@@ -1394,6 +1401,9 @@ async fn delete_secret(
 /// A failure to write or remove a secret's file: the name and the error of the file
 /// system, which never holds the value.
 fn internal(name: &str, e: std::io::Error) -> crate::http::ApiError {
+    if let Some(reason) = crate::config::Refusal::storage(&e) {
+        return reason.into();
+    }
     crate::http::err(
         StatusCode::INTERNAL_SERVER_ERROR,
         format!("cannot store secret {name}: {e}"),

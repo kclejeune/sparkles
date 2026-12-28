@@ -265,6 +265,11 @@ pub fn locked_error_of(kind: &str, fields: &[String], owner: &str) -> crate::htt
                 shown.join(", "),
             ),
             "code": "locked-by-config",
+            "scope": match kind {
+                "models" => crate::config::Domain::Models,
+                "connections" => crate::config::Domain::Connections,
+                _ => crate::config::Domain::Settings,
+            },
             "fields": fields,
         }),
     )
