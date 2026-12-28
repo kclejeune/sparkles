@@ -1079,6 +1079,19 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
             );
             true
         }
+        Kind::UnionIndexJoin(j) => j.probes.iter().all(|p| {
+            // Branch-local column assignments and residuals distinguish
+            // otherwise identical permutations and prefixes.
+            let _ = write!(
+                s,
+                "{:?}{:?}{:?}{:?}{:?}{};",
+                p.scan.perm, p.scan.prefix, p.scan.graph, p.scan.eqs, p.scan.cols, p.scan.dedup
+            );
+            p.filter.iter().all(|e| {
+                let _ = write!(s, "{:?}", e.cache_key(ctx));
+                deterministic(e)
+            })
+        }),
         Kind::IndexJoin(j) => {
             for p in &j.probes {
                 let _ = write!(
@@ -1920,7 +1933,7 @@ fn footprint_of(n: &Node) -> Option<Footprint> {
                 push(&mut fp, &mut scopes, spec.perm, &spec.prefix, &spec.graph)
                     && filter.iter().all(closed)
             }
-            Kind::IndexJoin(j) => j.probes.iter().all(|p| {
+            Kind::IndexJoin(j) | Kind::UnionIndexJoin(j) => j.probes.iter().all(|p| {
                 push(
                     &mut fp,
                     &mut scopes,

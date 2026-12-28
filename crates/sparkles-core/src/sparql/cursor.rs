@@ -4402,7 +4402,7 @@ pub(super) fn own_exprs(kind: &Kind) -> Vec<&Expr> {
                     }))
             })
             .collect(),
-        Kind::IndexJoin(spec) => spec
+        Kind::IndexJoin(spec) | Kind::UnionIndexJoin(spec) => spec
             .probes
             .iter()
             .flat_map(|probe| probe.filter.iter())
@@ -4537,6 +4537,7 @@ pub(super) fn value_ordered(node: &Node) -> bool {
         | Kind::Assign(..)
         | Kind::Slice { .. }
         | Kind::IndexJoin(_)
+        | Kind::UnionIndexJoin(_)
         | Kind::Unfold { .. }
         | Kind::Unpack { .. }
         | Kind::HalfJoin { .. }
@@ -4606,7 +4607,11 @@ fn output_order(
         | Kind::Slice { .. } => child(0),
         Kind::Union if node.children.len() == 1 => child(0),
         // Each input row expands in place, but an unbound value may be filled.
-        Kind::IndexJoin(_) | Kind::Assign(..) | Kind::Unfold { .. } | Kind::Unpack { .. } => {
+        Kind::IndexJoin(_)
+        | Kind::UnionIndexJoin(_)
+        | Kind::Assign(..)
+        | Kind::Unfold { .. }
+        | Kind::Unpack { .. } => {
             let fills = expand::fills(node);
             let mut order = child(0);
             let len = order

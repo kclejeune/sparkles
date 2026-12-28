@@ -838,7 +838,7 @@ fn node_fidelity(ctx: &Ctx, n: &Node) -> Option<Box<PlanFidelity>> {
     fn of(ctx: &Ctx, n: &Node) -> Option<Box<PlanFidelity>> {
         let pushed_filters: Vec<String> = match &n.kind {
             Kind::RangeScan(_, range) => range.filter.iter().map(|e| e.display(ctx)).collect(),
-            Kind::IndexJoin(spec) => spec
+            Kind::IndexJoin(spec) | Kind::UnionIndexJoin(spec) => spec
                 .probes
                 .iter()
                 .flat_map(|p| p.filter.iter().map(|e| e.display(ctx)))
@@ -855,7 +855,10 @@ fn node_fidelity(ctx: &Ctx, n: &Node) -> Option<Box<PlanFidelity>> {
         })
     }
     match &n.kind {
-        Kind::RangeScan(..) | Kind::IndexJoin(_) | Kind::Service { .. } => of(ctx, n),
+        Kind::RangeScan(..)
+        | Kind::IndexJoin(_)
+        | Kind::UnionIndexJoin(_)
+        | Kind::Service { .. } => of(ctx, n),
         _ => None,
     }
 }
@@ -897,7 +900,7 @@ fn node_refs(ctx: &Ctx, n: &Node) -> Option<Box<PlanRefs>> {
             }
             Kind::OrderedTopK(t) => scan(&t.scan),
             Kind::SpatialScan(t) => scan(&t.scan),
-            Kind::IndexJoin(j) => {
+            Kind::IndexJoin(j) | Kind::UnionIndexJoin(j) => {
                 j.probes.iter().for_each(|p| scan(&p.scan));
                 join_vars.push(j.key);
             }
@@ -973,6 +976,7 @@ fn node_refs(ctx: &Ctx, n: &Node) -> Option<Box<PlanRefs>> {
         | Kind::OrderedTopK(_)
         | Kind::SpatialScan(_)
         | Kind::IndexJoin(_)
+        | Kind::UnionIndexJoin(_)
         | Kind::Path { .. }
         | Kind::Filter(_)
         | Kind::Join { .. }
@@ -1563,9 +1567,14 @@ pub(super) fn apply_kernel<'ctx>(
                 table
             }
         }
-        Kind::IndexJoin(spec) => {
+        Kind::IndexJoin(spec) | Kind::UnionIndexJoin(spec) => {
             let l = child(0, infos)?;
-            let (t, stats) = super::indexjoin::run(ctx, spec, &l, &n.vars)?;
+            let join = if matches!(n.kind, Kind::UnionIndexJoin(_)) {
+                super::indexjoin::run_union
+            } else {
+                super::indexjoin::run
+            };
+            let (t, stats) = join(ctx, spec, &l, &n.vars)?;
             note = Some(stats.note());
             counters = Some(stats.counters());
             t
@@ -3959,8 +3968,13 @@ fn apply_unary_noted(
         Kind::Project(vars) => t.project(vars),
         Kind::Unpack { t: tv, parts } => unpack(ctx, t, *tv, parts, &n.vars)?.table,
         Kind::Distinct => super::distinct::distinct_of(ctx, n, t, note)?,
-        Kind::IndexJoin(spec) => {
-            let (t, stats) = super::indexjoin::run(ctx, spec, &t, &n.vars)?;
+        Kind::IndexJoin(spec) | Kind::UnionIndexJoin(spec) => {
+            let join = if matches!(n.kind, Kind::UnionIndexJoin(_)) {
+                super::indexjoin::run_union
+            } else {
+                super::indexjoin::run
+            };
+            let (t, stats) = join(ctx, spec, &t, &n.vars)?;
             *note = Some(stats.note());
             *counters = Some(stats.counters());
             t

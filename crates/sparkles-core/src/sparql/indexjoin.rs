@@ -224,6 +224,9 @@ fn filter_str(ctx: &Ctx, filter: &[Expr]) -> String {
 }
 
 fn candidate(drive: &Node, probe: &Node, ctx: &Ctx) -> Option<Node> {
+    if matches!(probe.kind, Kind::Union) {
+        return union_offer(drive, probe, ctx).map(|offer| offer.build(drive.clone(), probe));
+    }
     let offer = offer(drive, probe, ctx, true)?;
     Some(offer.build(drive.clone(), probe))
 }
@@ -245,6 +248,17 @@ pub(super) fn index_join_bound(
     probe: &Node,
     ctx: &Ctx,
 ) -> Result<()> {
+    if matches!(probe.kind, Kind::Union) {
+        for branch in &probe.children {
+            if probe_scan(branch).is_none() {
+                return Ok(());
+            }
+            index_join_bound(layout, drive, branch, ctx)?;
+        }
+        super::plan::union_bound(layout, drive.vars.len(), probe.vars.len())?;
+        super::plan::union_bound(layout, drive.certain.len(), probe.certain.len())?;
+        return super::plan::dist_bound(layout, drive.vars.len(), probe.vars.len());
+    }
     struct Count(usize);
     impl std::fmt::Write for Count {
         fn write_str(&mut self, s: &str) -> std::fmt::Result {
@@ -326,6 +340,12 @@ pub(super) fn index_join(
     probe: &Node,
     ctx: &Ctx,
 ) -> std::result::Result<Node, Box<Node>> {
+    if matches!(probe.kind, Kind::Union) {
+        return match union_offer(&drive, probe, ctx) {
+            Some(offer) => Ok(offer.build(drive, probe)),
+            None => Err(Box::new(drive)),
+        };
+    }
     match offer(&drive, probe, ctx, true) {
         Some(offer) => Ok(offer.build(drive, probe)),
         None => Err(Box::new(drive)),
@@ -659,6 +679,7 @@ mod first_rows_admission_tests {
 pub(super) struct ProbeSide {
     pub key: VarId,
     pub(super) rows: f64,
+    branches: u32,
     per_key: f64,
     /// per-row residual filter refinement cost (non-zero for `SpatialScan` residual tests)
     row_filter_cost: f64,
@@ -671,6 +692,51 @@ pub(super) struct ProbeSide {
 
 /// The pattern under `probe` as the probed side of an index join, if it can be one.
 pub(super) fn probe_side(probe: &Node, ctx: &Ctx) -> Option<ProbeSide> {
+    if matches!(probe.kind, Kind::Union) {
+        return probe
+            .certain
+            .iter()
+            .find_map(|&key| union_side(probe, ctx, key));
+    }
+    leaf_side(probe, ctx)
+}
+
+// Each arm can use a different permutation. Unlike an ordinary scan,
+// a UNION has no single ordering that tells us which key to probe.
+fn union_side(probe: &Node, ctx: &Ctx, key: VarId) -> Option<ProbeSide> {
+    if ctx.calls_extensions || probe.children.is_empty() {
+        return None;
+    }
+    let mut side = ProbeSide {
+        key,
+        rows: 0.0,
+        per_key: 0.0,
+        row_filter_cost: 0.0,
+        gallop: ctx.opt.gallop_index_join,
+        star: false,
+        branches: probe.children.len().try_into().ok()?,
+    };
+    for arm in &probe.children {
+        let (scan, spec) = probe_scan(arm)?;
+        if !arm.certain.contains(&key)
+            || spec
+                .cols
+                .iter()
+                .all(|&(c, v)| v != key || c == spec.graph_col)
+            || (spec.perm == Perm::Gspo && spec.cols.first() != Some(&(spec.prefix.len(), key)))
+        {
+            return None;
+        }
+        side.rows += ctx.snap.estimate(spec.perm, &spec.prefix) as f64;
+        side.per_key += scan.est / scan.d(key);
+        if let Kind::SpatialScan(sp) = &scan.kind {
+            side.row_filter_cost = side.row_filter_cost.max(sp.refine_cost);
+        }
+    }
+    Some(side)
+}
+
+fn leaf_side(probe: &Node, ctx: &Ctx) -> Option<ProbeSide> {
     let (scan, spec) = probe_scan(probe)?;
     let &key = probe.sorted.first()?;
     if spec.cols.first() != Some(&(spec.prefix.len(), key)) || spec.graph_col == spec.prefix.len() {
@@ -682,6 +748,7 @@ pub(super) fn probe_side(probe: &Node, ctx: &Ctx) -> Option<ProbeSide> {
     };
     Some(ProbeSide {
         key,
+        branches: 1,
         rows: ctx.snap.estimate(spec.perm, &spec.prefix) as f64,
         per_key,
         row_filter_cost,
@@ -728,7 +795,11 @@ impl ProbeSide {
     /// with its filters, for `keys_in` distinct keys, if probing is worth offering: the
     /// probes, and the filters on the rows read.
     pub(super) fn cost(&self, keys_in: f64, pat_cost: f64) -> Option<f64> {
-        let (probe, share) = probe_cost(keys_in, self.rows, self.per_key, self.gallop);
+        // Each branch pays for its own seeks. Estimate an average arm
+        // here so the DP can keep a fixed-size probe descriptor.
+        let n = f64::from(self.branches);
+        let (probe, share) = probe_cost(keys_in, self.rows / n, self.per_key / n, self.gallop);
+        let probe = n * probe;
         if !(probe < PROBE_LIMIT * self.rows || forced()) {
             return None;
         }
@@ -744,6 +815,91 @@ pub(super) fn join_cost(drive_cost: f64, drive_est: f64, probe_cost: f64, est: f
         drive_cost + 1.0
     } else {
         drive_cost + drive_est + probe_cost + est
+    }
+}
+
+struct UnionOffer {
+    spec: IndexJoinSpec,
+    cost: f64,
+    est: f64,
+    desc: String,
+}
+
+fn union_offer(drive: &Node, union: &Node, ctx: &Ctx) -> Option<UnionOffer> {
+    let (key, cost) = union
+        .certain
+        .iter()
+        .filter(|v| drive.certain.contains(v))
+        .filter_map(|&key| {
+            let side = union_side(union, ctx, key)?;
+            Some((
+                key,
+                side.cost(drive.d(key).min(drive.est).max(1.0), union.cost)?,
+            ))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    let shared: Vec<_> = drive
+        .vars
+        .iter()
+        .copied()
+        .filter(|v| union.vars.contains(v))
+        .collect();
+    let est = super::plan::join_est_with(drive, union, &shared, ctx).0;
+    let mut probes = Vec::with_capacity(union.children.len());
+    let mut desc = format!("on {} | UNION", var_str(ctx, key));
+    for arm in &union.children {
+        let (_, scan, filter) = probe_leaf(arm)?;
+        if !arm.certain.contains(&key)
+            || filter
+                .iter()
+                .any(|e| super::exprcache::impurity(e).is_some())
+        {
+            return None;
+        }
+        desc.push_str(" | ");
+        desc.push_str(&arm.desc);
+        let scan = super::plan::reorder_scan(scan, key)?;
+        if scan.cols.first() != Some(&(scan.prefix.len(), key)) {
+            return None;
+        }
+        probes.push(Probe {
+            scan,
+            filter,
+            star: None,
+        });
+    }
+    Some(UnionOffer {
+        spec: IndexJoinSpec { key, probes },
+        cost: join_cost(drive.cost, drive.est, cost, est),
+        est,
+        desc,
+    })
+}
+
+impl UnionOffer {
+    fn build(self, drive: Node, union: &Node) -> Node {
+        let mut vars = drive.vars.clone();
+        vars.extend(union.vars.iter().filter(|v| !drive.vars.contains(v)));
+        let mut certain = drive.certain.clone();
+        certain.extend(union.certain.iter().filter(|v| !drive.certain.contains(v)));
+        let sorted = drive
+            .sorted
+            .iter()
+            .take_while(|v| **v == self.spec.key || !union.vars.contains(v))
+            .copied()
+            .collect();
+        let dist = super::plan::merge_dist(&drive, union, self.est, None);
+        Node {
+            kind: Kind::UnionIndexJoin(Box::new(self.spec)),
+            children: vec![drive],
+            vars,
+            certain,
+            sorted,
+            dist,
+            cost: self.cost,
+            est: self.est,
+            desc: self.desc,
+        }
     }
 }
 
@@ -2162,7 +2318,7 @@ fn read_probes(
         .collect();
     let mut budget = ProbeBudget::new(&out, admit)?;
     let gallop = ctx.opt.gallop_index_join && ctx.snap.derived_layer().is_none();
-    let star = spec.probes.len() > 1 && !all;
+    let star = spec.probes.len() > 1 && !all && spec.probes.iter().all(|p| p.star.is_some());
     let per_pattern: Vec<Plan> = spec
         .probes
         .iter()
@@ -2346,6 +2502,79 @@ fn spans(col: &[Id], keys: &[u64], gallop: bool) -> Vec<(u32, u32)> {
         i = e;
     }
     out
+}
+
+/// Probe every UNION arm with one sorted set of input keys per batch.
+/// Iterate input rows first, preserving the input order even across arms.
+/// A missing branch column is UNDEF and every matching arm emits a row.
+pub(super) fn run_union(
+    ctx: &Ctx,
+    spec: &IndexJoinSpec,
+    left: &Table,
+    vars: &[VarId],
+) -> Result<(Table, Stats)> {
+    let mut stats = Stats::default();
+    let mut out = Table::new(vars.to_vec());
+    if left.is_empty() {
+        return Ok((out, stats));
+    }
+    let kc = left
+        .col_of(spec.key)
+        .ok_or_else(|| Error::invalid("missing UNION probe key"))?;
+    let col = &left.cols[kc];
+    let _held = ctx.charge((col.len() as u64).saturating_mul(size_of::<u64>() as u64))?;
+    let mut keys: Vec<u64> = col.iter().map(|id| id.0).collect();
+    if left.sorted.first() != Some(&spec.key) {
+        keys.sort_unstable();
+    }
+    keys.dedup();
+    stats.keys = keys.len();
+    let mut probe_charge = ctx.incremental_charge()?;
+    let all = col.iter().any(|id| id.is_undef());
+    let tables = read_probes(ctx, spec, &keys, all, &mut stats, &mut probe_charge)?;
+    let mut output_charge = ctx.incremental_charge()?;
+    let mut budget = ProbeBudget::new(std::slice::from_ref(&out), &mut output_charge)?;
+    let mut work = 0usize;
+    for (i, key) in col.iter().enumerate() {
+        if i.is_multiple_of(POLL_WORK) {
+            ctx.check()?;
+        }
+        for table in &tables {
+            let values = &table.cols[0];
+            let (start, end) = if key.is_undef() {
+                (0, table.len)
+            } else {
+                let start = values.partition_point(|v| v < key);
+                (start, start + values[start..].partition_point(|v| v == key))
+            };
+            for j in start..end {
+                work += 1;
+                if work.is_multiple_of(POLL_WORK) {
+                    ctx.check()?;
+                }
+                if table.vars.iter().enumerate().skip(1).any(|(c, v)| {
+                    left.col_of(*v).is_some_and(|l| {
+                        let a = left.cols[l][i];
+                        !a.is_undef() && a != table.cols[c][j]
+                    })
+                }) {
+                    continue;
+                }
+                budget.append(ctx, &mut out, 1, |out| {
+                    for (dest, &v) in out.cols.iter_mut().zip(vars) {
+                        let id = left
+                            .col_of(v)
+                            .map(|l| left.cols[l][i])
+                            .filter(|id| !id.is_undef())
+                            .or_else(|| table.col_of(v).map(|c| table.cols[c][j]))
+                            .unwrap_or(Id::UNDEF);
+                        dest.push(id);
+                    }
+                })?;
+            }
+        }
+    }
+    Ok((out, stats))
 }
 
 /// Run an index join over its input table: the rows of every input row, in input

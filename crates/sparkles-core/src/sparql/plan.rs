@@ -196,7 +196,7 @@ pub struct ScanSpec {
     pub src: Option<Arc<PlanPattern>>,
 }
 
-/// A numeric range FILTER pushed into a scan whose first free key column holds `var`.
+/// A numeric or calendar range FILTER pushed into a scan whose first free key column holds `var`.
 ///
 /// That column is sorted by id, and ids sort by tag, then payload. For inline integers
 /// (non-negative, then negative payloads) and inline decimals (per scale, non-negative,
@@ -206,6 +206,7 @@ pub struct ScanSpec {
 /// order says nothing about their value (doubles because of NaN, vocabulary and delta
 /// literals) are read and tested with the filter. Every other inline kind (booleans,
 /// dates, blank nodes) can never compare true with a number and is skipped.
+/// Calendar comparisons use [`super::rangemask::calendar_ranges`] instead.
 #[derive(Clone)]
 pub struct RangeSpec {
     pub var: VarId,
@@ -745,6 +746,8 @@ pub enum Kind {
     /// triple patterns read only for the keys of the input (child 0); see
     /// [`super::indexjoin`]
     IndexJoin(Box<super::indexjoin::IndexJoinSpec>),
+    /// Each probe contributes a separate bag of matches to a single input.
+    UnionIndexJoin(Box<super::indexjoin::IndexJoinSpec>),
     /// two inputs joined on a spatial test of one geometry from each
     SpatialJoin(Box<super::geojoin::SpatialJoinSpec>),
     /// the template plan (child 0) over the nearest geometries first, until `k` rows are
@@ -1008,6 +1011,7 @@ impl Node {
             Kind::SpatialPf(_) => "SpatialPf",
             Kind::IndexJoin(j) if j.probes.len() > 1 => "StarJoin",
             Kind::IndexJoin(_) => "IndexJoin",
+            Kind::UnionIndexJoin(_) => "UnionIndexJoin",
             Kind::SpatialJoin(_) => "SpatialJoin",
             Kind::SpatialKnn(_) | Kind::SpatialKnnJoin(_) => "SpatialKnn",
             Kind::SpatialRelate(_) => "SpatialRelate",
@@ -1204,6 +1208,8 @@ pub struct Planner<'a> {
     /// A finite slice (including ASK) can stop before the estimated number
     /// of OPTIONAL matches arrives. Only observed keys pay for a build.
     prefix_demand: bool,
+    // A grouping by this variable benefits from a scan in key order.
+    group_order: Option<VarId>,
     bnode_scope: u32,
     pub(super) view_patterns: Option<&'a super::viewsvc::ViewPatterns>,
     /// RDF 1.2 triple-term patterns created while translating triple patterns
@@ -1288,6 +1294,7 @@ impl<'a> Planner<'a> {
             property_inputs: FxHashSet::default(),
             in_substituted_exists: false,
             prefix_demand: false,
+            group_order: None,
             bnode_scope: 0,
             view_patterns: None,
             unpacks: Default::default(),
@@ -2815,8 +2822,15 @@ impl<'a> Planner<'a> {
                             }
                         )]
                     );
-                let child = self.plan_inner(inner, g, Vec::new(), distinct_count)?;
                 let keys: Vec<VarId> = variables.iter().map(|v| self.ctx.var(v.as_str())).collect();
+                let previous = self.group_order;
+                self.group_order = match keys.as_slice() {
+                    [key] => Some(*key),
+                    _ => None,
+                };
+                let child = self.plan_inner(inner, g, Vec::new(), distinct_count);
+                self.group_order = previous;
+                let child = child?;
                 let aggs: Vec<(VarId, Agg)> = aggregates
                     .iter()
                     .map(|(v, a)| {
@@ -5737,6 +5751,11 @@ impl<'a> Planner<'a> {
                 dist.insert(v, d.clamp(1.0, est.max(1.0)));
             }
             let desc = self.scan_description(perm, t)?;
+            // A predicate/object range competes with the subject-ordered
+            // scan. Apply the unsorted-column cost only for subject groups.
+            let loses_runs = perm == Perm::Pos
+                && prefix.len() == 1
+                && matches!(pos[S], Some(PT::V(v)) if Some(v) == self.group_order);
             let sorted: Vec<VarId> = cols.iter().map(|(_, v)| *v).collect();
             let n = Node {
                 kind: Kind::Scan(ScanSpec {
@@ -5754,7 +5773,7 @@ impl<'a> Planner<'a> {
                 sorted,
                 children: Vec::new(),
                 est,
-                cost: est,
+                cost: if loses_runs { est * 1.5 } else { est },
                 dist,
                 desc,
             };
@@ -6097,6 +6116,10 @@ impl<'a> Planner<'a> {
             leaves.push(options);
         }
         if self.sample_filters && !filters.is_empty() && !self.ctx.snap.has_cold_ranges() {
+            if filters.len() > 1 {
+                self.admit_payload(|layout| layout.slots::<Expr>(filters.len().saturating_mul(2)))?;
+                super::sample::pair_bounds(&mut filters);
+            }
             super::sample::prepare(self.ctx, &leaves, &filters, self.plan_charge)?;
         }
         if self.ctx.opt.characteristic_sets {
@@ -9492,7 +9515,7 @@ thread_local! {
         const { std::cell::Cell::new([0; 3]) };
 }
 
-/// Move numeric range conjuncts on a scan's sorted column into an [`Kind::RangeScan`].
+/// Move numeric or calendar range conjuncts on a scan's sorted column into an [`Kind::RangeScan`].
 fn push_range(n: Node, exprs: Vec<Expr>, ctx: &Ctx) -> Result<(Node, Vec<Expr>)> {
     let Kind::Scan(spec) = &n.kind else {
         return Ok((n, exprs));
@@ -9506,11 +9529,17 @@ fn push_range(n: Node, exprs: Vec<Expr>, ctx: &Ctx) -> Result<(Node, Vec<Expr>)>
     let mut pushed = Vec::new();
     let mut rest = Vec::new();
     let mut atoms = Vec::new();
-    for e in exprs
-        .into_iter()
-        .flat_map(|e| super::exprcache::separable(ctx, e))
-    {
-        match range_atom_checked(&e, v, ctx)? {
+    for e in exprs.into_iter().flat_map(|e| {
+        // Keep sampled bounds paired on competing scan orders.
+        if matches!(e, Expr::And(..))
+            && super::exprcache::eligible(&[&e]).is_ok_and(|key| key.is_some_and(|key| key != v))
+        {
+            vec![e]
+        } else {
+            super::exprcache::separable(ctx, e)
+        }
+    }) {
+        match compare_atom_checked(&e, v, ctx, super::rangemask::decidable)? {
             Some(atom) => {
                 pushed.push(e);
                 atoms.push(atom);
@@ -9521,7 +9550,14 @@ fn push_range(n: Node, exprs: Vec<Expr>, ctx: &Ctx) -> Result<(Node, Vec<Expr>)>
     if pushed.is_empty() {
         return Ok((n, rest));
     }
-    let ranges = numeric_ranges(&atoms, ctx);
+    let ranges = if atoms.iter().all(|(_, c)| c.is_numeric()) {
+        numeric_ranges(&atoms, ctx)
+    } else if let Some(ranges) = super::rangemask::calendar_ranges(&atoms) {
+        ranges
+    } else {
+        rest.extend(pushed);
+        return Ok((n, rest));
+    };
     let exact = ranges.iter().filter(|r| r.exact).count();
     let desc = format!(
         "{} | {} [{exact} exact + {} tested id ranges]",
@@ -9581,7 +9617,9 @@ fn push_range(n: Node, exprs: Vec<Expr>, ctx: &Ctx) -> Result<(Node, Vec<Expr>)>
         desc,
         ..n
     };
-    r.cost = read + seeks;
+    // Charge the lost grouping order only on the surviving rows.
+    let lost_runs = (r.cost - r.est).max(0.0) * est / r.est.max(1.0);
+    r.cost = read + seeks + lost_runs;
     r.est = est.max(if r.est > 0.0 { 1.0 } else { 0.0 });
     for d in r.dist.values_mut() {
         *d = d.min(r.est.max(1.0));
@@ -11049,7 +11087,7 @@ fn retarget_scan_for_key(node: &mut Node, key: VarId) {
 
 /// Re-target a scan to a permutation whose first free column holds `first` (same bound
 /// prefix, same variables), if one exists.
-fn reorder_scan(spec: &ScanSpec, first: VarId) -> Option<ScanSpec> {
+pub(super) fn reorder_scan(spec: &ScanSpec, first: VarId) -> Option<ScanSpec> {
     let order = spec.perm.order();
     if spec.perm == Perm::Gspo {
         return (spec.cols.first().map(|c| c.1) == Some(first)).then(|| spec.clone());

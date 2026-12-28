@@ -183,7 +183,7 @@ fn calendar_day(c: &Value) -> Option<(Tag, i64, i64, i64)> {
 }
 
 /// Whether `c` is a constant that [`rule`] can decide comparisons with.
-fn decidable(c: &Value) -> bool {
+pub(super) fn decidable(c: &Value) -> bool {
     c.is_numeric() || matches!(c, Value::Date(_) | Value::DateTime(_))
 }
 
@@ -207,14 +207,11 @@ fn calendar_rule(atoms: &[(RangeOp, Value)]) -> Option<Rule<'static>> {
     let mut tag = None;
     let mut bounds = Vec::with_capacity(atoms.len());
     for (op, c) in atoms {
-        let (t, y, m, d) = calendar_day(c)?;
+        let (t, below, above) = calendar_bounds(c)?;
         if *tag.get_or_insert(t) != t {
             return None;
         }
-        let day = days_from_civil(y, m, d);
-        let (ly, lm, ld) = civil_from_days(day - MARGIN_DAYS + 1);
-        let (hy, hm, hd) = civil_from_days(day + MARGIN_DAYS);
-        bounds.push((*op, day_payload(ly, lm, ld), day_payload(hy, hm, hd)));
+        bounds.push((*op, below, above));
     }
     let mut cuts: Vec<u64> = bounds.iter().flat_map(|b| [b.1, b.2]).collect();
     cuts.sort_unstable();
@@ -235,6 +232,63 @@ fn calendar_rule(atoms: &[(RangeOp, Value)]) -> Option<Rule<'static>> {
         pieces,
         others,
     })
+}
+
+/// Intersect the possible and certain local-day intervals separately.
+/// Zone offsets occupy the low seven bits, so the order within a boundary
+/// interval is not instant order. Test those rows and all dictionary terms.
+pub(super) fn calendar_ranges(atoms: &[(RangeOp, Value)]) -> Option<Vec<IdRange>> {
+    let tag = calendar_day(&atoms.first()?.1)?.0;
+    let end = crate::id::PAYLOAD_MASK + 1;
+    let (mut lo, mut hi) = (0, end);
+    let (mut certain_lo, mut certain_hi) = (lo, hi);
+    for (op, value) in atoms {
+        let (kind, below, above) = calendar_bounds(value)?;
+        if kind != tag {
+            return None;
+        }
+        if matches!(op, RangeOp::Gt | RangeOp::Ge | RangeOp::Eq) {
+            lo = lo.max(below);
+            certain_lo = certain_lo.max(above);
+        }
+        if matches!(op, RangeOp::Lt | RangeOp::Le | RangeOp::Eq) {
+            hi = hi.min(above);
+            certain_hi = certain_hi.min(below);
+        }
+    }
+    let mut ranges = Vec::with_capacity(5);
+    for other in [Tag::Vocab, Tag::Delta] {
+        ranges.push(IdRange {
+            lo: Id::new(other, 0).0,
+            hi: Id::new(other, end - 1).0,
+            exact: false,
+        });
+    }
+    let mut push = |start, stop, exact| {
+        if start < stop {
+            ranges.push(IdRange {
+                lo: Id::new(tag, start).0,
+                hi: Id::new(tag, stop - 1).0,
+                exact,
+            });
+        }
+    };
+    if certain_lo < certain_hi {
+        push(lo, certain_lo, false);
+        push(certain_lo, certain_hi, true);
+        push(certain_hi, hi, false);
+    } else {
+        push(lo, hi, false);
+    }
+    Some(ranges)
+}
+
+fn calendar_bounds(c: &Value) -> Option<(Tag, u64, u64)> {
+    let (tag, y, m, d) = calendar_day(c)?;
+    let day = days_from_civil(y, m, d);
+    let (ly, lm, ld) = civil_from_days(day - MARGIN_DAYS + 1);
+    let (hy, hm, hd) = civil_from_days(day + MARGIN_DAYS);
+    Some((tag, day_payload(ly, lm, ld), day_payload(hy, hm, hd)))
 }
 
 /// The conjuncts of `exprs` that compare one variable with constants, the mask of the

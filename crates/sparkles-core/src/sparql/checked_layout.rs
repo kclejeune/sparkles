@@ -769,7 +769,7 @@ impl<'a> Layout<'a> {
                 self.slots::<super::geopf::SpatialPfSpec>(1)?;
                 self.graph(&spec.graph)
             }
-            Kind::IndexJoin(spec) => {
+            Kind::IndexJoin(spec) | Kind::UnionIndexJoin(spec) => {
                 self.slots::<super::indexjoin::IndexJoinSpec>(1)?;
                 self.vector(&spec.probes)?;
                 for probe in &spec.probes {

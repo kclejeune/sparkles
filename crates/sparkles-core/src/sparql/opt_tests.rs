@@ -319,6 +319,50 @@ fn range_check(s: &Store, text: &str) -> bool {
 }
 
 #[test]
+fn calendar_ranges_keep_uncertain_days_and_dictionary_values() {
+    let s = Store::in_memory(StoreOptions::default());
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex.org/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n",
+    );
+    for i in 0..500 {
+        let day = if i % 2 == 0 {
+            "1999-12-31"
+        } else {
+            "2025-01-01"
+        };
+        ttl.push_str(&format!(
+            r#"ex:s{i} ex:v "{day}"^^xsd:date, "{day}T00:00:00Z"^^xsd:dateTime . "#
+        ));
+    }
+    ttl.push_str(
+        r#"ex:s ex:v "2000-02-28T23:30:00-14:00"^^xsd:dateTime,
+        "2000-02-29T00:00:00Z"^^xsd:dateTime, "2000-02-29T00:00:00"^^xsd:dateTime,
+        "2000-03-01T00:00:00+14:00"^^xsd:dateTime, "2000-02-29T00:00:00.0001Z"^^xsd:dateTime,
+        "2000-02-29Z"^^xsd:date, "2000-03-01+14:00"^^xsd:date, "2000-02-28-14:00"^^xsd:date,
+        "2000-02-29"^^xsd:date, 17, "invalid"^^xsd:date ."#,
+    );
+    load(&s, &ttl, RdfFormat::Turtle);
+    update(
+        &s,
+        r#"INSERT DATA { ex:new ex:v "2000-02-29T00:00:00+01:03"^^xsd:dateTime }"#,
+    );
+    for bound in [
+        r#""2000-02-29Z"^^xsd:date"#,
+        r#""2000-02-29T00:00:00Z"^^xsd:dateTime"#,
+    ] {
+        for op in ["<", "<=", ">", ">=", "="] {
+            let q = format!("SELECT ?s ?v {{ ?s ex:v ?v FILTER(?v {op} {bound}) }}");
+            assert!(range_check(&s, &q), "{q}");
+            assert!(has_desc(run(&s, &q, Optimizations::ALL).plan(), "POS"));
+        }
+    }
+    assert!(range_check(
+        &s,
+        r#"SELECT ?s { ?s ex:v ?v FILTER("2000-02-28"^^xsd:date <= ?v && ?v < "2000-03-01"^^xsd:date) }"#
+    ));
+}
+
+#[test]
 fn range_filters_read_only_matching_id_ranges() {
     let s = range_store();
     let mut pushed = 0;
@@ -429,7 +473,7 @@ fn range_filters_in_joins_and_graphs() {
 }
 
 #[test]
-fn non_numeric_range_filters_are_not_pushed() {
+fn range_filters_distinguish_strings_from_dates() {
     let s = Store::in_memory(StoreOptions::default());
     let mut ttl = String::from(
         "@prefix ex: <http://ex.org/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n",
@@ -448,12 +492,10 @@ fn non_numeric_range_filters_are_not_pushed() {
         Optimizations::ALL,
     );
     assert!(!has_op(r.plan(), "IndexRangeScan"));
-    let r = run(
+    assert!(range_check(
         &s,
-        "SELECT ?s WHERE { ?s ex:v ?v FILTER(?v > \"2020-01-01\"^^xsd:date) }",
-        Optimizations::ALL,
-    );
-    assert!(!has_op(r.plan(), "IndexRangeScan"));
+        r#"SELECT ?s WHERE { ?s ex:v ?v FILTER(?v > "2020-01-01"^^xsd:date) }"#
+    ));
 }
 
 /// Pseudo-random ranges over pseudo-random mixed values.

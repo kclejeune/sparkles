@@ -385,6 +385,34 @@ fn index_joins_read_the_delta_and_past_commits() {
     assert_eq!(check_snapshot(&s.snapshot(), "compacted"), 0);
 }
 
+#[test]
+fn union_index_probes_keep_bags_and_branch_local_columns() {
+    let store = Store::in_memory(StoreOptions::default());
+    let mut data = String::from("@prefix ex: <http://ex.org/> .\n");
+    for i in 0..4096 {
+        data.push_str(&format!("ex:s{i} ex:p {i} ; ex:q {} .\n", i + 1));
+    }
+    data.push_str("ex:a ex:pick ex:s1 . ex:b ex:pick ex:s1 . ex:c ex:pick ex:s2 .");
+    load(&store, &data);
+    let snap = store.snapshot();
+    // A scan really runs the driving side. A literal VALUES input is
+    // distributed into the branches by an earlier algebra rewrite.
+    let q = "SELECT ?s ?x ?y { ?a ex:pick ?s .
+        { ?s ex:p ?x } UNION { ?s ex:p ?x } UNION { ?s ex:q ?y FILTER(?y > 2) } }";
+    let fast = run(&snap, q, Optimizations::ALL);
+    assert!(has_op(fast.plan(), "UnionIndexJoin"), "{:#?}", fast.plan());
+    let join = find(fast.plan(), "UnionIndexJoin").unwrap();
+    assert_eq!(join.children.len(), 1);
+    assert_eq!(join.children[0].actual_rows, 3);
+    assert_eq!(rows(&fast).len(), 7);
+    assert_eq!(answer(q, &fast), answer(q, &run(&snap, q, without())));
+    let q = "SELECT * { ?a ex:pick ?s . { ?s ex:p ?x } UNION { ?t ex:q ?y } }";
+    assert!(!has_op(
+        run(&snap, q, Optimizations::ALL).plan(),
+        "UnionIndexJoin"
+    ));
+}
+
 /// Wide enough data that probing is chosen by cost alone, for a selective input; for an
 /// input covering most subjects the patterns are scanned and merge-joined instead.
 #[test]

@@ -63,6 +63,60 @@ const DECODED_ROWS: usize = 128;
 /// A pattern with at most this many rows is read whole.
 const WHOLE_RANGE: u64 = 4096;
 
+/// Keep bounds on a single variable as one sample and one
+/// selectivity throughout join ordering. Matching both bounds can be far
+/// rarer than the product of the two marginal probabilities. Only group
+/// runs of simple comparisons, without moving any function calls.
+pub(super) fn pair_bounds(filters: &mut Vec<Expr>) {
+    fn key(expr: &Expr) -> Option<VarId> {
+        let Expr::Cmp(a, b, _) = expr else {
+            return None;
+        };
+        match (&**a, &**b) {
+            (Expr::Var(v), Expr::Lit(..) | Expr::Const(_))
+            | (Expr::Lit(..) | Expr::Const(_), Expr::Var(v)) => Some(*v),
+            _ => None,
+        }
+    }
+    fn conjunction(es: &mut [Expr], v: VarId) -> Expr {
+        if es.len() == 1 {
+            return std::mem::replace(&mut es[0], Expr::Var(v));
+        }
+        let (a, b) = es.split_at_mut(es.len() / 2);
+        Expr::And(Box::new(conjunction(a, v)), Box::new(conjunction(b, v)))
+    }
+    let mut write = 0;
+    let mut start = 0;
+    while start < filters.len() {
+        if key(&filters[start]).is_none() {
+            filters.swap(write, start);
+            start += 1;
+            write += 1;
+            continue;
+        };
+        let mut stop = start + 1;
+        while stop < filters.len() && key(&filters[stop]).is_some() {
+            stop += 1;
+        }
+        // Preserve the common case's order. Interleaved lower and upper
+        // bounds on different columns need grouping before they are sampled.
+        if stop - start > 2 {
+            filters[start..stop].sort_unstable_by_key(key);
+        }
+        while start < stop {
+            let v = key(&filters[start]).expect("run of simple comparisons");
+            let mut end = start + 1;
+            while end < stop && key(&filters[end]) == Some(v) {
+                end += 1;
+            }
+            filters[write] = conjunction(&mut filters[start..end], v);
+            write += 1;
+            start = end;
+        }
+    }
+    filters.truncate(write);
+}
+
 /// Measure the selectivity of the conjuncts in `filters` that one triple pattern of the
 /// group binds (`leaves` are the patterns' access paths), keeping it in the query's
 /// context for the planner.
@@ -411,7 +465,8 @@ fn whole(snap: &Snapshot, spec: &ScanSpec, mask: ColMask) -> Result<Vec<(Key, f6
     Ok(out)
 }
 
-/// The planner's selectivity of FILTER conjuncts: the product of the sampled ones, and
+/// The planner multiplies samples of distinct filter expressions. Paired
+/// bounds contribute their joint sample once. Unsampled expressions use
 /// [`FILTER_SELECTIVITY`](super::plan::FILTER_SELECTIVITY) for each of the others.
 pub(super) fn combine(sampled: impl IntoIterator<Item = Option<f64>>) -> f64 {
     let (mut p, mut n) = (1.0, 0);
@@ -486,6 +541,44 @@ mod tests {
             src: None,
         };
         (ctx, scan, v)
+    }
+
+    #[test]
+    fn same_variable_bounds_are_tested_on_the_same_rows() {
+        use super::super::expr::CmpOp;
+        let (_, mut scan, v) = fixture();
+        let store = Store::in_memory(StoreOptions::default());
+        let data: String = (0..100)
+            .map(|i| format!("<urn:s{i}> <urn:p> {i} .\n"))
+            .collect();
+        store
+            .load(&[Source::from_bytes(
+                data.into_bytes(),
+                RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let ctx = Ctx::new(store.snapshot());
+        assert_eq!(ctx.var("v"), v);
+        scan.prefix[0] = ctx.snap.lookup_iri("urn:p").unwrap().0;
+        let cmp = |op, i| {
+            Expr::Cmp(
+                Box::new(Expr::Var(v)),
+                Box::new(Expr::Const(Id::from_i64(i).unwrap())),
+                op,
+            )
+        };
+        let mut filters = vec![cmp(CmpOp::Ge, 49), cmp(CmpOp::Lt, 51)];
+        pair_bounds(&mut filters);
+        assert_eq!(filters.len(), 1);
+        let leaves = [vec![Node::leaf(
+            Kind::Scan(scan),
+            vec![v],
+            100.0,
+            String::new(),
+        )]];
+        prepare(&ctx, &leaves, &filters, None).unwrap();
+        assert_eq!(ctx.sampled(&filters[0].display(&ctx)).unwrap().sel, 0.02);
     }
 
     #[test]

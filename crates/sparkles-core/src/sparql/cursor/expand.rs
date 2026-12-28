@@ -19,9 +19,11 @@ use std::sync::Arc;
 /// Whether a plan node runs as an expanding operator over its input's batches.
 pub(super) fn eligible(node: &Node) -> bool {
     match &node.kind {
-        Kind::IndexJoin(_) | Kind::Assign(..) | Kind::Unfold { .. } | Kind::Unpack { .. } => {
-            node.children.len() == 1
-        }
+        Kind::IndexJoin(_)
+        | Kind::UnionIndexJoin(_)
+        | Kind::Assign(..)
+        | Kind::Unfold { .. }
+        | Kind::Unpack { .. } => node.children.len() == 1,
         // LATERAL evaluates its right side for each left row (remote LATERAL sends
         // distinct inputs in bulk requests, holding unfilled rows until more input
         // arrives and caching answers), and an ARQ property function solves each input
@@ -71,7 +73,7 @@ pub(super) fn eligible(node: &Node) -> bool {
 /// unbound, which moves the row out of its input's order on them.
 pub(super) fn fills(node: &Node) -> Vec<VarId> {
     match &node.kind {
-        Kind::IndexJoin(spec) => spec
+        Kind::IndexJoin(spec) | Kind::UnionIndexJoin(spec) => spec
             .probes
             .iter()
             .flat_map(|probe| probe.scan.cols.iter().map(|&(_, v)| v))

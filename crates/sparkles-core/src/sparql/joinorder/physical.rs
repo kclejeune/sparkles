@@ -47,7 +47,7 @@ fn extra(ctx: &Ctx, node: &Node, room: f64) -> Result<f64> {
                 cost += (a.max(b) / a.min(b)).log2() * l.est.min(r.est) / 4.0;
             }
         }
-        (Kind::IndexJoin(probes), [input]) => {
+        (Kind::IndexJoin(probes) | Kind::UnionIndexJoin(probes), [input]) => {
             cost += input.d(probes.key).min(input.est) * probes.probes.len() as f64;
         }
         (Kind::MultiwayJoin(spec), _) => {

@@ -120,7 +120,7 @@ fn refs(ctx: &Ctx, node: &Node, held: &mut Reservation) -> Result<Option<Box<Pla
         }
         Kind::OrderedTopK(spec) => pattern(spec.scan.src.as_ref())?,
         Kind::SpatialScan(spec) => pattern(spec.scan.src.as_ref())?,
-        Kind::IndexJoin(index) => {
+        Kind::IndexJoin(index) | Kind::UnionIndexJoin(index) => {
             for probe in &index.probes {
                 pattern(probe.scan.src.as_ref())?;
             }
@@ -197,7 +197,7 @@ fn fidelity(ctx: &Ctx, node: &Node, held: &mut Reservation) -> Result<Option<Box
     };
     match &node.kind {
         Kind::RangeScan(_, range) => push(&range.filter)?,
-        Kind::IndexJoin(index) => {
+        Kind::IndexJoin(index) | Kind::UnionIndexJoin(index) => {
             for probe in &index.probes {
                 push(&probe.filter)?;
             }
