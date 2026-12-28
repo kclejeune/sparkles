@@ -245,6 +245,41 @@ test('a late schema cannot replace the filtered classes of another branch', asyn
   }
 });
 
+test('a branch switch retires the selected class form before the new schema arrives', async () => {
+  const { server, close } = await open('schema');
+  try {
+    const first = server.find('schema');
+    await server.answerOne(first);
+    const old = server.holdNext('/$/forms/wiki?class=urn%3A' + first.marker);
+    document.querySelector<HTMLButtonElement>('.tree .label')!.click();
+    await server.settle();
+    expect(old.signal?.aborted).toBe(false);
+    navigate('wiki', 'dev', '', 'schema');
+    await server.settle();
+    const next = server.find('schema');
+    expect(next.target).toBe('wiki@dev');
+    expect(old.signal?.aborted).toBe(true);
+    old.response.resolve(reply({ error: 'refused' }, 401));
+    await server.settle();
+    expect(server.heldReads).toHaveLength(0);
+    expect(next.signal?.aborted).toBe(false);
+    await server.answerOne(next);
+    expect(body()).toContain(next.marker);
+    const form = server.holdNext('/$/forms/wiki?class=urn%3A' + next.marker + '&branch=dev');
+    document.querySelector<HTMLButtonElement>('.tree .label')!.click();
+    await server.settle();
+    expect(form.signal?.aborted).toBe(false);
+    form.response.resolve(reply({ editable: true, fields: [{ editable: true, values: [] }] }));
+    await server.settle();
+    const link = document.querySelector<HTMLAnchorElement>('.side-actions a[href*="?class="]')!;
+    const params = new URL(link.href).searchParams;
+    expect(params.get('class')).toBe('urn:' + next.marker);
+    expect(params.get('branch')).toBe('dev');
+  } finally {
+    await close();
+  }
+});
+
 test('a schema sample cannot refocus a different dataset', async () => {
   const { server, close } = await open('schema');
   try {

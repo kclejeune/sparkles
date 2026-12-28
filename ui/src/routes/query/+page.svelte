@@ -927,10 +927,6 @@
   });
 
   const savedReads = new LatestRun();
-  $effect.pre(() => {
-    void target;
-    return () => savedReads.abortAll();
-  });
   async function openSaved(item: api.StoredQuery) {
     savedOpen = false;
     if (!ds) return;
@@ -1207,10 +1203,12 @@
   let suggestionList = $state<askApi.Suggestion[]>([]);
   let suggestionsError = $state<string | null>(null);
 
+  // Suggestions belong to the dataset's library, independently of the editor draft.
+  const suggestionReads = new LatestRun();
   async function loadSuggestions(name: string) {
-    const owns = savedReads.claim('suggestions');
+    const owns = suggestionReads.claim('suggestions');
     try {
-      const list = await askApi.suggestions(name, savedReads.signal('suggestions'));
+      const list = await askApi.suggestions(name, suggestionReads.signal('suggestions'));
       if (owns() && ds === name) {
         suggestionList = list;
         suggestionsError = null;
@@ -1227,6 +1225,7 @@
     const name = ds;
     suggestionList = [];
     if (name && savedOpen && canAdmin) void loadSuggestions(name);
+    return () => suggestionReads.abortAll();
   });
 
   async function dismissSuggestion(s: askApi.Suggestion) {
@@ -2028,6 +2027,13 @@
   const captureDraft = (): Draft => ({ context: runContext, text: active.query });
   const isCurrentDraft = (draft: Draft) =>
     draft.context === runContext && draft.text === active.query;
+  // Retire the request as soon as its captured draft stops matching. Ignoring
+  // the body alone would still let a late refusal interrupt the next run.
+  $effect.pre(() => {
+    void runContext;
+    void active.query;
+    return () => savedReads.abortAll();
+  });
   let preparing = $state.raw<Draft>();
   const preparingCurrent = $derived(!!preparing && isCurrentDraft(preparing));
   onDestroy(() => (preparing = undefined));

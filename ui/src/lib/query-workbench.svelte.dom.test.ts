@@ -307,6 +307,42 @@ test.each([200, 401])('a delayed saved definition (%i) ends with its caller', as
   }
 });
 
+test.each(['close', 'revision', 'edit', 'switch'])(
+  'a saved definition loses its draft on %s before a replacement run',
+  async (change) => {
+    const server = new QueryServer();
+    const old = server.holdNext('/$/queries/wiki/private-alice');
+    const { close } = await open('?saved=private-alice', server);
+    try {
+      expect(old.signal?.aborted).toBe(false);
+      if (change === 'close')
+        document.querySelector<HTMLButtonElement>('.qtab.active .qtab-x')!.click();
+      if (change === 'revision') app.queryAt = 'commit:2';
+      if (change === 'edit') edit('SELECT ?edited {}');
+      if (change === 'switch') add();
+      await server.settle();
+      expect(old.signal?.aborted).toBe(true);
+      if (change === 'switch') {
+        document.querySelector<HTMLButtonElement>('.qtab-btn')!.click();
+        await server.settle();
+      }
+      runButton()!.click();
+      await server.settle();
+      const [next] = server.runs;
+      expect(next.path).toBe('/wiki/sparql');
+      old.response.resolve(reply({ error: 'refused' }, 401));
+      await server.settle();
+      expect(server.heldReads).toHaveLength(0);
+      expect(next.signal.aborted).toBe(false);
+      next.finish();
+      await server.settle();
+      expect(results()).toContain(next.marker);
+    } finally {
+      await close();
+    }
+  },
+);
+
 test('a definition without a local abort signal still ends with the caller', async () => {
   const { server, close } = await open();
   try {

@@ -727,15 +727,17 @@
   /** Whether a shape would describe a new instance of a class the caller may save, by class. */
   let creatable = $state<Record<string, boolean>>({});
   $effect(() => {
-    const c = selectedClass;
-    const name = ds;
-    if (!c || !name) return;
-    if (untrack(() => creatable[`${name}|${c}`]) !== undefined) return;
+    const target = resourceTarget;
+    // A class selection can survive a branch switch. Wait for the destination
+    // schema to confirm that it still contains the selected class.
+    const iri = schemaFor === schemaSource ? cls?.iri : undefined;
+    if (!iri || !target) return;
+    const key = `${target}|${iri}`;
+    if (untrack(() => creatable[key]) !== undefined) return;
     const ctl = new AbortController();
-    getForm(name, '', { class: c, signal: ctl.signal }).then(
+    getForm(target, '', { class: iri, signal: ctl.signal }).then(
       (m) => {
-        if (!ctl.signal.aborted)
-          creatable[`${name}|${c}`] = m.editable && m.fields.some((f) => f.editable);
+        if (!ctl.signal.aborted) creatable[key] = m.editable && m.fields.some((f) => f.editable);
       },
       () => {},
     );
@@ -4262,12 +4264,14 @@
               <button class="btn sm" onclick={() => focusOn(cls.iri, cls.label)}
                 ><Icon name="graph" size={13} /> Class as graph</button
               >
-              {#if ds && creatable[`${ds}|${cls.iri}`]}
+              {#if ds && creatable[`${resourceTarget}|${cls.iri}`]}
+                {@const params = new URLSearchParams({
+                  class: cls.iri,
+                  ...(overviewBranch ? { branch: overviewBranch } : {}),
+                })}
                 <a
                   class="btn sm"
-                  href="{resolve('/datasets/[name]/edit', { name: ds })}?class={encodeURIComponent(
-                    cls.iri,
-                  )}"
+                  href="{resolve('/datasets/[name]/edit', { name: ds })}?{params}"
                   title="Make a resource of this class in a form generated from its shapes"
                   ><Icon name="plus" size={13} /> New instance</a
                 >
