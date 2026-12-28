@@ -35,7 +35,7 @@ test(
         binary,
         [
           'serve',
-          '--data',
+          '--data-dir',
           directory,
           '--host',
           '127.0.0.1',

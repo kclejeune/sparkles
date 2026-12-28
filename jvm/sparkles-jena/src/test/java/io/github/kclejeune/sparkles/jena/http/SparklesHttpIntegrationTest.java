@@ -21,7 +21,7 @@ class SparklesHttpIntegrationTest {
     @Test @Timeout(40)
     void live_server(@TempDir Path dir) throws Exception {
         var server = new ProcessBuilder(System.getenv("SPARKLES_JVM_HTTP_SERVER"), "serve",
-                "--host", "127.0.0.1", "--port", "0", "--data", dir.toString())
+                "--host", "127.0.0.1", "--port", "0", "--data-dir", dir.toString())
                 .redirectErrorStream(true).start();
         try (var logs = server.inputReader()) {
             var address = Pattern.compile("listening on (http://127[.]0[.]0[.]1:[0-9]+/)");
