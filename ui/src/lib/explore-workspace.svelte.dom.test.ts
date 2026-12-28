@@ -179,6 +179,25 @@ test('a replaced focus cancels both reads and cannot restart details when its ed
   }
 });
 
+test('a superseded schema 401 cannot interrupt the new dataset', async () => {
+  const { server, close } = await open('schema');
+  try {
+    const old = server.find('schema');
+    navigate('notes', '', '', 'schema');
+    await server.settle();
+    const next = server.find('schema');
+    expect(next.target).toBe('notes');
+    expect(old.signal?.aborted).toBe(true);
+    await server.answerOne(old, 401);
+    expect(server.heldReads).toHaveLength(0);
+    expect(next.signal?.aborted).toBe(false);
+    await server.answerOne(next);
+    expect(body()).toContain(next.marker);
+  } finally {
+    await close();
+  }
+});
+
 test('a late schema cannot replace the filtered classes of another branch', async () => {
   const { server, close } = await open('schema');
   try {

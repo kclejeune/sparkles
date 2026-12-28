@@ -2,10 +2,13 @@ import { gen, property } from '@anomaly/tear/pbt';
 import { propTest } from '@anomaly/tear/pbt/vitest';
 import { EditorView } from '@codemirror/view';
 import { expect, test, vi } from 'vitest';
+import { normalizeResult, storedQuery, type SparklesResult } from './api';
+import { encodeHandoff } from './handoff';
+import { LIVE_AFTER_MS } from './live-run.svelte';
 import { app } from './app.svelte';
 import { auth } from './auth.svelte';
 import { draftKey, readDrafts } from './query-drafts';
-import { button, reply, simOptions } from './auth-sim';
+import { button, choose, reply, simOptions } from './auth-sim';
 import { openWorkspace, useWorkspace, WorkspaceServer } from './workspace-sim';
 import Layout from '../routes/query/+layout.svelte';
 import Page from '../routes/query/+page.svelte';
@@ -13,7 +16,10 @@ import Page from '../routes/query/+page.svelte';
 vi.mock('$app/navigation', () => ({
   afterNavigate: vi.fn(),
   goto: vi.fn(),
-  replaceState: async () => {},
+  // A shallow replacement changes the address bar but leaves page.url alone.
+  replaceState: async (url: URL) => {
+    history.replaceState({}, '', url);
+  },
 }));
 const route = { url: new URL('http://localhost/ui/query') };
 vi.mock('$app/state', () => ({
@@ -68,10 +74,31 @@ class QueryServer extends WorkspaceServer {
   runs: Run[] = [];
   catalogStatus?: number;
   catalogReads = 0;
-  saved = Promise.withResolvers<void>();
+  saved = Promise.withResolvers<number>();
+  progress = Promise.withResolvers<Response>();
+  progressSignal?: AbortSignal | null;
+  definitions = 0;
+  checks: string[] = [];
   holdDefinition = false;
   definitionSignal?: AbortSignal | null;
   read(url: URL, text: string, signal: AbortSignal | null) {
+    if (url.pathname.endsWith('/check')) {
+      this.checks.push(url.pathname);
+      return Promise.resolve(reply({ issues: [] }));
+    }
+    if (url.pathname.startsWith('/$/running/') && signal) {
+      this.progressSignal = signal;
+      return this.progress.promise;
+    }
+    if (url.pathname.startsWith('/$/branches/'))
+      return Promise.resolve(
+        reply({
+          branches: [
+            { name: 'main', head: 1 },
+            { name: 'dev', head: 2 },
+          ],
+        }),
+      );
     if (/^\/[^$/]+\/(sparql|queries\/[^$/]+)$/.test(url.pathname)) {
       const run = new Run('row-' + (this.runs.length + 1) + '-end', signal!, text, url.pathname);
       this.runs.push(run);
@@ -93,9 +120,10 @@ class QueryServer extends WorkspaceServer {
             : reply({ queries: [saved] }),
         );
       }
+      this.definitions++;
       this.definitionSignal = signal;
       return this.holdDefinition
-        ? this.saved.promise.then(() => reply(saved))
+        ? this.saved.promise.then((status) => reply(saved, status))
         : Promise.resolve(reply(saved));
     }
   }
@@ -110,9 +138,10 @@ const runButton = () => document.querySelector<HTMLButtonElement>('button.primar
 const add = () =>
   document.querySelector<HTMLButtonElement>('[aria-label="New query tab"]')!.click();
 
-async function open(params = '', server = new QueryServer()) {
-  route.url = new URL('http://localhost/ui/query' + params);
-  const close = await openWorkspace(Layout, Page, server);
+async function open(params = '', server = new QueryServer(), beforeMount?: () => void) {
+  history.replaceState({}, '', '/ui/query' + params);
+  route.url = new URL(location.href);
+  const close = await openWorkspace(Layout, Page, server, beforeMount);
   return { server, close };
 }
 
@@ -251,7 +280,7 @@ test('a late refusal of a cancelled request cannot interrupt a replacement run',
   }
 });
 
-test('a saved link opens after the access check, and a delayed definition ends with its caller', async () => {
+test.each([200, 401])('a delayed saved definition (%i) ends with its caller', async (status) => {
   const server = new QueryServer();
   server.holdDefinition = true;
   const { close } = await open('?saved=private-alice', server);
@@ -260,11 +289,197 @@ test('a saved link opens after the access check, and a delayed definition ends w
     server.caller = { name: 'bob', grant: 'read' };
     await server.recheck();
     expect(server.definitionSignal?.aborted).toBe(true);
-    route.url = new URL('http://localhost/ui/query');
+    expect(route.url.searchParams.get('saved')).toBe('private-alice');
+    expect(new URL(location.href).searchParams.has('saved')).toBe(false);
     await server.confirm();
-    server.saved.resolve();
+    runButton()!.click();
+    await server.settle();
+    server.saved.resolve(status);
+    await server.settle();
+    expect(server.heldReads).toHaveLength(0);
+    expect(server.runs[0].signal.aborted).toBe(false);
+    server.runs[0].finish();
     await server.settle();
     expect(document.body.innerHTML).not.toMatch(/private-alice|urn:alice/);
+  } finally {
+    await close();
+  }
+});
+
+test('a definition without a local abort signal still ends with the caller', async () => {
+  const { server, close } = await open();
+  try {
+    server.holdDefinition = true;
+    const read = storedQuery('wiki', 'private-alice');
+    await server.settle();
+    expect(server.definitions).toBe(1);
+    server.caller = { name: 'bob', grant: 'read' };
+    await server.recheck();
+    await server.confirm();
+    server.saved.resolve(401);
+    await expect(read).rejects.toMatchObject({ status: 401 });
+    await server.settle();
+    expect(server.heldReads).toHaveLength(0);
+    expect(runButton()).toBeTruthy();
+  } finally {
+    await close();
+  }
+});
+
+test('a saved link is consumed once across a same-caller recheck', async () => {
+  const { server, close } = await open('?ds=wiki&saved=private-alice');
+  try {
+    expect(server.definitions).toBe(1);
+    expect(document.querySelectorAll('.qtab')).toHaveLength(1);
+    expect(route.url.searchParams.has('saved')).toBe(true);
+    expect(new URL(location.href).searchParams.has('saved')).toBe(false);
+    await server.recheck();
+    await server.confirm();
+    expect(document.querySelectorAll('.qtab')).toHaveLength(1);
+    expect(button('Run saved query')).toBeTruthy();
+    expect(server.definitions).toBe(2); // only the restored tab's definition
+  } finally {
+    await close();
+  }
+});
+
+test('a cancelled live plan cannot recheck the caller when its progress stream answers 401', async () => {
+  const { server, close } = await open('', new QueryServer(), () =>
+    localStorage.setItem('sparkles.lint', 'false'),
+  );
+  try {
+    runButton()!.click();
+    await server.settle();
+    vi.advanceTimersByTime(LIVE_AFTER_MS);
+    await server.settle();
+    expect(server.progressSignal?.aborted).toBe(false);
+    button('Cancel')!.click();
+    await server.settle();
+    expect(server.progressSignal?.aborted).toBe(true);
+    runButton()!.click();
+    await server.settle();
+    server.progress.resolve(reply({ error: 'refused' }, 401));
+    await server.settle();
+    expect(server.heldReads).toHaveLength(0);
+    expect(server.runs[1].signal.aborted).toBe(false);
+    server.runs[1].finish();
+    server.runs[0].finish();
+    await server.settle();
+    expect(results()).toContain(server.runs[1].marker);
+  } finally {
+    await close();
+  }
+});
+
+function queueTurn() {
+  app.queryBranch = 'dev';
+  const query = 'SELECT ?privateAlice {}';
+  app.pendingQuery = {
+    query,
+    question: { question: 'private Alice question', original: query },
+    result: normalizeResult({
+      queryType: 'SELECT',
+      vars: ['privateAlice'],
+      rows: [[{ type: 'literal', value: 'private Alice row' }]],
+    } as SparklesResult),
+  };
+}
+
+test('a pending Ask result belongs to the caller awaiting branch confirmation', async () => {
+  const server = new QueryServer();
+  server.holding = true;
+  server.honorsAbort = false;
+  const { close } = await open('?ds=wiki&branch=dev', server, queueTurn);
+  try {
+    expect(server.branchReads).toBe(1);
+    expect(runButton()).toBeNull();
+    server.caller = { name: 'bob', grant: 'read' };
+    await server.recheck();
+    await server.confirm();
+    server.releaseAll();
+    await server.settle();
+    expect(runButton()).toBeTruthy();
+    expect(document.body.textContent).not.toContain('private Alice');
+    expect(localStorage.getItem(draftKey('wiki', 'dev', auth.caller!))).not.toContain(
+      'privateAlice',
+    );
+    expect(app.pendingQuery).toBeNull();
+  } finally {
+    await close();
+  }
+});
+
+test('a handoff with no URL selectors waits for the branch it will open', async () => {
+  const server = new QueryServer();
+  server.holding = true;
+  const { close } = await open('', server, queueTurn);
+  try {
+    expect(server.branchReads).toBe(1);
+    expect(runButton()).toBeNull();
+    server.releaseAll();
+    await server.settle();
+    expect(results()).toContain('private Alice row');
+  } finally {
+    await close();
+  }
+});
+
+test('a fragment handoff checks its branch before sending its query for validation', async () => {
+  const server = new QueryServer();
+  server.holding = true;
+  const link = encodeHandoff({ dataset: 'wiki', branch: 'dev', query: 'SELECT ?fromLink {}' });
+  const { close } = await open('?ds=wiki#ask=' + link, server);
+  try {
+    expect(server.branchReads).toBe(1);
+    expect(server.checks).toEqual([]);
+    expect(runButton()).toBeNull();
+    server.releaseAll();
+    await server.settle();
+    expect(server.checks).toEqual(['/wiki@dev/check']);
+    expect(document.querySelector('.cm-content')?.textContent).toContain('fromLink');
+    expect(location.hash).toBe('');
+    expect(server.runs).toHaveLength(0);
+  } finally {
+    await close();
+  }
+});
+
+test('a handoff for another branch cannot populate main', async () => {
+  const { close } = await open('?ds=wiki', new QueryServer(), queueTurn);
+  try {
+    expect(app.queryBranch).toBe('');
+    expect(runButton()).toBeTruthy();
+    expect(document.body.textContent).not.toContain('private Alice');
+    expect(app.pendingQuery).toBeNull();
+  } finally {
+    await close();
+  }
+});
+
+test('the branch selector and a recheck both require the selected branch grant', async () => {
+  const { server, close } = await open('?ds=wiki');
+  try {
+    document.querySelector<HTMLButtonElement>('.options-toggle')!.click();
+    await server.settle();
+    server.holding = true;
+    choose(document.querySelector('select[aria-label="Branch"]'), 1);
+    await server.settle();
+    expect(server.branchReads).toBe(1);
+    expect(runButton()).toBeNull();
+    server.releaseAll();
+    await server.settle();
+    expect(app.queryBranch).toBe('dev');
+    expect(route.url.searchParams.get('branch')).toBeNull();
+    expect(new URL(location.href).searchParams.get('branch')).toBe('dev');
+    edit('SELECT ?privateBranch {}');
+    await server.settle();
+    server.branches.dev = 'none';
+    await server.recheck();
+    await server.confirm();
+    expect(server.branchReads).toBe(2);
+    expect(document.body.textContent).toContain('No read access');
+    expect(document.body.textContent).not.toContain('privateBranch');
+    expect(runButton()).toBeNull();
   } finally {
     await close();
   }
@@ -447,6 +662,8 @@ propTest(
               states.clear();
               break;
             case 'branch':
+              // Entering dev unmounts the workspace during its grant check.
+              if (!app.queryBranch) states.clear();
               for (const t of states.values())
                 if (t.pending) {
                   delete t.pending;

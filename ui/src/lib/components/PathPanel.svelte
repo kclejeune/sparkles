@@ -280,9 +280,9 @@
     if (!result) return;
     const pinned = result.commit != null ? 'commit:' + result.commit : result.at;
     if (onopenquery) return onopenquery(result.query, pinned);
-    app.pendingQuery = { query: result.query, title: 'Paths' };
     const params = resourceParams(ds, '', graph, pinned);
     params.delete('iri');
+    app.pendingQuery = { query: result.query, title: 'Paths', destination: params };
     void goto(resolve('/query') + '?' + params);
   }
 

@@ -59,6 +59,7 @@ class AuthStore {
     setAuthHooks({
       csrf: () => this.who?.csrfToken,
       unauthorized: () => this.unauthorized(),
+      tenure: () => this.tenure,
       ready: () => this.ensure(),
     });
   }

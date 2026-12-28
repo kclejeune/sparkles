@@ -700,6 +700,7 @@ async function toError(res: Response, maxBytes?: number): Promise<ApiError> {
 const authHooks: {
   csrf: () => string | undefined;
   unauthorized: () => Promise<void> | void;
+  tenure?: () => AbortSignal;
   ready: () => Promise<void>;
 } = {
   csrf: () => undefined,
@@ -709,6 +710,21 @@ const authHooks: {
 
 export function setAuthHooks(h: Partial<typeof authHooks>) {
   Object.assign(authHooks, h);
+}
+
+/**
+ * A queued 401 from a retired workspace read must not recheck the replacement
+ * view's caller. Consent checks outside the workspace may still need a refusal
+ * after cancellation, so keep this policy local to these reads.
+ */
+export function workspaceRead(signal?: AbortSignal) {
+  const tenure = authHooks.tenure?.();
+  return {
+    signal,
+    onUnauthorized: () => {
+      if (!signal?.aborted && !tenure?.aborted) return authHooks.unauthorized();
+    },
+  };
 }
 
 /**
@@ -938,7 +954,7 @@ export type FormatResult = {
  * formatter refuses its own output (`unsafe-format`, `unstable-format`, `unsupported-syntax`).
  */
 export const format = (req: FormatRequest, signal?: AbortSignal) =>
-  json<FormatResult>('/$/format', { ...jsonBody(req), signal });
+  json<FormatResult>('/$/format', { ...jsonBody(req), ...workspaceRead(signal) });
 
 export type LintSeverity = 'error' | 'warning' | 'info' | 'hint';
 
@@ -983,7 +999,7 @@ export type LintResult = {
  * server turned formatting off.
  */
 export const lint = (req: LintRequest, signal?: AbortSignal) =>
-  json<LintResult>('/$/lint', { ...jsonBody(req), signal });
+  json<LintResult>('/$/lint', { ...jsonBody(req), ...workspaceRead(signal) });
 
 // --- datasets -----------------------------------------------------------------
 
@@ -1024,9 +1040,9 @@ export const datasetStats = (
   onUnauthorized?: () => void,
 ) =>
   json<DatasetStats>(`/$/stats/${enc(ds)}${at ? `?at=${enc(at)}` : ''}`, {
-    signal,
+    ...workspaceRead(signal),
+    ...(onUnauthorized ? { onUnauthorized } : {}),
     retry,
-    onUnauthorized,
   });
 
 export const compact = (ds: string, beforeSend?: () => void) =>
@@ -1308,9 +1324,7 @@ function schemaParams(opts: SchemaOptions, cursor?: string): string {
 
 /** `GET /$/schema/{ds}`: the report with the first page of classes and predicates. */
 export const schemaSummary = (ds: string, opts: SchemaOptions = {}) =>
-  json<SchemaSummary>(`/$/schema/${enc(ds)}${schemaParams(opts)}`, {
-    signal: opts.signal,
-  });
+  json<SchemaSummary>(`/$/schema/${enc(ds)}${schemaParams(opts)}`, workspaceRead(opts.signal));
 
 /** One page of `GET /$/schema/{ds}/classes|predicates` after `cursor`. */
 export function schemaPage<K extends 'classes' | 'predicates'>(
@@ -1319,9 +1333,10 @@ export function schemaPage<K extends 'classes' | 'predicates'>(
   cursor: string,
   opts: SchemaOptions = {},
 ): Promise<Page<K extends 'classes' ? SchemaClass : SchemaPredicate>> {
-  return json(`/$/schema/${enc(ds)}/${list}${schemaParams(opts, cursor)}`, {
-    signal: opts.signal,
-  });
+  return json(
+    `/$/schema/${enc(ds)}/${list}${schemaParams(opts, cursor)}`,
+    workspaceRead(opts.signal),
+  );
 }
 
 /**
@@ -1530,11 +1545,7 @@ export async function queryWithReplay(
           ...(stored && input.owner ? { 'Sparkles-Query-Owner': input.owner } : {}),
         },
         body: payload,
-        signal,
-        // A queued refusal of a retired read must not reset its replacement's workspace.
-        onUnauthorized: () => {
-          if (!signal?.aborted) return authHooks.unauthorized();
-        },
+        ...workspaceRead(signal),
         beforeSend: opts.beforeSend,
       },
       maxBytes,
@@ -1703,7 +1714,7 @@ export async function queryRaw(
     method: 'POST',
     headers: { 'Content-Type': 'application/sparql-query', Accept: accept },
     body: sparql,
-    signal: opts.signal,
+    ...workspaceRead(opts.signal),
   });
   return res.blob();
 }
@@ -1776,7 +1787,7 @@ export function explain(
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ query: sparql }).toString(),
-    signal: opts.signal,
+    ...workspaceRead(opts.signal),
   });
 }
 
@@ -2452,7 +2463,7 @@ export async function queryReasoningStatus(
   signal?: AbortSignal,
 ): Promise<QueryReasoningConfig | null> {
   try {
-    return await json<QueryReasoningConfig>(`/$/reason/${enc(ds)}/query`, { signal });
+    return await json<QueryReasoningConfig>(`/$/reason/${enc(ds)}/query`, workspaceRead(signal));
   } catch (e) {
     if (e instanceof ApiError && (e.status === 404 || e.status === 501)) return null;
     throw e;
@@ -2756,7 +2767,7 @@ export function commits(
   if (opts.before != null) p.set('before', String(opts.before));
   const qs = p.toString();
   return json<CommitPage>(`/$/commits/${enc(ds)}${qs ? `?${qs}` : ''}`, {
-    signal: opts.signal,
+    ...workspaceRead(opts.signal),
     cache: 'no-store',
   });
 }
@@ -2860,10 +2871,10 @@ export const branches = (
   onUnauthorized?: () => void,
 ) =>
   json<BranchList>(`/$/branches/${enc(ds)}`, {
-    signal,
+    ...workspaceRead(signal),
+    ...(onUnauthorized ? { onUnauthorized } : {}),
     retry,
     beforeSend,
-    onUnauthorized,
     cache: 'no-store',
   });
 
@@ -3202,7 +3213,7 @@ export const geoConvert = (literals: { value: string; datatype: string }[], sign
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ literals }),
-    signal,
+    ...workspaceRead(signal),
   });
 
 // --- full-text search --------------------------------------------------------------
@@ -3245,7 +3256,7 @@ export async function textStatus(
   retry?: PollRetry,
 ): Promise<TextStatus | null> {
   const body = await json<TextStatus | { enabled: false }>(`/$/text/${enc(ds)}`, {
-    signal,
+    ...workspaceRead(signal),
     retry,
     cache: 'no-store',
   });
@@ -3575,7 +3586,7 @@ export type SnapshotList = {
 
 /** `GET /$/snapshots/{ds}`, sorted by commit then name. */
 export const snapshots = (ds: string, signal?: AbortSignal) =>
-  json<SnapshotList>(`/$/snapshots/${enc(ds)}`, { signal, cache: 'no-store' });
+  json<SnapshotList>(`/$/snapshots/${enc(ds)}`, { ...workspaceRead(signal), cache: 'no-store' });
 
 /**
  * `POST /$/snapshots/{ds}`: pin `at` (default the head) as `name`. `expires` is an RFC 3339
@@ -3730,14 +3741,12 @@ export function diffGroups(
 ): Promise<GroupedDiff> {
   const p = diffParams({ ...opts, quads: false });
   p.set('group', 'class');
-  return json<GroupedDiff>(`/${enc(ds)}/diff?${p}`, { signal: opts.signal });
+  return json<GroupedDiff>(`/${enc(ds)}/diff?${p}`, workspaceRead(opts.signal));
 }
 
 export function diff(ds: string, opts: DiffOptions = {}): Promise<Diff> {
   const qs = diffParams(opts).toString();
-  return json<Diff>(`/${enc(ds)}/diff${qs ? `?${qs}` : ''}`, {
-    signal: opts.signal,
-  });
+  return json<Diff>(`/${enc(ds)}/diff${qs ? `?${qs}` : ''}`, workspaceRead(opts.signal));
 }
 
 /** `POST /{ds}/sparql/diff`: the rows a SELECT query returns at one state and not the other. */
@@ -3785,7 +3794,7 @@ export async function sparqlDiff(ds: string, opts: SparqlDiffOptions): Promise<S
       method: 'POST',
       headers: { 'Content-Type': 'application/sparql-query', Accept: 'application/json' },
       body: opts.query,
-      signal: opts.signal,
+      ...workspaceRead(opts.signal),
     },
     RESULT_BYTES,
   );
@@ -3859,7 +3868,7 @@ export function historyChanges(ds: string, opts: HistoryOptions = {}): Promise<H
   if (opts.limit != null) p.set('limit', String(opts.limit));
   const qs = p.toString();
   return json<HistoryChanges>(`/${enc(ds)}/history${qs ? `?${qs}` : ''}`, {
-    signal: opts.signal,
+    ...workspaceRead(opts.signal),
     cache: 'no-store',
   });
 }
@@ -4347,7 +4356,7 @@ export function schemaProfilesPath(ds: string, opts: ProfileOptions = {}): strin
 
 export const schemaProfiles = (ds: string, opts: ProfileOptions = {}) =>
   json<ClassProfiles>(schemaProfilesPath(ds, opts), {
-    signal: opts.signal,
+    ...workspaceRead(opts.signal),
     cache: 'no-store',
   });
 
@@ -4429,7 +4438,7 @@ export type GroupsAnswer = {
 };
 
 export const graphGroups = (ds: string, req: GroupsRequest, signal?: AbortSignal) =>
-  json<GroupsAnswer>(`/$/graph/${enc(ds)}/groups`, { ...jsonBody(req), signal });
+  json<GroupsAnswer>(`/$/graph/${enc(ds)}/groups`, { ...jsonBody(req), ...workspaceRead(signal) });
 
 // ------------------------------------------------------------------- facets ------
 
@@ -4505,7 +4514,10 @@ export function graphFacets(
     p.set('reasoningProfile', opts.reasoningProfile);
   const q = p.size ? `?${p}` : '';
   const name = at < 0 ? target : target.slice(0, at);
-  return json<FacetsAnswer>(`/$/graph/${enc(name)}/facets${q}`, { ...jsonBody(req), signal });
+  return json<FacetsAnswer>(`/$/graph/${enc(name)}/facets${q}`, {
+    ...jsonBody(req),
+    ...workspaceRead(signal),
+  });
 }
 
 /** One difference of a field between two reports: a value, or members of a list. */
@@ -4561,7 +4573,7 @@ export function schemaDiffPath(ds: string, opts: SchemaDiffOptions): string {
 
 export const schemaDiff = (ds: string, opts: SchemaDiffOptions) =>
   json<SchemaDiff>(schemaDiffPath(ds, opts), {
-    signal: opts.signal,
+    ...workspaceRead(opts.signal),
     cache: 'no-store',
   });
 
@@ -4635,7 +4647,7 @@ export async function storedQueryCatalog(
   beforeSend?: () => void,
 ): Promise<StoredQueryCatalog> {
   const body = await json<StoredQueryCatalog>(`/$/queries/${enc(ds)}`, {
-    signal,
+    ...workspaceRead(signal),
     beforeSend,
     cache: 'no-store',
   });
@@ -4653,7 +4665,7 @@ export const storedQuery = (
 ) =>
   json<StoredQuery>(
     `/$/queries/${enc(ds)}/${enc(name)}${opts.version == null ? '' : `?version=${opts.version}`}`,
-    { signal: opts.signal, beforeSend: opts.beforeSend, cache: 'no-store' },
+    { ...workspaceRead(opts.signal), beforeSend: opts.beforeSend, cache: 'no-store' },
   );
 
 export const putStoredQuery = (ds: string, name: string, def: StoredDefinition) =>

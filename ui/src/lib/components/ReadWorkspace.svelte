@@ -1,16 +1,20 @@
 <script lang="ts">
-  import { page } from '$app/state';
   import type { Snippet } from 'svelte';
-  import { app } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
-  import { branchParam } from '$lib/branches';
   import { branchAccess } from '$lib/workbench/access.svelte';
 
-  let { children }: { children: Snippet } = $props();
-  const name = $derived(page.url.searchParams.get('ds') || app.current);
+  let {
+    children,
+    name,
+    branch,
+  }: {
+    children: Snippet;
+    name: string | null;
+    branch: string | null;
+  } = $props();
   const access = branchAccess(
     () => name ?? '',
-    () => (auth.serverAdmin ? null : branchParam(page.url.searchParams.get('branch'))),
+    () => (auth.serverAdmin ? null : branch),
   );
 </script>
 

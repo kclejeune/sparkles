@@ -7,6 +7,7 @@ import {
   planFormatProblem,
   planOf,
   request,
+  workspaceRead,
   type CursorPlan,
   type PlanNode,
 } from './api';
@@ -216,7 +217,7 @@ export async function followProgress(
       const res = await request(path, {
         headers: { Accept: 'text/event-stream' },
         cache: 'no-store',
-        signal,
+        ...workspaceRead(signal),
       });
       // a server without progress answers this route with JSON
       if (!res.headers.get('Content-Type')?.includes('text/event-stream')) {

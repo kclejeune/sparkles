@@ -1,6 +1,6 @@
 <script lang="ts">
   import { afterNavigate, goto } from '$app/navigation';
-  import type { ReadonlyURLSearchParams } from '$app/state';
+  import { getQueryScope } from './scope';
   import { page } from '$app/state';
   import { resolve } from '$app/paths';
   import { address, replaceAddress } from '$lib/address';
@@ -161,7 +161,7 @@
     type TabCheck,
     type TabQuestion,
   } from '$lib/ask';
-  import { askPayload, decodeHandoff, type Handoff } from '$lib/handoff';
+  import type { Handoff } from '$lib/handoff';
   import { parseCompact } from '$lib/compact';
   import TermView from '$components/TermView.svelte';
   import GraphListView, { type ListRow } from '$components/GraphListView.svelte';
@@ -267,14 +267,8 @@
   const previousDataset = app.current;
   const urlParams = page.url.searchParams;
   const fromUrl = urlParams.has('at') || urlParams.has('from') || urlParams.has('against');
-  if (fromUrl || urlParams.has('ds') || urlParams.has('branch')) readScope(urlParams);
-
-  function readScope(params: ReadonlyURLSearchParams) {
-    const urlDs = params.get('ds');
-    if (urlDs && urlDs !== app.current) app.setDataset(urlDs);
-    app.queryBranch = branchParam(params.get('branch')) ?? '';
-    app.queryAt = params.get('at') ?? '';
-  }
+  const readScope = getQueryScope();
+  const initialLink = readScope();
 
   // The layout mounts only for a confirmed reader. Never restore an unowned
   // browser draft (which may contain a private saved query) into a signed-in session.
@@ -773,12 +767,14 @@
     const name = ds;
     branchList = null;
     if (!name) return;
+    const ctl = new AbortController();
     api
-      .branches(name)
+      .branches(name, ctl.signal)
       .then((l) => {
-        if (ds === name) branchList = l.branches;
+        if (!ctl.signal.aborted && ds === name) branchList = l.branches;
       })
       .catch(() => {});
+    return () => ctl.abort();
   });
   /** Named snapshots of the dataset, offered in the `at` field. */
   let snapshotNames = $state<string[]>([]);
@@ -786,12 +782,14 @@
     const name = target;
     snapshotNames = [];
     if (!name) return;
+    const ctl = new AbortController();
     api
-      .snapshots(name)
+      .snapshots(name, ctl.signal)
       .then((l) => {
-        if (target === name) snapshotNames = l.snapshots.map((s) => s.ref);
+        if (!ctl.signal.aborted && target === name) snapshotNames = l.snapshots.map((s) => s.ref);
       })
       .catch(() => {});
+    return () => ctl.abort();
   });
   /**
    * `reasoning=` from the selector: none for the dataset's default, and `false` for Off,
@@ -1207,7 +1205,7 @@
   async function loadSuggestions(name: string) {
     const owns = savedReads.claim('suggestions');
     try {
-      const list = await askApi.suggestions(name);
+      const list = await askApi.suggestions(name, savedReads.signal('suggestions'));
       if (owns() && ds === name) {
         suggestionList = list;
         suggestionsError = null;
@@ -1832,9 +1830,9 @@
   /** Open a handoff link's payload (`#ask=`): re-check it, never run it. */
   async function openHandoff(h: Handoff) {
     const name = h.dataset;
-    if (app.datasets.some((d) => d.name === name) || !app.datasetsLoaded) app.setDataset(name);
-    if (h.branch) app.queryBranch = h.branch === MAIN ? '' : h.branch;
-    if (h.atCommit != null) app.queryAt = `commit:${h.atCommit}`;
+    const draft = captureDraft();
+    const owns = savedReads.claim('handoff');
+    const current = () => owns() && isCurrentDraft(draft);
     const q: TabQuestion = {
       question: h.question,
       explanation: h.explanation,
@@ -1848,18 +1846,21 @@
     }
     let check: TabCheck;
     try {
-      const result = await askApi.checkQuery(onBranch(name, branchParam(h.branch ?? '')), h.query, {
+      const result = await askApi.checkQuery(onBranch(name, h.branch), h.query, {
+        signal: savedReads.signal('handoff'),
         terms: true,
         explain: true,
         ...helperSettings(),
         ...(h.atCommit != null ? { atCommit: h.atCommit } : {}),
       });
+      if (!current()) return;
       if (isNotAQuery(result)) {
         refuseLink();
         return;
       }
       check = { text: h.query, result };
     } catch (e) {
+      if (!current()) return;
       check = { text: h.query, error: api.errorMessage(e) };
     }
     openQuestion(q, h.query);
@@ -1867,11 +1868,12 @@
     remember(name, q, h.query);
   }
 
-  /** Remove the fragment from the address without a navigation. */
-  function dropFragment() {
+  function openLink(link: Handoff | Error) {
     const url = address();
     url.hash = '';
     replaceAddress(url);
+    if (link instanceof Error) linkNotice = link.message;
+    else void openHandoff(link);
   }
 
   function refuseLink() {
@@ -3079,7 +3081,8 @@
   // the router takes a new address once the first navigation has finished
   let mounted = $state(false);
   function openSavedLink(name: string) {
-    const url = new URL(page.url.href);
+    const url = address();
+    if (url.searchParams.get('saved') !== name) return;
     url.searchParams.delete('saved');
     replaceAddress(url);
     void openSaved({ name } as api.StoredQuery);
@@ -3090,7 +3093,7 @@
     void tick().then(() => {
       if (!current || mounted) return;
       mounted = true;
-      const savedName = urlParams.get('saved');
+      const savedName = address().searchParams.get('saved');
       if (savedName) openSavedLink(savedName);
     });
     return () => {
@@ -3108,11 +3111,15 @@
     const params = page.url.searchParams;
     const reused = from?.route.id === to.route.id;
     if (reused) {
-      readScope(params);
+      const link = readScope();
       timeFrom = params.get('from') ?? '';
       timeAgainst = params.get('against') ?? '';
       compare = !!(timeFrom || timeAgainst);
       timeOpen = !!app.queryAt || compare;
+      if (link) {
+        void tick().then(() => openLink(link));
+        return;
+      }
     }
     // `saved` is used once. The address no longer has it after that, but `page.url` does.
     const savedName = to.url.searchParams.get('saved');
@@ -3726,8 +3733,9 @@
   onMount(() => {
     webglOk = hasWebGL2();
     // A pinned Ask turn provides its own preview, results or save dialog.
-    const askHandoff = !!app.pendingQuery?.question;
-    if (app.pendingQuery) {
+    const handoff = app.takePendingQuery();
+    const askHandoff = !!handoff?.question;
+    if (handoff) {
       const {
         query,
         title,
@@ -3736,8 +3744,7 @@
         ask: text,
         saveExample: saveFlag,
         pattern: build,
-      } = app.pendingQuery;
-      app.pendingQuery = null;
+      } = handoff;
       if (text) {
         askThread.show(text);
       } else if (saveFlag && question) {
@@ -3758,16 +3765,7 @@
         }
       }
     }
-    // a handoff link: read the fragment once and drop it, so a reload does not open it again
-    const payload = askPayload(location.hash);
-    if (payload != null) {
-      dropFragment();
-      try {
-        void openHandoff(decodeHandoff(payload));
-      } catch (e) {
-        linkNotice = (e as Error).message;
-      }
-    }
+    if (initialLink) openLink(initialLink);
     const onKey = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement | null;
       if (e.defaultPrevented || el?.closest?.('dialog')) return;
@@ -3803,7 +3801,7 @@
     window.addEventListener('keydown', onKey);
     document.addEventListener('mousedown', onDoc);
     // a link with a commit reads it
-    if (fromUrl && !askHandoff && !urlParams.has('saved')) readHistoryLink();
+    if (fromUrl && !initialLink && !askHandoff && !urlParams.has('saved')) readHistoryLink();
     return () => {
       window.removeEventListener('keydown', onKey);
       document.removeEventListener('mousedown', onDoc);

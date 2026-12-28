@@ -26,7 +26,7 @@ export class WorkspaceServer extends SimServer {
     const method = init.method ?? 'GET';
     if (
       method !== 'GET' &&
-      !(method === 'POST' && /\/(sparql|shacl|queries\/[^/]+)$/.test(url.pathname))
+      !(method === 'POST' && /\/(sparql|shacl|check|queries\/[^/]+)$/.test(url.pathname))
     )
       this.faults.push(`${method} ${path}`);
     if (init.signal?.aborted) return Promise.reject(init.signal.reason);
@@ -80,6 +80,7 @@ export async function openWorkspace(
   Layout: Component<{ children: Snippet }>,
   Page: Component,
   server: WorkspaceServer,
+  beforeMount?: () => void,
 ) {
   document.body.replaceChildren();
   localStorage.clear();
@@ -89,6 +90,7 @@ export async function openWorkspace(
   app.queryBranch = app.queryAt = '';
   vi.stubGlobal('fetch', server.handle);
   await signIn(server);
+  beforeMount?.();
   const component = mount(Fixture, { target: document.body, props: { Layout, Page } });
   await server.settle();
   return async () => {

@@ -1,6 +1,7 @@
 // Global UI state (Svelte 5 runes in a module).
 import * as api from './api';
 import { auth } from './auth.svelte';
+import { branchParam } from './branches';
 import type { PollRetry } from './poll';
 import type { TabQuestion } from './ask';
 import { WELL_KNOWN, type PrefixMap } from './rdf';
@@ -13,6 +14,19 @@ function savedTheme(): Theme {
   const value = loadRaw('sparkles.theme');
   return value === 'light' || value === 'dark' ? value : 'system';
 }
+
+type PendingQuery = {
+  destination?: URLSearchParams;
+  query: string;
+  title?: string;
+  question?: TabQuestion;
+  result?: api.SparklesResult;
+  ask?: string;
+  /** Open the Pattern pane on the query. */
+  pattern?: boolean;
+  /** Open the Save as example dialog for the question and its query. */
+  saveExample?: boolean;
+};
 
 class AppState {
   #datasets = $state<api.DatasetInfo[]>([]);
@@ -66,17 +80,50 @@ class AppState {
    * A query another page wants opened in a new Query tab, or with `ask` a question for the
    * Ask bar.
    */
-  pendingQuery = $state<{
-    query: string;
-    title?: string;
-    question?: TabQuestion;
-    result?: api.SparklesResult;
-    ask?: string;
-    /** Open the Pattern pane on the query. */
-    pattern?: boolean;
-    /** Open the Save as example dialog for the question and its query. */
-    saveExample?: boolean;
-  } | null>(null);
+  #handoff?: {
+    payload: PendingQuery;
+    dataset: string | null;
+    branch: string | null;
+    at: string;
+    tenure: AbortSignal;
+  };
+
+  #discard = () => {
+    this.#handoff?.tenure.removeEventListener('abort', this.#discard);
+    this.#handoff = undefined;
+  };
+
+  set pendingQuery(payload: PendingQuery | null) {
+    this.#discard();
+    if (!payload || !auth.caller) return;
+    // Links carry their own destination. Other producers set the selectors
+    // before navigating. Neither may lend a result to a later caller.
+    const { destination } = payload;
+    this.#handoff = {
+      payload,
+      dataset: destination ? destination.get('ds') : this.current,
+      branch: branchParam(destination ? destination.get('branch') : this.queryBranch),
+      at: destination ? (destination.get('at') ?? '') : this.queryAt,
+      tenure: auth.tenure,
+    };
+    auth.tenure.addEventListener('abort', this.#discard, { once: true });
+  }
+
+  get pendingQuery(): PendingQuery | null {
+    const h = this.#handoff;
+    return h &&
+      h.dataset === this.current &&
+      h.branch === branchParam(this.queryBranch) &&
+      h.at === this.queryAt
+      ? h.payload
+      : null;
+  }
+
+  takePendingQuery() {
+    const payload = this.pendingQuery;
+    this.#discard();
+    return payload;
+  }
 
   /** The state the Query page reads (`at=`): empty for the head. */
   queryAt = $state('');

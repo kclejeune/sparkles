@@ -799,20 +799,17 @@ ex:PersonShape a sh:NodeShape ;
 
   function queryPredicate(iri: string) {
     const q = `SELECT ?s ?o\nWHERE {\n  ?s <${iri}> ?o\n}\nLIMIT 100`;
-    openInQuery(q);
+    openQuery(q);
   }
   function queryClass(iri: string) {
-    openInQuery(`SELECT ?s\nWHERE {\n  ?s a <${iri}>\n}\nLIMIT 100`);
-  }
-  function openInQuery(q: string) {
-    app.pendingQuery = { query: q };
-    openQuery();
+    openQuery(`SELECT ?s\nWHERE {\n  ?s a <${iri}>\n}\nLIMIT 100`);
   }
   /** The query page, on this dataset and branch. */
-  function openQuery() {
+  function openQuery(query?: string) {
     app.setDataset(name);
     app.queryBranch = branch ?? '';
     app.queryAt = readAt;
+    if (query) app.pendingQuery = { query };
     goto(resolve('/query'));
   }
   const explore = (iri: string) =>
@@ -966,7 +963,7 @@ ex:PersonShape a sh:NodeShape ;
           class="lbl">Refresh</span
         >
       </button>
-      <button class="btn" data-primary onclick={openQuery}
+      <button class="btn" data-primary onclick={() => openQuery()}
         ><Icon name="query" size={14} /> Query</button
       >
       <a class="btn" data-primary href={explore('')}><Icon name="explore" size={14} /> Explore</a>

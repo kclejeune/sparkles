@@ -3,7 +3,7 @@
 // the server a question, the assistant settings and the history of asked questions.
 
 import { RESULT_BYTES } from './query-stream';
-import { json, normalizeResult, request, type SparklesResult } from './api';
+import { json, normalizeResult, request, workspaceRead, type SparklesResult } from './api';
 
 const enc = encodeURIComponent;
 
@@ -66,7 +66,10 @@ export type CheckOptions = {
 /** Check a query against the caller's view without running it. `ds` may name a branch. */
 export function checkQuery(ds: string, query: string, opts: CheckOptions = {}) {
   const { signal, ...rest } = opts;
-  return json<CheckResult>(`/${enc(ds)}/check`, post({ query, ...rest }, signal));
+  return json<CheckResult>(`/${enc(ds)}/check`, {
+    ...post({ query, ...rest }),
+    ...workspaceRead(signal),
+  });
 }
 
 /** `POST /{ds}/sparql/diagnose`: why a query has no solutions (MCP `why_empty`). */
@@ -102,7 +105,10 @@ export function diagnoseQuery(
   } = {},
 ) {
   const { signal, ...rest } = opts;
-  return json<Diagnosis>(`/${enc(ds)}/sparql/diagnose`, post({ query, ...rest }, signal));
+  return json<Diagnosis>(`/${enc(ds)}/sparql/diagnose`, {
+    ...post({ query, ...rest }),
+    ...workspaceRead(signal),
+  });
 }
 
 /** `proposed`: a branch asserts the fact and `main` does not. */
@@ -248,7 +254,7 @@ export const suggestExample = (
 
 export async function suggestions(ds: string, signal?: AbortSignal): Promise<Suggestion[]> {
   const body = await json<{ suggestions: Suggestion[] }>(`/$/queries/${enc(ds)}/suggestions`, {
-    signal,
+    ...workspaceRead(signal),
     cache: 'no-store',
   });
   return body?.suggestions ?? [];

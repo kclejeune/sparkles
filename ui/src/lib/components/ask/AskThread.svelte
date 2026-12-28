@@ -82,7 +82,9 @@
       });
     }
     if (askThread.openInQuery({ query, question, save, result })) return;
+    const destination = turnParams(ds, t);
     app.pendingQuery = {
+      destination,
       query,
       title: questionTitle(t.question),
       result,
@@ -90,7 +92,7 @@
       ...(save ? { saveExample: true } : {}),
     };
     if (!compact) askThread.open = false;
-    void goto(`${resolve('/query')}?${turnParams(ds, t)}`);
+    void goto(`${resolve('/query')}?${destination}`);
   }
 
   function openInExplore(t: ThreadTurn) {

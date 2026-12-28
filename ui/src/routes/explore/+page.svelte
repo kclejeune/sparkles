@@ -2138,7 +2138,12 @@
     if (!resourceTarget) return;
     const params = resourceParams(resourceTarget, '', graph, at);
     params.delete('iri');
-    app.pendingQuery = { query: scopedStatement(query, graph), title, pattern };
+    app.pendingQuery = {
+      query: scopedStatement(query, graph),
+      title,
+      pattern,
+      destination: params,
+    };
     goto(resolve('/query') + '?' + params);
   }
   function describeInQuery(iri: string) {
@@ -2441,15 +2446,16 @@
 
   /** Named graphs of the dataset (schema graph selector). */
   let namedGraphs = $state<string[]>([]);
-  const starterRuns = new Generation();
+  const starterRuns = new LatestRun();
+  onDestroy(() => starterRuns.abortAll());
   async function loadStarters(name: string) {
     // the page stays mounted across datasets, so the graphs and a late answer may be of the
     // one before, or of an earlier visit to this one
-    const run = starterRuns.bump();
+    const owns = starterRuns.claim('graphs');
     namedGraphs = [];
     try {
-      const s = await api.datasetStats(name);
-      if (!starterRuns.isCurrent(run)) return;
+      const s = await api.datasetStats(name, undefined, starterRuns.signal('graphs'));
+      if (!owns()) return;
       namedGraphs = s.graphs
         .map((g) => g.name)
         .filter((g): g is string => !!g && g !== INFERRED_GRAPH);
