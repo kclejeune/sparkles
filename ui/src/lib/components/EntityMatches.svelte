@@ -42,6 +42,8 @@
   let policies = $state.raw<MatchPolicy[]>([]);
   let chosen = $state<string | null>(null);
   let page = $state.raw<MatchPage | null>(null);
+  /** The choice that `page` answers. Its policy differs when the chosen one is gone. */
+  let answered = $state<string | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
   let showDecided = $state(false);
@@ -58,12 +60,15 @@
   /** The confirmed admin whose data this is. Nothing read for one outlives their access. */
   const reader = $derived(auth.readerOf(name, 'admin'));
   const past = $derived(!!scope?.at && scope.at !== 'head');
+  /** Another policy was chosen, and the page still shows the matches of the last one. */
+  const switching = $derived(answered !== chosen);
 
   function clear() {
     runs.abortAll();
     policies = [];
     page = null;
     chosen = null;
+    answered = null;
     acting = null;
     failed = null;
     error = null;
@@ -86,6 +91,7 @@
       if (!owns()) return;
       policies = found;
       page = next;
+      answered = wanted;
     } catch (e) {
       if (!owns() || isAbort(e)) return;
       page = null;
@@ -143,7 +149,7 @@
   } as const;
 
   async function record(match: EntityMatch, disposition: Disposition) {
-    if (!page || acting || past) return;
+    if (!page || acting || past || switching) return;
     const [target, read, wanted] = [ds, page, chosen];
     const here = () => !closed && target === ds;
     const held = auth.lease(name, 'write', here);
@@ -214,7 +220,7 @@
         match={m}
         statements={page.statements}
         {prefixes}
-        canWrite={canWrite && !past && acting === null}
+        canWrite={canWrite && !past && !switching && acting === null}
         busy={acting?.proposal === m.proposal ? acting.disposition : null}
         error={failed?.proposal === m.proposal ? failed.message : null}
         ondecide={(d) => void record(m, d)}

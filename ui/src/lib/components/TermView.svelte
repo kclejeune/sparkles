@@ -12,6 +12,7 @@
     full = false,
     expandable = false,
     labels,
+    raw,
   }: {
     term: Term | null | undefined;
     labels?: ReadonlyMap<string, import('$lib/ontology').Lit[]>;
@@ -21,13 +22,17 @@
     full?: boolean;
     /** Vector literals can be clicked to show every component (else: in the tooltip). */
     expandable?: boolean;
+    /** Write RDF syntax or the form for reading, whatever the page's Raw RDF switch says. */
+    raw?: boolean;
   } = $props();
+
+  const exact = $derived(raw ?? iriForm.raw);
 
   let expanded = $state(false);
   const human = $derived(term?.type === 'literal' ? humanLiteral(term, prefixes) : null);
   const name = $derived.by(() => {
     if (term?.type !== 'uri') return '';
-    if (iriForm.raw) return toSparql(term);
+    if (exact) return toSparql(term);
     if (full || iriForm.full) return term.value;
     const shown = displayEntity(term.value, prefixes, labels?.get(term.value));
     // a label or prefixed name is shown whole, and only a bare IRI loses its middle
@@ -50,15 +55,16 @@
 {:else if term.type === 'triple'}
   {@const parts = [term.value.subject, term.value.predicate, term.value.object]}
   <span class="quoted" title={rawTitle(term)}
-    >{iriForm.raw ? '<<( ' : '«'}{#each parts as part, i (i)}{#if i}{' '}{/if}<TermView
+    >{exact ? '<<( ' : '«'}{#each parts as part, i (i)}{#if i}{' '}{/if}<TermView
         term={part}
         {prefixes}
         {onopen}
         {labels}
         {full}
-      />{/each}{iriForm.raw ? ' )>>' : '»'}</span
+        {raw}
+      />{/each}{exact ? ' )>>' : '»'}</span
   >
-{:else if iriForm.raw}
+{:else if exact}
   <span class="t-literal lit raw">{toSparql(term)}</span>
 {:else if human && expandable && isVectorLiteral(term)}
   <button

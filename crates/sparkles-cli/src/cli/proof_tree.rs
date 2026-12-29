@@ -464,6 +464,25 @@ fn items(list: &J) -> &[J] {
     list.as_array().map_or(&[], Vec::as_slice)
 }
 
+/// The list `node[key]`, empty when the key is absent. A value of any other type is refused,
+/// because reading it as empty would print a proof without its causes.
+fn list<'a>(node: &'a J, key: &str) -> Result<&'a [J]> {
+    match node.get(key) {
+        None => Ok(&[]),
+        Some(J::Array(list)) => Ok(list),
+        Some(_) => anyhow::bail!("its field {key} is not a list"),
+    }
+}
+
+/// The list `node[key]` of conditions, each of which has a `call`.
+fn check_calls(node: &J, key: &str) -> Result<()> {
+    ensure!(
+        list(node, key)?.iter().all(|c| c["call"].is_string()),
+        "a condition has no call"
+    );
+    Ok(())
+}
+
 /// Fail unless `answer` has the shape of an explanation in `mode`, so that an empty or
 /// unrelated document is not printed as "no derivation".
 pub(super) fn check_answer(mode: &str, answer: &J) -> Result<()> {
@@ -472,11 +491,13 @@ pub(super) fn check_answer(mode: &str, answer: &J) -> Result<()> {
         anyhow::bail!("it does not say whether the triple is entailed");
     };
     if mode == "why" {
-        let trees = &answer["trees"];
-        if entailed {
-            ensure!(!items(trees).is_empty(), "it holds no derivation");
-        }
-        return items(trees).iter().try_for_each(check_node);
+        let trees = list(answer, "trees")?;
+        ensure!(!entailed || !trees.is_empty(), "it holds no derivation");
+        return trees.iter().try_for_each(check_node);
+    }
+    let hypotheses = list(answer, "hypotheses")?;
+    for rule in list(answer, "rules")? {
+        check_calls(rule, "blockedBy")?;
     }
     if entailed {
         return Ok(());
@@ -485,10 +506,14 @@ pub(super) fn check_answer(mode: &str, answer: &J) -> Result<()> {
         answer["hypotheses"].is_array() && answer["complete"].is_boolean(),
         "it holds no result of the search"
     );
-    for h in items(&answer["hypotheses"]) {
-        let missing = items(&h["missing"]);
+    for h in hypotheses {
+        let missing = list(h, "missing")?;
         ensure!(!missing.is_empty(), "a hypothesis names no missing fact");
         missing.iter().try_for_each(check_triple)?;
+        ensure!(
+            list(h, "placeholders")?.iter().all(J::is_string),
+            "a placeholder is no name"
+        );
         check_node(&h["tree"])?;
     }
     Ok(())
@@ -503,18 +528,14 @@ fn check_node(node: &J) -> Result<()> {
         ),
         "a derivation has a node of an unknown kind"
     );
-    if node["relation"].is_object() {
-        ensure!(
-            node["relation"]["name"].is_string(),
-            "a relation has no name"
-        );
-        items(&node["relation"]["args"])
-            .iter()
-            .try_for_each(check_term)?;
+    if let Some(relation) = node.get("relation") {
+        ensure!(relation["name"].is_string(), "a relation has no name");
+        list(relation, "args")?.iter().try_for_each(check_term)?;
     } else {
         check_triple(&node["triple"])?;
     }
-    items(&node["premises"]).iter().try_for_each(check_node)
+    check_calls(node, "builtins")?;
+    list(node, "premises")?.iter().try_for_each(check_node)
 }
 
 fn check_triple(t: &J) -> Result<()> {
@@ -713,6 +734,77 @@ depth 3, from commit 4
                 "whyNot",
                 json!({"mode":"whyNot","entailed":false,"complete":true,
                     "hypotheses":[{"missing":[{}],"tree":tree}]}),
+            ),
+        ] {
+            assert!(check_answer(mode, &answer).is_err(), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_nested_field_that_is_no_list_is_refused() {
+        let mut tree = derivation_json(&sco(
+            "tom",
+            "Cat",
+            "Pet",
+            sco("tom", "Kitten", "Cat", leaf("tom", RDF_TYPE, "Kitten")),
+        ));
+        tree["builtins"] = json!([{"call":"notEqual(1, 2)","holds":true}]);
+        tree["premises"][0]["relation"] = json!({"name":"near","args":[term_json(&iri("a"))]});
+        let missing = triple_json(&fact("tom", RDF_TYPE, "Kitten"));
+        let why = json!({"mode":"why","entailed":true,"trees":[tree]});
+        let why_not = json!({"mode":"whyNot","entailed":false,"complete":true,
+            "rules":[{"name":"r","blockedBy":[{"call":"notEqual(1, 1)"}]}],
+            "hypotheses":[{"missing":[missing],"placeholders":["y1"],"tree":tree}]});
+        for (mode, answer, paths) in [
+            (
+                "why",
+                &why,
+                &[
+                    "/trees",
+                    "/trees/0/premises",
+                    "/trees/0/premises/1/premises",
+                    "/trees/0/premises/0/relation",
+                    "/trees/0/premises/0/relation/args",
+                    "/trees/0/builtins",
+                    "/trees/0/builtins/0",
+                ][..],
+            ),
+            (
+                "whyNot",
+                &why_not,
+                &[
+                    "/rules",
+                    "/rules/0/blockedBy",
+                    "/rules/0/blockedBy/0",
+                    "/hypotheses",
+                    "/hypotheses/0/missing",
+                    "/hypotheses/0/placeholders",
+                    "/hypotheses/0/placeholders/0",
+                    "/hypotheses/0/tree/premises",
+                    "/hypotheses/0/tree/premises/1/premises",
+                ][..],
+            ),
+        ] {
+            check_answer(mode, answer).unwrap_or_else(|e| panic!("{answer}: {e}"));
+            for path in paths {
+                for bad in [json!(false), json!(3), json!({}), J::Null] {
+                    let mut broken = answer.clone();
+                    *broken.pointer_mut(path).unwrap() = bad.clone();
+                    assert!(check_answer(mode, &broken).is_err(), "{path} = {bad}");
+                }
+            }
+            for path in paths.iter().filter(|p| !p.ends_with("/placeholders/0")) {
+                let mut broken = answer.clone();
+                *broken.pointer_mut(path).unwrap() = json!("invalid");
+                assert!(check_answer(mode, &broken).is_err(), "{path}");
+            }
+        }
+        // an answer that needs none of its lists still has to hold lists
+        for (mode, answer) in [
+            ("why", json!({"mode":"why","entailed":false,"trees":"none"})),
+            (
+                "whyNot",
+                json!({"mode":"whyNot","entailed":true,"hypotheses":false}),
             ),
         ] {
             assert!(check_answer(mode, &answer).is_err(), "{answer}");

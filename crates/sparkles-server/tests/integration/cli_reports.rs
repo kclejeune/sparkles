@@ -1574,6 +1574,27 @@ fn cli_remote_explanations_keep_the_exit_codes_of_a_local_run() {
         ("--why", r#"{"mode":"why","entailed":true}"#),
         ("--why-not", "{}"),
         ("--why-not", r#"{"mode":"whyNot","entailed":false}"#),
+        // a nested field of the wrong type is no empty list
+        (
+            "--why",
+            r#"{"mode":"why","entailed":true,"trees":[{"kind":"derived","triple":{"s":{"type":"uri","value":"urn:a"},"p":{"type":"uri","value":"urn:p"},"o":{"type":"uri","value":"urn:b"}},"premises":"invalid"}]}"#,
+        ),
+        (
+            "--why",
+            r#"{"mode":"why","entailed":true,"trees":[{"kind":"derived","triple":{"s":{"type":"uri","value":"urn:a"},"p":{"type":"uri","value":"urn:p"},"o":{"type":"uri","value":"urn:b"}},"premises":[{"kind":"derived","triple":{"s":{"type":"uri","value":"urn:a"},"p":{"type":"uri","value":"urn:p"},"o":{"type":"uri","value":"urn:b"}},"premises":{}}]}]}"#,
+        ),
+        (
+            "--why",
+            r#"{"mode":"why","entailed":true,"trees":[{"kind":"derived","relation":{"name":"near","args":false}}]}"#,
+        ),
+        (
+            "--why-not",
+            r#"{"mode":"whyNot","entailed":false,"complete":true,"hypotheses":[{"missing":[{"s":{"type":"uri","value":"urn:a"},"p":{"type":"uri","value":"urn:p"},"o":{"type":"uri","value":"urn:b"}}],"placeholders":"y1","tree":{"kind":"derived","triple":{"s":{"type":"uri","value":"urn:a"},"p":{"type":"uri","value":"urn:p"},"o":{"type":"uri","value":"urn:b"}}}}]}"#,
+        ),
+        (
+            "--why-not",
+            r#"{"mode":"whyNot","entailed":false,"complete":true,"hypotheses":[{"missing":[{"s":{"type":"uri","value":"urn:a"},"p":{"type":"uri","value":"urn:p"},"o":{"type":"uri","value":"urn:b"}}],"tree":{"kind":"derived","triple":{"s":{"type":"uri","value":"urn:a"},"p":{"type":"uri","value":"urn:p"},"o":{"type":"uri","value":"urn:b"}},"premises":false}}]}"#,
+        ),
     ] {
         for format in ["text", "json"] {
             let (code, out, err) = explain("200 OK", body, question, format);

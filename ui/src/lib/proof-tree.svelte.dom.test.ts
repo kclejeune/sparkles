@@ -222,6 +222,17 @@ it('writes OWL axioms in words and in Manchester syntax', () => {
   expect(written(manchesterParts(age, prefixes))).toBe('ex:a ex:age "7"^^xsd:integer');
 });
 
+it.each(['constructor', 'toString', '__proto__'])(
+  'writes a type named owl:%s as an ordinary class',
+  (local) => {
+    const triple = t('x', RDF_TYPE, WELL_KNOWN.owl + local);
+    const names = { ...prefixes, owl: WELL_KNOWN.owl };
+    const plain = written(plainParts(triple, namer([triple], names), names));
+    expect(plain).toMatch(new RegExp(`^x is an? ${local}$`));
+    expect(written(manchesterParts(triple, names))).toBe(`ex:x Type owl:${local}`);
+  },
+);
+
 it('keeps two entities with one local name apart', () => {
   show(
     sco('tom', 'http://other.test/Cat', 'Cat', leaf(t('tom', RDF_TYPE, 'http://other.test/Cat'))),
@@ -275,6 +286,28 @@ it('follows the Raw RDF switch of the page until a syntax is chosen here', () =>
   iriForm.setRaw(true);
   flushSync();
   expect(facts()[0]).toBe('ex:tom Type ex:Animal');
+});
+
+it('keeps the chosen plain syntax for literals and triple terms on a raw RDF page', () => {
+  const age: Term = { type: 'literal', value: '12345', datatype: WELL_KNOWN.xsd + 'integer' };
+  const claim: Term = {
+    type: 'triple',
+    value: { subject: iri('tom'), predicate: iri('age'), object: age },
+  };
+  const tree = {
+    ...sco('tom', 'Cat', 'Pet', leaf(t('tom', RDF_TYPE, 'Cat'))),
+    premises: [
+      leaf({ ...t('tom', 'age', 'x'), o: age }),
+      leaf({ ...t('ann', 'says', 'x'), o: claim }),
+    ],
+  };
+  iriForm.setRaw(true);
+  show(tree);
+  expect(facts()[0]).toContain('"12345"^^<');
+  choose('Plain');
+  expect(facts()).toEqual(['tom age 12,345', 'ann says «ex:tom ex:age 12,345»']);
+  choose('Raw RDF');
+  expect(facts()[0]).toContain('"12345"^^<');
 });
 
 it('is a native nested list', () => {

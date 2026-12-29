@@ -1,5 +1,6 @@
 <script lang="ts">
-  // One fact of a proof in the chosen syntax. Entities stay links in every syntax.
+  // One fact of a proof in the chosen syntax. Entities stay links in every syntax. Only the
+  // plain syntax leaves a term to TermView, which then ignores the page's Raw RDF switch.
   import type { PrefixMap } from '$lib/rdf';
   import {
     manchesterParts,
@@ -45,6 +46,7 @@
         term={part.term}
         {prefixes}
         {onopen}
+        raw={false}
       />{/if}{/each}</span
 >
 

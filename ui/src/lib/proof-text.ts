@@ -67,10 +67,13 @@ const CHARACTERISTICS: Record<string, [words: string, manchester: string]> = {
   IrreflexiveProperty: ['irreflexive', 'Irreflexive'],
 };
 
-const characteristic = (t: WhyTriple) =>
-  t.p.type === 'uri' && t.p.value === RDF_TYPE && t.o.type === 'uri' && t.o.value.startsWith(OWL)
-    ? CHARACTERISTICS[t.o.value.slice(OWL.length)]
-    : undefined;
+function characteristic(t: WhyTriple) {
+  if (t.p.type !== 'uri' || t.p.value !== RDF_TYPE) return undefined;
+  if (t.o.type !== 'uri' || !t.o.value.startsWith(OWL)) return undefined;
+  const local = t.o.value.slice(OWL.length);
+  // a name such as `constructor` is no entry of the table
+  return Object.hasOwn(CHARACTERISTICS, local) ? CHARACTERISTICS[local] : undefined;
+}
 
 /** A fact as a sentence without its full stop: `every Cat is an Animal`. */
 export function plainParts(t: WhyTriple, name: Namer, prefixes: PrefixMap): Part[] {

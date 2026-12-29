@@ -305,6 +305,55 @@ it.each(['answers', 'fails'])(
   },
 );
 
+/** Hold the next read of the policies until the test releases it. */
+function holdPolicies() {
+  const held = Promise.withResolvers<unknown>();
+  vi.mocked(api.json).mockImplementationOnce(() => held.promise as never);
+  return held;
+}
+const DECISIONS = ['Accept match', 'Reject match', 'Defer'];
+
+it('takes no decision on the last policy while the matches of the next are read', async () => {
+  holdDecisions();
+  await show();
+  const read = holdPolicies();
+  const accept = button('Accept match');
+  button('staff').click();
+  // the choice counts at once, before the page is drawn again
+  accept.click();
+  flushSync();
+  expect(target.querySelector('[role=note]')?.textContent).toContain('policy people');
+  for (const name of DECISIONS) {
+    expect(button(name).disabled).toBe(true);
+    button(name).click();
+  }
+  expect(reviews()).toEqual([]);
+  read.resolve({ settings: { enabled: true, matchingPolicies: policies } });
+  await vi.waitFor(() => {
+    flushSync();
+    expect(target.querySelector('[role=note]')?.textContent).toContain('policy staff');
+  });
+  expect(button('Accept match').disabled).toBe(false);
+  button('Accept match').click();
+  await vi.waitFor(() => expect(reviews()).toEqual(['staff']));
+});
+
+it('takes decisions on the policy it falls back to when the chosen one is gone', async () => {
+  holdDecisions();
+  await show();
+  const read = holdPolicies();
+  button('staff').click();
+  flushSync();
+  expect(button('Accept match').disabled).toBe(true);
+  read.resolve({ settings: { enabled: true, matchingPolicies: { people: policy } } });
+  await vi.waitFor(() => {
+    flushSync();
+    expect(button('Accept match').disabled).toBe(false);
+  });
+  button('Accept match').click();
+  await vi.waitFor(() => expect(reviews()).toEqual(['people']));
+});
+
 it('drops what one caller read as soon as another takes over or loses admin access', async () => {
   await show();
   expect(target.textContent).toContain('Lisbon');

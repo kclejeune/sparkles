@@ -127,6 +127,15 @@ it('switches every kind of term to RDF 1.2 syntax and back, and saves the choice
   expect(localStorage.getItem(RAW_RDF_KEY)).toBeNull();
 });
 
+it('lets its caller choose the syntax over the Raw RDF switch', () => {
+  const age = literal('12345', 'integer');
+  const exact = `"12345"^^<${XSD}integer>`;
+  expect(view(age, { raw: true }).textContent?.trim()).toBe(exact);
+  iriForm.setRaw(true);
+  expect(view(age).textContent?.trim()).toBe(exact);
+  expect(view(age, { raw: false }).textContent?.trim()).toBe('12,345');
+});
+
 it('restores the saved choice', async () => {
   localStorage.setItem(RAW_RDF_KEY, '1');
   vi.resetModules();
