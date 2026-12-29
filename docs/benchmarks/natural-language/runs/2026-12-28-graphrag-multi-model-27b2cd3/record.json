@@ -1,0 +1,445 @@
+{
+  "schema": 1,
+  "kind": "paid GraphRAG evaluation",
+  "measurement": "Multi-model GraphRAG global answering evaluation on build 27b2cd3 using a unified GPT-6.1 Terra judge across Claude Sonnet 5.6, Gemini 4 Helium, and GPT-6.2 Sol",
+  "host": "wally (12th Gen Intel Core i7-12800H, 14 cores / 20 threads, 31 GiB RAM, NixOS Linux 7.3.8; shared workstation)",
+  "date": "2026-12-28",
+  "source": {
+    "sparklesCommit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+    "binarySha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298",
+    "dataset": "org (demo organisation graph, 30 global + 20 local questions)"
+  },
+  "settings": {
+    "effort": "medium",
+    "contextTokens": 128000,
+    "judgeModel": "gpt-6.1-terra",
+    "campaignHardCapUSD": 50.0
+  },
+  "settledSpendUSD": {
+    "graphragTotalUSD": 19.7103,
+    "combinedAskAndGraphragUSD": 41.8479
+  },
+  "runs": {
+    "graphrag-anthropic-sonnet-org": {
+      "models": {
+        "buildModel": "claude-sonnet-5-6",
+        "answerModel": "claude-sonnet-5-6",
+        "judgeModel": "gpt-6.1-terra",
+        "generatorModel": "gpt-6.1-terra"
+      },
+      "questions": 30,
+      "localQuestions": 20,
+      "verdictsCount": 360,
+      "orderAgreement": {
+        "agree": 659,
+        "total": 720,
+        "pct": 91.53
+      },
+      "globalFineWinRates": {
+        "vsLocal": {
+          "comprehensiveness": {
+            "mean": 0.85,
+            "low": 0.7167,
+            "high": 0.95,
+            "n": 30
+          },
+          "diversity": {
+            "mean": 1.0,
+            "low": 1.0,
+            "high": 1.0,
+            "n": 30
+          },
+          "empowerment": {
+            "mean": 0.8333,
+            "low": 0.7167,
+            "high": 0.9333,
+            "n": 30
+          },
+          "directness": {
+            "mean": 0.5,
+            "low": 0.3333,
+            "high": 0.6667,
+            "n": 30
+          }
+        },
+        "vsBm25": {
+          "comprehensiveness": {
+            "mean": 0.9667,
+            "low": 0.9,
+            "high": 1.0,
+            "n": 30
+          },
+          "diversity": {
+            "mean": 0.95,
+            "low": 0.8667,
+            "high": 1.0,
+            "n": 30
+          },
+          "empowerment": {
+            "mean": 0.8833,
+            "low": 0.7667,
+            "high": 0.9667,
+            "n": 30
+          },
+          "directness": {
+            "mean": 0.8583,
+            "low": 0.7333,
+            "high": 0.9583,
+            "n": 30
+          }
+        },
+        "vsCoarse": {
+          "comprehensiveness": {
+            "mean": 0.75,
+            "low": 0.6,
+            "high": 0.8833,
+            "n": 30
+          },
+          "diversity": {
+            "mean": 0.5667,
+            "low": 0.4167,
+            "high": 0.7167,
+            "n": 30
+          },
+          "empowerment": {
+            "mean": 0.7,
+            "low": 0.55,
+            "high": 0.85,
+            "n": 30
+          },
+          "directness": {
+            "mean": 0.7417,
+            "low": 0.6333,
+            "high": 0.8417,
+            "n": 30
+          }
+        }
+      },
+      "medianWallSeconds": {
+        "global-coarse": 15.97,
+        "global-fine": 20.91,
+        "local": 13.57,
+        "text": 5.42
+      },
+      "localAnswerOutcomes": {
+        "clarify": 13,
+        "answered": 15,
+        "unanswerable": 2
+      },
+      "classification": {
+        "byScope": {
+          "local": {
+            "precision": 0.0,
+            "recall": null
+          },
+          "global": {
+            "precision": 1.0,
+            "recall": 0.8666666666666667
+          }
+        },
+        "globalAsGlobal": 13,
+        "globalQuestions": 30,
+        "localAsLocal": 0,
+        "localQuestions": 20,
+        "unclassified": 0
+      },
+      "citations": {},
+      "settledSpendUSD": 7.0942,
+      "settledSpendBreakdownUSD": {
+        "graphrag-anthropic-sonnet-org-anthropic": 6.3694,
+        "graphrag-anthropic-sonnet-org-openai": 0.7248
+      }
+    },
+    "graphrag-gemini-helium-org": {
+      "models": {
+        "buildModel": "gemini-helium",
+        "answerModel": "gemini-helium",
+        "judgeModel": "gpt-6.1-terra",
+        "generatorModel": "gpt-6.1-terra"
+      },
+      "questions": 30,
+      "localQuestions": 20,
+      "verdictsCount": 360,
+      "orderAgreement": {
+        "agree": 651,
+        "total": 720,
+        "pct": 90.42
+      },
+      "globalFineWinRates": {
+        "vsLocal": {
+          "comprehensiveness": {
+            "mean": 0.8833,
+            "low": 0.7667,
+            "high": 0.9833,
+            "n": 30
+          },
+          "diversity": {
+            "mean": 0.975,
+            "low": 0.925,
+            "high": 1.0,
+            "n": 30
+          },
+          "empowerment": {
+            "mean": 0.6667,
+            "low": 0.5,
+            "high": 0.8333,
+            "n": 30
+          },
+          "directness": {
+            "mean": 0.5167,
+            "low": 0.35,
+            "high": 0.6667,
+            "n": 30
+          }
+        },
+        "vsBm25": {
+          "comprehensiveness": {
+            "mean": 0.9667,
+            "low": 0.9,
+            "high": 1.0,
+            "n": 30
+          },
+          "diversity": {
+            "mean": 0.9667,
+            "low": 0.9,
+            "high": 1.0,
+            "n": 30
+          },
+          "empowerment": {
+            "mean": 0.8167,
+            "low": 0.6833,
+            "high": 0.9333,
+            "n": 30
+          },
+          "directness": {
+            "mean": 0.9333,
+            "low": 0.8333,
+            "high": 1.0,
+            "n": 30
+          }
+        },
+        "vsCoarse": {
+          "comprehensiveness": {
+            "mean": 0.6417,
+            "low": 0.475,
+            "high": 0.7917,
+            "n": 30
+          },
+          "diversity": {
+            "mean": 0.6083,
+            "low": 0.475,
+            "high": 0.7417,
+            "n": 30
+          },
+          "empowerment": {
+            "mean": 0.6167,
+            "low": 0.4667,
+            "high": 0.75,
+            "n": 30
+          },
+          "directness": {
+            "mean": 0.575,
+            "low": 0.4333,
+            "high": 0.7167,
+            "n": 30
+          }
+        }
+      },
+      "medianWallSeconds": {
+        "global-coarse": 18.61,
+        "global-fine": 22.02,
+        "local": 13.96,
+        "text": 3.45
+      },
+      "localAnswerOutcomes": {
+        "answered": 23,
+        "unanswerable": 4,
+        "clarify": 3
+      },
+      "classification": {
+        "byScope": {
+          "local": {
+            "precision": null,
+            "recall": null
+          },
+          "global": {
+            "precision": 1.0,
+            "recall": 1.0
+          }
+        },
+        "globalAsGlobal": 14,
+        "globalQuestions": 30,
+        "localAsLocal": 0,
+        "localQuestions": 20,
+        "unclassified": 0
+      },
+      "citations": {},
+      "settledSpendUSD": 7.8027,
+      "settledSpendBreakdownUSD": {
+        "graphrag-gemini-helium-org-gemini": 7.004,
+        "graphrag-gemini-helium-org-openai": 0.7987
+      }
+    },
+    "graphrag-openai-sol-org": {
+      "models": {
+        "buildModel": "gpt-6.2-sol",
+        "answerModel": "gpt-6.2-sol",
+        "judgeModel": "gpt-6.1-terra",
+        "generatorModel": "gpt-6.1-terra"
+      },
+      "questions": 30,
+      "localQuestions": 20,
+      "verdictsCount": 360,
+      "orderAgreement": {
+        "agree": 656,
+        "total": 720,
+        "pct": 91.11
+      },
+      "globalFineWinRates": {
+        "vsLocal": {
+          "comprehensiveness": {
+            "mean": 0.8167,
+            "low": 0.6833,
+            "high": 0.95,
+            "n": 30
+          },
+          "diversity": {
+            "mean": 0.875,
+            "low": 0.7417,
+            "high": 0.975,
+            "n": 30
+          },
+          "empowerment": {
+            "mean": 0.85,
+            "low": 0.7333,
+            "high": 0.95,
+            "n": 30
+          },
+          "directness": {
+            "mean": 0.725,
+            "low": 0.5833,
+            "high": 0.875,
+            "n": 30
+          }
+        },
+        "vsBm25": {
+          "comprehensiveness": {
+            "mean": 0.9167,
+            "low": 0.8,
+            "high": 1.0,
+            "n": 30
+          },
+          "diversity": {
+            "mean": 0.925,
+            "low": 0.8333,
+            "high": 0.9917,
+            "n": 30
+          },
+          "empowerment": {
+            "mean": 0.85,
+            "low": 0.7167,
+            "high": 0.95,
+            "n": 30
+          },
+          "directness": {
+            "mean": 0.7917,
+            "low": 0.65,
+            "high": 0.9083,
+            "n": 30
+          }
+        },
+        "vsCoarse": {
+          "comprehensiveness": {
+            "mean": 0.6833,
+            "low": 0.5167,
+            "high": 0.8333,
+            "n": 30
+          },
+          "diversity": {
+            "mean": 0.5417,
+            "low": 0.4167,
+            "high": 0.6583,
+            "n": 30
+          },
+          "empowerment": {
+            "mean": 0.65,
+            "low": 0.5,
+            "high": 0.8,
+            "n": 30
+          },
+          "directness": {
+            "mean": 0.7083,
+            "low": 0.6,
+            "high": 0.8083,
+            "n": 30
+          }
+        }
+      },
+      "medianWallSeconds": {
+        "global-coarse": 14.18,
+        "global-fine": 17.3,
+        "local": 9.69,
+        "text": 3.17
+      },
+      "localAnswerOutcomes": {
+        "clarify": 14,
+        "answered": 11,
+        "unanswerable": 4,
+        "empty": 1
+      },
+      "classification": {
+        "byScope": {
+          "local": {
+            "precision": 0.9523809523809523,
+            "recall": 1.0
+          },
+          "global": {
+            "precision": 1.0,
+            "recall": 0.9666666666666667
+          }
+        },
+        "globalAsGlobal": 29,
+        "globalQuestions": 30,
+        "localAsLocal": 20,
+        "localQuestions": 20,
+        "unclassified": 0
+      },
+      "citations": {
+        "global-coarse": {
+          "claims": 157,
+          "yes": 93,
+          "partly": 60,
+          "no": 4,
+          "valid": 93,
+          "totalClaims": 157,
+          "claimSupportRate": 0.5923566878980892,
+          "globalAnswers": 30,
+          "crossCommunityAnswers": 29,
+          "crossCommunityCoverage": 0.9666666666666667,
+          "answersWithIncompleteJudgement": 0,
+          "citedFacts": 4825,
+          "citedFactsFound": 4825
+        },
+        "global-fine": {
+          "claims": 163,
+          "yes": 105,
+          "partly": 54,
+          "no": 4,
+          "valid": 105,
+          "totalClaims": 163,
+          "claimSupportRate": 0.6441717791411042,
+          "globalAnswers": 30,
+          "crossCommunityAnswers": 29,
+          "crossCommunityCoverage": 0.9666666666666667,
+          "answersWithIncompleteJudgement": 0,
+          "citedFacts": 4780,
+          "citedFactsFound": 4780
+        }
+      },
+      "settledSpendUSD": 4.8134,
+      "settledSpendBreakdownUSD": {
+        "graphrag-openai-sol-org": 4.8134
+      }
+    }
+  }
+}

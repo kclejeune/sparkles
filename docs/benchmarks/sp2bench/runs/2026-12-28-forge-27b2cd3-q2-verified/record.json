@@ -1,0 +1,796 @@
+{
+ "record": 3,
+ "suite": "sp2bench",
+ "scale": "10m",
+ "manifest": {
+  "suite": "sp2bench",
+  "started": "2026-12-28T19:17:25Z",
+  "ended": "2026-12-28T19:31:41Z",
+  "host": {
+   "name": "forge",
+   "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+   "cpus": 20,
+   "ram_mib": 15614,
+   "disk_model": "",
+   "kernel": "7.3.3",
+   "filesystem": "ext4",
+   "mount_options": "rw,relatime,discard,errors=remount-ro"
+  },
+  "sparkles": {
+   "binary": "/home/kclejeune/lanes/bench-refresh-27b2cd3/bin/sparkles",
+   "version": "sparkles 0.1.0",
+   "sha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298",
+   "scripts_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305+dirty",
+   "binary_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305"
+  },
+  "engines": {},
+  "hyperfine": "hyperfine 2.0.0",
+  "memory_limit": null,
+  "client_cpu": "11",
+  "data": {
+   "sp2bench-10m": {
+    "license": "BSD",
+    "params": "SP2Bench v1.01 triples=10000000",
+    "sha256": "4486653f3ea16825923eb8a5410137df7ba712aa918442531c33cbeb854eb814",
+    "bytes": 1493565484
+   }
+  },
+  "license_check": {
+   "gpl_benchmark_allowed": false,
+   "notes": [
+    "SP2Bench v1.01 generator and queries: BSD license, fetched at build time"
+   ]
+  }
+ },
+ "settings": {
+  "warmup": 2,
+  "runs": 10,
+  "timer": "hyperfine+curl",
+  "resultCache": false,
+  "maxTimeSeconds": 600,
+  "serverTimeoutSeconds": 615,
+  "sparklesArgs": "--max-result-mb 4096",
+  "answerStreamTSVQueries": "q2 q4 q6",
+  "correctnessEngineIsolation": true,
+  "jenaHeap": "8G",
+  "jenaStack": "default",
+  "qleverMemory": "8G",
+  "resourceLimits": {
+   "requestTimeoutSeconds": 600.0,
+   "serverTimeoutSeconds": 615,
+   "jenaHeap": "8G",
+   "jenaStack": "default",
+   "qleverMemory": "8G",
+   "sparklesMaxResultMb": 4096
+  }
+ },
+ "results": [
+  {
+   "engine": "sparkles",
+   "query": "q1",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    3.665,
+    3.521,
+    3.37,
+    3.327,
+    3.413,
+    3.513,
+    3.33,
+    3.315,
+    3.341,
+    3.488
+   ],
+   "min_ms": 3.315,
+   "median_ms": 3.391,
+   "p95_ms": 3.665,
+   "p99_ms": 3.665,
+   "max_ms": 3.665,
+   "mean_ms": 3.428,
+   "stddev_ms": 0.115,
+   "answer": {
+    "rows": 1,
+    "hash": "07e0fcc293dd80d0",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "yr": "\"1940\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+    },
+    "last_row": {
+     "yr": "\"1940\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q2",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    363.33,
+    376.184,
+    349.161,
+    308.697,
+    356.525,
+    279.608,
+    313.012,
+    324.543,
+    321.022,
+    306.856
+   ],
+   "min_ms": 279.608,
+   "median_ms": 322.782,
+   "p95_ms": 376.184,
+   "p99_ms": 376.184,
+   "max_ms": 376.184,
+   "mean_ms": 329.894,
+   "stddev_ms": 30.262,
+   "answer": {
+    "rows": 618685,
+    "hash": "row-sha256-v1:3fe32527721a778e2a863fc2bc759ba1fe1d5a9a1e54da2893628338f61aab8a/830855707685b6a8",
+    "agrees": null,
+    "algorithm": "row-sha256-v1",
+    "first_row": {
+     "abstract": null,
+     "author": "_:b84a3",
+     "booktitle": "\"fits vialing lexicons\"",
+     "ee": "\"http://www.summerhouses.tld/lexicons/imprisonment.html\"",
+     "inproc": "<http://localhost/publications/inprocs/Proceeding1/1950/Inproceeding1>",
+     "page": "47",
+     "proc": "<http://localhost/publications/procs/Proceeding1/1950>",
+     "title": "\"vialing imprisonment vivisects\"",
+     "url": "\"http://www.lexicons.tld/vivisects/gipper.html\"",
+     "yr": "1950"
+    },
+    "last_row": {
+     "abstract": "\"massacred shoshonean routinely hardier frauen breeders dehumidified metameric steadfastness hipbones hobnobbed charr...",
+     "author": "_:b1239c",
+     "booktitle": "\"rollbacks variegation burgling\"",
+     "ee": "\"http://www.discourse.tld/unswathing/streusel.html\"",
+     "inproc": "<http://localhost/publications/inprocs/Proceeding99/2007/Inproceeding6082>",
+     "page": "9",
+     "proc": "<http://localhost/publications/procs/Proceeding99/2007>",
+     "title": "\"fullery uncritically diablery\"",
+     "url": "\"http://www.claustrophobiac.tld/bridals/scribers.html\"",
+     "yr": "2007"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q3a",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    26.631,
+    26.012,
+    25.738,
+    26.396,
+    29.418,
+    27.336,
+    27.575,
+    28.187,
+    27.939,
+    24.41
+   ],
+   "min_ms": 24.41,
+   "median_ms": 26.983,
+   "p95_ms": 29.418,
+   "p99_ms": 29.418,
+   "max_ms": 29.418,
+   "mean_ms": 26.964,
+   "stddev_ms": 1.428,
+   "answer": {
+    "rows": 324935,
+    "hash": "83b2c1f3bcae8017",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "article": "<http://localhost/publications/articles/Journal1/1940/Article10>"
+    },
+    "last_row": {
+     "article": "<http://localhost/publications/articles/Journal99/2007/Article5867>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q3b",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    5.022,
+    4.934,
+    4.715,
+    4.752,
+    4.856,
+    4.867,
+    4.845,
+    5.182,
+    4.946,
+    4.693
+   ],
+   "min_ms": 4.693,
+   "median_ms": 4.862,
+   "p95_ms": 5.182,
+   "p99_ms": 5.182,
+   "max_ms": 5.182,
+   "mean_ms": 4.881,
+   "stddev_ms": 0.149,
+   "answer": {
+    "rows": 2288,
+    "hash": "921863ed30be5497",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "article": "<http://localhost/publications/articles/Journal1/1940/Article1>"
+    },
+    "last_row": {
+     "article": "<http://localhost/publications/articles/Journal99/2007/Article5856>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q3c",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    4.188,
+    4.159,
+    4.127,
+    4.007,
+    3.957,
+    4.017,
+    3.935,
+    3.896,
+    3.8,
+    3.876
+   ],
+   "min_ms": 3.8,
+   "median_ms": 3.982,
+   "p95_ms": 4.188,
+   "p99_ms": 4.188,
+   "max_ms": 4.188,
+   "mean_ms": 3.996,
+   "stddev_ms": 0.129,
+   "answer": {
+    "rows": 0,
+    "hash": "e3b0c44298fc1c14",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": null,
+    "last_row": null
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q4",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    10937.162,
+    11218.29,
+    10738.258,
+    10682.662,
+    10886.512,
+    10879.837,
+    10901.003,
+    10812.365,
+    10495.545,
+    10528.649
+   ],
+   "min_ms": 10495.545,
+   "median_ms": 10846.101,
+   "p95_ms": 11218.29,
+   "p99_ms": 11218.29,
+   "max_ms": 11218.29,
+   "mean_ms": 10808.028,
+   "stddev_ms": 211.148,
+   "answer": {
+    "rows": 41073618,
+    "hash": "row-sha256-v1:94c3adc4557a846c5f12f6c39d3ecb0958b3d45b1dc014640f615e40019a374c",
+    "agrees": true,
+    "algorithm": "row-sha256-v1",
+    "first_row": {
+     "name1": "\"Aaarti Arvelo\"",
+     "name2": "\"Aadila Sando\""
+    },
+    "last_row": {
+     "name1": "\"nthimos-Zarek Paguirigan\"",
+     "name2": "\"ris-Giovanna Pettijohn\""
+    },
+    "verification": {
+     "method": "data-oracle",
+     "policy": "sp2bench-source-triple-reconstruction-v1",
+     "source_sha256": "4486653f3ea16825923eb8a5410137df7ba712aa918442531c33cbeb854eb814",
+     "query_sha256": "ba7af5ada891455f72ba06917c031e25c9c1ffdf0f87c4f6e475623950ade60d"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q5a",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    4469.374,
+    4195.911,
+    4507.694,
+    4540.73,
+    4441.059,
+    4514.21,
+    4455.892,
+    4429.565,
+    4361.256,
+    4537.787
+   ],
+   "min_ms": 4195.911,
+   "median_ms": 4462.633,
+   "p95_ms": 4540.73,
+   "p99_ms": 4540.73,
+   "max_ms": 4540.73,
+   "mean_ms": 4445.348,
+   "stddev_ms": 103.558,
+   "answer": {
+    "rows": 385208,
+    "hash": "1fd785a006f901a9",
+    "agrees": true,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "name": "\"Aaarti Arvelo\"",
+     "person": "_:b2a7e6"
+    },
+    "last_row": {
+     "name": "\"ris-Nisus Speyer\"",
+     "person": "_:b8ba1"
+    },
+    "verification": {
+     "method": "data-oracle",
+     "policy": "sp2bench-source-triple-reconstruction-v1",
+     "source_sha256": "4486653f3ea16825923eb8a5410137df7ba712aa918442531c33cbeb854eb814",
+     "query_sha256": "a78215b8611dcf9ccd19e7c8dcf1e5e77fbb64f39b98cbc7b7dbb33ac3097136"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q5b",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    121.143,
+    117.639,
+    118.746,
+    124.46,
+    116.053,
+    120.846,
+    114.228,
+    117.575,
+    118.667,
+    114.918
+   ],
+   "min_ms": 114.228,
+   "median_ms": 118.153,
+   "p95_ms": 124.46,
+   "p99_ms": 124.46,
+   "max_ms": 124.46,
+   "mean_ms": 118.427,
+   "stddev_ms": 3.104,
+   "answer": {
+    "rows": 385208,
+    "hash": "1fd785a006f901a9",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "name": "\"Aaarti Arvelo\"",
+     "person": "_:b2a7e6"
+    },
+    "last_row": {
+     "name": "\"ris-Nisus Speyer\"",
+     "person": "_:b8ba1"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q6",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    585.378,
+    580.848,
+    587.852,
+    586.674,
+    583.633,
+    596.206,
+    588.116,
+    588.649,
+    587.234,
+    585.432
+   ],
+   "min_ms": 580.848,
+   "median_ms": 586.954,
+   "p95_ms": 596.206,
+   "p99_ms": 596.206,
+   "max_ms": 596.206,
+   "mean_ms": 587.002,
+   "stddev_ms": 3.998,
+   "answer": {
+    "rows": 906313,
+    "hash": "row-sha256-v1:9fce8c07ef87937ec498e9cdca8047e2c9cfab085a95c4817de2081f4db52479",
+    "agrees": true,
+    "algorithm": "row-sha256-v1",
+    "first_row": {
+     "document": "<http://localhost/publications/books/1969/Book1>",
+     "name": "\"Cavin Lobello\"",
+     "yr": "1969"
+    },
+    "last_row": {
+     "document": "<http://localhost/publications/phds/2006/PhDThesis9>",
+     "name": "\"Palash-Briddy Wittke\"",
+     "yr": "2006"
+    },
+    "verification": {
+     "method": "data-oracle",
+     "policy": "sp2bench-source-triple-reconstruction-v1",
+     "source_sha256": "4486653f3ea16825923eb8a5410137df7ba712aa918442531c33cbeb854eb814",
+     "query_sha256": "e635ca91c381cfa5def7a93737e283a4ff9fc697385ac595e3b76338550ede65"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q7",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    126.016,
+    131.256,
+    128.468,
+    129.337,
+    127.326,
+    128.25,
+    128.516,
+    130.393,
+    126.781,
+    130.284
+   ],
+   "min_ms": 126.016,
+   "median_ms": 128.492,
+   "p95_ms": 131.256,
+   "p99_ms": 131.256,
+   "max_ms": 131.256,
+   "mean_ms": 128.663,
+   "stddev_ms": 1.679,
+   "answer": {
+    "rows": 2503,
+    "hash": "7e2a47949bac5a51",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "title": "\"abaser ancestrally frivoling\""
+    },
+    "last_row": {
+     "title": "\"zoos nickeling neatherds\""
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q8",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    5.944,
+    5.903,
+    6.037,
+    5.798,
+    5.858,
+    5.793,
+    5.618,
+    5.755,
+    5.82,
+    5.562
+   ],
+   "min_ms": 5.562,
+   "median_ms": 5.809,
+   "p95_ms": 6.037,
+   "p99_ms": 6.037,
+   "max_ms": 6.037,
+   "mean_ms": 5.809,
+   "stddev_ms": 0.142,
+   "answer": {
+    "rows": 656,
+    "hash": "1a095147849abf2b",
+    "agrees": true,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "name": "\"Aandranee Sakamaki\""
+    },
+    "last_row": {
+     "name": "\"Zhonka Kawaa\""
+    },
+    "verification": {
+     "method": "data-oracle",
+     "policy": "sp2bench-source-triple-reconstruction-v1",
+     "source_sha256": "4486653f3ea16825923eb8a5410137df7ba712aa918442531c33cbeb854eb814",
+     "query_sha256": "29e2736f82bfc0ee91bdd597700eea247f5cf352e87ecf0dc872da0cb22eaac7"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q9",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    64.959,
+    64.799,
+    64.018,
+    63.976,
+    64.109,
+    64.413,
+    63.884,
+    64.3,
+    64.302,
+    64.124
+   ],
+   "min_ms": 63.884,
+   "median_ms": 64.212,
+   "p95_ms": 64.959,
+   "p99_ms": 64.959,
+   "max_ms": 64.959,
+   "mean_ms": 64.288,
+   "stddev_ms": 0.353,
+   "answer": {
+    "rows": 4,
+    "hash": "5da8327407b52b7b",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "predicate": "<http://purl.org/dc/elements/1.1/creator>"
+    },
+    "last_row": {
+     "predicate": "<http://xmlns.com/foaf/0.1/name>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q10",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    4.112,
+    3.949,
+    3.949,
+    3.851,
+    4.076,
+    3.828,
+    3.751,
+    3.549,
+    3.72,
+    3.65
+   ],
+   "min_ms": 3.549,
+   "median_ms": 3.84,
+   "p95_ms": 4.112,
+   "p99_ms": 4.112,
+   "max_ms": 4.112,
+   "mean_ms": 3.843,
+   "stddev_ms": 0.182,
+   "answer": {
+    "rows": 656,
+    "hash": "6271c45707c16c8c",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "predicate": "<http://purl.org/dc/elements/1.1/creator>",
+     "subject": "<http://localhost/publications/articles/Journal1/1940/Article10>"
+    },
+    "last_row": {
+     "predicate": "<http://swrc.ontoware.org/ontology#editor>",
+     "subject": "<http://localhost/publications/procs/Proceeding2/1996>"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q11",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    3.818,
+    3.926,
+    3.618,
+    3.631,
+    3.664,
+    3.722,
+    3.631,
+    3.667,
+    3.557,
+    3.697
+   ],
+   "min_ms": 3.557,
+   "median_ms": 3.666,
+   "p95_ms": 3.926,
+   "p99_ms": 3.926,
+   "max_ms": 3.926,
+   "mean_ms": 3.693,
+   "stddev_ms": 0.108,
+   "answer": {
+    "rows": 10,
+    "hash": "fba9c0ebb1734be4/f0c0253753657af0",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "ee": "\"http://www.abaci.tld/kilos/conversed.html\""
+    },
+    "last_row": {
+     "ee": "\"http://www.abacuses.tld/sparseness/thanker.html\""
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q12a",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    4.256,
+    3.955,
+    4.081,
+    3.917,
+    3.865,
+    3.756,
+    3.973,
+    3.793,
+    3.966,
+    3.821
+   ],
+   "min_ms": 3.756,
+   "median_ms": 3.936,
+   "p95_ms": 4.256,
+   "p99_ms": 4.256,
+   "max_ms": 4.256,
+   "mean_ms": 3.938,
+   "stddev_ms": 0.148,
+   "answer": {
+    "rows": 1,
+    "hash": "7522d315bb64415d",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "boolean": true
+    },
+    "last_row": {
+     "boolean": true
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q12b",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    4.403,
+    4.175,
+    4.118,
+    4.207,
+    4.11,
+    4.208,
+    3.923,
+    4.006,
+    3.942,
+    3.947
+   ],
+   "min_ms": 3.923,
+   "median_ms": 4.114,
+   "p95_ms": 4.403,
+   "p99_ms": 4.403,
+   "max_ms": 4.403,
+   "mean_ms": 4.104,
+   "stddev_ms": 0.153,
+   "answer": {
+    "rows": 1,
+    "hash": "7522d315bb64415d",
+    "agrees": true,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "boolean": true
+    },
+    "last_row": {
+     "boolean": true
+    },
+    "verification": {
+     "method": "data-oracle",
+     "policy": "sp2bench-source-triple-reconstruction-v1",
+     "source_sha256": "4486653f3ea16825923eb8a5410137df7ba712aa918442531c33cbeb854eb814",
+     "query_sha256": "8af476514e16d98c20da3f83a5c6d2e6704e80bc33ea304bc3af505e035aefbf"
+    }
+   },
+   "status": "ok"
+  },
+  {
+   "engine": "sparkles",
+   "query": "q12c",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    3.672,
+    3.46,
+    3.396,
+    3.306,
+    3.528,
+    3.344,
+    3.401,
+    3.289,
+    3.441,
+    3.453
+   ],
+   "min_ms": 3.289,
+   "median_ms": 3.421,
+   "p95_ms": 3.672,
+   "p99_ms": 3.672,
+   "max_ms": 3.672,
+   "mean_ms": 3.429,
+   "stddev_ms": 0.113,
+   "answer": {
+    "rows": 1,
+    "hash": "59fc50d410790cde",
+    "agrees": null,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "boolean": false
+    },
+    "last_row": {
+     "boolean": false
+    }
+   },
+   "status": "ok"
+  }
+ ],
+ "load": {
+  "sparkles": {
+   "seconds": 3.25535,
+   "max_rss_kib": 2575944,
+   "index_bytes": 293015552,
+   "index_apparent_bytes": 292833958
+  }
+ }
+}

@@ -1,0 +1,181 @@
+{
+  "suite": "full-text",
+  "scale": "1.05m",
+  "host": {
+    "name": "forge",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+    "cpus": 20,
+    "ram_mib": 15614,
+    "kernel": "7.3.3",
+    "arch": "x86_64"
+  },
+  "provenance": {
+    "sparkles": {
+      "version": "sparkles 0.1.0",
+      "binary_commit": "eeff6c3c50d1eb31d43e346b0e168a48d8754e15",
+      "sha256": "9dbbeaf02ff573f7585cc7a7dcc6041d8cce3b25c7bb738e75705fa7c12dca21",
+      "compat_shim_sha256": "343ec1bbe0ac653314be70ddad558fa0dc354de293b79cb145d3966fc4a6744a"
+    },
+    "recorded_utc": "2026-12-29T01:27:42Z",
+    "isolation": "quiet single-job under flock"
+  },
+  "build": {
+    "seconds": 0.4676,
+    "peak_rss_bytes": 286978048,
+    "index_bytes": 12319208
+  },
+  "warm": {
+    "text-common-count": {
+      "mean_ms": 4.146,
+      "stddev_ms": 0.13,
+      "median_ms": 4.137,
+      "samples_ms": [
+        4.327,
+        4.336,
+        4.217,
+        4.191,
+        4.126,
+        4.056,
+        4.123,
+        4.148,
+        4.017,
+        3.919
+      ]
+    },
+    "text-common-top10": {
+      "mean_ms": 4.369,
+      "stddev_ms": 0.187,
+      "median_ms": 4.323,
+      "samples_ms": [
+        4.542,
+        4.344,
+        4.185,
+        4.303,
+        4.798,
+        4.382,
+        4.438,
+        4.264,
+        4.241,
+        4.195
+      ]
+    },
+    "text-conjunction": {
+      "mean_ms": 4.335,
+      "stddev_ms": 0.126,
+      "median_ms": 4.307,
+      "samples_ms": [
+        4.557,
+        4.461,
+        4.4,
+        4.446,
+        4.184,
+        4.297,
+        4.246,
+        4.189,
+        4.255,
+        4.318
+      ]
+    },
+    "text-highlight": {
+      "mean_ms": 15.672,
+      "stddev_ms": 1.973,
+      "median_ms": 15.318,
+      "samples_ms": [
+        15.951,
+        14.806,
+        14.516,
+        14.22,
+        16.066,
+        20.823,
+        15.829,
+        14.496,
+        14.066,
+        15.944
+      ]
+    },
+    "text-rare-top10": {
+      "mean_ms": 4.135,
+      "stddev_ms": 0.143,
+      "median_ms": 4.117,
+      "samples_ms": [
+        4.453,
+        4.245,
+        4.2,
+        4.166,
+        4.147,
+        4.088,
+        4.015,
+        4.028,
+        3.958,
+        4.054
+      ]
+    },
+    "text-stemmed": {
+      "mean_ms": 4.104,
+      "stddev_ms": 0.248,
+      "median_ms": 4.05,
+      "samples_ms": [
+        4.376,
+        4.502,
+        4.167,
+        4.392,
+        3.905,
+        4.08,
+        3.945,
+        4.021,
+        3.773,
+        3.88
+      ]
+    },
+    "text-text-join": {
+      "mean_ms": 5.862,
+      "stddev_ms": 0.195,
+      "median_ms": 5.79,
+      "samples_ms": [
+        6.312,
+        5.877,
+        6.051,
+        5.941,
+        5.702,
+        5.768,
+        5.725,
+        5.812,
+        5.739,
+        5.699
+      ]
+    }
+  },
+  "answers": {
+    "rare-top10": {
+      "rows": 2,
+      "exact": "cd1c08f87000f76e",
+      "value": "cd1c08f87000f76e"
+    },
+    "common-top10": {
+      "rows": 10
+    },
+    "common-count": {
+      "rows": 1,
+      "exact": "c53f64ddafb58944",
+      "value": "c15ab9b9da23d5cf"
+    },
+    "text-join": {
+      "rows": 363,
+      "exact": "dc95b4802841f6db",
+      "value": "dc95b4802841f6db"
+    },
+    "conjunction": {
+      "rows": 278,
+      "exact": "40938fe9a337afeb",
+      "value": "40938fe9a337afeb"
+    },
+    "highlight": {
+      "rows": 4937
+    },
+    "stemmed": {
+      "rows": 51,
+      "exact": "b91feac8e7139c5a",
+      "value": "b91feac8e7139c5a"
+    }
+  }
+}

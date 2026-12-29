@@ -551,6 +551,110 @@
           "schema": 1
         }
       }
+    },
+    {
+      "run_id": "sha256-42b48884c0a0764df6a9b9b8e8db5ece41126b32300af972266333e0810fee86",
+      "path": "runs/2026-12-28-ask-multi-model-packs-27b2cd3/record.json",
+      "sha256": "42b48884c0a0764df6a9b9b8e8db5ece41126b32300af972266333e0810fee86",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": null,
+        "scale": null,
+        "manifest": null,
+        "settings": {
+          "effort": "medium",
+          "askTokenBudget": 100000,
+          "clarifications": "answer",
+          "maxOutputTokens": {
+            "anthropic": 4096,
+            "openai": 4096,
+            "gemini": 16384
+          },
+          "campaignHardCapUSD": 50.0
+        },
+        "durability_classes": [],
+        "legacy_metadata": {
+          "host": "wally (12th Gen Intel Core i7-12800H, 14 cores / 20 threads, 31 GiB RAM, NixOS Linux 7.3.8; shared workstation)",
+          "source": {
+            "sparklesCommit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+            "binarySha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298",
+            "packs": {
+              "bio-kg": {
+                "setSha256": "38b633291e822fd85f8fc4ea705f8c115f58b761e0dedf3fa3119c85eb46724d",
+                "dataSha256": "945d43d6a75091e77f3718704bc9dacda2bcff6ae0d35a6bfa3b122fad603d18",
+                "questions": 30
+              },
+              "cyber-cti": {
+                "setSha256": "40d5938b271e86984ec59ab4ee68b7af65ee6f0dc7cef1cff38647164d70ca1b",
+                "dataSha256": "a07988940e07c9ff74ab2ea8ec4fb8b540867840a653750082f230711855e612",
+                "questions": 30
+              },
+              "multi-domain-combined": {
+                "setSha256": "5ad7491b00d7f7146434e5df0f76b0a5032ea3081996fa6f76db7e3c7f6f9038",
+                "dataSha256": "4b8ea7aea5985a37bcf0cbd8c0e6511512f3ba5ffd25323a0239c78e8ebd1753",
+                "questions": 44
+              },
+              "agent-context": {
+                "setSha256": "daa987053552864087be78cde7e9caa426ccf9e9f420764f8ff23fe8ec075c9b",
+                "dataSha256": "0e9765aac06d1de8965229fc9953ed6855ea98d9d2eddbb76c4760a29925e5e1",
+                "questions": 34
+              },
+              "agent-memory": {
+                "setSha256": "a197092a752bc95bcc81b88b6eb23ddab390ac5c7b3119f5ec1782bf5c8ac5f8",
+                "dataSha256": "e4f395d74e99de6ca0dfc90fcffbd2843f90e33ea1320e82142ee5ee2634079b",
+                "questions": 34
+              },
+              "demo": {
+                "setSha256": "3c8f51b8e73140babb3826102770d69a4f4dfc1d4adbbe298a9e1788a02a80ac",
+                "dataSha256": "cc1d0ff7c78f159039dfeba0187a083dfbe5851a80997cd4d38fcd08dda0923b",
+                "questions": 68
+              },
+              "ecommerce-stress": {
+                "setSha256": "4e37fe0e1a318bac9a6ba088d2311da705bdb93958259f600b9bb806ea6da227",
+                "dataSha256": "2ddf913cde018dc28c7ab28b0ccd05ef21ba9d08d05283f68878a1066213f68b",
+                "questions": 30
+              },
+              "software-sbom": {
+                "setSha256": "0bf4f8725580f708c50188d208ed1158b415493ecbd759badabea30a114bc866",
+                "dataSha256": "451e9aa9421b327ffcbcb38e979d469152acc33661da2ac46d890ccf24099949",
+                "questions": 30
+              }
+            }
+          },
+          "measurement": "Multi-model Ask 8-pack domain RDF evaluation on build 27b2cd3 across Anthropic (Claude 5.6), OpenAI (GPT-6/6.1/6.2), and Google AI Studio (Gemini 4 Helium)",
+          "kind": "paid Ask evaluation",
+          "schema": 1
+        }
+      }
+    },
+    {
+      "run_id": "sha256-c09d8b04807014680daad9f71e0f5a4966a0fb4c1c7dfc5f645be1695afee5a6",
+      "path": "runs/2026-12-28-graphrag-multi-model-27b2cd3/record.json",
+      "sha256": "c09d8b04807014680daad9f71e0f5a4966a0fb4c1c7dfc5f645be1695afee5a6",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": null,
+        "scale": null,
+        "manifest": null,
+        "settings": {
+          "effort": "medium",
+          "contextTokens": 128000,
+          "judgeModel": "gpt-6.1-terra",
+          "campaignHardCapUSD": 50.0
+        },
+        "durability_classes": [],
+        "legacy_metadata": {
+          "host": "wally (12th Gen Intel Core i7-12800H, 14 cores / 20 threads, 31 GiB RAM, NixOS Linux 7.3.8; shared workstation)",
+          "source": {
+            "sparklesCommit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+            "binarySha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298",
+            "dataset": "org (demo organisation graph, 30 global + 20 local questions)"
+          },
+          "measurement": "Multi-model GraphRAG global answering evaluation on build 27b2cd3 using a unified GPT-6.1 Terra judge across Claude Sonnet 5.6, Gemini 4 Helium, and GPT-6.2 Sol",
+          "kind": "paid GraphRAG evaluation",
+          "schema": 1
+        }
+      }
     }
   ]
 }

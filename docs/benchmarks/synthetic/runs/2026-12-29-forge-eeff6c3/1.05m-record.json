@@ -1,0 +1,1154 @@
+{
+  "suite": "synthetic",
+  "scale": "1.05m",
+  "host": {
+    "name": "forge",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+    "cpus": 20,
+    "ram_mib": 15614,
+    "kernel": "7.3.3",
+    "arch": "x86_64"
+  },
+  "provenance": {
+    "sparkles": {
+      "version": "sparkles 0.1.0",
+      "binary_commit": "eeff6c3c50d1eb31d43e346b0e168a48d8754e15",
+      "sha256": "9dbbeaf02ff573f7585cc7a7dcc6041d8cce3b25c7bb738e75705fa7c12dca21",
+      "compat_shim_sha256": "343ec1bbe0ac653314be70ddad558fa0dc354de293b79cb145d3966fc4a6744a"
+    },
+    "recorded_utc": "2026-12-29T01:27:42Z",
+    "isolation": "quiet single-job under flock"
+  },
+  "load": {
+    "seconds": 0.496698,
+    "max_rss_kib": 521084,
+    "index_bytes": 25903104,
+    "index_apparent_bytes": 25812765
+  },
+  "warm": {
+    "class-predicate-list": {
+      "mean_ms": 3.53,
+      "stddev_ms": 0.139,
+      "median_ms": 3.488,
+      "samples_ms": [
+        3.668,
+        3.805,
+        3.373,
+        3.517,
+        3.399,
+        3.632,
+        3.46,
+        3.585,
+        3.445,
+        3.419
+      ]
+    },
+    "class-predicates": {
+      "mean_ms": 3.473,
+      "stddev_ms": 0.152,
+      "median_ms": 3.435,
+      "samples_ms": [
+        3.852,
+        3.512,
+        3.395,
+        3.57,
+        3.449,
+        3.378,
+        3.434,
+        3.398,
+        3.436,
+        3.305
+      ]
+    },
+    "contains": {
+      "mean_ms": 4.121,
+      "stddev_ms": 0.081,
+      "median_ms": 4.144,
+      "samples_ms": [
+        4.142,
+        4.147,
+        4.192,
+        4.157,
+        4.057,
+        3.933,
+        4.215,
+        4.117,
+        4.165,
+        4.086
+      ]
+    },
+    "count-all": {
+      "mean_ms": 3.395,
+      "stddev_ms": 0.094,
+      "median_ms": 3.417,
+      "samples_ms": [
+        3.566,
+        3.438,
+        3.389,
+        3.447,
+        3.269,
+        3.429,
+        3.342,
+        3.409,
+        3.24,
+        3.425
+      ]
+    },
+    "distinct-join": {
+      "mean_ms": 5.726,
+      "stddev_ms": 0.505,
+      "median_ms": 5.528,
+      "samples_ms": [
+        7.119,
+        5.846,
+        5.75,
+        5.536,
+        5.559,
+        5.52,
+        5.47,
+        5.471,
+        5.497,
+        5.492
+      ]
+    },
+    "distinct-obj": {
+      "mean_ms": 3.414,
+      "stddev_ms": 0.148,
+      "median_ms": 3.388,
+      "samples_ms": [
+        3.68,
+        3.651,
+        3.419,
+        3.274,
+        3.395,
+        3.258,
+        3.463,
+        3.334,
+        3.381,
+        3.283
+      ]
+    },
+    "employee-docs": {
+      "mean_ms": 3.696,
+      "stddev_ms": 0.158,
+      "median_ms": 3.632,
+      "samples_ms": [
+        4.056,
+        3.834,
+        3.643,
+        3.637,
+        3.813,
+        3.624,
+        3.581,
+        3.628,
+        3.557,
+        3.582
+      ]
+    },
+    "exists-join": {
+      "mean_ms": 4.912,
+      "stddev_ms": 0.121,
+      "median_ms": 4.922,
+      "samples_ms": [
+        5.141,
+        4.919,
+        4.901,
+        4.985,
+        4.96,
+        4.924,
+        4.804,
+        4.955,
+        4.85,
+        4.679
+      ]
+    },
+    "export-500k": {
+      "mean_ms": 25.063,
+      "stddev_ms": 5.366,
+      "median_ms": 23.317,
+      "samples_ms": [
+        40.117,
+        25.502,
+        24.039,
+        22.98,
+        23.284,
+        23.531,
+        23.35,
+        22.132,
+        23.124,
+        22.572
+      ]
+    },
+    "expr-agg-arg": {
+      "mean_ms": 6.038,
+      "stddev_ms": 0.233,
+      "median_ms": 5.962,
+      "samples_ms": [
+        6.02,
+        6.154,
+        6.24,
+        5.936,
+        5.891,
+        5.753,
+        5.961,
+        6.573,
+        5.964,
+        5.887
+      ]
+    },
+    "expr-bind-group": {
+      "mean_ms": 3.961,
+      "stddev_ms": 0.149,
+      "median_ms": 3.962,
+      "samples_ms": [
+        4.299,
+        4.071,
+        3.977,
+        3.836,
+        3.991,
+        3.955,
+        3.969,
+        3.919,
+        3.784,
+        3.807
+      ]
+    },
+    "expr-order-key": {
+      "mean_ms": 4.927,
+      "stddev_ms": 0.339,
+      "median_ms": 4.76,
+      "samples_ms": [
+        5.432,
+        5.441,
+        5.107,
+        4.811,
+        4.709,
+        5.212,
+        4.686,
+        4.574,
+        4.603,
+        4.698
+      ]
+    },
+    "group-avg": {
+      "mean_ms": 7.273,
+      "stddev_ms": 0.15,
+      "median_ms": 7.248,
+      "samples_ms": [
+        7.233,
+        7.123,
+        7.262,
+        7.601,
+        7.361,
+        7.263,
+        7.181,
+        7.116,
+        7.413,
+        7.173
+      ]
+    },
+    "knows-reach": {
+      "mean_ms": 14.729,
+      "stddev_ms": 0.138,
+      "median_ms": 14.685,
+      "samples_ms": [
+        14.81,
+        14.757,
+        14.958,
+        14.916,
+        14.667,
+        14.691,
+        14.668,
+        14.668,
+        14.678,
+        14.482
+      ]
+    },
+    "lang-filter": {
+      "mean_ms": 4.018,
+      "stddev_ms": 0.172,
+      "median_ms": 3.966,
+      "samples_ms": [
+        4.463,
+        4.121,
+        4.046,
+        3.958,
+        3.906,
+        3.974,
+        3.99,
+        3.907,
+        3.921,
+        3.894
+      ]
+    },
+    "minus": {
+      "mean_ms": 3.928,
+      "stddev_ms": 0.203,
+      "median_ms": 3.827,
+      "samples_ms": [
+        4.285,
+        4.151,
+        4.157,
+        3.991,
+        3.785,
+        3.814,
+        3.791,
+        3.722,
+        3.746,
+        3.839
+      ]
+    },
+    "not-exists": {
+      "mean_ms": 3.807,
+      "stddev_ms": 0.164,
+      "median_ms": 3.735,
+      "samples_ms": [
+        4.131,
+        4.038,
+        3.899,
+        3.74,
+        3.647,
+        3.658,
+        3.799,
+        3.722,
+        3.709,
+        3.731
+      ]
+    },
+    "optional-chain": {
+      "mean_ms": 8.69,
+      "stddev_ms": 0.227,
+      "median_ms": 8.722,
+      "samples_ms": [
+        8.721,
+        8.979,
+        8.784,
+        8.909,
+        8.523,
+        8.724,
+        8.56,
+        8.61,
+        8.206,
+        8.882
+      ]
+    },
+    "optional-count": {
+      "mean_ms": 3.759,
+      "stddev_ms": 0.151,
+      "median_ms": 3.734,
+      "samples_ms": [
+        4.08,
+        3.878,
+        3.745,
+        3.85,
+        3.723,
+        3.668,
+        3.641,
+        3.531,
+        3.774,
+        3.705
+      ]
+    },
+    "order-by-full": {
+      "mean_ms": 19.843,
+      "stddev_ms": 5.956,
+      "median_ms": 18.064,
+      "samples_ms": [
+        20.065,
+        17.49,
+        14.304,
+        15.264,
+        18.333,
+        21.229,
+        17.246,
+        35.498,
+        17.796,
+        21.207
+      ]
+    },
+    "path-plus": {
+      "mean_ms": 3.461,
+      "stddev_ms": 0.173,
+      "median_ms": 3.425,
+      "samples_ms": [
+        3.853,
+        3.608,
+        3.54,
+        3.354,
+        3.3,
+        3.491,
+        3.433,
+        3.302,
+        3.311,
+        3.417
+      ]
+    },
+    "predicate-counts": {
+      "mean_ms": 3.527,
+      "stddev_ms": 0.187,
+      "median_ms": 3.489,
+      "samples_ms": [
+        3.602,
+        3.526,
+        3.495,
+        3.494,
+        3.473,
+        3.374,
+        3.484,
+        3.327,
+        3.483,
+        4.013
+      ]
+    },
+    "predicate-subjects": {
+      "mean_ms": 3.392,
+      "stddev_ms": 0.148,
+      "median_ms": 3.358,
+      "samples_ms": [
+        3.788,
+        3.434,
+        3.39,
+        3.377,
+        3.377,
+        3.339,
+        3.332,
+        3.261,
+        3.3,
+        3.321
+      ]
+    },
+    "range-topk": {
+      "mean_ms": 4.584,
+      "stddev_ms": 0.145,
+      "median_ms": 4.57,
+      "samples_ms": [
+        4.873,
+        4.678,
+        4.556,
+        4.651,
+        4.359,
+        4.579,
+        4.561,
+        4.539,
+        4.397,
+        4.647
+      ]
+    },
+    "regex-iri": {
+      "mean_ms": 4.334,
+      "stddev_ms": 0.173,
+      "median_ms": 4.41,
+      "samples_ms": [
+        4.61,
+        4.417,
+        4.453,
+        4.417,
+        4.293,
+        4.416,
+        4.404,
+        4.117,
+        4.109,
+        4.101
+      ]
+    },
+    "star-join": {
+      "mean_ms": 8.314,
+      "stddev_ms": 3.808,
+      "median_ms": 6.8,
+      "samples_ms": [
+        7.225,
+        6.908,
+        6.319,
+        6.952,
+        6.47,
+        6.692,
+        6.411,
+        6.015,
+        12.317,
+        17.829
+      ]
+    },
+    "star-lookup": {
+      "mean_ms": 3.905,
+      "stddev_ms": 0.175,
+      "median_ms": 3.844,
+      "samples_ms": [
+        4.25,
+        4.053,
+        4.111,
+        3.896,
+        3.74,
+        3.803,
+        3.775,
+        3.777,
+        3.756,
+        3.886
+      ]
+    },
+    "subquery-agg": {
+      "mean_ms": 3.709,
+      "stddev_ms": 0.136,
+      "median_ms": 3.68,
+      "samples_ms": [
+        3.986,
+        3.865,
+        3.809,
+        3.691,
+        3.605,
+        3.691,
+        3.67,
+        3.591,
+        3.577,
+        3.61
+      ]
+    },
+    "two-hop-count": {
+      "mean_ms": 4.766,
+      "stddev_ms": 0.076,
+      "median_ms": 4.756,
+      "samples_ms": [
+        4.856,
+        4.884,
+        4.75,
+        4.761,
+        4.808,
+        4.833,
+        4.722,
+        4.67,
+        4.671,
+        4.706
+      ]
+    },
+    "types-grouped": {
+      "mean_ms": 3.474,
+      "stddev_ms": 0.146,
+      "median_ms": 3.438,
+      "samples_ms": [
+        3.789,
+        3.527,
+        3.643,
+        3.403,
+        3.437,
+        3.354,
+        3.456,
+        3.439,
+        3.397,
+        3.292
+      ]
+    },
+    "values-star": {
+      "mean_ms": 3.637,
+      "stddev_ms": 0.173,
+      "median_ms": 3.564,
+      "samples_ms": [
+        3.961,
+        3.917,
+        3.702,
+        3.636,
+        3.584,
+        3.539,
+        3.512,
+        3.544,
+        3.498,
+        3.48
+      ]
+    }
+  },
+  "throughput_16c_star_join_qps": 1188.4,
+  "update_1triple_ms": {
+    "mean_ms": 3.785,
+    "stddev_ms": 0.084,
+    "median_ms": 3.765
+  },
+  "cold_ms": {
+    "sparkles": null
+  },
+  "memory": {
+    "idle_mib": 205,
+    "after_queries_mib": 341,
+    "after_run_mib": 448,
+    "throughput_peak_mib": 522,
+    "block_cache_mib": 59,
+    "load_peak_rss_mib": 508.9,
+    "index_bytes": 25903104,
+    "rss_probe": {
+      "after_queries_RssAnon_kib": 210148,
+      "after_queries_RssFile_kib": 135240,
+      "after_queries_RssShmem_kib": 0,
+      "after_queries_VmRSS_kib": 345388,
+      "after_queries_mib": 337,
+      "after_round1_RssAnon_kib": 311864,
+      "after_round1_RssFile_kib": 130500,
+      "after_round1_RssShmem_kib": 0,
+      "after_round1_VmRSS_kib": 442364,
+      "after_round1_mib": 432,
+      "after_round2_RssAnon_kib": 312664,
+      "after_round2_RssFile_kib": 129696,
+      "after_round2_RssShmem_kib": 0,
+      "after_round2_VmRSS_kib": 442360,
+      "after_round2_mib": 432,
+      "after_round3_RssAnon_kib": 313784,
+      "after_round3_RssFile_kib": 128504,
+      "after_round3_RssShmem_kib": 0,
+      "after_round3_VmRSS_kib": 442288,
+      "after_round3_mib": 432,
+      "block_cache_mib": 59,
+      "peak_mib": 463,
+      "start_RssAnon_kib": 95500,
+      "start_RssFile_kib": 120448,
+      "start_RssShmem_kib": 0,
+      "start_VmRSS_kib": 215948,
+      "start_mib": 211
+    }
+  },
+  "churn_5000": {
+    "commits": 5000,
+    "errors": 0,
+    "seconds": 5.668,
+    "per_s": 882.1,
+    "p50_ms": 1.186,
+    "p99_ms": 2.125,
+    "mean_ms": 1.133,
+    "max_ms": 12.952
+  },
+  "mixed": {
+    "read_qps": 2356.3,
+    "read_p50_ms": 6.52,
+    "read_p99_ms": 11.4,
+    "read_errors": 0,
+    "writes_per_s": 286.7,
+    "write_p50_ms": 3.278,
+    "write_p99_ms": 6.464,
+    "write_errors": 0
+  },
+  "after_updates_warm": {
+    "class-predicate-list": {
+      "mean_ms": 5.836,
+      "stddev_ms": 0.236,
+      "median_ms": 5.795,
+      "samples_ms": [
+        5.95,
+        6.369,
+        5.956,
+        5.567,
+        5.814,
+        5.721,
+        5.94,
+        5.685,
+        5.582,
+        5.776
+      ]
+    },
+    "class-predicates": {
+      "mean_ms": 5.866,
+      "stddev_ms": 0.259,
+      "median_ms": 5.818,
+      "samples_ms": [
+        6.288,
+        6.305,
+        5.621,
+        5.713,
+        5.758,
+        5.931,
+        5.654,
+        5.931,
+        5.578,
+        5.879
+      ]
+    },
+    "contains": {
+      "mean_ms": 4.129,
+      "stddev_ms": 0.171,
+      "median_ms": 4.066,
+      "samples_ms": [
+        4.451,
+        4.427,
+        4.14,
+        4.112,
+        4.046,
+        4.087,
+        4.035,
+        4.009,
+        4.008,
+        3.979
+      ]
+    },
+    "count-all": {
+      "mean_ms": 3.364,
+      "stddev_ms": 0.155,
+      "median_ms": 3.328,
+      "samples_ms": [
+        3.783,
+        3.397,
+        3.324,
+        3.353,
+        3.331,
+        3.314,
+        3.337,
+        3.3,
+        3.29,
+        3.209
+      ]
+    },
+    "distinct-join": {
+      "mean_ms": 6.33,
+      "stddev_ms": 0.148,
+      "median_ms": 6.311,
+      "samples_ms": [
+        6.523,
+        6.443,
+        6.398,
+        6.543,
+        6.251,
+        6.17,
+        6.258,
+        6.335,
+        6.287,
+        6.092
+      ]
+    },
+    "distinct-obj": {
+      "mean_ms": 3.483,
+      "stddev_ms": 0.144,
+      "median_ms": 3.432,
+      "samples_ms": [
+        3.765,
+        3.473,
+        3.399,
+        3.719,
+        3.357,
+        3.363,
+        3.427,
+        3.503,
+        3.436,
+        3.389
+      ]
+    },
+    "employee-docs": {
+      "mean_ms": 3.869,
+      "stddev_ms": 0.162,
+      "median_ms": 3.818,
+      "samples_ms": [
+        4.152,
+        4.167,
+        3.887,
+        3.828,
+        3.752,
+        3.747,
+        3.735,
+        3.74,
+        3.874,
+        3.809
+      ]
+    },
+    "exists-join": {
+      "mean_ms": 4.949,
+      "stddev_ms": 0.137,
+      "median_ms": 4.93,
+      "samples_ms": [
+        5.201,
+        5.059,
+        4.931,
+        5.049,
+        5.018,
+        4.789,
+        4.756,
+        4.928,
+        4.93,
+        4.825
+      ]
+    },
+    "export-500k": {
+      "mean_ms": 26.067,
+      "stddev_ms": 0.96,
+      "median_ms": 25.949,
+      "samples_ms": [
+        25.457,
+        27.389,
+        25.191,
+        25.869,
+        27.494,
+        26.769,
+        26.316,
+        26.028,
+        24.438,
+        25.715
+      ]
+    },
+    "expr-agg-arg": {
+      "mean_ms": 6.41,
+      "stddev_ms": 0.304,
+      "median_ms": 6.329,
+      "samples_ms": [
+        6.724,
+        6.322,
+        6.365,
+        6.283,
+        6.335,
+        6.627,
+        6.076,
+        6.241,
+        7.044,
+        6.077
+      ]
+    },
+    "expr-bind-group": {
+      "mean_ms": 4.095,
+      "stddev_ms": 0.174,
+      "median_ms": 4.093,
+      "samples_ms": [
+        4.468,
+        4.253,
+        4.159,
+        4.116,
+        4.069,
+        3.922,
+        3.982,
+        4.117,
+        3.991,
+        3.872
+      ]
+    },
+    "expr-order-key": {
+      "mean_ms": 5.284,
+      "stddev_ms": 0.953,
+      "median_ms": 4.941,
+      "samples_ms": [
+        5.362,
+        6.057,
+        4.935,
+        4.947,
+        4.793,
+        4.706,
+        7.711,
+        4.676,
+        5.036,
+        4.616
+      ]
+    },
+    "group-avg": {
+      "mean_ms": 7.466,
+      "stddev_ms": 0.183,
+      "median_ms": 7.457,
+      "samples_ms": [
+        7.721,
+        7.482,
+        7.691,
+        7.603,
+        7.572,
+        7.164,
+        7.257,
+        7.432,
+        7.39,
+        7.345
+      ]
+    },
+    "knows-reach": {
+      "mean_ms": 18.471,
+      "stddev_ms": 0.18,
+      "median_ms": 18.439,
+      "samples_ms": [
+        18.85,
+        18.463,
+        18.676,
+        18.245,
+        18.365,
+        18.504,
+        18.512,
+        18.301,
+        18.415,
+        18.381
+      ]
+    },
+    "lang-filter": {
+      "mean_ms": 4.009,
+      "stddev_ms": 0.116,
+      "median_ms": 3.959,
+      "samples_ms": [
+        4.143,
+        4.203,
+        4.105,
+        4.079,
+        3.954,
+        3.928,
+        3.845,
+        3.92,
+        3.964,
+        3.947
+      ]
+    },
+    "minus": {
+      "mean_ms": 4.047,
+      "stddev_ms": 0.157,
+      "median_ms": 4.01,
+      "samples_ms": [
+        4.264,
+        4.181,
+        4.196,
+        4.207,
+        3.984,
+        4.016,
+        3.95,
+        3.867,
+        3.801,
+        4.005
+      ]
+    },
+    "not-exists": {
+      "mean_ms": 4.098,
+      "stddev_ms": 0.148,
+      "median_ms": 4.059,
+      "samples_ms": [
+        4.359,
+        4.295,
+        4.212,
+        3.986,
+        4.04,
+        4.064,
+        3.965,
+        4.11,
+        4.055,
+        3.897
+      ]
+    },
+    "optional-chain": {
+      "mean_ms": 8.995,
+      "stddev_ms": 0.236,
+      "median_ms": 8.964,
+      "samples_ms": [
+        9.304,
+        8.99,
+        8.74,
+        8.838,
+        8.937,
+        8.933,
+        9.312,
+        8.611,
+        9.043,
+        9.238
+      ]
+    },
+    "optional-count": {
+      "mean_ms": 3.99,
+      "stddev_ms": 0.193,
+      "median_ms": 3.935,
+      "samples_ms": [
+        4.382,
+        4.25,
+        4.027,
+        3.978,
+        4.042,
+        3.892,
+        3.812,
+        3.875,
+        3.816,
+        3.828
+      ]
+    },
+    "order-by-full": {
+      "mean_ms": 21.463,
+      "stddev_ms": 4.961,
+      "median_ms": 20.15,
+      "samples_ms": [
+        28.112,
+        16.537,
+        16.085,
+        19.127,
+        24.326,
+        22.071,
+        30.858,
+        20.523,
+        19.777,
+        17.214
+      ]
+    },
+    "path-plus": {
+      "mean_ms": 3.551,
+      "stddev_ms": 0.174,
+      "median_ms": 3.508,
+      "samples_ms": [
+        3.922,
+        3.774,
+        3.61,
+        3.532,
+        3.527,
+        3.389,
+        3.427,
+        3.424,
+        3.489,
+        3.413
+      ]
+    },
+    "predicate-counts": {
+      "mean_ms": 3.583,
+      "stddev_ms": 0.218,
+      "median_ms": 3.499,
+      "samples_ms": [
+        3.823,
+        3.651,
+        3.505,
+        3.569,
+        4.079,
+        3.467,
+        3.461,
+        3.387,
+        3.492,
+        3.393
+      ]
+    },
+    "predicate-subjects": {
+      "mean_ms": 3.884,
+      "stddev_ms": 0.167,
+      "median_ms": 3.824,
+      "samples_ms": [
+        4.21,
+        4.042,
+        4.023,
+        3.946,
+        3.788,
+        3.774,
+        3.833,
+        3.752,
+        3.656,
+        3.816
+      ]
+    },
+    "range-topk": {
+      "mean_ms": 4.366,
+      "stddev_ms": 0.219,
+      "median_ms": 4.317,
+      "samples_ms": [
+        4.824,
+        4.638,
+        4.3,
+        4.33,
+        4.304,
+        4.223,
+        4.366,
+        4.397,
+        4.063,
+        4.21
+      ]
+    },
+    "regex-iri": {
+      "mean_ms": 4.411,
+      "stddev_ms": 0.098,
+      "median_ms": 4.373,
+      "samples_ms": [
+        4.622,
+        4.519,
+        4.47,
+        4.369,
+        4.399,
+        4.378,
+        4.317,
+        4.316,
+        4.36,
+        4.361
+      ]
+    },
+    "star-join": {
+      "mean_ms": 7.495,
+      "stddev_ms": 0.293,
+      "median_ms": 7.484,
+      "samples_ms": [
+        8.005,
+        7.748,
+        7.478,
+        7.788,
+        7.409,
+        7.552,
+        7.491,
+        7.269,
+        7.099,
+        7.116
+      ]
+    },
+    "star-lookup": {
+      "mean_ms": 3.884,
+      "stddev_ms": 0.215,
+      "median_ms": 3.814,
+      "samples_ms": [
+        4.308,
+        4.206,
+        3.91,
+        3.825,
+        3.725,
+        3.93,
+        3.731,
+        3.655,
+        3.744,
+        3.803
+      ]
+    },
+    "subquery-agg": {
+      "mean_ms": 3.629,
+      "stddev_ms": 0.133,
+      "median_ms": 3.589,
+      "samples_ms": [
+        3.97,
+        3.72,
+        3.63,
+        3.586,
+        3.611,
+        3.543,
+        3.543,
+        3.591,
+        3.585,
+        3.512
+      ]
+    },
+    "two-hop-count": {
+      "mean_ms": 5.521,
+      "stddev_ms": 0.183,
+      "median_ms": 5.476,
+      "samples_ms": [
+        5.664,
+        5.612,
+        5.541,
+        5.375,
+        5.392,
+        5.356,
+        5.358,
+        5.929,
+        5.573,
+        5.412
+      ]
+    },
+    "types-grouped": {
+      "mean_ms": 3.589,
+      "stddev_ms": 0.211,
+      "median_ms": 3.454,
+      "samples_ms": [
+        3.931,
+        3.952,
+        3.675,
+        3.691,
+        3.448,
+        3.419,
+        3.421,
+        3.458,
+        3.447,
+        3.449
+      ]
+    },
+    "values-star": {
+      "mean_ms": 3.731,
+      "stddev_ms": 0.076,
+      "median_ms": 3.745,
+      "samples_ms": [
+        3.841,
+        3.791,
+        3.737,
+        3.672,
+        3.573,
+        3.757,
+        3.787,
+        3.675,
+        3.753,
+        3.728
+      ]
+    }
+  },
+  "after_updates_throughput_16c_qps": 1105.3
+}

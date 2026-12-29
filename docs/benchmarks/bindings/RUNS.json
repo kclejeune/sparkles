@@ -97,6 +97,20 @@
         }
       },
       "metadata_note": "Null fields mean this metadata is not available in the common record fields. Read the raw assessment for its own provenance and correctness contract."
+    },
+    {
+      "run_id": "sha256-2d23fce9493eda88c45013040dfee2732ffb7bcf84adc965575ba9fa334193a1",
+      "path": "runs/2026-12-28-forge-27b2cd3/record.json",
+      "sha256": "2d23fce9493eda88c45013040dfee2732ffb7bcf84adc965575ba9fa334193a1",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": null,
+        "scale": null,
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {}
+      }
     }
   ]
 }

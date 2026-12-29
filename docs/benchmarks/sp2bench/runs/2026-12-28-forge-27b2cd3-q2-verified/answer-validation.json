@@ -1,0 +1,142 @@
+{
+ "version": 1,
+ "source_sha256": "4486653f3ea16825923eb8a5410137df7ba712aa918442531c33cbeb854eb814",
+ "queries": {
+  "q4": {
+   "sparkles": {
+    "status": "ok",
+    "problems": [],
+    "policy": "sp2bench-source-triple-reconstruction-v1",
+    "query_sha256": "ba7af5ada891455f72ba06917c031e25c9c1ffdf0f87c4f6e475623950ade60d",
+    "fingerprint": {
+     "rows": 41073618,
+     "exact": "row-sha256-v1:94c3adc4557a846c5f12f6c39d3ecb0958b3d45b1dc014640f615e40019a374c",
+     "value": "row-sha256-v1:94c3adc4557a846c5f12f6c39d3ecb0958b3d45b1dc014640f615e40019a374c"
+    }
+   }
+  },
+  "q5a": {
+   "sparkles": {
+    "status": "ok",
+    "problems": [],
+    "policy": "sp2bench-source-triple-reconstruction-v1",
+    "query_sha256": "a78215b8611dcf9ccd19e7c8dcf1e5e77fbb64f39b98cbc7b7dbb33ac3097136",
+    "fingerprint": {
+     "rows": 385208,
+     "exact": "1fd785a006f901a9",
+     "value": "1fd785a006f901a9"
+    }
+   }
+  },
+  "q6": {
+   "sparkles": {
+    "status": "ok",
+    "problems": [],
+    "policy": "sp2bench-source-triple-reconstruction-v1",
+    "query_sha256": "e635ca91c381cfa5def7a93737e283a4ff9fc697385ac595e3b76338550ede65",
+    "fingerprint": {
+     "rows": 906313,
+     "exact": "row-sha256-v1:6477ffd2896aeebcd125065dd3085bfae08334e416bbd6777b972acb05f5c6d4",
+     "value": "row-sha256-v1:9fce8c07ef87937ec498e9cdca8047e2c9cfab085a95c4817de2081f4db52479"
+    }
+   }
+  },
+  "q8": {
+   "sparkles": {
+    "status": "ok",
+    "problems": [],
+    "policy": "sp2bench-source-triple-reconstruction-v1",
+    "query_sha256": "29e2736f82bfc0ee91bdd597700eea247f5cf352e87ecf0dc872da0cb22eaac7",
+    "fingerprint": {
+     "rows": 656,
+     "exact": "1a095147849abf2b",
+     "value": "1a095147849abf2b"
+    }
+   }
+  },
+  "q12b": {
+   "sparkles": {
+    "status": "ok",
+    "problems": [],
+    "policy": "sp2bench-source-triple-reconstruction-v1",
+    "query_sha256": "8af476514e16d98c20da3f83a5c6d2e6704e80bc33ea304bc3af505e035aefbf",
+    "fingerprint": {
+     "rows": 1,
+     "exact": "7522d315bb64415d",
+     "value": "7522d315bb64415d"
+    }
+   }
+  }
+ },
+ "expected": {
+  "q4": {
+   "rows": 41073618,
+   "exact": "row-sha256-v1:94c3adc4557a846c5f12f6c39d3ecb0958b3d45b1dc014640f615e40019a374c",
+   "value": "row-sha256-v1:94c3adc4557a846c5f12f6c39d3ecb0958b3d45b1dc014640f615e40019a374c",
+   "query_sha256": "ba7af5ada891455f72ba06917c031e25c9c1ffdf0f87c4f6e475623950ade60d",
+   "first_row": {
+    "name1": "\"Aaarti Arvelo\"",
+    "name2": "\"Aadila Sando\""
+   },
+   "last_row": {
+    "name1": "\"nthimos-Zarek Paguirigan\"",
+    "name2": "\"ris-Giovanna Pettijohn\""
+   }
+  },
+  "q5a": {
+   "rows": 385208,
+   "exact": "1fd785a006f901a9",
+   "value": "1fd785a006f901a9",
+   "query_sha256": "a78215b8611dcf9ccd19e7c8dcf1e5e77fbb64f39b98cbc7b7dbb33ac3097136",
+   "first_row": {
+    "name": "\"Aaarti Arvelo\"",
+    "person": "_:Aaarti_Arvelo"
+   },
+   "last_row": {
+    "name": "\"ris-Nisus Speyer\"",
+    "person": "_:ris-Nisus_Speyer"
+   }
+  },
+  "q6": {
+   "rows": 906313,
+   "exact": "row-sha256-v1:6477ffd2896aeebcd125065dd3085bfae08334e416bbd6777b972acb05f5c6d4",
+   "value": "row-sha256-v1:9fce8c07ef87937ec498e9cdca8047e2c9cfab085a95c4817de2081f4db52479",
+   "query_sha256": "e635ca91c381cfa5def7a93737e283a4ff9fc697385ac595e3b76338550ede65",
+   "first_row": {
+    "document": "<http://localhost/publications/books/1969/Book1>",
+    "name": "\"Cavin Lobello\"",
+    "yr": "\"1969\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+   },
+   "last_row": {
+    "document": "<http://localhost/publications/phds/2006/PhDThesis9>",
+    "name": "\"Palash-Briddy Wittke\"",
+    "yr": "\"2006\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+   }
+  },
+  "q8": {
+   "rows": 656,
+   "exact": "1a095147849abf2b",
+   "value": "1a095147849abf2b",
+   "query_sha256": "29e2736f82bfc0ee91bdd597700eea247f5cf352e87ecf0dc872da0cb22eaac7",
+   "first_row": {
+    "name": "\"Aandranee Sakamaki\""
+   },
+   "last_row": {
+    "name": "\"Zhonka Kawaa\""
+   }
+  },
+  "q12b": {
+   "rows": 1,
+   "exact": "7522d315bb64415d",
+   "value": "7522d315bb64415d",
+   "query_sha256": "8af476514e16d98c20da3f83a5c6d2e6704e80bc33ea304bc3af505e035aefbf",
+   "first_row": {
+    "boolean": true
+   },
+   "last_row": {
+    "boolean": true
+   },
+   "boolean": true
+  }
+ }
+}

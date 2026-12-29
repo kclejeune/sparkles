@@ -1,0 +1,972 @@
+{
+ "record": 3,
+ "suite": "bsbm-bi",
+ "scale": "10m",
+ "manifest": {
+  "suite": "bsbm-bi",
+  "started": "2026-12-29T00:44:07Z",
+  "ended": "2026-12-29T01:27:42Z",
+  "host": {
+   "name": "forge",
+   "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+   "cpus": 20,
+   "ram_mib": 15614,
+   "disk_model": "",
+   "kernel": "7.3.3",
+   "filesystem": "ext4",
+   "mount_options": "rw,relatime,discard,errors=remount-ro"
+  },
+  "sparkles": {
+   "binary": "/home/kclejeune/lanes/bench-refresh-perf-eeff6c3/bin/sparkles-compat-shim",
+   "version": "sparkles 0.1.0",
+   "sha256": "343ec1bbe0ac653314be70ddad558fa0dc354de293b79cb145d3966fc4a6744a",
+   "scripts_commit": "unknown",
+   "binary_commit": "eeff6c3c50d1eb31d43e346b0e168a48d8754e15"
+  },
+  "engines": {},
+  "hyperfine": "hyperfine 2.0.0",
+  "memory_limit": null,
+  "client_cpu": "11",
+  "data": {
+   "bsbm-10m": {
+    "license": "GPL-3.0 (generator)",
+    "params": "BSBM tools 0.2 products=28480 forward-chaining seed=default triples=10095035",
+    "sha256": "db77a8d62274566c0fcf6a85634741b0313551cc217b59f4b1f26d444fd205be",
+    "bytes": 2619263591
+   }
+  },
+  "license_check": {
+   "gpl_benchmark_allowed": true,
+   "notes": [
+    "BSBM tools 0.2: GPL-3.0, downloaded at run time, run as separate processes and not committed"
+   ]
+  }
+ },
+ "settings": {
+  "warmup": 2,
+  "runs": 10,
+  "timer": "hyperfine+curl",
+  "resultCache": false,
+  "maxTimeSeconds": 300,
+  "serverTimeoutSeconds": 315,
+  "sparklesArgs": "",
+  "answerStreamTSVQueries": "",
+  "correctnessEngineIsolation": true,
+  "jenaHeap": "8G",
+  "jenaStack": "default",
+  "qleverMemory": "8G",
+  "bsbmMaxTimeSeconds": 1800.0,
+  "bsbmKillAfterSeconds": 5.0,
+  "bsbmWarmup": 50,
+  "bsbmRuns": 500,
+  "bsbmClients": [
+   1,
+   4,
+   16
+  ],
+  "resourceLimits": {
+   "requestTimeoutSeconds": 300.0,
+   "serverTimeoutSeconds": 315,
+   "driverWallBudgetSeconds": 1800.0,
+   "driverKillAfterSeconds": 5.0,
+   "jenaHeap": "8G",
+   "jenaStack": "default",
+   "qleverMemory": "8G"
+  }
+ },
+ "results": [
+  {
+   "engine": "sparkles",
+   "query": "bi-mix",
+   "mode": "qmph",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [],
+   "median_ms": null,
+   "p95_ms": null,
+   "answer": null,
+   "status": "timeout",
+   "qmph": null,
+   "driver_status": "timeout",
+   "status_reasons": [
+    "the whole driver exceeded its 1800 second wall budget"
+   ],
+   "failure_class": "wall-budget-timeout",
+   "completed_warmup_mixes": 50,
+   "completed_measured_mixes": 443,
+   "last_completed_measured_mix_index": 442,
+   "mix_latency_ms": {
+    "count": 443,
+    "min_ms": 224.64,
+    "median_ms": 1940.65,
+    "p95_ms": 11396.79,
+    "p99_ms": 12952.56,
+    "max_ms": 14516.9,
+    "mean_ms": 3684.912,
+    "stddev_ms": 3896.665
+   }
+  },
+  {
+   "engine": "sparkles",
+   "query": "bi-mix",
+   "mode": "qmph",
+   "clients": 4,
+   "durability": null,
+   "samples_ms": [],
+   "median_ms": null,
+   "p95_ms": null,
+   "answer": null,
+   "status": "ok",
+   "qmph": 4779.96,
+   "runs": 500,
+   "timeouts": 0,
+   "seconds": 376.572,
+   "driver_status": "ok",
+   "completed_warmup_mixes": 50,
+   "completed_measured_mixes": 500,
+   "last_completed_measured_mix_index": 499,
+   "mix_latency_ms": {
+    "count": 500,
+    "min_ms": 233.3,
+    "median_ms": 1733.815,
+    "p95_ms": 8370.49,
+    "p99_ms": 10040.6,
+    "max_ms": 11145.6,
+    "mean_ms": 2988.57,
+    "stddev_ms": 2879.925,
+    "geomean_ms": 1833.51
+   },
+   "query_metrics": {
+    "1": {
+     "executecount": 500,
+     "timeoutcount": 0,
+     "aqet_ms": 17.023,
+     "aqetg_ms": 12.599,
+     "min_ms": 3.479,
+     "max_ms": 81.79,
+     "qps": 233.1,
+     "avgresults": 10.0,
+     "minresults": 10,
+     "maxresults": 10
+    },
+    "2": {
+     "executecount": 1000,
+     "timeoutcount": 0,
+     "aqet_ms": 15.783,
+     "aqetg_ms": 15.68,
+     "min_ms": 10.695,
+     "max_ms": 23.563,
+     "qps": 251.41,
+     "avgresults": 10.0,
+     "minresults": 10,
+     "maxresults": 10
+    },
+    "3": {
+     "executecount": 500,
+     "timeoutcount": 0,
+     "aqet_ms": 40.283,
+     "aqetg_ms": 20.894,
+     "min_ms": 2.96,
+     "max_ms": 205.605,
+     "qps": 98.51,
+     "avgresults": 10.0,
+     "minresults": 10,
+     "maxresults": 10
+    },
+    "4": {
+     "executecount": 500,
+     "timeoutcount": 0,
+     "aqet_ms": 636.94,
+     "aqetg_ms": 214.997,
+     "min_ms": 5.134,
+     "max_ms": 2986.226,
+     "qps": 6.23,
+     "avgresults": 10.0,
+     "minresults": 10,
+     "maxresults": 10
+    },
+    "5": {
+     "executecount": 1500,
+     "timeoutcount": 0,
+     "aqet_ms": 161.096,
+     "aqetg_ms": 53.099,
+     "min_ms": 3.275,
+     "max_ms": 943.868,
+     "qps": 24.63,
+     "avgresults": 26.02,
+     "minresults": 11,
+     "maxresults": 59
+    },
+    "6": {
+     "executecount": 2000,
+     "timeoutcount": 0,
+     "aqet_ms": 5.91,
+     "aqetg_ms": 5.359,
+     "min_ms": 1.35,
+     "max_ms": 28.952,
+     "qps": 671.47,
+     "avgresults": 32.55,
+     "minresults": 1,
+     "maxresults": 90
+    },
+    "7": {
+     "executecount": 1000,
+     "timeoutcount": 0,
+     "aqet_ms": 25.326,
+     "aqetg_ms": 17.513,
+     "min_ms": 1.675,
+     "max_ms": 110.84,
+     "qps": 156.68,
+     "avgresults": 64.61,
+     "minresults": 0,
+     "maxresults": 637
+    },
+    "8": {
+     "executecount": 500,
+     "timeoutcount": 0,
+     "aqet_ms": 1705.178,
+     "aqetg_ms": 206.248,
+     "min_ms": 5.688,
+     "max_ms": 7418.436,
+     "qps": 2.33,
+     "avgresults": 10.0,
+     "minresults": 10,
+     "maxresults": 10
+    }
+   }
+  },
+  {
+   "engine": "sparkles",
+   "query": "bi-mix",
+   "mode": "qmph",
+   "clients": 16,
+   "durability": null,
+   "samples_ms": [],
+   "median_ms": null,
+   "p95_ms": null,
+   "answer": null,
+   "status": "ok",
+   "qmph": 6496.83,
+   "runs": 500,
+   "timeouts": 0,
+   "seconds": 277.058,
+   "driver_status": "ok",
+   "completed_warmup_mixes": 50,
+   "completed_measured_mixes": 500,
+   "last_completed_measured_mix_index": 499,
+   "mix_latency_ms": {
+    "count": 500,
+    "min_ms": 531.1,
+    "median_ms": 4683.18,
+    "p95_ms": 26321.88,
+    "p99_ms": 28462.36,
+    "max_ms": 31099.4,
+    "mean_ms": 8717.15,
+    "stddev_ms": 9028.45,
+    "geomean_ms": 5116.75
+   },
+   "query_metrics": {
+    "1": {
+     "executecount": 500,
+     "timeoutcount": 0,
+     "aqet_ms": 41.065,
+     "aqetg_ms": 23.804,
+     "min_ms": 4.776,
+     "max_ms": 506.418,
+     "qps": 383.09,
+     "avgresults": 10.0,
+     "minresults": 10,
+     "maxresults": 10
+    },
+    "2": {
+     "executecount": 1000,
+     "timeoutcount": 0,
+     "aqet_ms": 20.98,
+     "aqetg_ms": 20.802,
+     "min_ms": 12.909,
+     "max_ms": 49.588,
+     "qps": 749.83,
+     "avgresults": 10.0,
+     "minresults": 10,
+     "maxresults": 10
+    },
+    "3": {
+     "executecount": 500,
+     "timeoutcount": 0,
+     "aqet_ms": 135.377,
+     "aqetg_ms": 60.996,
+     "min_ms": 2.939,
+     "max_ms": 639.492,
+     "qps": 116.21,
+     "avgresults": 10.0,
+     "minresults": 10,
+     "maxresults": 10
+    },
+    "4": {
+     "executecount": 500,
+     "timeoutcount": 0,
+     "aqet_ms": 1047.291,
+     "aqetg_ms": 400.767,
+     "min_ms": 6.382,
+     "max_ms": 4960.154,
+     "qps": 15.02,
+     "avgresults": 10.0,
+     "minresults": 10,
+     "maxresults": 10
+    },
+    "5": {
+     "executecount": 1500,
+     "timeoutcount": 0,
+     "aqet_ms": 536.687,
+     "aqetg_ms": 153.032,
+     "min_ms": 3.551,
+     "max_ms": 2698.341,
+     "qps": 29.31,
+     "avgresults": 26.02,
+     "minresults": 11,
+     "maxresults": 59
+    },
+    "6": {
+     "executecount": 2000,
+     "timeoutcount": 0,
+     "aqet_ms": 15.742,
+     "aqetg_ms": 9.391,
+     "min_ms": 1.85,
+     "max_ms": 177.855,
+     "qps": 999.33,
+     "avgresults": 32.55,
+     "minresults": 1,
+     "maxresults": 90
+    },
+    "7": {
+     "executecount": 1000,
+     "timeoutcount": 0,
+     "aqet_ms": 40.206,
+     "aqetg_ms": 25.841,
+     "min_ms": 2.019,
+     "max_ms": 249.909,
+     "qps": 391.28,
+     "avgresults": 64.61,
+     "minresults": 0,
+     "maxresults": 637
+    },
+    "8": {
+     "executecount": 500,
+     "timeoutcount": 0,
+     "aqet_ms": 5698.014,
+     "aqetg_ms": 669.701,
+     "min_ms": 7.731,
+     "max_ms": 24515.954,
+     "qps": 2.76,
+     "avgresults": 10.0,
+     "minresults": 10,
+     "maxresults": 10
+    }
+   }
+  },
+  {
+   "engine": "sparkles",
+   "query": "bi-q1",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    11.977,
+    11.275,
+    10.886,
+    11.206,
+    11.152,
+    10.667,
+    10.772,
+    11.411,
+    11.336,
+    11.247,
+    11.159,
+    48.2,
+    10.267,
+    14.213,
+    16.622,
+    15.938,
+    17.3,
+    14.625,
+    14.253,
+    14.634,
+    30.496,
+    30.767,
+    30.312,
+    30.609,
+    30.65,
+    30.807,
+    30.632,
+    30.703,
+    30.59,
+    30.589
+   ],
+   "min_ms": 10.267,
+   "median_ms": 14.63,
+   "p95_ms": 30.807,
+   "p99_ms": 48.2,
+   "max_ms": 48.2,
+   "mean_ms": 19.843,
+   "stddev_ms": 10.223,
+   "answer": {
+    "rows": 30,
+    "hash": "12c2adef7590c673",
+    "agrees": null,
+    "instances": 3,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "productType": "<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType1>",
+     "reviewCount": "\"6806\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+    },
+    "last_row": {
+     "productType": "<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType14>",
+     "reviewCount": "\"1272\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+    }
+   },
+   "status": "ok",
+   "instances": 3
+  },
+  {
+   "engine": "sparkles",
+   "query": "bi-q2",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    16.532,
+    16.461,
+    16.69,
+    16.805,
+    16.32,
+    16.487,
+    16.449,
+    16.399,
+    16.293,
+    16.287,
+    15.373,
+    15.344,
+    15.177,
+    15.251,
+    15.178,
+    15.166,
+    14.904,
+    15.104,
+    15.469,
+    15.448,
+    16.042,
+    16.15,
+    15.743,
+    15.577,
+    16.049,
+    15.956,
+    15.493,
+    15.526,
+    15.941,
+    15.603
+   ],
+   "min_ms": 14.904,
+   "median_ms": 15.842,
+   "p95_ms": 16.69,
+   "p99_ms": 16.805,
+   "max_ms": 16.805,
+   "mean_ms": 15.841,
+   "stddev_ms": 0.547,
+   "answer": {
+    "rows": 30,
+    "hash": "e6cda2d5377f1e64",
+    "agrees": null,
+    "instances": 3,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "otherProduct": "<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer112/Product5279>",
+     "sameFeatures": "\"12\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+    },
+    "last_row": {
+     "otherProduct": "<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer278/Product13648>",
+     "sameFeatures": "\"9\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+    }
+   },
+   "status": "ok",
+   "instances": 3
+  },
+  {
+   "engine": "sparkles",
+   "query": "bi-q3",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    9.831,
+    9.687,
+    9.233,
+    9.216,
+    9.256,
+    9.599,
+    9.724,
+    9.144,
+    9.341,
+    9.243,
+    35.312,
+    34.833,
+    34.908,
+    33.914,
+    32.686,
+    32.841,
+    34.452,
+    33.196,
+    33.03,
+    56.811,
+    64.73,
+    67.983,
+    66.639,
+    64.777,
+    65.25,
+    82.483,
+    70.782,
+    69.061,
+    67.26,
+    68.452
+   ],
+   "min_ms": 9.144,
+   "median_ms": 34.183,
+   "p95_ms": 70.782,
+   "p99_ms": 82.483,
+   "max_ms": 82.483,
+   "mean_ms": 38.122,
+   "stddev_ms": 25.169,
+   "answer": {
+    "rows": 30,
+    "hash": "88b1e39827608ed4",
+    "agrees": null,
+    "instances": 3,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "product": "<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer212/Product10276>",
+     "ratio": "\"4\"^^<http://www.w3.org/2001/XMLSchema#float>"
+    },
+    "last_row": {
+     "product": "<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer312/Product15195>",
+     "ratio": "\"8\"^^<http://www.w3.org/2001/XMLSchema#float>"
+    }
+   },
+   "status": "ok",
+   "instances": 3
+  },
+  {
+   "engine": "sparkles",
+   "query": "bi-q4",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    93.742,
+    105.086,
+    97.693,
+    173.475,
+    139.458,
+    103.216,
+    97.997,
+    94.534,
+    116.205,
+    119.053,
+    30.861,
+    29.444,
+    30.739,
+    30.296,
+    30.817,
+    30.02,
+    29.998,
+    30.314,
+    30.289,
+    30.281,
+    89.317,
+    64.035,
+    78.441,
+    65.126,
+    81.39,
+    84.526,
+    87.987,
+    82.252,
+    74.406,
+    93.16
+   ],
+   "min_ms": 29.444,
+   "median_ms": 81.821,
+   "p95_ms": 139.458,
+   "p99_ms": 173.475,
+   "max_ms": 173.475,
+   "mean_ms": 74.805,
+   "stddev_ms": 38.084,
+   "answer": {
+    "rows": 30,
+    "hash": "d7212aa38e6cdb95",
+    "agrees": true,
+    "instances": 3,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "feature": "<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductFeature10544>",
+     "priceRatio": "\"1.0852448\"^^<http://www.w3.org/2001/XMLSchema#float>"
+    },
+    "last_row": {
+     "feature": "<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductFeature13994>",
+     "priceRatio": "\"1.1044955\"^^<http://www.w3.org/2001/XMLSchema#float>"
+    },
+    "verification": {
+     "method": "data-oracle",
+     "instances": {
+      "bi-q4-1": {
+       "method": "data-oracle",
+       "policy": "binary32-price-ratio-equivalence",
+       "source_sha256": "db77a8d62274566c0fcf6a85634741b0313551cc217b59f4b1f26d444fd205be",
+       "query_sha256": "3368c3d0602471762911b3be364ca33ff73b962375e95055b1045cbb5a8a5607"
+      },
+      "bi-q4-2": {
+       "method": "data-oracle",
+       "policy": "binary32-price-ratio-equivalence",
+       "source_sha256": "db77a8d62274566c0fcf6a85634741b0313551cc217b59f4b1f26d444fd205be",
+       "query_sha256": "c2657f10890ad629534008314d024dfcc21c9e5415abc7e082141452c91b6c4a"
+      },
+      "bi-q4-3": {
+       "method": "data-oracle",
+       "policy": "binary32-price-ratio-equivalence",
+       "source_sha256": "db77a8d62274566c0fcf6a85634741b0313551cc217b59f4b1f26d444fd205be",
+       "query_sha256": "d29b64caff906ba561aec4d9cbe48e0fe2964dd2abf0b0f2c32569ec39f6aaa9"
+      }
+     }
+    }
+   },
+   "status": "ok",
+   "instances": 3
+  },
+  {
+   "engine": "sparkles",
+   "query": "bi-q5",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    7.63,
+    7.256,
+    7.05,
+    7.002,
+    6.881,
+    6.809,
+    6.994,
+    6.775,
+    9.53,
+    7.178,
+    783.016,
+    982.628,
+    993.475,
+    632.361,
+    772.484,
+    664.693,
+    805.022,
+    793.026,
+    875.985,
+    912.038,
+    81.882,
+    87.434,
+    98.891,
+    96.46,
+    83.759,
+    95.114,
+    96.009,
+    94.848,
+    84.136,
+    66.553
+   ],
+   "min_ms": 6.775,
+   "median_ms": 91.141,
+   "p95_ms": 982.628,
+   "p99_ms": 993.475,
+   "max_ms": 993.475,
+   "mean_ms": 305.764,
+   "stddev_ms": 378.528,
+   "answer": {
+    "rows": 73,
+    "hash": "405a3f053e2a3616",
+    "agrees": true,
+    "instances": 3,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "avgPrice": "\"5433.434\"^^<http://www.w3.org/2001/XMLSchema#float>",
+     "country": "<http://downlode.org/rdf/iso-3166/countries#US>",
+     "nrOfReviews": "\"17\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+     "product": "<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer302/Product14822>"
+    },
+    "last_row": {
+     "avgPrice": "\"6734.4634\"^^<http://www.w3.org/2001/XMLSchema#float>",
+     "country": "<http://downlode.org/rdf/iso-3166/countries#KR>",
+     "nrOfReviews": "\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+     "product": "<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer512/Product25191>"
+    },
+    "verification": {
+     "method": "data-oracle",
+     "instances": {
+      "bi-q5-1": {
+       "method": "data-oracle",
+       "policy": "binary32-avg-price-equivalence",
+       "source_sha256": "db77a8d62274566c0fcf6a85634741b0313551cc217b59f4b1f26d444fd205be",
+       "query_sha256": "35a2fc791f57aca1cbf7d84ddcd136a57849c619f73d1d3bfb3912734e6d33b0"
+      },
+      "bi-q5-2": {
+       "method": "data-oracle",
+       "policy": "binary32-avg-price-equivalence",
+       "source_sha256": "db77a8d62274566c0fcf6a85634741b0313551cc217b59f4b1f26d444fd205be",
+       "query_sha256": "2fe6d78319b02c90acf9aae4093315db8da62f3db0d5f13bf37e6de40311a596"
+      },
+      "bi-q5-3": {
+       "method": "data-oracle",
+       "policy": "binary32-avg-price-equivalence",
+       "source_sha256": "db77a8d62274566c0fcf6a85634741b0313551cc217b59f4b1f26d444fd205be",
+       "query_sha256": "e60060dc4bd1ec2b53ce5c6ca17317839909ce52ac09eedd13995dcaea21c7ef"
+      }
+     }
+    }
+   },
+   "status": "ok",
+   "instances": 3
+  },
+  {
+   "engine": "sparkles",
+   "query": "bi-q6",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    6.287,
+    6.42,
+    6.337,
+    6.128,
+    6.233,
+    6.318,
+    6.312,
+    6.223,
+    6.072,
+    6.52,
+    8.812,
+    8.345,
+    8.42,
+    8.304,
+    8.368,
+    8.352,
+    8.0,
+    8.414,
+    7.981,
+    8.421,
+    7.0,
+    7.064,
+    6.598,
+    6.994,
+    6.633,
+    6.789,
+    6.639,
+    6.981,
+    6.737,
+    6.779
+   ],
+   "min_ms": 6.072,
+   "median_ms": 6.784,
+   "p95_ms": 8.421,
+   "p99_ms": 8.812,
+   "max_ms": 8.812,
+   "mean_ms": 7.149,
+   "stddev_ms": 0.904,
+   "answer": {
+    "rows": 99,
+    "hash": "c0bec2d6da973274",
+    "agrees": true,
+    "instances": 3,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "reviewer": "<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromRatingSite1/Reviewer528>",
+     "reviewerAvgScore": "\"9\"^^<http://www.w3.org/2001/XMLSchema#float>"
+    },
+    "last_row": {
+     "reviewer": "<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromRatingSite8/Reviewer4014>",
+     "reviewerAvgScore": "\"8.25\"^^<http://www.w3.org/2001/XMLSchema#float>"
+    },
+    "verification": {
+     "method": "data-oracle",
+     "instances": {
+      "bi-q6-1": {
+       "method": "data-oracle",
+       "policy": "binary32-summation-equivalence",
+       "source_sha256": "db77a8d62274566c0fcf6a85634741b0313551cc217b59f4b1f26d444fd205be",
+       "query_sha256": "c6e24251db7918bb8283ddbd72feb7a9a4385d1772405f193131a5ae1ca6ccc0"
+      },
+      "bi-q6-2": {
+       "method": "data-oracle",
+       "policy": "binary32-summation-equivalence",
+       "source_sha256": "db77a8d62274566c0fcf6a85634741b0313551cc217b59f4b1f26d444fd205be",
+       "query_sha256": "b47a5ffa51c4f3d17c4d560e37d8f3e439a4e9274b14f85f57c52c7309254db3"
+      },
+      "bi-q6-3": {
+       "method": "data-oracle",
+       "policy": "binary32-summation-equivalence",
+       "source_sha256": "db77a8d62274566c0fcf6a85634741b0313551cc217b59f4b1f26d444fd205be",
+       "query_sha256": "fcb1b2012c2d28a985af0436079ea7e8babe3026805dd34627fe73ffe408082f"
+      }
+     }
+    }
+   },
+   "status": "ok",
+   "instances": 3
+  },
+  {
+   "engine": "sparkles",
+   "query": "bi-q7",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    48.171,
+    50.636,
+    48.146,
+    47.641,
+    48.317,
+    48.479,
+    50.891,
+    48.214,
+    48.047,
+    48.024,
+    21.714,
+    21.531,
+    21.882,
+    21.522,
+    21.341,
+    21.57,
+    22.823,
+    21.789,
+    24.271,
+    21.9,
+    16.27,
+    16.08,
+    16.142,
+    15.912,
+    15.86,
+    15.98,
+    16.201,
+    16.118,
+    15.839,
+    15.946
+   ],
+   "min_ms": 15.839,
+   "median_ms": 21.752,
+   "p95_ms": 50.636,
+   "p99_ms": 50.891,
+   "max_ms": 50.891,
+   "mean_ms": 28.909,
+   "stddev_ms": 14.442,
+   "answer": {
+    "rows": 82,
+    "hash": "c8a906a585581d69",
+    "agrees": true,
+    "instances": 3,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": null,
+    "last_row": {
+     "product": "<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer85/Product4023>"
+    },
+    "verification": {
+     "method": "data-oracle",
+     "instances": {
+      "bi-q7-1": {
+       "method": "data-oracle",
+       "policy": "legal-inner-limit-ties",
+       "source_sha256": "db77a8d62274566c0fcf6a85634741b0313551cc217b59f4b1f26d444fd205be",
+       "query_sha256": "bfaf68fec772f499d17bdfb36264152d0ea4d29ff3073bb15dbdd75810b4e00e"
+      },
+      "bi-q7-2": {
+       "method": "data-oracle",
+       "policy": "legal-inner-limit-ties",
+       "source_sha256": "db77a8d62274566c0fcf6a85634741b0313551cc217b59f4b1f26d444fd205be",
+       "query_sha256": "b9d293c8c6d37a0c9692d6a72097f492155573abd31715ee48828ceafa8aa473"
+      },
+      "bi-q7-3": {
+       "method": "data-oracle",
+       "policy": "legal-inner-limit-ties",
+       "source_sha256": "db77a8d62274566c0fcf6a85634741b0313551cc217b59f4b1f26d444fd205be",
+       "query_sha256": "4eeaeae4e1c73b1d3cfc243db22ee7cce73217c02b19a343013fea8092a0a1ab"
+      }
+     }
+    }
+   },
+   "status": "ok",
+   "instances": 3
+  },
+  {
+   "engine": "sparkles",
+   "query": "bi-q8",
+   "mode": "warm",
+   "clients": 1,
+   "durability": null,
+   "samples_ms": [
+    1024.96,
+    1275.658,
+    1177.437,
+    1185.252,
+    1152.614,
+    1189.294,
+    974.086,
+    957.222,
+    1157.035,
+    971.788,
+    49.592,
+    51.291,
+    50.643,
+    70.232,
+    80.558,
+    50.75,
+    81.362,
+    85.531,
+    74.44,
+    59.698,
+    7.199,
+    7.003,
+    7.276,
+    7.44,
+    7.306,
+    7.05,
+    6.934,
+    7.019,
+    6.94,
+    7.012
+   ],
+   "min_ms": 6.934,
+   "median_ms": 64.965,
+   "p95_ms": 1189.294,
+   "p99_ms": 1275.658,
+   "max_ms": 1275.658,
+   "mean_ms": 393.021,
+   "stddev_ms": 517.668,
+   "answer": {
+    "rows": 30,
+    "hash": "82bd5c690868f888",
+    "agrees": null,
+    "instances": 3,
+    "algorithm": "canonical-sha256-v1",
+    "first_row": {
+     "cheapExpensiveRatio": "\"0.56666666\"^^<http://www.w3.org/2001/XMLSchema#float>",
+     "vendor": "<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromVendor183/Vendor183>"
+    },
+    "last_row": {
+     "cheapExpensiveRatio": "\"1\"^^<http://www.w3.org/2001/XMLSchema#float>",
+     "vendor": "<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromVendor147/Vendor147>"
+    }
+   },
+   "status": "ok",
+   "instances": 3
+  }
+ ],
+ "load": {
+  "sparkles": {
+   "seconds": 3.49025,
+   "max_rss_kib": 3867320,
+   "index_bytes": 618979328,
+   "index_apparent_bytes": 618809797
+  }
+ }
+}

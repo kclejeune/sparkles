@@ -1,0 +1,2214 @@
+{
+ "iter-all": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 1052801,
+   "exact": "9e79bb1e1a0d0b68",
+   "value": "5849a7e2d06a4a84"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 1052801,
+   "exact": "9e79bb1e1a0d0b68",
+   "value": "5849a7e2d06a4a84"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 1052801,
+   "exact": "1db67e6136ea78b4",
+   "value": "5849a7e2d06a4a84"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 1052801,
+   "exact": "9e79bb1e1a0d0b68",
+   "value": "5849a7e2d06a4a84"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 1052801,
+   "exact": "9e79bb1e1a0d0b68",
+   "value": "5849a7e2d06a4a84"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 1052801,
+   "exact": "7063dfd9c64cffc9",
+   "value": "5849a7e2d06a4a84"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 1052801,
+   "exact": "9e79bb1e1a0d0b68",
+   "value": "5849a7e2d06a4a84"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 1052801,
+   "exact": "9e79bb1e1a0d0b68",
+   "value": "5849a7e2d06a4a84"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 1052801,
+   "exact": "7063dfd9c64cffc9",
+   "value": "5849a7e2d06a4a84"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 1052801,
+   "exact": "9e79bb1e1a0d0b68",
+   "value": "5849a7e2d06a4a84"
+  }
+ },
+ "pattern-s": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 8201,
+   "exact": "c11478d36bb189bf",
+   "value": "94a8c53c8ddc150a"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 8201,
+   "exact": "c11478d36bb189bf",
+   "value": "94a8c53c8ddc150a"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 8201,
+   "exact": "e9afd952f72f748a",
+   "value": "94a8c53c8ddc150a"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 8201,
+   "exact": "c11478d36bb189bf",
+   "value": "94a8c53c8ddc150a"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 8201,
+   "exact": "c11478d36bb189bf",
+   "value": "94a8c53c8ddc150a"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 8201,
+   "exact": "2d6dc10cb3e6453d",
+   "value": "94a8c53c8ddc150a"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 8201,
+   "exact": "c11478d36bb189bf",
+   "value": "94a8c53c8ddc150a"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 8201,
+   "exact": "c11478d36bb189bf",
+   "value": "94a8c53c8ddc150a"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 8201,
+   "exact": "2d6dc10cb3e6453d",
+   "value": "94a8c53c8ddc150a"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 8201,
+   "exact": "c11478d36bb189bf",
+   "value": "94a8c53c8ddc150a"
+  }
+ },
+ "pattern-po": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 30279,
+   "exact": "142114afeabd2fd3",
+   "value": "142114afeabd2fd3"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 30279,
+   "exact": "142114afeabd2fd3",
+   "value": "142114afeabd2fd3"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 30279,
+   "exact": "142114afeabd2fd3",
+   "value": "142114afeabd2fd3"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 30279,
+   "exact": "142114afeabd2fd3",
+   "value": "142114afeabd2fd3"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 30279,
+   "exact": "142114afeabd2fd3",
+   "value": "142114afeabd2fd3"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 30279,
+   "exact": "142114afeabd2fd3",
+   "value": "142114afeabd2fd3"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 30279,
+   "exact": "142114afeabd2fd3",
+   "value": "142114afeabd2fd3"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 30279,
+   "exact": "142114afeabd2fd3",
+   "value": "142114afeabd2fd3"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 30279,
+   "exact": "142114afeabd2fd3",
+   "value": "142114afeabd2fd3"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 30279,
+   "exact": "142114afeabd2fd3",
+   "value": "142114afeabd2fd3"
+  }
+ },
+ "contains": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "4081dbadb97c3f72",
+   "value": "4081dbadb97c3f72"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "4081dbadb97c3f72",
+   "value": "4081dbadb97c3f72"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "4081dbadb97c3f72",
+   "value": "4081dbadb97c3f72"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "4081dbadb97c3f72",
+   "value": "4081dbadb97c3f72"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "4081dbadb97c3f72",
+   "value": "4081dbadb97c3f72"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "4081dbadb97c3f72",
+   "value": "4081dbadb97c3f72"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "4081dbadb97c3f72",
+   "value": "4081dbadb97c3f72"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "4081dbadb97c3f72",
+   "value": "4081dbadb97c3f72"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "4081dbadb97c3f72",
+   "value": "4081dbadb97c3f72"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "4081dbadb97c3f72",
+   "value": "4081dbadb97c3f72"
+  }
+ },
+ "value": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "6f011b2c2c89c78e",
+   "value": "6f011b2c2c89c78e"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "6f011b2c2c89c78e",
+   "value": "6f011b2c2c89c78e"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "6f011b2c2c89c78e",
+   "value": "6f011b2c2c89c78e"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "6f011b2c2c89c78e",
+   "value": "6f011b2c2c89c78e"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "6f011b2c2c89c78e",
+   "value": "6f011b2c2c89c78e"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "6f011b2c2c89c78e",
+   "value": "6f011b2c2c89c78e"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "6f011b2c2c89c78e",
+   "value": "6f011b2c2c89c78e"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "6f011b2c2c89c78e",
+   "value": "6f011b2c2c89c78e"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "6f011b2c2c89c78e",
+   "value": "6f011b2c2c89c78e"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 1000,
+   "exact": "6f011b2c2c89c78e",
+   "value": "6f011b2c2c89c78e"
+  }
+ },
+ "q:count-all": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "e73d3bf9a347b93e",
+   "value": "29b01c7b75a69812"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "e73d3bf9a347b93e",
+   "value": "29b01c7b75a69812"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "e73d3bf9a347b93e",
+   "value": "29b01c7b75a69812"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "e73d3bf9a347b93e",
+   "value": "29b01c7b75a69812"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "e73d3bf9a347b93e",
+   "value": "29b01c7b75a69812"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "e73d3bf9a347b93e",
+   "value": "29b01c7b75a69812"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "e73d3bf9a347b93e",
+   "value": "29b01c7b75a69812"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "e73d3bf9a347b93e",
+   "value": "29b01c7b75a69812"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "e73d3bf9a347b93e",
+   "value": "29b01c7b75a69812"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "e73d3bf9a347b93e",
+   "value": "29b01c7b75a69812"
+  }
+ },
+ "q:types-grouped": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 11,
+   "exact": "1184ab0900e80c34",
+   "value": "73229a92aacf1ad6"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 11,
+   "exact": "1184ab0900e80c34",
+   "value": "73229a92aacf1ad6"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 11,
+   "exact": "1184ab0900e80c34",
+   "value": "73229a92aacf1ad6"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 11,
+   "exact": "1184ab0900e80c34",
+   "value": "73229a92aacf1ad6"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 11,
+   "exact": "1184ab0900e80c34",
+   "value": "73229a92aacf1ad6"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 11,
+   "exact": "1184ab0900e80c34",
+   "value": "73229a92aacf1ad6"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 11,
+   "exact": "1184ab0900e80c34",
+   "value": "73229a92aacf1ad6"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 11,
+   "exact": "1184ab0900e80c34",
+   "value": "73229a92aacf1ad6"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 11,
+   "exact": "1184ab0900e80c34",
+   "value": "73229a92aacf1ad6"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 11,
+   "exact": "1184ab0900e80c34",
+   "value": "73229a92aacf1ad6"
+  }
+ },
+ "q:star-join": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 2916,
+   "exact": "6d3c85927101ecba",
+   "value": "42f2c78eaa528cc7"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 2916,
+   "exact": "6d3c85927101ecba",
+   "value": "42f2c78eaa528cc7"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 2916,
+   "exact": "6d3c85927101ecba",
+   "value": "42f2c78eaa528cc7"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 2916,
+   "exact": "6d3c85927101ecba",
+   "value": "42f2c78eaa528cc7"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 2916,
+   "exact": "6d3c85927101ecba",
+   "value": "42f2c78eaa528cc7"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 2916,
+   "exact": "6d3c85927101ecba",
+   "value": "42f2c78eaa528cc7"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 2916,
+   "exact": "6d3c85927101ecba",
+   "value": "42f2c78eaa528cc7"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 2916,
+   "exact": "6d3c85927101ecba",
+   "value": "42f2c78eaa528cc7"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 2916,
+   "exact": "6d3c85927101ecba",
+   "value": "42f2c78eaa528cc7"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 2916,
+   "exact": "6d3c85927101ecba",
+   "value": "42f2c78eaa528cc7"
+  }
+ },
+ "q:two-hop-count": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "494b9f5559557d19",
+   "value": "e5fa6ae9e35f8ea3"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "494b9f5559557d19",
+   "value": "e5fa6ae9e35f8ea3"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "494b9f5559557d19",
+   "value": "e5fa6ae9e35f8ea3"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "494b9f5559557d19",
+   "value": "e5fa6ae9e35f8ea3"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "494b9f5559557d19",
+   "value": "e5fa6ae9e35f8ea3"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "494b9f5559557d19",
+   "value": "e5fa6ae9e35f8ea3"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "494b9f5559557d19",
+   "value": "e5fa6ae9e35f8ea3"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "494b9f5559557d19",
+   "value": "e5fa6ae9e35f8ea3"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "494b9f5559557d19",
+   "value": "e5fa6ae9e35f8ea3"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "494b9f5559557d19",
+   "value": "e5fa6ae9e35f8ea3"
+  }
+ },
+ "q:range-topk": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "367f362bfc8ad3f4",
+   "value": "29586cb159a816e5"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "367f362bfc8ad3f4",
+   "value": "29586cb159a816e5"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "fc3fcc7456f3562d",
+   "value": "29586cb159a816e5"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "367f362bfc8ad3f4",
+   "value": "29586cb159a816e5"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "367f362bfc8ad3f4",
+   "value": "29586cb159a816e5"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "fc3fcc7456f3562d",
+   "value": "29586cb159a816e5"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "367f362bfc8ad3f4",
+   "value": "29586cb159a816e5"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "367f362bfc8ad3f4",
+   "value": "29586cb159a816e5"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "fc3fcc7456f3562d",
+   "value": "29586cb159a816e5"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "367f362bfc8ad3f4",
+   "value": "29586cb159a816e5"
+  }
+ },
+ "q:optional-count": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "60674dfda6fe09dd",
+   "value": "432f842ce89f2bb6"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "60674dfda6fe09dd",
+   "value": "432f842ce89f2bb6"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "60674dfda6fe09dd",
+   "value": "432f842ce89f2bb6"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "60674dfda6fe09dd",
+   "value": "432f842ce89f2bb6"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "60674dfda6fe09dd",
+   "value": "432f842ce89f2bb6"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "60674dfda6fe09dd",
+   "value": "432f842ce89f2bb6"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "60674dfda6fe09dd",
+   "value": "432f842ce89f2bb6"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "60674dfda6fe09dd",
+   "value": "432f842ce89f2bb6"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "60674dfda6fe09dd",
+   "value": "432f842ce89f2bb6"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "60674dfda6fe09dd",
+   "value": "432f842ce89f2bb6"
+  }
+ },
+ "q:contains": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "b7299df0f6fe6dcd",
+   "value": "616ccc66762cda26"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "b7299df0f6fe6dcd",
+   "value": "616ccc66762cda26"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "b7299df0f6fe6dcd",
+   "value": "616ccc66762cda26"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "b7299df0f6fe6dcd",
+   "value": "616ccc66762cda26"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "b7299df0f6fe6dcd",
+   "value": "616ccc66762cda26"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "b7299df0f6fe6dcd",
+   "value": "616ccc66762cda26"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "b7299df0f6fe6dcd",
+   "value": "616ccc66762cda26"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "b7299df0f6fe6dcd",
+   "value": "616ccc66762cda26"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "b7299df0f6fe6dcd",
+   "value": "616ccc66762cda26"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "b7299df0f6fe6dcd",
+   "value": "616ccc66762cda26"
+  }
+ },
+ "q:group-avg": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "56b224121bdea22b",
+   "value": "0d5e7a4da5fca5fc"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "56b224121bdea22b",
+   "value": "0d5e7a4da5fca5fc"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "56b224121bdea22b",
+   "value": "0d5e7a4da5fca5fc"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "56b224121bdea22b",
+   "value": "0d5e7a4da5fca5fc"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "56b224121bdea22b",
+   "value": "0d5e7a4da5fca5fc"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "4c2c00d35a7618df",
+   "value": "0d5e7a4da5fca5fc"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "56b224121bdea22b",
+   "value": "0d5e7a4da5fca5fc"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "56b224121bdea22b",
+   "value": "0d5e7a4da5fca5fc"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "4c2c00d35a7618df",
+   "value": "0d5e7a4da5fca5fc"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "1005f14a56749235",
+   "value": "0d5e7a4da5fca5fc"
+  }
+ },
+ "q:path-plus": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "2bc63b0ab2b657c0",
+   "value": "6ae0952941a6c95e"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "2bc63b0ab2b657c0",
+   "value": "6ae0952941a6c95e"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "2bc63b0ab2b657c0",
+   "value": "6ae0952941a6c95e"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "2bc63b0ab2b657c0",
+   "value": "6ae0952941a6c95e"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "2bc63b0ab2b657c0",
+   "value": "6ae0952941a6c95e"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "2bc63b0ab2b657c0",
+   "value": "6ae0952941a6c95e"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "2bc63b0ab2b657c0",
+   "value": "6ae0952941a6c95e"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "2bc63b0ab2b657c0",
+   "value": "6ae0952941a6c95e"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "2bc63b0ab2b657c0",
+   "value": "6ae0952941a6c95e"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "2bc63b0ab2b657c0",
+   "value": "6ae0952941a6c95e"
+  }
+ },
+ "q:distinct-obj": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "acd9bcec20a8912b",
+   "value": "d6a77785bedc3914"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "acd9bcec20a8912b",
+   "value": "d6a77785bedc3914"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "acd9bcec20a8912b",
+   "value": "d6a77785bedc3914"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "acd9bcec20a8912b",
+   "value": "d6a77785bedc3914"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "acd9bcec20a8912b",
+   "value": "d6a77785bedc3914"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "acd9bcec20a8912b",
+   "value": "d6a77785bedc3914"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "acd9bcec20a8912b",
+   "value": "d6a77785bedc3914"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "acd9bcec20a8912b",
+   "value": "d6a77785bedc3914"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "acd9bcec20a8912b",
+   "value": "d6a77785bedc3914"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "acd9bcec20a8912b",
+   "value": "d6a77785bedc3914"
+  }
+ },
+ "q:export-500k": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 500000
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 500000
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 500000
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 500000
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 500000
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 500000
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 500000
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 500000
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 500000
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 500000
+  }
+ },
+ "q:predicate-counts": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "e962d8bc9fbbaab6",
+   "value": "47316dc72609565a"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "e962d8bc9fbbaab6",
+   "value": "47316dc72609565a"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "e962d8bc9fbbaab6",
+   "value": "47316dc72609565a"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "e962d8bc9fbbaab6",
+   "value": "47316dc72609565a"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "e962d8bc9fbbaab6",
+   "value": "47316dc72609565a"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "e962d8bc9fbbaab6",
+   "value": "47316dc72609565a"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "e962d8bc9fbbaab6",
+   "value": "47316dc72609565a"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "e962d8bc9fbbaab6",
+   "value": "47316dc72609565a"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "e962d8bc9fbbaab6",
+   "value": "47316dc72609565a"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "e962d8bc9fbbaab6",
+   "value": "47316dc72609565a"
+  }
+ },
+ "q:predicate-subjects": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "cbffbcdf3fd3bda2",
+   "value": "fe0173b164da4ec9"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "cbffbcdf3fd3bda2",
+   "value": "fe0173b164da4ec9"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "cbffbcdf3fd3bda2",
+   "value": "fe0173b164da4ec9"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "cbffbcdf3fd3bda2",
+   "value": "fe0173b164da4ec9"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "cbffbcdf3fd3bda2",
+   "value": "fe0173b164da4ec9"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "cbffbcdf3fd3bda2",
+   "value": "fe0173b164da4ec9"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "cbffbcdf3fd3bda2",
+   "value": "fe0173b164da4ec9"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "cbffbcdf3fd3bda2",
+   "value": "fe0173b164da4ec9"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "cbffbcdf3fd3bda2",
+   "value": "fe0173b164da4ec9"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 19,
+   "exact": "cbffbcdf3fd3bda2",
+   "value": "fe0173b164da4ec9"
+  }
+ },
+ "q:class-predicates": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "63c6554061f7f85f",
+   "value": "849ba69998aa9710"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "63c6554061f7f85f",
+   "value": "849ba69998aa9710"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "63c6554061f7f85f",
+   "value": "849ba69998aa9710"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "63c6554061f7f85f",
+   "value": "849ba69998aa9710"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "63c6554061f7f85f",
+   "value": "849ba69998aa9710"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "63c6554061f7f85f",
+   "value": "849ba69998aa9710"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "63c6554061f7f85f",
+   "value": "849ba69998aa9710"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "63c6554061f7f85f",
+   "value": "849ba69998aa9710"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "63c6554061f7f85f",
+   "value": "849ba69998aa9710"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "63c6554061f7f85f",
+   "value": "849ba69998aa9710"
+  }
+ },
+ "q:class-predicate-list": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "4ed59f86a32478cc",
+   "value": "4ed59f86a32478cc"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "4ed59f86a32478cc",
+   "value": "4ed59f86a32478cc"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "4ed59f86a32478cc",
+   "value": "4ed59f86a32478cc"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "4ed59f86a32478cc",
+   "value": "4ed59f86a32478cc"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "4ed59f86a32478cc",
+   "value": "4ed59f86a32478cc"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "4ed59f86a32478cc",
+   "value": "4ed59f86a32478cc"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "4ed59f86a32478cc",
+   "value": "4ed59f86a32478cc"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "4ed59f86a32478cc",
+   "value": "4ed59f86a32478cc"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "4ed59f86a32478cc",
+   "value": "4ed59f86a32478cc"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "4ed59f86a32478cc",
+   "value": "4ed59f86a32478cc"
+  }
+ },
+ "q:order-by-full": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 102000,
+   "exact": "80bd08341f898ac5",
+   "value": "80bd08341f898ac5"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 102000,
+   "exact": "80bd08341f898ac5",
+   "value": "80bd08341f898ac5"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 102000,
+   "exact": "80bd08341f898ac5",
+   "value": "80bd08341f898ac5"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 102000,
+   "exact": "80bd08341f898ac5",
+   "value": "80bd08341f898ac5"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 102000,
+   "exact": "80bd08341f898ac5",
+   "value": "80bd08341f898ac5"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 102000,
+   "exact": "80bd08341f898ac5",
+   "value": "80bd08341f898ac5"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 102000,
+   "exact": "80bd08341f898ac5",
+   "value": "80bd08341f898ac5"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 102000,
+   "exact": "80bd08341f898ac5",
+   "value": "80bd08341f898ac5"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 102000,
+   "exact": "80bd08341f898ac5",
+   "value": "80bd08341f898ac5"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 102000,
+   "exact": "80bd08341f898ac5",
+   "value": "80bd08341f898ac5"
+  }
+ },
+ "q:optional-chain": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 29977,
+   "exact": "31260e8fabbfbc4f",
+   "value": "31260e8fabbfbc4f"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 29977,
+   "exact": "31260e8fabbfbc4f",
+   "value": "31260e8fabbfbc4f"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 29977,
+   "exact": "31260e8fabbfbc4f",
+   "value": "31260e8fabbfbc4f"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 29977,
+   "exact": "31260e8fabbfbc4f",
+   "value": "31260e8fabbfbc4f"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 29977,
+   "exact": "31260e8fabbfbc4f",
+   "value": "31260e8fabbfbc4f"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 29977,
+   "exact": "31260e8fabbfbc4f",
+   "value": "31260e8fabbfbc4f"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 29977,
+   "exact": "31260e8fabbfbc4f",
+   "value": "31260e8fabbfbc4f"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 29977,
+   "exact": "31260e8fabbfbc4f",
+   "value": "31260e8fabbfbc4f"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 29977,
+   "exact": "31260e8fabbfbc4f",
+   "value": "31260e8fabbfbc4f"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 29977,
+   "exact": "31260e8fabbfbc4f",
+   "value": "31260e8fabbfbc4f"
+  }
+ },
+ "q:minus": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  }
+ },
+ "q:not-exists": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "91525052d463c8da",
+   "value": "e596b7f053f7dc7e"
+  }
+ },
+ "q:exists-join": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "dd3c6d8400133eb4",
+   "value": "c54d4098e4ead288"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "dd3c6d8400133eb4",
+   "value": "c54d4098e4ead288"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "dd3c6d8400133eb4",
+   "value": "c54d4098e4ead288"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "dd3c6d8400133eb4",
+   "value": "c54d4098e4ead288"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "dd3c6d8400133eb4",
+   "value": "c54d4098e4ead288"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "dd3c6d8400133eb4",
+   "value": "c54d4098e4ead288"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "dd3c6d8400133eb4",
+   "value": "c54d4098e4ead288"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "dd3c6d8400133eb4",
+   "value": "c54d4098e4ead288"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "dd3c6d8400133eb4",
+   "value": "c54d4098e4ead288"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "dd3c6d8400133eb4",
+   "value": "c54d4098e4ead288"
+  }
+ },
+ "q:subquery-agg": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 2,
+   "exact": "445382138aa4b294",
+   "value": "931f8f1eeae1343c"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 2,
+   "exact": "445382138aa4b294",
+   "value": "931f8f1eeae1343c"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 2,
+   "exact": "445382138aa4b294",
+   "value": "931f8f1eeae1343c"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 2,
+   "exact": "445382138aa4b294",
+   "value": "931f8f1eeae1343c"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 2,
+   "exact": "445382138aa4b294",
+   "value": "931f8f1eeae1343c"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 2,
+   "exact": "445382138aa4b294",
+   "value": "931f8f1eeae1343c"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 2,
+   "exact": "445382138aa4b294",
+   "value": "931f8f1eeae1343c"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 2,
+   "exact": "445382138aa4b294",
+   "value": "931f8f1eeae1343c"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 2,
+   "exact": "445382138aa4b294",
+   "value": "931f8f1eeae1343c"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 2,
+   "exact": "445382138aa4b294",
+   "value": "931f8f1eeae1343c"
+  }
+ },
+ "q:regex-iri": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "0177bcdedfb1956e",
+   "value": "bb629da36c222f93"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "0177bcdedfb1956e",
+   "value": "bb629da36c222f93"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "0177bcdedfb1956e",
+   "value": "bb629da36c222f93"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "0177bcdedfb1956e",
+   "value": "bb629da36c222f93"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "0177bcdedfb1956e",
+   "value": "bb629da36c222f93"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "0177bcdedfb1956e",
+   "value": "bb629da36c222f93"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "0177bcdedfb1956e",
+   "value": "bb629da36c222f93"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "0177bcdedfb1956e",
+   "value": "bb629da36c222f93"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "0177bcdedfb1956e",
+   "value": "bb629da36c222f93"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "0177bcdedfb1956e",
+   "value": "bb629da36c222f93"
+  }
+ },
+ "q:knows-reach": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "f2d7b2c04fcdbdad",
+   "value": "7cd913fbcac02cd7"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "f2d7b2c04fcdbdad",
+   "value": "7cd913fbcac02cd7"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "f2d7b2c04fcdbdad",
+   "value": "7cd913fbcac02cd7"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "f2d7b2c04fcdbdad",
+   "value": "7cd913fbcac02cd7"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "f2d7b2c04fcdbdad",
+   "value": "7cd913fbcac02cd7"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "f2d7b2c04fcdbdad",
+   "value": "7cd913fbcac02cd7"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "f2d7b2c04fcdbdad",
+   "value": "7cd913fbcac02cd7"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "f2d7b2c04fcdbdad",
+   "value": "7cd913fbcac02cd7"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "f2d7b2c04fcdbdad",
+   "value": "7cd913fbcac02cd7"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "f2d7b2c04fcdbdad",
+   "value": "7cd913fbcac02cd7"
+  }
+ },
+ "q:distinct-join": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 2000,
+   "exact": "90022680343a512e",
+   "value": "90022680343a512e"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 2000,
+   "exact": "90022680343a512e",
+   "value": "90022680343a512e"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 2000,
+   "exact": "90022680343a512e",
+   "value": "90022680343a512e"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 2000,
+   "exact": "90022680343a512e",
+   "value": "90022680343a512e"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 2000,
+   "exact": "90022680343a512e",
+   "value": "90022680343a512e"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 2000,
+   "exact": "90022680343a512e",
+   "value": "90022680343a512e"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 2000,
+   "exact": "90022680343a512e",
+   "value": "90022680343a512e"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 2000,
+   "exact": "90022680343a512e",
+   "value": "90022680343a512e"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 2000,
+   "exact": "90022680343a512e",
+   "value": "90022680343a512e"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 2000,
+   "exact": "90022680343a512e",
+   "value": "90022680343a512e"
+  }
+ },
+ "q:lang-filter": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "d696c4050c8e427b",
+   "value": "594b569f19b5c2a8"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "d696c4050c8e427b",
+   "value": "594b569f19b5c2a8"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "d696c4050c8e427b",
+   "value": "594b569f19b5c2a8"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "d696c4050c8e427b",
+   "value": "594b569f19b5c2a8"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "d696c4050c8e427b",
+   "value": "594b569f19b5c2a8"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "d696c4050c8e427b",
+   "value": "594b569f19b5c2a8"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "d696c4050c8e427b",
+   "value": "594b569f19b5c2a8"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "d696c4050c8e427b",
+   "value": "594b569f19b5c2a8"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "d696c4050c8e427b",
+   "value": "594b569f19b5c2a8"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 1,
+   "exact": "d696c4050c8e427b",
+   "value": "594b569f19b5c2a8"
+  }
+ },
+ "q:star-lookup": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 35,
+   "exact": "dd12aa6a9d060a21",
+   "value": "f81ea225d829037a"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 35,
+   "exact": "dd12aa6a9d060a21",
+   "value": "f81ea225d829037a"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 35,
+   "exact": "5fcc21d5b57e7b37",
+   "value": "f81ea225d829037a"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 35,
+   "exact": "dd12aa6a9d060a21",
+   "value": "f81ea225d829037a"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 35,
+   "exact": "dd12aa6a9d060a21",
+   "value": "f81ea225d829037a"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 35,
+   "exact": "6e2fe0396b95037d",
+   "value": "f81ea225d829037a"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 35,
+   "exact": "dd12aa6a9d060a21",
+   "value": "f81ea225d829037a"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 35,
+   "exact": "dd12aa6a9d060a21",
+   "value": "f81ea225d829037a"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 35,
+   "exact": "6e2fe0396b95037d",
+   "value": "f81ea225d829037a"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 35,
+   "exact": "dd12aa6a9d060a21",
+   "value": "f81ea225d829037a"
+  }
+ },
+ "q:values-star": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 16,
+   "exact": "b5068cbe842565d0",
+   "value": "e7cc8d95f47f896a"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 16,
+   "exact": "b5068cbe842565d0",
+   "value": "e7cc8d95f47f896a"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 16,
+   "exact": "b5068cbe842565d0",
+   "value": "e7cc8d95f47f896a"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 16,
+   "exact": "b5068cbe842565d0",
+   "value": "e7cc8d95f47f896a"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 16,
+   "exact": "b5068cbe842565d0",
+   "value": "e7cc8d95f47f896a"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 16,
+   "exact": "b5068cbe842565d0",
+   "value": "e7cc8d95f47f896a"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 16,
+   "exact": "b5068cbe842565d0",
+   "value": "e7cc8d95f47f896a"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 16,
+   "exact": "b5068cbe842565d0",
+   "value": "e7cc8d95f47f896a"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 16,
+   "exact": "b5068cbe842565d0",
+   "value": "e7cc8d95f47f896a"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 16,
+   "exact": "b5068cbe842565d0",
+   "value": "e7cc8d95f47f896a"
+  }
+ },
+ "q:employee-docs": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 17,
+   "exact": "89809dcd10f774e8",
+   "value": "89809dcd10f774e8"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 17,
+   "exact": "89809dcd10f774e8",
+   "value": "89809dcd10f774e8"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 17,
+   "exact": "89809dcd10f774e8",
+   "value": "89809dcd10f774e8"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 17,
+   "exact": "89809dcd10f774e8",
+   "value": "89809dcd10f774e8"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 17,
+   "exact": "89809dcd10f774e8",
+   "value": "89809dcd10f774e8"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 17,
+   "exact": "89809dcd10f774e8",
+   "value": "89809dcd10f774e8"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 17,
+   "exact": "89809dcd10f774e8",
+   "value": "89809dcd10f774e8"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 17,
+   "exact": "89809dcd10f774e8",
+   "value": "89809dcd10f774e8"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 17,
+   "exact": "89809dcd10f774e8",
+   "value": "89809dcd10f774e8"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 17,
+   "exact": "89809dcd10f774e8",
+   "value": "89809dcd10f774e8"
+  }
+ },
+ "q:expr-bind-group": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "3ea88fbf391c0cb3",
+   "value": "07410981e1363527"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "3ea88fbf391c0cb3",
+   "value": "07410981e1363527"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "d3a3f4d2cd99476e",
+   "value": "07410981e1363527"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "d3a3f4d2cd99476e",
+   "value": "07410981e1363527"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "3ea88fbf391c0cb3",
+   "value": "07410981e1363527"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "3ea88fbf391c0cb3",
+   "value": "07410981e1363527"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "3ea88fbf391c0cb3",
+   "value": "07410981e1363527"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "3ea88fbf391c0cb3",
+   "value": "07410981e1363527"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "3ea88fbf391c0cb3",
+   "value": "07410981e1363527"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 8,
+   "exact": "d3a3f4d2cd99476e",
+   "value": "07410981e1363527"
+  }
+ },
+ "q:expr-order-key": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "897f960d35ac06c5",
+   "value": "d7cacce947f50273"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "897f960d35ac06c5",
+   "value": "d7cacce947f50273"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "897f960d35ac06c5",
+   "value": "d7cacce947f50273"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "897f960d35ac06c5",
+   "value": "d7cacce947f50273"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "897f960d35ac06c5",
+   "value": "d7cacce947f50273"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "897f960d35ac06c5",
+   "value": "d7cacce947f50273"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "897f960d35ac06c5",
+   "value": "d7cacce947f50273"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "897f960d35ac06c5",
+   "value": "d7cacce947f50273"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "897f960d35ac06c5",
+   "value": "d7cacce947f50273"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "897f960d35ac06c5",
+   "value": "d7cacce947f50273"
+  }
+ },
+ "q:expr-agg-arg": {
+  "jvm:sparkles": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "477032d7bf28ad0d",
+   "value": "a6ba1e5f647680ae"
+  },
+  "jvm:sparkles-mem": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "477032d7bf28ad0d",
+   "value": "a6ba1e5f647680ae"
+  },
+  "jvm:tdb2": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "477032d7bf28ad0d",
+   "value": "a6ba1e5f647680ae"
+  },
+  "jvm:tim": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "477032d7bf28ad0d",
+   "value": "a6ba1e5f647680ae"
+  },
+  "python:sparkles": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "477032d7bf28ad0d",
+   "value": "a6ba1e5f647680ae"
+  },
+  "python:pyoxigraph": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "477032d7bf28ad0d",
+   "value": "a6ba1e5f647680ae"
+  },
+  "python:rdflib-sparkles": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "477032d7bf28ad0d",
+   "value": "a6ba1e5f647680ae"
+  },
+  "node:sparkles": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "477032d7bf28ad0d",
+   "value": "a6ba1e5f647680ae"
+  },
+  "node:oxigraph": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "477032d7bf28ad0d",
+   "value": "a6ba1e5f647680ae"
+  },
+  "node:n3": {
+   "status": "ok",
+   "rows": 10,
+   "exact": "477032d7bf28ad0d",
+   "value": "a6ba1e5f647680ae"
+  }
+ }
+}

@@ -1,0 +1,114 @@
+{
+  "host": "forge (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM, Linux 7.3.3)",
+  "dl_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+  "el_rl_commit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+  "provenance": {
+    "sparkles_revision": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+    "el_classify_sha256": "4c39d410a755f17b7642782088906ae2f1a68c763c7344cd8cbdaa2ce27a6764",
+    "corpus_sha256": "775064eb6dfee404d8f0b0e8500974eb420006b656f5cf413e05a9b33c2252e7",
+    "timeout_s": 120,
+    "mem_max": "10G",
+    "mem_swap_max": "2G",
+    "isolation": "quiet single-job under flock"
+  },
+  "el": {
+    "ore2015_t4": {
+      "ok": 298,
+      "total": 298,
+      "errors": [],
+      "total_s": 70.0,
+      "median_ms": 45.53,
+      "p95_ms": 1558.32,
+      "max_ms": 4664.93,
+      "started_utc": "2026-12-28T18:31:57Z",
+      "results_jsonl_sha256": "54f69e32e5533ea226c70f195897cb6c8fa721f375617cea38b8603309beb3ff"
+    },
+    "ore2015_t1": {
+      "ok": 298,
+      "total": 298,
+      "errors": [],
+      "total_s": 92.8,
+      "median_ms": 36.12,
+      "p95_ms": 2078.96,
+      "max_ms": 6528.23,
+      "started_utc": "2026-12-28T18:33:09Z",
+      "results_jsonl_sha256": "ca707e577df26c1c0c589cc48811c1839ca8e09ebe22868dec29966119f270b2"
+    },
+    "parity_1t_4t": "298/298 byte-identical SHA-256"
+  },
+  "dl_subset_315": {
+    "scope": "ORE 2015 DL 315-file competition classification subset (strict mode; 1 invalid-IRI parse error on ore_ont_9881.owl)",
+    "ore2015_dl_t4": {
+      "ok": 314,
+      "total": 315,
+      "errors": [
+        {
+          "file": "ore_ont_9881.owl",
+          "rc": 101,
+          "reason": "clejeune/lanes/bench-refresh-27b2cd3/work/ore2015/dl-classification-files/ore_ont_9881.owl: line 3015, column 59: invalid IRI <http://puls.cs.helsinki.fi/med/expression1#en-Baden-W\ufffdrttemberg-N>: Invalid IRI code point '\ufffd'"
+        }
+      ],
+      "total_s": 122.77,
+      "median_ms": 63.05,
+      "p95_ms": 1935.69,
+      "max_ms": 20969.79,
+      "started_utc": "2026-12-28T18:34:43Z",
+      "results_jsonl_sha256": "ced2bed8086fcb1e6964fe956f70fc3f0b7d24426286704c7e67abe5ca633a55"
+    },
+    "ore2015_dl_t1": {
+      "ok": 314,
+      "total": 315,
+      "errors": [
+        {
+          "file": "ore_ont_9881.owl",
+          "rc": 101,
+          "reason": "clejeune/lanes/bench-refresh-27b2cd3/work/ore2015/dl-classification-files/ore_ont_9881.owl: line 3015, column 59: invalid IRI <http://puls.cs.helsinki.fi/med/expression1#en-Baden-W\ufffdrttemberg-N>: Invalid IRI code point '\ufffd'"
+        }
+      ],
+      "total_s": 233.0,
+      "median_ms": 80.1,
+      "p95_ms": 3340.07,
+      "max_ms": 62626.15,
+      "started_utc": "2026-12-28T18:36:47Z",
+      "results_jsonl_sha256": "dd2a64e81c75f577439e75b86cda877be830f9bef37dcb283936ddb86f89fb87"
+    },
+    "parity_1t_4t": "314/314 byte-identical SHA-256",
+    "representative_hard": {
+      "ore_ont_3215.owl": {
+        "t4_ms": 3139.7,
+        "t1_ms": 9290.9,
+        "status_t4": "ok",
+        "status_t1": "ok",
+        "output_sha256": "841f115e0d106793c9792703a8b256536fe6e9afaed58266c021d58ba6f35ce4"
+      },
+      "ore_ont_13912.owl": {
+        "t4_ms": 35.55,
+        "t1_ms": 30.53,
+        "status_t4": "ok",
+        "status_t1": "ok",
+        "output_sha256": "3bc174e94d2694eeeea0cf64a060e4777d7c0cfa69201faf8154c61126a399ea"
+      },
+      "ore_ont_15803.owl": {
+        "t4_ms": 1924.8,
+        "t1_ms": 2984.25,
+        "status_t4": "ok",
+        "status_t1": "ok",
+        "output_sha256": "17495acf218b944cec685459439880c25073eb14f03dd6c3d58476fd8adc5323"
+      },
+      "ore_ont_10621.owl": {
+        "t4_ms": 3691.75,
+        "t1_ms": 7959.24,
+        "status_t4": "ok",
+        "status_t1": "ok",
+        "output_sha256": "e206b25ceb7d25691db8dae7f7a1c789dbdb8071e786a507d0e8d68568308f18"
+      },
+      "ore_ont_1194.owl": {
+        "t4_ms": 20969.79,
+        "t1_ms": 62626.15,
+        "status_t4": "ok",
+        "status_t1": "ok",
+        "output_sha256": "668f9dd82080adc9c782122a143a692c525c5e5dd9b2adf6f1da951878cf364f"
+      }
+    }
+  }
+}

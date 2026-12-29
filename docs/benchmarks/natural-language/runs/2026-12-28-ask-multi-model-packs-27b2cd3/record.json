@@ -1,0 +1,1313 @@
+{
+  "schema": 1,
+  "kind": "paid Ask evaluation",
+  "measurement": "Multi-model Ask 8-pack domain RDF evaluation on build 27b2cd3 across Anthropic (Claude 5.6), OpenAI (GPT-6/6.1/6.2), and Google AI Studio (Gemini 4 Helium)",
+  "host": "wally (12th Gen Intel Core i7-12800H, 14 cores / 20 threads, 31 GiB RAM, NixOS Linux 7.3.8; shared workstation)",
+  "date": "2026-12-28",
+  "source": {
+    "sparklesCommit": "27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+    "binarySha256": "891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298",
+    "packs": {
+      "bio-kg": {
+        "setSha256": "38b633291e822fd85f8fc4ea705f8c115f58b761e0dedf3fa3119c85eb46724d",
+        "dataSha256": "945d43d6a75091e77f3718704bc9dacda2bcff6ae0d35a6bfa3b122fad603d18",
+        "questions": 30
+      },
+      "cyber-cti": {
+        "setSha256": "40d5938b271e86984ec59ab4ee68b7af65ee6f0dc7cef1cff38647164d70ca1b",
+        "dataSha256": "a07988940e07c9ff74ab2ea8ec4fb8b540867840a653750082f230711855e612",
+        "questions": 30
+      },
+      "multi-domain-combined": {
+        "setSha256": "5ad7491b00d7f7146434e5df0f76b0a5032ea3081996fa6f76db7e3c7f6f9038",
+        "dataSha256": "4b8ea7aea5985a37bcf0cbd8c0e6511512f3ba5ffd25323a0239c78e8ebd1753",
+        "questions": 44
+      },
+      "agent-context": {
+        "setSha256": "daa987053552864087be78cde7e9caa426ccf9e9f420764f8ff23fe8ec075c9b",
+        "dataSha256": "0e9765aac06d1de8965229fc9953ed6855ea98d9d2eddbb76c4760a29925e5e1",
+        "questions": 34
+      },
+      "agent-memory": {
+        "setSha256": "a197092a752bc95bcc81b88b6eb23ddab390ac5c7b3119f5ec1782bf5c8ac5f8",
+        "dataSha256": "e4f395d74e99de6ca0dfc90fcffbd2843f90e33ea1320e82142ee5ee2634079b",
+        "questions": 34
+      },
+      "demo": {
+        "setSha256": "3c8f51b8e73140babb3826102770d69a4f4dfc1d4adbbe298a9e1788a02a80ac",
+        "dataSha256": "cc1d0ff7c78f159039dfeba0187a083dfbe5851a80997cd4d38fcd08dda0923b",
+        "questions": 68
+      },
+      "ecommerce-stress": {
+        "setSha256": "4e37fe0e1a318bac9a6ba088d2311da705bdb93958259f600b9bb806ea6da227",
+        "dataSha256": "2ddf913cde018dc28c7ab28b0ccd05ef21ba9d08d05283f68878a1066213f68b",
+        "questions": 30
+      },
+      "software-sbom": {
+        "setSha256": "0bf4f8725580f708c50188d208ed1158b415493ecbd759badabea30a114bc866",
+        "dataSha256": "451e9aa9421b327ffcbcb38e979d469152acc33661da2ac46d890ccf24099949",
+        "questions": 30
+      }
+    }
+  },
+  "settings": {
+    "effort": "medium",
+    "askTokenBudget": 100000,
+    "clarifications": "answer",
+    "maxOutputTokens": {
+      "anthropic": 4096,
+      "openai": 4096,
+      "gemini": 16384
+    },
+    "campaignHardCapUSD": 50.0
+  },
+  "settledSpendUSD": {
+    "askByProvider": {
+      "anthropic": 9.9174,
+      "gemini": 6.3028,
+      "openai": 5.9174
+    },
+    "askTotalUSD": 22.1376
+  },
+  "models": {
+    "claude-opus-5-6": {
+      "packsCompleted": [
+        "multi-domain-combined",
+        "bio-kg",
+        "cyber-cti",
+        "software-sbom",
+        "ecommerce-stress",
+        "agent-context",
+        "agent-memory"
+      ],
+      "packsCount": 7,
+      "strict": {
+        "numerator": 165,
+        "denominator": 186,
+        "pct": 88.71
+      },
+      "guarded": {
+        "numerator": 165,
+        "denominator": 186,
+        "pct": 88.71
+      },
+      "endToEnd": {
+        "numerator": 193,
+        "denominator": 232,
+        "pct": 83.19
+      },
+      "costUSD": 5.891,
+      "costPerCorrectUSD": 0.0357,
+      "byPack": {
+        "bio-kg": {
+          "strict": {
+            "numerator": 24,
+            "denominator": 24,
+            "value": 1.0
+          },
+          "guarded": {
+            "numerator": 24,
+            "denominator": 24,
+            "value": 1.0
+          },
+          "endToEnd": {
+            "numerator": 27,
+            "denominator": 30,
+            "value": 0.9
+          },
+          "ledgerCostUSD": 0.4825,
+          "macroF1": 1.0,
+          "complete": true
+        },
+        "cyber-cti": {
+          "strict": {
+            "numerator": 22,
+            "denominator": 24,
+            "value": 0.9166666666666666
+          },
+          "guarded": {
+            "numerator": 22,
+            "denominator": 24,
+            "value": 0.9166666666666666
+          },
+          "endToEnd": {
+            "numerator": 26,
+            "denominator": 30,
+            "value": 0.8666666666666667
+          },
+          "ledgerCostUSD": 0.5414,
+          "macroF1": 0.9375,
+          "complete": true
+        },
+        "multi-domain-combined": {
+          "strict": {
+            "numerator": 31,
+            "denominator": 36,
+            "value": 0.8611111111111112
+          },
+          "guarded": {
+            "numerator": 31,
+            "denominator": 36,
+            "value": 0.8611111111111112
+          },
+          "endToEnd": {
+            "numerator": 38,
+            "denominator": 44,
+            "value": 0.8636363636363636
+          },
+          "ledgerCostUSD": 1.4226,
+          "macroF1": 0.9108,
+          "complete": true
+        },
+        "agent-context": {
+          "strict": {
+            "numerator": 22,
+            "denominator": 27,
+            "value": 0.8148148148148148
+          },
+          "guarded": {
+            "numerator": 22,
+            "denominator": 27,
+            "value": 0.8148148148148148
+          },
+          "endToEnd": {
+            "numerator": 25,
+            "denominator": 34,
+            "value": 0.7352941176470589
+          },
+          "ledgerCostUSD": 0.9924,
+          "macroF1": 0.8466,
+          "complete": true
+        },
+        "agent-memory": {
+          "strict": {
+            "numerator": 22,
+            "denominator": 27,
+            "value": 0.8148148148148148
+          },
+          "guarded": {
+            "numerator": 22,
+            "denominator": 27,
+            "value": 0.8148148148148148
+          },
+          "endToEnd": {
+            "numerator": 26,
+            "denominator": 34,
+            "value": 0.7647058823529411
+          },
+          "ledgerCostUSD": 1.5943,
+          "macroF1": 0.8713,
+          "complete": true
+        },
+        "ecommerce-stress": {
+          "strict": {
+            "numerator": 24,
+            "denominator": 24,
+            "value": 1.0
+          },
+          "guarded": {
+            "numerator": 24,
+            "denominator": 24,
+            "value": 1.0
+          },
+          "endToEnd": {
+            "numerator": 28,
+            "denominator": 30,
+            "value": 0.9333333333333333
+          },
+          "ledgerCostUSD": 0.428,
+          "macroF1": 1.0,
+          "complete": true
+        },
+        "software-sbom": {
+          "strict": {
+            "numerator": 20,
+            "denominator": 24,
+            "value": 0.8333333333333334
+          },
+          "guarded": {
+            "numerator": 20,
+            "denominator": 24,
+            "value": 0.8333333333333334
+          },
+          "endToEnd": {
+            "numerator": 23,
+            "denominator": 30,
+            "value": 0.7666666666666667
+          },
+          "ledgerCostUSD": 0.4298,
+          "macroF1": 0.8333,
+          "complete": true
+        }
+      }
+    },
+    "claude-sonnet-5-6": {
+      "packsCompleted": [
+        "multi-domain-combined",
+        "bio-kg",
+        "cyber-cti",
+        "software-sbom",
+        "ecommerce-stress",
+        "agent-context",
+        "agent-memory",
+        "demo"
+      ],
+      "packsCount": 8,
+      "strict": {
+        "numerator": 202,
+        "denominator": 245,
+        "pct": 82.45
+      },
+      "guarded": {
+        "numerator": 203,
+        "denominator": 245,
+        "pct": 82.86
+      },
+      "endToEnd": {
+        "numerator": 240,
+        "denominator": 300,
+        "pct": 80.0
+      },
+      "costUSD": 4.0204,
+      "costPerCorrectUSD": 0.0199,
+      "byPack": {
+        "bio-kg": {
+          "strict": {
+            "numerator": 21,
+            "denominator": 24,
+            "value": 0.875
+          },
+          "guarded": {
+            "numerator": 22,
+            "denominator": 24,
+            "value": 0.9166666666666666
+          },
+          "endToEnd": {
+            "numerator": 24,
+            "denominator": 30,
+            "value": 0.8
+          },
+          "ledgerCostUSD": 0.2859,
+          "macroF1": 0.9083,
+          "complete": true
+        },
+        "cyber-cti": {
+          "strict": {
+            "numerator": 22,
+            "denominator": 24,
+            "value": 0.9166666666666666
+          },
+          "guarded": {
+            "numerator": 22,
+            "denominator": 24,
+            "value": 0.9166666666666666
+          },
+          "endToEnd": {
+            "numerator": 26,
+            "denominator": 30,
+            "value": 0.8666666666666667
+          },
+          "ledgerCostUSD": 0.3496,
+          "macroF1": 0.9375,
+          "complete": true
+        },
+        "multi-domain-combined": {
+          "strict": {
+            "numerator": 23,
+            "denominator": 36,
+            "value": 0.6388888888888888
+          },
+          "guarded": {
+            "numerator": 23,
+            "denominator": 36,
+            "value": 0.6388888888888888
+          },
+          "endToEnd": {
+            "numerator": 30,
+            "denominator": 44,
+            "value": 0.6818181818181818
+          },
+          "ledgerCostUSD": 0.8728,
+          "macroF1": 0.739,
+          "complete": true
+        },
+        "agent-context": {
+          "strict": {
+            "numerator": 22,
+            "denominator": 27,
+            "value": 0.8148148148148148
+          },
+          "guarded": {
+            "numerator": 22,
+            "denominator": 27,
+            "value": 0.8148148148148148
+          },
+          "endToEnd": {
+            "numerator": 25,
+            "denominator": 34,
+            "value": 0.7352941176470589
+          },
+          "ledgerCostUSD": 0.5582,
+          "macroF1": 0.8148,
+          "complete": true
+        },
+        "agent-memory": {
+          "strict": {
+            "numerator": 23,
+            "denominator": 27,
+            "value": 0.8518518518518519
+          },
+          "guarded": {
+            "numerator": 23,
+            "denominator": 27,
+            "value": 0.8518518518518519
+          },
+          "endToEnd": {
+            "numerator": 26,
+            "denominator": 34,
+            "value": 0.7647058823529411
+          },
+          "ledgerCostUSD": 0.7989,
+          "macroF1": 0.8765,
+          "complete": true
+        },
+        "demo": {
+          "strict": {
+            "numerator": 47,
+            "denominator": 59,
+            "value": 0.7966101694915254
+          },
+          "guarded": {
+            "numerator": 47,
+            "denominator": 59,
+            "value": 0.7966101694915254
+          },
+          "endToEnd": {
+            "numerator": 55,
+            "denominator": 68,
+            "value": 0.8088235294117647
+          },
+          "ledgerCostUSD": 0.6202,
+          "macroF1": 0.7966,
+          "complete": true
+        },
+        "ecommerce-stress": {
+          "strict": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "guarded": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "endToEnd": {
+            "numerator": 28,
+            "denominator": 30,
+            "value": 0.9333333333333333
+          },
+          "ledgerCostUSD": 0.2484,
+          "macroF1": 0.9583,
+          "complete": true
+        },
+        "software-sbom": {
+          "strict": {
+            "numerator": 21,
+            "denominator": 24,
+            "value": 0.875
+          },
+          "guarded": {
+            "numerator": 21,
+            "denominator": 24,
+            "value": 0.875
+          },
+          "endToEnd": {
+            "numerator": 26,
+            "denominator": 30,
+            "value": 0.8666666666666667
+          },
+          "ledgerCostUSD": 0.2864,
+          "macroF1": 0.875,
+          "complete": true
+        }
+      }
+    },
+    "gemini-helium": {
+      "packsCompleted": [
+        "multi-domain-combined",
+        "bio-kg",
+        "cyber-cti",
+        "software-sbom",
+        "ecommerce-stress",
+        "agent-context",
+        "agent-memory"
+      ],
+      "packsCount": 7,
+      "strict": {
+        "numerator": 153,
+        "denominator": 186,
+        "pct": 82.26
+      },
+      "guarded": {
+        "numerator": 153,
+        "denominator": 186,
+        "pct": 82.26
+      },
+      "endToEnd": {
+        "numerator": 184,
+        "denominator": 232,
+        "pct": 79.31
+      },
+      "costUSD": 6.2975,
+      "costPerCorrectUSD": 0.0412,
+      "byPack": {
+        "bio-kg": {
+          "strict": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "guarded": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "endToEnd": {
+            "numerator": 26,
+            "denominator": 30,
+            "value": 0.8666666666666667
+          },
+          "ledgerCostUSD": 0.4508,
+          "macroF1": 0.9917,
+          "complete": true
+        },
+        "cyber-cti": {
+          "strict": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "guarded": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "endToEnd": {
+            "numerator": 27,
+            "denominator": 30,
+            "value": 0.9
+          },
+          "ledgerCostUSD": 0.5213,
+          "macroF1": 0.9583,
+          "complete": true
+        },
+        "ecommerce-stress": {
+          "strict": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "guarded": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "endToEnd": {
+            "numerator": 28,
+            "denominator": 30,
+            "value": 0.9333333333333333
+          },
+          "ledgerCostUSD": 0.9067,
+          "macroF1": 0.9583,
+          "complete": true
+        },
+        "multi-domain-combined": {
+          "strict": {
+            "numerator": 27,
+            "denominator": 36,
+            "value": 0.75
+          },
+          "guarded": {
+            "numerator": 27,
+            "denominator": 36,
+            "value": 0.75
+          },
+          "endToEnd": {
+            "numerator": 34,
+            "denominator": 44,
+            "value": 0.7727272727272727
+          },
+          "ledgerCostUSD": 1.5169,
+          "macroF1": 0.8797,
+          "complete": true
+        },
+        "software-sbom": {
+          "strict": {
+            "numerator": 20,
+            "denominator": 24,
+            "value": 0.8333333333333334
+          },
+          "guarded": {
+            "numerator": 20,
+            "denominator": 24,
+            "value": 0.8333333333333334
+          },
+          "endToEnd": {
+            "numerator": 24,
+            "denominator": 30,
+            "value": 0.8
+          },
+          "ledgerCostUSD": 0.458,
+          "macroF1": 0.8333,
+          "complete": true
+        },
+        "agent-context": {
+          "strict": {
+            "numerator": 19,
+            "denominator": 27,
+            "value": 0.7037037037037037
+          },
+          "guarded": {
+            "numerator": 19,
+            "denominator": 27,
+            "value": 0.7037037037037037
+          },
+          "endToEnd": {
+            "numerator": 23,
+            "denominator": 34,
+            "value": 0.6764705882352942
+          },
+          "ledgerCostUSD": 1.2024,
+          "macroF1": 0.7037,
+          "complete": true
+        },
+        "agent-memory": {
+          "strict": {
+            "numerator": 18,
+            "denominator": 27,
+            "value": 0.6666666666666666
+          },
+          "guarded": {
+            "numerator": 18,
+            "denominator": 27,
+            "value": 0.6666666666666666
+          },
+          "endToEnd": {
+            "numerator": 22,
+            "denominator": 34,
+            "value": 0.6470588235294118
+          },
+          "ledgerCostUSD": 1.2414,
+          "macroF1": 0.7825,
+          "complete": true
+        }
+      }
+    },
+    "gpt-6-luna": {
+      "packsCompleted": [
+        "bio-kg",
+        "cyber-cti",
+        "software-sbom",
+        "ecommerce-stress",
+        "agent-context",
+        "agent-memory",
+        "demo"
+      ],
+      "packsCount": 7,
+      "strict": {
+        "numerator": 133,
+        "denominator": 209,
+        "pct": 63.64
+      },
+      "guarded": {
+        "numerator": 133,
+        "denominator": 209,
+        "pct": 63.64
+      },
+      "endToEnd": {
+        "numerator": 160,
+        "denominator": 256,
+        "pct": 62.5
+      },
+      "costUSD": 0.1907,
+      "costPerCorrectUSD": 0.0014,
+      "byPack": {
+        "agent-context": {
+          "strict": {
+            "numerator": 13,
+            "denominator": 27,
+            "value": 0.48148148148148145
+          },
+          "guarded": {
+            "numerator": 13,
+            "denominator": 27,
+            "value": 0.48148148148148145
+          },
+          "endToEnd": {
+            "numerator": 17,
+            "denominator": 34,
+            "value": 0.5
+          },
+          "ledgerCostUSD": 0.0337,
+          "macroF1": 0.4815,
+          "complete": true
+        },
+        "agent-memory": {
+          "strict": {
+            "numerator": 9,
+            "denominator": 27,
+            "value": 0.3333333333333333
+          },
+          "guarded": {
+            "numerator": 9,
+            "denominator": 27,
+            "value": 0.3333333333333333
+          },
+          "endToEnd": {
+            "numerator": 13,
+            "denominator": 34,
+            "value": 0.38235294117647056
+          },
+          "ledgerCostUSD": 0.0647,
+          "macroF1": 0.4082,
+          "complete": true
+        },
+        "bio-kg": {
+          "strict": {
+            "numerator": 21,
+            "denominator": 24,
+            "value": 0.875
+          },
+          "guarded": {
+            "numerator": 21,
+            "denominator": 24,
+            "value": 0.875
+          },
+          "endToEnd": {
+            "numerator": 24,
+            "denominator": 30,
+            "value": 0.8
+          },
+          "ledgerCostUSD": 0.0158,
+          "macroF1": 0.9306,
+          "complete": true
+        },
+        "cyber-cti": {
+          "strict": {
+            "numerator": 20,
+            "denominator": 24,
+            "value": 0.8333333333333334
+          },
+          "guarded": {
+            "numerator": 20,
+            "denominator": 24,
+            "value": 0.8333333333333334
+          },
+          "endToEnd": {
+            "numerator": 24,
+            "denominator": 30,
+            "value": 0.8
+          },
+          "ledgerCostUSD": 0.0165,
+          "macroF1": 0.8333,
+          "complete": true
+        },
+        "demo": {
+          "strict": {
+            "numerator": 38,
+            "denominator": 59,
+            "value": 0.6440677966101694
+          },
+          "guarded": {
+            "numerator": 38,
+            "denominator": 59,
+            "value": 0.6440677966101694
+          },
+          "endToEnd": {
+            "numerator": 43,
+            "denominator": 68,
+            "value": 0.6323529411764706
+          },
+          "ledgerCostUSD": 0.0302,
+          "macroF1": 0.6592,
+          "complete": true
+        },
+        "ecommerce-stress": {
+          "strict": {
+            "numerator": 18,
+            "denominator": 24,
+            "value": 0.75
+          },
+          "guarded": {
+            "numerator": 18,
+            "denominator": 24,
+            "value": 0.75
+          },
+          "endToEnd": {
+            "numerator": 22,
+            "denominator": 30,
+            "value": 0.7333333333333333
+          },
+          "ledgerCostUSD": 0.0144,
+          "macroF1": 0.75,
+          "complete": true
+        },
+        "software-sbom": {
+          "strict": {
+            "numerator": 14,
+            "denominator": 24,
+            "value": 0.5833333333333334
+          },
+          "guarded": {
+            "numerator": 14,
+            "denominator": 24,
+            "value": 0.5833333333333334
+          },
+          "endToEnd": {
+            "numerator": 17,
+            "denominator": 30,
+            "value": 0.5666666666666667
+          },
+          "ledgerCostUSD": 0.0154,
+          "macroF1": 0.6061,
+          "complete": true
+        }
+      }
+    },
+    "gpt-6.1-sol": {
+      "packsCompleted": [
+        "multi-domain-combined",
+        "bio-kg",
+        "cyber-cti",
+        "software-sbom",
+        "ecommerce-stress",
+        "agent-context",
+        "agent-memory",
+        "demo"
+      ],
+      "packsCount": 8,
+      "strict": {
+        "numerator": 197,
+        "denominator": 245,
+        "pct": 80.41
+      },
+      "guarded": {
+        "numerator": 197,
+        "denominator": 245,
+        "pct": 80.41
+      },
+      "endToEnd": {
+        "numerator": 235,
+        "denominator": 300,
+        "pct": 78.33
+      },
+      "costUSD": 2.4217,
+      "costPerCorrectUSD": 0.0123,
+      "byPack": {
+        "agent-context": {
+          "strict": {
+            "numerator": 20,
+            "denominator": 27,
+            "value": 0.7407407407407407
+          },
+          "guarded": {
+            "numerator": 20,
+            "denominator": 27,
+            "value": 0.7407407407407407
+          },
+          "endToEnd": {
+            "numerator": 24,
+            "denominator": 34,
+            "value": 0.7058823529411765
+          },
+          "ledgerCostUSD": 0.2844,
+          "macroF1": 0.7407,
+          "complete": true
+        },
+        "agent-memory": {
+          "strict": {
+            "numerator": 14,
+            "denominator": 27,
+            "value": 0.5185185185185185
+          },
+          "guarded": {
+            "numerator": 14,
+            "denominator": 27,
+            "value": 0.5185185185185185
+          },
+          "endToEnd": {
+            "numerator": 17,
+            "denominator": 34,
+            "value": 0.5
+          },
+          "ledgerCostUSD": 0.4294,
+          "macroF1": 0.6251,
+          "complete": true
+        },
+        "bio-kg": {
+          "strict": {
+            "numerator": 24,
+            "denominator": 24,
+            "value": 1.0
+          },
+          "guarded": {
+            "numerator": 24,
+            "denominator": 24,
+            "value": 1.0
+          },
+          "endToEnd": {
+            "numerator": 27,
+            "denominator": 30,
+            "value": 0.9
+          },
+          "ledgerCostUSD": 0.2052,
+          "macroF1": 1.0,
+          "complete": true
+        },
+        "cyber-cti": {
+          "strict": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "guarded": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "endToEnd": {
+            "numerator": 27,
+            "denominator": 30,
+            "value": 0.9
+          },
+          "ledgerCostUSD": 0.1511,
+          "macroF1": 0.9583,
+          "complete": true
+        },
+        "demo": {
+          "strict": {
+            "numerator": 47,
+            "denominator": 59,
+            "value": 0.7966101694915254
+          },
+          "guarded": {
+            "numerator": 47,
+            "denominator": 59,
+            "value": 0.7966101694915254
+          },
+          "endToEnd": {
+            "numerator": 55,
+            "denominator": 68,
+            "value": 0.8088235294117647
+          },
+          "ledgerCostUSD": 0.3483,
+          "macroF1": 0.8028,
+          "complete": true
+        },
+        "ecommerce-stress": {
+          "strict": {
+            "numerator": 22,
+            "denominator": 24,
+            "value": 0.9166666666666666
+          },
+          "guarded": {
+            "numerator": 22,
+            "denominator": 24,
+            "value": 0.9166666666666666
+          },
+          "endToEnd": {
+            "numerator": 27,
+            "denominator": 30,
+            "value": 0.9
+          },
+          "ledgerCostUSD": 0.1976,
+          "macroF1": 0.9167,
+          "complete": true
+        },
+        "multi-domain-combined": {
+          "strict": {
+            "numerator": 27,
+            "denominator": 36,
+            "value": 0.75
+          },
+          "guarded": {
+            "numerator": 27,
+            "denominator": 36,
+            "value": 0.75
+          },
+          "endToEnd": {
+            "numerator": 34,
+            "denominator": 44,
+            "value": 0.7727272727272727
+          },
+          "ledgerCostUSD": 0.6227,
+          "macroF1": 0.8013,
+          "complete": true
+        },
+        "software-sbom": {
+          "strict": {
+            "numerator": 20,
+            "denominator": 24,
+            "value": 0.8333333333333334
+          },
+          "guarded": {
+            "numerator": 20,
+            "denominator": 24,
+            "value": 0.8333333333333334
+          },
+          "endToEnd": {
+            "numerator": 24,
+            "denominator": 30,
+            "value": 0.8
+          },
+          "ledgerCostUSD": 0.183,
+          "macroF1": 0.8333,
+          "complete": true
+        }
+      }
+    },
+    "gpt-6.1-terra": {
+      "packsCompleted": [
+        "bio-kg",
+        "cyber-cti",
+        "software-sbom",
+        "ecommerce-stress",
+        "agent-context",
+        "agent-memory",
+        "demo"
+      ],
+      "packsCount": 7,
+      "strict": {
+        "numerator": 165,
+        "denominator": 209,
+        "pct": 78.95
+      },
+      "guarded": {
+        "numerator": 165,
+        "denominator": 209,
+        "pct": 78.95
+      },
+      "endToEnd": {
+        "numerator": 193,
+        "denominator": 256,
+        "pct": 75.39
+      },
+      "costUSD": 1.0893,
+      "costPerCorrectUSD": 0.0066,
+      "byPack": {
+        "agent-context": {
+          "strict": {
+            "numerator": 20,
+            "denominator": 27,
+            "value": 0.7407407407407407
+          },
+          "guarded": {
+            "numerator": 20,
+            "denominator": 27,
+            "value": 0.7407407407407407
+          },
+          "endToEnd": {
+            "numerator": 23,
+            "denominator": 34,
+            "value": 0.6764705882352942
+          },
+          "ledgerCostUSD": 0.1707,
+          "macroF1": 0.7407,
+          "complete": true
+        },
+        "agent-memory": {
+          "strict": {
+            "numerator": 13,
+            "denominator": 27,
+            "value": 0.48148148148148145
+          },
+          "guarded": {
+            "numerator": 13,
+            "denominator": 27,
+            "value": 0.48148148148148145
+          },
+          "endToEnd": {
+            "numerator": 16,
+            "denominator": 34,
+            "value": 0.47058823529411764
+          },
+          "ledgerCostUSD": 0.2938,
+          "macroF1": 0.4907,
+          "complete": true
+        },
+        "bio-kg": {
+          "strict": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "guarded": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "endToEnd": {
+            "numerator": 26,
+            "denominator": 30,
+            "value": 0.8666666666666667
+          },
+          "ledgerCostUSD": 0.1167,
+          "macroF1": 0.9917,
+          "complete": true
+        },
+        "cyber-cti": {
+          "strict": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "guarded": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "endToEnd": {
+            "numerator": 27,
+            "denominator": 30,
+            "value": 0.9
+          },
+          "ledgerCostUSD": 0.0995,
+          "macroF1": 0.9583,
+          "complete": true
+        },
+        "demo": {
+          "strict": {
+            "numerator": 47,
+            "denominator": 59,
+            "value": 0.7966101694915254
+          },
+          "guarded": {
+            "numerator": 47,
+            "denominator": 59,
+            "value": 0.7966101694915254
+          },
+          "endToEnd": {
+            "numerator": 55,
+            "denominator": 68,
+            "value": 0.8088235294117647
+          },
+          "ledgerCostUSD": 0.2074,
+          "macroF1": 0.8028,
+          "complete": true
+        },
+        "ecommerce-stress": {
+          "strict": {
+            "numerator": 20,
+            "denominator": 24,
+            "value": 0.8333333333333334
+          },
+          "guarded": {
+            "numerator": 20,
+            "denominator": 24,
+            "value": 0.8333333333333334
+          },
+          "endToEnd": {
+            "numerator": 24,
+            "denominator": 30,
+            "value": 0.8
+          },
+          "ledgerCostUSD": 0.1052,
+          "macroF1": 0.8333,
+          "complete": true
+        },
+        "software-sbom": {
+          "strict": {
+            "numerator": 19,
+            "denominator": 24,
+            "value": 0.7916666666666666
+          },
+          "guarded": {
+            "numerator": 19,
+            "denominator": 24,
+            "value": 0.7916666666666666
+          },
+          "endToEnd": {
+            "numerator": 22,
+            "denominator": 30,
+            "value": 0.7333333333333333
+          },
+          "ledgerCostUSD": 0.096,
+          "macroF1": 0.8144,
+          "complete": true
+        }
+      }
+    },
+    "gpt-6.2-sol": {
+      "packsCompleted": [
+        "multi-domain-combined",
+        "bio-kg",
+        "cyber-cti",
+        "software-sbom",
+        "ecommerce-stress",
+        "agent-context",
+        "agent-memory"
+      ],
+      "packsCount": 7,
+      "strict": {
+        "numerator": 153,
+        "denominator": 186,
+        "pct": 82.26
+      },
+      "guarded": {
+        "numerator": 153,
+        "denominator": 186,
+        "pct": 82.26
+      },
+      "endToEnd": {
+        "numerator": 183,
+        "denominator": 232,
+        "pct": 78.88
+      },
+      "costUSD": 1.8632,
+      "costPerCorrectUSD": 0.0122,
+      "byPack": {
+        "agent-context": {
+          "strict": {
+            "numerator": 19,
+            "denominator": 27,
+            "value": 0.7037037037037037
+          },
+          "guarded": {
+            "numerator": 19,
+            "denominator": 27,
+            "value": 0.7037037037037037
+          },
+          "endToEnd": {
+            "numerator": 23,
+            "denominator": 34,
+            "value": 0.6764705882352942
+          },
+          "ledgerCostUSD": 0.2387,
+          "macroF1": 0.7354,
+          "complete": true
+        },
+        "agent-memory": {
+          "strict": {
+            "numerator": 16,
+            "denominator": 27,
+            "value": 0.5925925925925926
+          },
+          "guarded": {
+            "numerator": 16,
+            "denominator": 27,
+            "value": 0.5925925925925926
+          },
+          "endToEnd": {
+            "numerator": 19,
+            "denominator": 34,
+            "value": 0.5588235294117647
+          },
+          "ledgerCostUSD": 0.507,
+          "macroF1": 0.649,
+          "complete": true
+        },
+        "bio-kg": {
+          "strict": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "guarded": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "endToEnd": {
+            "numerator": 26,
+            "denominator": 30,
+            "value": 0.8666666666666667
+          },
+          "ledgerCostUSD": 0.186,
+          "macroF1": 0.9917,
+          "complete": true
+        },
+        "cyber-cti": {
+          "strict": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "guarded": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "endToEnd": {
+            "numerator": 27,
+            "denominator": 30,
+            "value": 0.9
+          },
+          "ledgerCostUSD": 0.1325,
+          "macroF1": 0.9583,
+          "complete": true
+        },
+        "ecommerce-stress": {
+          "strict": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "guarded": {
+            "numerator": 23,
+            "denominator": 24,
+            "value": 0.9583333333333334
+          },
+          "endToEnd": {
+            "numerator": 28,
+            "denominator": 30,
+            "value": 0.9333333333333333
+          },
+          "ledgerCostUSD": 0.188,
+          "macroF1": 0.9583,
+          "complete": true
+        },
+        "multi-domain-combined": {
+          "strict": {
+            "numerator": 29,
+            "denominator": 36,
+            "value": 0.8055555555555556
+          },
+          "guarded": {
+            "numerator": 29,
+            "denominator": 36,
+            "value": 0.8055555555555556
+          },
+          "endToEnd": {
+            "numerator": 35,
+            "denominator": 44,
+            "value": 0.7954545454545454
+          },
+          "ledgerCostUSD": 0.4356,
+          "macroF1": 0.8865,
+          "complete": true
+        },
+        "software-sbom": {
+          "strict": {
+            "numerator": 20,
+            "denominator": 24,
+            "value": 0.8333333333333334
+          },
+          "guarded": {
+            "numerator": 20,
+            "denominator": 24,
+            "value": 0.8333333333333334
+          },
+          "endToEnd": {
+            "numerator": 25,
+            "denominator": 30,
+            "value": 0.8333333333333334
+          },
+          "ledgerCostUSD": 0.1754,
+          "macroF1": 0.8561,
+          "complete": true
+        }
+      }
+    }
+  }
+}

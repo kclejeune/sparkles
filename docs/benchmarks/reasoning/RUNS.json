@@ -656,6 +656,22 @@
           "host": "forge"
         }
       }
+    },
+    {
+      "run_id": "sha256-fd29167085021558595ef9d7d7970049b66b79fdcf78feba444f0614595bf68f",
+      "path": "runs/2026-12-28-forge-27b2cd3/owl2bench-5.ql-record.json",
+      "sha256": "fd29167085021558595ef9d7d7970049b66b79fdcf78feba444f0614595bf68f",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "owl2bench-5",
+        "scale": null,
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "host": "forge"
+        }
+      }
     }
   ]
 }
