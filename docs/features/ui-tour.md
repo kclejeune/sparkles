@@ -17,7 +17,7 @@ The layout adapts from a desktop sidebar to a tablet icon rail and a phone navig
 
 The top bar switches display modes between labels, prefixes, and full IRIs while preserving full IRIs on copy.
 
-Values are shown for reading by default. Strings appear without quotes, numbers of five or more digits have digit groups, dates and durations are written in words, and booleans, languages and other datatypes appear as small chips. A value that its datatype does not allow keeps its written form and names the datatype. Hovering over a value shows its exact RDF syntax, and copying always yields that syntax. **Raw RDF** in the top bar switches every value to RDF 1.2 syntax with datatypes and full IRIs. The browser saves the choice, and switching keeps the results, sort order, column widths and scroll position.
+Values are shown for reading by default. Strings appear without quotes, numbers of five or more digits have digit groups, dates and durations are written in words, and booleans, languages and other datatypes appear as small chips. A value that its datatype does not allow keeps its written form and names the datatype. Hovering over a value shows its exact RDF syntax, and copying always yields that syntax. **Raw RDF** in the **Display** menu switches every value to RDF 1.2 syntax with datatypes and full IRIs. The browser saves the choice, and switching keeps the results, sort order, column widths and scroll position.
 
 ![Top bar search opened with Ctrl+K filtering entities matching org in the results listbox](../images/shell-search.png)
 

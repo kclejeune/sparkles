@@ -5,8 +5,8 @@
 ### Readable values, memory and proofs
 
 - The web UI shows literals for reading, with digit groups, dates in words, and chips for
-  booleans, languages and datatypes. **Raw RDF** in the top bar switches every value to exact
-  RDF 1.2 syntax and is saved in the browser.
+  booleans, languages and datatypes. **Raw RDF** in the Display menu switches every value to
+  exact RDF 1.2 syntax and is saved in the browser.
 - Query results also name resources by `schema:name` when they have no `rdfs:label` or
   `skos:prefLabel`, and a long IRI without a prefix is cut in the middle.
 - Memory cards state each fact in words with its confidence, source, time and state. The

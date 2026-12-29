@@ -104,7 +104,7 @@
     all: unset;
     color: var(--iri);
     cursor: pointer;
-    border-radius: 2px;
+    border-radius: var(--r-sm);
   }
   .link:hover {
     text-decoration: underline;
@@ -117,7 +117,7 @@
   .vec {
     all: unset;
     cursor: pointer;
-    border-radius: 2px;
+    border-radius: var(--r-sm);
     border-bottom: 1px dotted currentColor;
     color: var(--literal);
   }
@@ -127,8 +127,8 @@
   }
   .meta {
     color: var(--text-3);
-    font-size: 0.88em;
-    margin-left: 3px;
+    font-size: var(--fs-xs);
+    margin-left: var(--sp-1);
   }
   .meta.malformed {
     color: var(--warn);
@@ -139,7 +139,7 @@
     border-radius: var(--r-sm);
     background: var(--surface-3);
     color: var(--text-2);
-    font-size: 0.85em;
+    font-size: var(--fs-xs);
   }
   .num {
     font-variant-numeric: tabular-nums;

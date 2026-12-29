@@ -2,7 +2,7 @@
   "version": 1,
   "totals": {
     "known-breakpoint": 32,
-    "no-literal-style": 1911,
+    "no-literal-style": 1899,
     "no-raw-control": 44,
     "primary-is-action": 5,
     "shortcut-registry": 4
@@ -132,7 +132,7 @@
       "no-raw-control": 5
     },
     "src/lib/components/CandidateProof.svelte": {
-      "no-literal-style": 4
+      "no-literal-style": 2
     },
     "src/lib/components/ChangeSet.svelte": {
       "no-literal-style": 3
@@ -619,9 +619,6 @@
     "src/lib/components/TaskProgress.svelte": {
       "no-literal-style": 4
     },
-    "src/lib/components/TermView.svelte": {
-      "no-literal-style": 4
-    },
     "src/lib/components/TestReportView.svelte": {
       "no-literal-style": 3
     },
@@ -682,7 +679,7 @@
     },
     "src/lib/components/WhyPanel.svelte": {
       "known-breakpoint": 1,
-      "no-literal-style": 15
+      "no-literal-style": 9
     },
     "src/lib/components/WriteValidationPanel.svelte": {
       "no-literal-style": 6

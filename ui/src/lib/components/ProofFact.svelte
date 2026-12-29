@@ -62,7 +62,7 @@
     all: unset;
     color: var(--iri);
     cursor: pointer;
-    border-radius: 2px;
+    border-radius: var(--r-sm);
   }
   .link:hover {
     text-decoration: underline;
