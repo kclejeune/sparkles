@@ -405,7 +405,9 @@ describe("benchmark-charts extraction", () => {
     assert.equal(rdflibMem.missing, true);
     assert.equal(rdflibMem.display, "—");
     const pyKnows = bindCharts.find((c) => c.id === "bind-py-knows")!;
-    assert.equal(pyKnows.bars.find((b) => b.label === "rdflib Memory")!.display, "error");
+    const rdflibMemKnows = pyKnows.bars.find((b) => b.label === "rdflib Memory")!;
+    assert.equal(rdflibMemKnows.missing, true);
+    assert.equal(rdflibMemKnows.display, "—");
   });
 
   test("restores graph weighted pair searches and reasoning incremental panels", () => {

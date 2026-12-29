@@ -69,7 +69,7 @@ because a single round exceeds 30 minutes, so untimed cells appear as unavailabl
 | `group-avg` | **2.603** | 80.7 ‡ | 7.991 | — * |
 | `order-by-full` | **245.9** | 591.7 | 911.0 | — * |
 | `export-500k` | **777.4** | 1,496 | 4,372 | — * |
-| `knows-reach` | **9.891** | 104.8 | 97.5 | error * |
+| `knows-reach` | **9.891** | 104.8 | 97.5 | — * |
 | `star-lookup` | 0.359 | **0.295 ‡** | 1.121 | — * |
 | `values-star` | 0.198 | **0.137** | 0.725 | — * |
 | `employee-docs` | 0.216 | **0.141** | 0.861 | — * |
