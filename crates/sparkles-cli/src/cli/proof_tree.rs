@@ -497,15 +497,9 @@ pub(super) fn check_answer(mode: &str, answer: &J) -> Result<()> {
     }
     let hypotheses = list(answer, "hypotheses")?;
     for rule in list(answer, "rules")? {
+        ensure!(rule.is_object(), "a rule is not an object");
         check_calls(rule, "blockedBy")?;
     }
-    if entailed {
-        return Ok(());
-    }
-    ensure!(
-        answer["hypotheses"].is_array() && answer["complete"].is_boolean(),
-        "it holds no result of the search"
-    );
     for h in hypotheses {
         let missing = list(h, "missing")?;
         ensure!(!missing.is_empty(), "a hypothesis names no missing fact");
@@ -515,6 +509,12 @@ pub(super) fn check_answer(mode: &str, answer: &J) -> Result<()> {
             "a placeholder is no name"
         );
         check_node(&h["tree"])?;
+    }
+    if !entailed {
+        ensure!(
+            answer["hypotheses"].is_array() && answer["complete"].is_boolean(),
+            "it holds no result of the search"
+        );
     }
     Ok(())
 }
@@ -799,12 +799,28 @@ depth 3, from commit 4
                 assert!(check_answer(mode, &broken).is_err(), "{path}");
             }
         }
-        // an answer that needs none of its lists still has to hold lists
+        // an answer that needs none of its lists still has to hold valid entries
         for (mode, answer) in [
             ("why", json!({"mode":"why","entailed":false,"trees":"none"})),
             (
                 "whyNot",
                 json!({"mode":"whyNot","entailed":true,"hypotheses":false}),
+            ),
+            (
+                "whyNot",
+                json!({"mode":"whyNot","entailed":true,"hypotheses":[{"missing":false}]}),
+            ),
+            (
+                "whyNot",
+                json!({"mode":"whyNot","entailed":false,"complete":true,"hypotheses":[],"rules":[null]}),
+            ),
+            (
+                "whyNot",
+                json!({"mode":"whyNot","entailed":false,"complete":true,"hypotheses":[],"rules":["r"]}),
+            ),
+            (
+                "whyNot",
+                json!({"mode":"whyNot","entailed":false,"complete":true,"hypotheses":[],"rules":[false]}),
             ),
         ] {
             assert!(check_answer(mode, &answer).is_err(), "{answer}");

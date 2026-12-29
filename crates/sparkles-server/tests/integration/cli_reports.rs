@@ -1595,6 +1595,14 @@ fn cli_remote_explanations_keep_the_exit_codes_of_a_local_run() {
             "--why-not",
             r#"{"mode":"whyNot","entailed":false,"complete":true,"hypotheses":[{"missing":[{"s":{"type":"uri","value":"urn:a"},"p":{"type":"uri","value":"urn:p"},"o":{"type":"uri","value":"urn:b"}}],"tree":{"kind":"derived","triple":{"s":{"type":"uri","value":"urn:a"},"p":{"type":"uri","value":"urn:p"},"o":{"type":"uri","value":"urn:b"}},"premises":false}}]}"#,
         ),
+        (
+            "--why-not",
+            r#"{"mode":"whyNot","entailed":true,"hypotheses":[{"missing":false}]}"#,
+        ),
+        (
+            "--why-not",
+            r#"{"mode":"whyNot","entailed":false,"complete":true,"hypotheses":[],"rules":[null]}"#,
+        ),
     ] {
         for format in ["text", "json"] {
             let (code, out, err) = explain("200 OK", body, question, format);
