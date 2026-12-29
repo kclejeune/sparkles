@@ -1,5 +1,5 @@
 ---
-description: Release status and data retention advice.
+description: Release status and upgrade advice.
 ---
 
-**Experimental source build.** Sparkles has no released packages. Formats and APIs can change between commits. Keep the inputs, the steps to rebuild the store and a compatible build.
+Sparkles is preparing its `0.1.0` release with a versioned on-disk format and versioned HTTP, CLI, and language-binding interfaces. Readers verify format versions and refuse unknown versions cleanly. Take a backup or snapshot before upgrading across minor `0.x` versions, and inspect installed builds with `sparkles tools version`.

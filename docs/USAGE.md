@@ -10,10 +10,11 @@ For an existing database, check which process owns it before running a command. 
 Use [local commands](#command-line-tools) or an [embedded library](#embedded-libraries-and-clients)
 when the application owns it.
 
-Sparkles is experimental. The on-disk format, HTTP API and CLI may change between commits
-without a migration path. Keep the original data, regeneration steps and a compatible
-build. [Test restores separately](deploy/backup-and-replication.md) and keep
-irreplaceable data outside Sparkles.
+Sparkles is preparing its `0.1.0` release with a versioned on-disk format and versioned
+HTTP, CLI, and language-binding interfaces. Readers verify format versions and refuse
+unknown versions cleanly. Take a backup or snapshot before upgrading across minor `0.x`
+versions, inspect the installed build with `sparkles tools version`, and
+[test restores separately](deploy/backup-and-replication.md).
 
 ## Quick navigation
 
@@ -3889,12 +3890,13 @@ This checkout reads the format versions supported by its
 `formats`. Run `sparkles dataset migrate --check` offline to compare a database's versions
 with the current build before attempting an upgrade.
 
-Sparkles has no released compatibility guarantee. The [proposed release policy](specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479)
-places pre-release databases and backups outside the first release's migration
-window. For an unsupported store, run `sparkles dump` with the build that wrote it,
-then `sparkles load` into a fresh store. Keep the original until the new copy is verified.
-Without `--check`, migration can replace the database directory with an upgraded copy.
-Stop the server and verify a backup before making changes.
+Sparkles is preparing its `0.1.0` release. Its
+[format cutoff policy](specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479)
+refuses pre-cutoff index generations outside the supported window. For an unsupported
+store, run `sparkles dump` with the build that wrote it, then `sparkles load` into a
+fresh store. Keep the original until the new copy is verified. Without `--check`,
+migration can replace the database directory with an upgraded copy. Stop the server and
+verify a backup before upgrading across minor `0.x` versions.
 
 ```sh
 sparkles dataset migrate --data-dir /srv/sparkles --check            # every database of a stopped server
@@ -10474,8 +10476,8 @@ docker compose up --build -d
 ```
 
 Compose rebuilds the image and replaces the container, and the volume keeps the data.
-Sparkles is experimental, and its on-disk format may change between commits without a
-migration path, so take a backup before upgrading.
+Take a backup or snapshot and check format compatibility with `sparkles tools version`
+or `sparkles dataset migrate --check` before upgrading across minor `0.x` versions.
 
 Each build reads a range of dataset versions. The `minimumReader` field in `dataset.json`
 names the oldest reader that can open the database, and this build accepts 5 to 21. It
@@ -10733,8 +10735,8 @@ as an image volume (`ocr.models.imageReference`). The server never downloads the
 
 `helm upgrade` with a new `image.tag` replaces the pod. The StatefulSet stops the old pod
 before it starts the new one, so the service is down while the new server opens the
-datasets. Sparkles is experimental and its on-disk format may change without a migration
-path, so take a backup before you upgrade, as described in
+datasets. Take a backup or volume snapshot and verify format compatibility before
+upgrading across minor `0.x` versions, as described in
 [Upgrading the container](#upgrading-the-container).
 
 The data PVC survives `helm uninstall` and a scale-down

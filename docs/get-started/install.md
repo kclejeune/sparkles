@@ -4,7 +4,7 @@ description: Install Sparkles with Nix, Docker Compose, or a Cargo source build,
 
 # Installation
 
-One `sparkles` binary ships the Fuseki-compatible HTTP server, the `/ui/` browser workbench, and standalone storage commands such as bulk loading, backups, dumps, and integrity checks. Sparkles is experimental and built from source, so verify format compatibility before upgrading an existing data directory.
+One `sparkles` binary ships the Fuseki-compatible HTTP server, the `/ui/` browser workbench, and standalone storage commands such as bulk loading, backups, dumps, and integrity checks. Sparkles is preparing its `0.1.0` release with a versioned on-disk format. Inspect any installed binary with `sparkles tools version` and take a backup before upgrading an existing data directory across minor `0.x` versions.
 
 ## Nix and containers
 

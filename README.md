@@ -6,12 +6,9 @@ hybrid search, Git-like graph versioning, and ontology authoring in one engine.
 
 [Get started](#getting-started) · [Documentation](https://sparkles.kclj.io/) · [Benchmarks](docs/BENCHMARKS.md) · [Web UI gallery](https://sparkles.kclj.io/features/ui-tour/)
 
-> [!WARNING]
-> **Sparkles is experimental.** There are no releases or published binding packages,
-> and the disk format, CLI, HTTP API, and library APIs can change without a migration path.
-> Use only regenerable data. Much of the code, tests, and documentation was written
-> with AI models under the maintainer's direction and review; W3C conformance suites and
-> differential tests guard behavior, but expect bugs.
+Sparkles is preparing its `0.1.0` release with a versioned on-disk format and versioned
+HTTP, CLI, and language-binding interfaces. Take a backup or snapshot before upgrading
+across minor `0.x` versions.
 
 ![A CONSTRUCT query's results drawn as a graph of people, who they know and where they work, with one person's neighborhood highlighted](docs/images/graph.png)
 

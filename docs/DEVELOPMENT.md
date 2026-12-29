@@ -7,8 +7,10 @@ development, [specs/README.md](specs/README.md) for feature designs,
 [AGENTS.md](../AGENTS.md) for contributor house rules, and [ROADMAP.md](ROADMAP.md) for
 work priorities.
 
-Sparkles is experimental. The on-disk format, HTTP API, CLI and Rust API may change
-between commits without a migration path.
+Sparkles is preparing its `0.1.0` release with a versioned on-disk format and versioned
+HTTP, CLI, Rust, and language-binding interfaces. Readers verify format versions and
+refuse unknown versions cleanly, and minor `0.x` releases may still adjust interfaces or
+format defaults.
 
 | Goal | Command |
 |---|---|

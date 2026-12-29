@@ -4,11 +4,11 @@ description: Concise capability index mapping every Sparkles feature area to its
 
 # Feature index
 
-Sparkles is an experimental single-writer RDF database built in Rust. It combines SPARQL
-1.0 to 1.2 querying, OWL 2 reasoning, SHACL and ShEx validation, hybrid search, versioned
-branches, AI agent memory, and a browser workbench over one core engine. For hands-on
-onboarding, see [Quick start](get-started/quick-start.md); for hard caps and unsupported
-modes, see [Limits and tradeoffs](reference/limits.md).
+Sparkles is a single-writer RDF database built in Rust, preparing its `0.1.0` release. It
+combines SPARQL 1.0 to 1.2 querying, OWL 2 reasoning, SHACL and ShEx validation, hybrid
+search, versioned branches, AI agent memory, and a browser workbench over one core engine.
+For hands-on onboarding, see [Quick start](get-started/quick-start.md); for hard caps and
+unsupported modes, see [Limits and tradeoffs](reference/limits.md).
 
 ## Web workbench
 

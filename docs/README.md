@@ -5,8 +5,8 @@ query data, run inference, and validate changes before commit. It ships as one b
 with a database, an OWL 2 reasoner, and an ontology workbench. The same pages are
 [published on the site](https://sparkles.kclj.io/).
 
-> **Sparkles is experimental.** Formats and APIs can change without a migration path. Keep
-> the original data, the rebuild steps, and a compatible build.
+Sparkles is preparing its `0.1.0` release with a versioned on-disk format and versioned
+HTTP, CLI, and language-binding interfaces.
 
 ## Sections
 

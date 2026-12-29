@@ -33,9 +33,10 @@ details and [Limits and tradeoffs](reference/limits.md) for subsystem caps.
 
 ## Capability status
 
-Sparkles is built from source as an experimental release. On-disk format versions and
-public APIs may change across commits; inspect any installed binary with
-`tools version --verbose`.
+Sparkles is preparing its `0.1.0` release with a versioned on-disk format and versioned
+HTTP, CLI, and language-binding interfaces. Readers verify format versions and refuse
+unknown versions cleanly. Inspect any installed binary and its supported format versions
+with `sparkles tools version` or `tools version --verbose`.
 
 | Subsystem | Status | Scope and guide |
 |---|---|---|
