@@ -140,6 +140,7 @@ unsafe fn run(app: Application) -> Result<ExitCode> {
         .map(|(_, m)| m.clone());
     let mut cli = Cli::from_arg_matches_mut(&mut matches)
         .unwrap_or_else(|err| cli::usage(err.format(&mut command)));
+    cli::style::init(cli.color);
     if let Some(m) = config_matches {
         commands::config::inspect(cli, &m)?;
         return Ok(ExitCode::SUCCESS);

@@ -26,6 +26,7 @@ mod native;
 pub(crate) mod progress;
 pub(crate) mod report;
 mod routes;
+pub(crate) mod style;
 pub(crate) mod surface;
 pub(crate) mod target;
 mod tls;
@@ -210,6 +211,15 @@ pub(crate) struct Cli {
     /// Log format on stderr: text, or json (one object per line)
     #[arg(long, global = true, value_enum, default_value_t = common::LogFormat::Text)]
     pub(crate) log_format: common::LogFormat,
+    /// Color output: auto, always, or never
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        env = "SPARKLES_COLOR",
+        default_value_t = style::ColorChoice::Auto
+    )]
+    pub(crate) color: style::ColorChoice,
     /// GeoSPARQL: projected CRSs to support beyond the built-in ones, as a JSON file
     /// mapping CRS IRIs to proj4 definitions:
     /// {"<IRI>": {"proj4": "+proj=…", "axis": "en" | "ne"}}

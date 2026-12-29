@@ -522,7 +522,7 @@ fn flags(path: &str, handler: &str, args: &mut Args, cmd: &Command) -> Result<()
     let supports = |flag| cmd.get_arguments().any(|a| a.get_long() == Some(flag));
     if handler == "native" {
         let mut target = vec![path.into()];
-        for key in ["--server", "--dataset", "--log-format"] {
+        for key in ["--server", "--dataset", "--log-format", "--color"] {
             if let Some(value) = take(args, key)? {
                 target.extend([key.into(), value]);
             }
@@ -612,6 +612,7 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
                     key,
                     "--data-dir"
                         | "--break"
+                        | "--color"
                         | "--store"
                         | "--dataset"
                         | "--server"
@@ -938,6 +939,9 @@ mod tests {
                     "sparkles log --store db --changes --from 1",
                     "sparkles diff --store db --from 1 --to head",
                     "sparkles dataset list --data-dir data --format json",
+                    "sparkles --color always dataset list --data-dir data",
+                    "sparkles dataset list --color=never --data-dir data",
+                    "sparkles dataset stats --server http://localhost --dataset books --color=always",
                     "sparkles tools version",
                 ] {
                     parse_line(line).unwrap_or_else(|e| panic!("{line}: {e:#}"));
