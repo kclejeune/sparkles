@@ -16,6 +16,15 @@ The formula installs the `sparkles` binary, man pages, and shell completions.
 brew install kclejeune/tap/sparkles
 ```
 
+The formula defines a background service that runs `sparkles serve` bound to `127.0.0.1:3030`. The service initializes its data directory on first start and restarts automatically if the process exits.
+
+```sh
+brew services start sparkles
+brew services stop sparkles
+```
+
+The service stores datasets under `$(brew --prefix)/var/sparkles` and writes standard output and standard error to `$(brew --prefix)/var/log/sparkles.log`.
+
 The cask installs the `Sparkles.app` desktop workbench on Apple Silicon macOS.
 
 ```sh

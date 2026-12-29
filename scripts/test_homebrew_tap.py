@@ -104,6 +104,18 @@ class HomebrewTapTests(unittest.TestCase):
                 self.assertIn("on_arm do", formula)
                 self.assertIn("on_intel do", formula)
                 self.assertIn('bin.install "bin/sparkles"', formula)
+                self.assertIn("def post_install", formula)
+                self.assertIn('(var/"sparkles").mkpath', formula)
+                self.assertIn('(var/"log").mkpath', formula)
+                self.assertIn("service do", formula)
+                self.assertIn(
+                    'run [opt_bin/"sparkles", "serve", "--data-dir", var/"sparkles", "--host", "127.0.0.1", "--port", "3030"]',
+                    formula,
+                )
+                self.assertIn("keep_alive true", formula)
+                self.assertIn('working_dir var/"sparkles"', formula)
+                self.assertIn('log_path var/"log/sparkles.log"', formula)
+                self.assertIn('error_log_path var/"log/sparkles.log"', formula)
                 self.assertIn('assert_match version.to_s, shell_output("#{bin}/sparkles tools version")', formula)
                 for target in (
                     "aarch64-apple-darwin",
