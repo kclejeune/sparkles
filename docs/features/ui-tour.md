@@ -8,22 +8,26 @@ The Sparkles web workbench ships inside the server binary at `/ui/`. Controls ap
 
 ## App shell and command palette
 
-The layout adapts from a desktop sidebar to a tablet icon rail and a phone navigation drawer. Outside inputs, `/` focuses page search when present and `Ctrl+K` (`Cmd+K`) opens global search with prefix filters:
+The layout adapts from a desktop sidebar to a tablet icon rail and a phone navigation drawer. Outside inputs, `/` focuses page search when present, `?` opens the keyboard shortcuts reference, and `Ctrl+K` (`Cmd+K`) opens global search with prefix filters:
 
 - **`@`:** entities.
 - **`#`:** datasets and branches.
 - **`?`:** saved queries.
 - **`>`:** commands.
 
-The top bar switches display modes between labels, prefixes, and full IRIs while preserving full IRIs on copy.
+The **Display** menu in the top bar groups entity name rendering (labels, prefixed names, and full IRIs), **Raw RDF**, theme selection, interface density, language preferences, and the keyboard shortcuts dialog while preserving full IRIs on copy.
 
 Values are shown for reading by default. Strings appear without quotes, numbers of five or more digits have digit groups, dates and durations are written in words, and booleans, languages and other datatypes appear as small chips. A value that its datatype does not allow keeps its written form and names the datatype. Hovering over a value shows its exact RDF syntax, and copying always yields that syntax. **Raw RDF** in the **Display** menu switches every value to RDF 1.2 syntax with datatypes and full IRIs. The browser saves the choice, and switching keeps the results, sort order, column widths and scroll position.
+
+![Unified Display menu opened over the dataset overview tabs showing entity name rendering, Raw RDF, theme, and density controls](../images/display-menu.png)
 
 ![Top bar search opened with Ctrl+K filtering entities matching org in the results listbox](../images/shell-search.png)
 
 ![Command palette on the Query page listing page commands, keyboard shortcuts, and navigation entries](../images/palette.png)
 
 ![Command palette in command mode filtering actions to Format query](../images/palette-commands.png)
+
+![Keyboard shortcuts dialog opened over the Query page with scope filters, current-page bindings, and palette prefix hints](../images/shortcuts-dialog.png)
 
 ![App shell at a 900-pixel viewport showing the compact icon rail beside the Person class in the ontology editor](../images/shell-medium.png)
 
@@ -73,9 +77,11 @@ Explore opens any resource as an interactive graph with lenses, graph algorithms
 
 ## Reasoning and proofs
 
-Proof panels trace inferred types to asserted premises, flag stale proofs after new commits, test missing-fact hypotheses, and preview support removal on a branch. See [Reasoning and rules](reasoning-and-rules.md#explanations-diagnostics-and-entailment-diffs).
+Proof panels trace inferred types to asserted premises in nested trees or interactive SVG proof flow graphs with path highlighting and Mermaid export, flag stale proofs after new commits, test missing-fact hypotheses, and preview support removal on a branch. See [Reasoning and rules](reasoning-and-rules.md#explanations-diagnostics-and-entailment-diffs).
 
 ![Explore Why panel highlighting the two derivation steps from Alice Ng through Manager and Employee to Person](../images/explore-why.png)
+
+![Explore Why panel in Flow mode drawing the interactive SVG derivation graph from Alice Ng to Person with an active path highlighted and a Copy Mermaid button](../images/explore-why-flow.png)
 
 ![Why panel flagging stale inferences two commits behind the active dataset state](../images/explore-why-stale.png)
 
@@ -193,7 +199,7 @@ Time sliders move queries and graphs across retained commits, while diff graphs,
 
 ## Ask, GraphRAG, and agent memory
 
-Ask answers with verified SPARQL and cited rows, while GraphRAG and Memory inspect community hierarchies, source quotes, and supersession timelines. See [MCP server and grounded Ask](mcp-and-ask.md) and [Agent memory, GraphRAG, and ingestion](agent-memory-and-graphrag.md).
+Ask answers with verified SPARQL and cited rows, while GraphRAG and Memory inspect community hierarchies, human-readable memory cards, source quotes, supersession timelines, and entity resolution match proposals. See [MCP server and grounded Ask](mcp-and-ask.md) and [Agent memory, GraphRAG, and ingestion](agent-memory-and-graphrag.md).
 
 ![Ask answering a question with verified SPARQL at commit 4 and a citation highlighting Ana's row](../images/ask-answer.png)
 
@@ -211,13 +217,17 @@ Ask answers with verified SPARQL and cited rows, while GraphRAG and Memory inspe
 
 ![Resource explorer Memory tab for Ana Lima showing predicate provenance cards and a supersession timeline](../images/memory-facts.png)
 
+![Memory Entity matches tab comparing candidate entity resolution proposals side by side with attribute agreement scores and review actions](../images/memory-matches.png)
+
 ## Datasets, sources, and administration
 
-Dataset consoles manage uploads, running queries, incremental views, durable jobs, write guards, branch suites, release boards, and demo presets. Dedicated server screens track the Sources catalog, source withdrawals, ontology subtree watches, model allowlists, and notification channels. See [Datasets, branches, and admin](ui-datasets-and-admin.md) and [Limits and tradeoffs](../reference/limits.md#web-workbench).
+Dataset consoles group overview statistics, data and branches, validation, reasoning and views, governance and operations, sources, communities, and settings into tabbed panels alongside demo presets. Dedicated server screens track the Sources catalog, external registry previews, source withdrawals, ontology subtree watches, model allowlists, and notification channels. See [Datasets, branches, and admin](ui-datasets-and-admin.md) and [Limits and tradeoffs](../reference/limits.md#web-workbench).
 
-![Dataset overview displaying quad statistics, branches, and storage controls](../images/dataset.png)
+![Dataset overview showing grouped navigation tabs, quad statistics, top predicates, and storage controls](../images/dataset.png)
 
 ![Sources catalog listing versioned vocabularies and datasets, shared chunk storage savings, and licence badges](../images/sources-catalog.png)
+
+![Sources External registries tab previewing OBO Foundry ontologies with licence badges, distribution sizes, and fetch or install actions](../images/sources-registries.png)
 
 ![Gene Ontology source detail showing catalog metadata, fetch and mirror promotion tasks, and pinned versions](../images/sources-detail.png)
 
