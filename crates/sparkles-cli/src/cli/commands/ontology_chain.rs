@@ -8,18 +8,23 @@
 //! stays the option's value.
 
 use super::ontology::{Read, classify_body_of_file, finish_check, finish_classify};
+use super::robot;
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
 use sparkles::handles::ontology::classify::ClassifyRequest;
-use sparkles::handles::ontology::transform::{OutputFormat, TransformError, WorkingOntology};
+use sparkles::handles::ontology::transform::{
+    OutputFormat, TransformError, WorkingOntology, write_axioms_reported,
+};
 use sparkles::handles::ontology::{self as onto, CheckRequest};
-use sparkles::owl::ObjectProperty;
+use sparkles::owl::transform::locality::{self, ModuleKind};
 use sparkles::owl::transform::{
     EquivalentClasses, Error as TError, Generator, MaterializeOptions, NewOntology, ReasonOptions,
     ReduceOptions, RelaxOptions, Report, Tautologies, parse_terms,
 };
+use sparkles::owl::{AnnotationSubject, Axiom, AxiomKind, ObjectProperty};
 use sparkles::sparql::QueryOptions;
 use sparkles::store::StoreOptions;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Where a chain's first command reads its ontology, where any command writes it, and
@@ -244,9 +249,79 @@ pub struct CheckStep {
     pub io: Io,
 }
 
+/// `convert`, with ROBOT's options: read an ontology and write it in another syntax.
+#[derive(Args, Debug, Clone)]
+pub struct ConvertArgs {
+    /// Output syntax override: ofn, owl (RDF/XML), ttl, nt, owx (OWL/XML), omn
+    /// (Manchester), obo (OBO 1.4) or json (OBO Graphs JSON). When omitted, inferred
+    /// from each --output file extension
+    #[arg(short = 'f', long)]
+    pub format: Option<String>,
+    #[command(flatten)]
+    pub io: Io,
+}
+
+/// `extract`, with ROBOT's SLME locality options (`BOT`, `TOP`, `STAR`).
+#[derive(Args, Debug, Clone)]
+pub struct ExtractArgs {
+    /// Extraction method: BOT, TOP or STAR (case-insensitive)
+    #[arg(short = 'm', long, default_value = "STAR")]
+    pub method: String,
+    /// A seed entity IRI, ontology prefix CURIE or OBO CURIE such as GO:0005634
+    /// (repeatable)
+    #[arg(short = 't', long)]
+    pub term: Vec<String>,
+    /// A file of seed terms, one per line, with # comments (repeatable)
+    #[arg(short = 'T', long)]
+    pub term_file: Vec<PathBuf>,
+    /// true: copy ontology header annotations into the extracted module
+    #[arg(long, default_value = "false")]
+    pub copy_ontology_annotations: String,
+    /// true: retain annotation assertions on entities in the module signature
+    #[arg(long, default_value = "true")]
+    pub annotations: String,
+    /// Optional upper bound on axioms in the extracted module
+    #[arg(long)]
+    pub max_axioms: Option<usize>,
+    #[command(flatten)]
+    pub io: Io,
+}
+
+/// `validate-profile`, with ROBOT's profile check options.
+#[derive(Args, Debug, Clone)]
+pub struct ValidateProfileArgs {
+    /// OWL 2 profiles to validate: EL, QL, RL, DL or all, comma separated
+    #[arg(short = 'p', long, default_value = "DL")]
+    pub profile: String,
+    /// Check the terminology alone, not the assertions
+    #[arg(long)]
+    pub no_assertions: bool,
+    /// The most violations each report lists
+    #[arg(long, default_value_t = 1000)]
+    pub max_violations: usize,
+    /// text or json
+    #[arg(long, default_value = "text")]
+    pub format: String,
+    #[command(flatten)]
+    pub io: Io,
+}
+
 /// A command of a chain.
 #[derive(Subcommand, Debug, Clone)]
 pub enum Step {
+    Reason(Box<ReasonArgs>),
+    Reduce(ReduceArgs),
+    Relax(RelaxArgs),
+    Materialize(MaterializeArgs),
+    Convert(ConvertArgs),
+    Extract(ExtractArgs),
+    ValidateProfile(ValidateProfileArgs),
+    Classify(ClassifyStep),
+    Check(CheckStep),
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum OntologyNextStep {
     Reason(Box<ReasonArgs>),
     Reduce(ReduceArgs),
     Relax(RelaxArgs),
@@ -255,11 +330,56 @@ pub enum Step {
     Check(CheckStep),
 }
 
+impl OntologyNextStep {
+    fn into_step(self) -> Step {
+        match self {
+            OntologyNextStep::Reason(a) => Step::Reason(a),
+            OntologyNextStep::Reduce(a) => Step::Reduce(a),
+            OntologyNextStep::Relax(a) => Step::Relax(a),
+            OntologyNextStep::Materialize(a) => Step::Materialize(a),
+            OntologyNextStep::Classify(a) => Step::Classify(a),
+            OntologyNextStep::Check(a) => Step::Check(a),
+        }
+    }
+}
+
+#[derive(Subcommand, Debug, Clone)]
+enum RobotNextStep {
+    Convert(ConvertArgs),
+    Extract(ExtractArgs),
+    Materialize(MaterializeArgs),
+    Reason(Box<ReasonArgs>),
+    Reduce(ReduceArgs),
+    Relax(RelaxArgs),
+    ValidateProfile(ValidateProfileArgs),
+}
+
+impl RobotNextStep {
+    fn into_step(self) -> Step {
+        match self {
+            RobotNextStep::Convert(a) => Step::Convert(a),
+            RobotNextStep::Extract(a) => Step::Extract(a),
+            RobotNextStep::Materialize(a) => Step::Materialize(a),
+            RobotNextStep::Reason(a) => Step::Reason(a),
+            RobotNextStep::Reduce(a) => Step::Reduce(a),
+            RobotNextStep::Relax(a) => Step::Relax(a),
+            RobotNextStep::ValidateProfile(a) => Step::ValidateProfile(a),
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "sparkles ontology", no_binary_name = false)]
 struct Next {
     #[command(subcommand)]
-    step: Step,
+    step: OntologyNextStep,
+}
+
+#[derive(Parser, Debug)]
+#[command(name = "sparkles robot", no_binary_name = false)]
+struct NextRobot {
+    #[command(subcommand)]
+    step: RobotNextStep,
 }
 
 impl Step {
@@ -269,10 +389,101 @@ impl Step {
             Step::Reduce(a) => &a.io,
             Step::Relax(a) => &a.io,
             Step::Materialize(a) => &a.io,
+            Step::Convert(a) => &a.io,
+            Step::Extract(a) => &a.io,
+            Step::ValidateProfile(a) => &a.io,
             Step::Classify(a) => &a.io,
             Step::Check(a) => &a.io,
         }
     }
+}
+
+/// Run a `sparkles robot` chain, exiting with status 2 on usage errors and status 1 on
+/// profile validation failures.
+pub fn run_robot(first: Step, opts: StoreOptions) -> Result<()> {
+    match execute_robot(first, opts) {
+        Ok(true) => Ok(()),
+        Ok(false) => std::process::exit(1),
+        Err(e) => match e.downcast::<clap::Error>() {
+            Ok(clap_err) => crate::cli::report::usage(clap_err),
+            Err(other) => Err(other),
+        },
+    }
+}
+
+/// Execute a `sparkles robot` chain without exiting the process. Pre-parses every chained
+/// step before opening inputs so invalid flags or unsupported ROBOT commands fail fast.
+pub(crate) fn execute_robot(first: Step, opts: StoreOptions) -> Result<bool> {
+    let chained = parse_robot_chain(first.io().rest.clone())?;
+    let mut state: Option<WorkingOntology> = None;
+    let io = first.io();
+    #[cfg(feature = "auth")]
+    let mut edit = None;
+    if io.server.is_some() {
+        #[cfg(not(feature = "auth"))]
+        return crate::cli::common::remote_unavailable().map(|()| true);
+        #[cfg(feature = "auth")]
+        {
+            io.read.request()?;
+            let at = super::ontology::Target {
+                loc: None,
+                server: io.server.clone(),
+                dataset: io.dataset.clone(),
+                insecure_http: io.insecure_http,
+            };
+            let (w, tag) = super::ontology::read_chain(&at, &io.read)?;
+            if io.write_back {
+                edit = Some((at, io.read.clone(), tag, w.doc.clone()));
+            }
+            state = Some(w);
+        }
+    }
+    if !run_step(first, !chained.is_empty(), &mut state, &opts)? {
+        return Ok(false);
+    }
+    let total = chained.len();
+    for (idx, step) in chained.into_iter().enumerate() {
+        let has_more = idx + 1 < total;
+        if !run_step(step, has_more, &mut state, &opts)? {
+            return Ok(false);
+        }
+    }
+    #[cfg(feature = "auth")]
+    if let Some((at, read, tag, before)) = edit {
+        let after = &state.context("missing chain result")?.doc;
+        super::ontology::write_chain(&at, &read, &tag, &before, after)?;
+    }
+    Ok(true)
+}
+
+fn parse_robot_chain(mut rest: Vec<String>) -> Result<Vec<Step>> {
+    let mut steps = Vec::new();
+    let clap_color = crate::cli::style::clap_color_choice_from_env(crate::cli::style::choice());
+    while !rest.is_empty() {
+        if let Some(first_word) = rest.first()
+            && !first_word.starts_with('-')
+            && !robot::SUPPORTED_COMMANDS.contains(&first_word.as_str())
+        {
+            let mut cmd = crate::cli::style::apply_clap_color(NextRobot::command(), clap_color);
+            return Err(cmd
+                .error(
+                    ErrorKind::InvalidSubcommand,
+                    robot::unsupported_command_message(first_word),
+                )
+                .into());
+        }
+        let args = std::iter::once("sparkles robot".to_string()).chain(rest);
+        let step = NextRobot::try_parse_from(args)?.step.into_step();
+        if step.io().server.is_some() {
+            bail!("CHAINED INPUT ERROR use --server only on the first command");
+        }
+        if step.io().input.is_some() || step.io().loc.is_some() {
+            bail!("CHAINED INPUT ERROR do not use an --input option for chained commands");
+        }
+        rest = step.io().rest.clone();
+        steps.push(step);
+    }
+    Ok(steps)
 }
 
 /// Run a chain from its first command.
@@ -301,7 +512,8 @@ pub fn run(first: Step, opts: StoreOptions) -> Result<()> {
             state = Some(w);
         }
     }
-    if !run_step(first, &mut state, &opts)? {
+    let has_more = !rest.is_empty();
+    if !run_step(first, has_more, &mut state, &opts)? {
         std::process::exit(1);
     }
     follow(&mut state, rest, &opts)?;
@@ -349,14 +561,14 @@ fn follow(
     while !rest.is_empty() {
         let args = std::iter::once("sparkles ontology".to_string()).chain(rest);
         let step = match Next::try_parse_from(args) {
-            Ok(n) => n.step,
+            Ok(n) => n.step.into_step(),
             Err(e) => crate::cli::report::usage(e),
         };
         rest = step.io().rest.clone();
         if step.io().server.is_some() {
             bail!("CHAINED INPUT ERROR use --server only on the first command");
         }
-        if !run_step(step, state, opts)? {
+        if !run_step(step, !rest.is_empty(), state, opts)? {
             std::process::exit(1);
         }
     }
@@ -365,12 +577,26 @@ fn follow(
 
 /// One command: false when it ends the chain with exit status 1, as a classification
 /// or check that fails does.
-fn run_step(step: Step, state: &mut Option<WorkingOntology>, opts: &StoreOptions) -> Result<bool> {
+fn run_step(
+    step: Step,
+    has_more: bool,
+    state: &mut Option<WorkingOntology>,
+    opts: &StoreOptions,
+) -> Result<bool> {
     let io = step.io().clone();
-    for o in &io.output {
-        OutputFormat::of(o)?;
+    let explicit_convert_format = match &step {
+        Step::Convert(a) => a.format.as_deref().map(parse_output_format).transpose()?,
+        _ => None,
+    };
+    if explicit_convert_format.is_none() {
+        for o in &io.output {
+            OutputFormat::of(o)?;
+        }
     }
     match &step {
+        Step::Convert(a) if a.io.output.is_empty() && !has_more && !a.io.write_back => {
+            bail!("convert requires --output FILE (or a following chained command)");
+        }
         Step::Classify(a)
             if !["ofn", "owx", "omn", "obo", "obographs", "json", "text"]
                 .contains(&a.format.as_str()) =>
@@ -381,6 +607,9 @@ fn run_step(step: Step, state: &mut Option<WorkingOntology>, opts: &StoreOptions
             );
         }
         Step::Check(a) if !["json", "text"].contains(&a.format.as_str()) => {
+            bail!("unknown --format {}: json or text", a.format);
+        }
+        Step::ValidateProfile(a) if !["json", "text"].contains(&a.format.as_str()) => {
             bail!("unknown --format {}: json or text", a.format);
         }
         _ => {}
@@ -451,6 +680,44 @@ fn run_step(step: Step, state: &mut Option<WorkingOntology>, opts: &StoreOptions
                 Err(e) => return Err(failed(e, None, &w)),
             }
         }
+        Step::Convert(_) => {
+            for o in &io.output {
+                write_working_with_format(&w, o, explicit_convert_format)?;
+            }
+            *state = Some(w);
+            return Ok(true);
+        }
+        Step::Extract(a) => {
+            extract_step(&mut w, &a)?;
+        }
+        Step::ValidateProfile(a) => {
+            let profiles = onto::parse_profiles(&a.profile)?;
+            if profiles.is_empty() {
+                bail!("--profile names no profile: EL, QL, RL, DL or all");
+            }
+            let check = CheckRequest {
+                profiles,
+                assertions: !a.no_assertions,
+                max_violations: a.max_violations.max(1),
+            };
+            let file = w.to_file()?;
+            let req = io.read.request()?;
+            let reports = file.check(&check, &q)?;
+            let j = sparkles::handles::ontology::wire::reports_body(
+                &file.name,
+                &file.view(),
+                &req,
+                &file.renderer(),
+                &reports,
+                check.assertions,
+            );
+            for o in &io.output {
+                write_working(&w, o)?;
+            }
+            ok = finish_check(&j, &a.format)?;
+            *state = Some(w);
+            return Ok(ok);
+        }
         Step::Classify(a) => {
             let about = a
                 .about
@@ -509,11 +776,150 @@ fn run_step(step: Step, state: &mut Option<WorkingOntology>, opts: &StoreOptions
 }
 
 fn write_working(w: &WorkingOntology, path: &Path) -> Result<()> {
-    let report = w
-        .write_reported(path)
-        .with_context(|| format!("cannot write {}", path.display()))?;
+    write_working_with_format(w, path, None)
+}
+
+fn write_working_with_format(
+    w: &WorkingOntology,
+    path: &Path,
+    explicit: Option<OutputFormat>,
+) -> Result<()> {
+    let report = match explicit {
+        Some(format) => {
+            let gz = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".gz"));
+            write_axioms_reported(path, format, gz, &w.prefixes, &w.doc.header, &w.doc.axioms)
+                .with_context(|| format!("cannot write {}", path.display()))?
+        }
+        None => w
+            .write_reported(path)
+            .with_context(|| format!("cannot write {}", path.display()))?,
+    };
     log_write_report(path, &w.renderer(), &report);
     Ok(())
+}
+
+fn parse_output_format(spec: &str) -> Result<OutputFormat> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "ofn" | "functional" => Ok(OutputFormat::Functional),
+        "owl" | "rdf" | "rdfxml" => Ok(OutputFormat::RdfXml),
+        "ttl" | "turtle" => Ok(OutputFormat::Turtle),
+        "nt" | "ntriples" => Ok(OutputFormat::NTriples),
+        "owx" | "owlxml" => Ok(OutputFormat::OwlXml),
+        "omn" | "manchester" => Ok(OutputFormat::Manchester),
+        "obo" => Ok(OutputFormat::Obo),
+        "json" | "obographs" => Ok(OutputFormat::OboGraphsJson),
+        _ => bail!(
+            "INVALID FORMAT ERROR unknown format: {spec}; expected ofn, owl, ttl, nt, owx, omn, obo or json"
+        ),
+    }
+}
+
+fn extract_step(w: &mut WorkingOntology, a: &ExtractArgs) -> Result<()> {
+    let kind = ModuleKind::parse(a.method.trim()).ok_or_else(|| {
+        anyhow!(
+            "INVALID METHOD ERROR unknown extract method: {}; supported methods: BOT, TOP, STAR",
+            a.method
+        )
+    })?;
+    let copy_ontology_annotations =
+        boolean(&a.copy_ontology_annotations, "copy-ontology-annotations")?;
+    let include_annotations = boolean(&a.annotations, "annotations")?;
+    let mut warnings = Vec::new();
+    let mut seed = BTreeSet::new();
+    for t in &a.term {
+        seed.extend(resolve_terms(t, &w.prefixes, &mut warnings));
+    }
+    for f in &a.term_file {
+        let text = std::fs::read_to_string(f)
+            .with_context(|| format!("cannot read the term file {}", f.display()))?;
+        seed.extend(resolve_terms(&text, &w.prefixes, &mut warnings));
+    }
+    for warning in &warnings {
+        progress_note!("WARN {warning}");
+    }
+    if seed.is_empty() {
+        bail!("EXTRACT TERMS ERROR extract requires at least one valid --term or --term-file");
+    }
+    let given: Vec<&Axiom> = w
+        .doc
+        .axioms
+        .iter()
+        .filter(|ax| sparkles::owl::classify::logical(&ax.kind))
+        .collect();
+    let seed_refs: Vec<&str> = seed.iter().map(String::as_str).collect();
+    let module = locality::extract(&given, &seed_refs, kind, a.max_axioms, &|| false, &|_| true)
+        .map_err(|e| anyhow!("EXTRACT ERROR {e}"))?;
+    let mut kept: BTreeSet<Axiom> = module.axioms.into_iter().cloned().collect();
+    if include_annotations {
+        for ax in &w.doc.axioms {
+            if let AxiomKind::AnnotationAssertion(_, AnnotationSubject::Iri(subj), _) = &ax.kind
+                && module
+                    .signature
+                    .binary_search_by(|e| e.as_str().cmp(subj.as_str()))
+                    .is_ok()
+            {
+                if let Some(limit) = a.max_axioms
+                    && kept.len() >= limit
+                {
+                    bail!(
+                        "EXTRACT ERROR the module and its annotations hold more than {limit} axioms"
+                    );
+                }
+                kept.insert(ax.clone());
+            }
+        }
+    }
+    for unknown in &module.unknown {
+        progress_note!("WARN the ontology does not mention <{unknown}>");
+    }
+    if !copy_ontology_annotations {
+        w.doc.header.annotations.clear();
+    }
+    w.doc.axioms = kept;
+    Ok(())
+}
+
+/// Expand ontology prefixes before handing term lines to ROBOT's `parse_terms`, so both
+/// ontology CURIEs (`ex:Heart`) and OBO Foundry CURIEs (`GO:0005634`) work cleanly.
+fn resolve_terms(
+    text: &str,
+    prefixes: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) -> BTreeSet<String> {
+    let mut expanded = String::new();
+    for line in text.replace('\r', "").split('\n') {
+        let trimmed = line.trim_matches(|c: char| c <= ' ');
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let cut = (0..chars.len().saturating_sub(1))
+            .find(|&i| {
+                matches!(chars[i], ' ' | '\t' | '\n' | '\u{0B}' | '\u{0C}' | '\r')
+                    && chars[i + 1] == '#'
+            })
+            .unwrap_or(chars.len());
+        let token: String = chars[..cut].iter().collect();
+        let token = token.trim_matches(|c: char| c <= ' ');
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((prefix, local)) = token.split_once(':')
+            && !local.starts_with("//")
+            && let Some(ns) = prefixes.get(prefix)
+        {
+            expanded.push_str(ns);
+            expanded.push_str(local);
+            expanded.push('\n');
+        } else {
+            expanded.push_str(token);
+            expanded.push('\n');
+        }
+    }
+    parse_terms(&expanded, warnings)
 }
 
 fn log_write_report(

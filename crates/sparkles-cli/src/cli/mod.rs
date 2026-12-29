@@ -501,6 +501,13 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         cmd: commands::ontology::OntologyCmd,
     },
+    /// Run ROBOT 1.9.11-compatible OWL ontology pipelines (reason, reduce, relax,
+    /// materialize, convert, extract, validate-profile) with in-memory command chaining
+    #[cfg(feature = "ontology")]
+    Robot {
+        #[command(subcommand)]
+        cmd: commands::robot::RobotCmd,
+    },
     /// Stored, parameterized queries of a database: list, get, put, delete and run them
     Queries(commands::queries::QueriesArgs),
     /// GraphQL over a database: run a document, and print, install, delete or draft

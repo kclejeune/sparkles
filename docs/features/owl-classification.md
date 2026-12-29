@@ -91,12 +91,13 @@ Preview and atomically apply ROBOT-template or DOSDP/Cellfie parameterized axiom
 
 ## ROBOT pipelines and openCAESAR
 
-Sparkles mirrors ROBOT 1.9.11 commands (`reason`, `reduce`, `relax`, and `materialize`) and chains them in memory without writing intermediate files. Selecting ELK runs EL rules alone; selecting HermiT or JFact enables strict completeness by default.
+Sparkles provides a top-level `sparkles robot` command compatible with ROBOT 1.9.11 for reasoning, reduction, relaxation, materialization, syntax conversion, locality module extraction, and profile validation. Operations chain in memory inside one process without intermediate files. Selecting ELK runs EL rules alone; selecting HermiT or JFact enables strict completeness by default.
 
 Chain a full release pipeline on a local file or against a live server with conditional `If-Match` write-back:
 
 ```sh
-sparkles graph ontology reason ontology.owl relax reduce -o release.ofn
+sparkles robot reason --reasoner ELK --input ontology.owl relax reduce --output release.ofn
+sparkles robot extract --input ontology.owl --method BOT --term GO:0005634 --output module.ofn
 sparkles graph ontology reason --server http://localhost:3030 --dataset vocab \
   --write-back relax reduce -o release.ofn
 ```

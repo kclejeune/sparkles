@@ -23,6 +23,7 @@ fn about(name: &'static str) -> &'static str {
         "auth" => "Sign in and manage access",
         "backup" => "Manage repositories, backups and restores",
         "graph" => "Explore, validate and reason over graphs",
+        "robot" => "Run ROBOT 1.9.11-compatible OWL ontology pipelines",
         "ai" => "Ask questions, ingest documents, and use memory and MCP",
         "tools" => "Convert, check and format files or generate reference documentation",
         _ => name,
@@ -529,9 +530,9 @@ mod tests {
                         cmd.get_subcommands()
                             .filter(|c| c.get_name() != "help")
                             .count(),
-                        19
+                        20
                     );
-                    assert_eq!(leaves(&cmd), 266);
+                    assert_eq!(leaves(&cmd), 273);
                     for path in super::super::routes::REMOTE_DATASET {
                         let leaf = path
                             .split_whitespace()

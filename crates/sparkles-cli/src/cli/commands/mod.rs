@@ -44,6 +44,8 @@ pub mod reason;
 pub mod remote_validation;
 #[cfg(feature = "auth")]
 pub mod resources;
+#[cfg(feature = "ontology")]
+pub mod robot;
 pub mod running;
 pub mod schema;
 pub mod secrets;

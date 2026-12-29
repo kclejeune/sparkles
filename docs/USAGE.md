@@ -1757,8 +1757,16 @@ file and is refused with `--server`.
 
 For standalone files, choose the output syntax by extension. Chained
 operations pass their result to the next operation in the same process.
+Sparkles exposes these pipelines under `sparkles graph ontology` and through
+the top-level `sparkles robot` front door, which accepts ROBOT 1.9.11
+subcommands (`reason`, `reduce`, `relax`, `materialize`, `convert`, `extract`
+and `validate-profile`) with in-memory chaining.
 
 ```sh
+sparkles robot reason --reasoner ELK --input go.owl relax reduce --output release.ofn
+sparkles robot convert --input go.ofn --output go.owl
+sparkles robot extract --input go.ofn --method BOT --term GO:0005634 --output module.ofn
+sparkles robot validate-profile --input go.ofn --profile EL
 sparkles graph ontology reason --input go.owl --output go-reasoned.ofn   # robot reason: writes .ofn, .owx, .omn, .obo, .json, .owl, .ttl or .nt (optional .gz)
 sparkles graph ontology reason --input go.owl --reasoner ELK --output go-elk.obo   # OWL 2 EL rules alone, writing OBO 1.4
 sparkles graph ontology reason --server http://localhost:3030 --dataset vocab relax reduce --output release.ofn

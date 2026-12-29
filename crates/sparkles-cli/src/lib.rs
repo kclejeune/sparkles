@@ -420,6 +420,8 @@ fn run_command(
         Cmd::Algo { cmd } => commands::algo::run(cmd, opts),
         #[cfg(feature = "ontology")]
         Cmd::Ontology { cmd } => commands::ontology::run(cmd, opts),
+        #[cfg(feature = "ontology")]
+        Cmd::Robot { cmd } => commands::robot::run(cmd, opts),
         Cmd::Queries(cmd) => commands::queries::run(cmd, opts),
         #[cfg(feature = "graphql")]
         Cmd::Graphql(args) => graphql::run(args, opts),

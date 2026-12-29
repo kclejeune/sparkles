@@ -48,9 +48,10 @@ GET  /api/v1/datasets/{ds}/ontology/diff
 PUT  /api/v1/datasets/{ds}/branches/{name}/gate
 ```
 
-From the axioms above, classification infers `Myocarditis` as a subclass of `CardiacDisorder` without manual parent edges. For release artifacts, chain ROBOT-compatible operations in memory without temporary files:
+From the axioms above, classification infers `Myocarditis` as a subclass of `CardiacDisorder` without manual parent edges. For release artifacts, chain ROBOT-compatible operations in memory without temporary files using `sparkles robot` or `sparkles graph ontology`:
 
 ```sh
+sparkles robot reason --reasoner ELK --input bio.owl relax reduce --output release.ofn
 sparkles graph ontology reason --server http://localhost:3030 --dataset bio-demo \
   relax reduce -o release.ofn
 ```

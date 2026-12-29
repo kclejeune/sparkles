@@ -763,6 +763,16 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
         .collect::<Vec<_>>()
         .join(" ");
     let Some(&(_, mut handler, _)) = ROUTES.iter().find(|(p, _, _)| *p == path) else {
+        #[cfg(feature = "ontology")]
+        if path == "robot" {
+            let message = match args.get(end).and_then(|s| s.to_str()) {
+                Some(sub) => super::commands::robot::unsupported_command_message(sub),
+                None => super::commands::robot::missing_command_message(),
+            };
+            return Err(
+                clap_error(&public, clap_color, ErrorKind::InvalidSubcommand, message).into(),
+            );
+        }
         let term = args.get(first).and_then(|s| s.to_str()).unwrap_or_default();
         let hint = super::routes::HINTS
             .iter()
@@ -779,8 +789,13 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
     let mut step_end = args.len();
     if cmd.get_arguments().any(|a| a.is_trailing_var_arg_set())
         && let Some(step) = positional_indices(cmd, &args[end..]).find(|&i| {
+            let word = args[end + i].to_str();
+            #[cfg(feature = "ontology")]
+            if path.starts_with("robot ") {
+                return word.is_some_and(super::commands::robot::is_chain_command);
+            }
             matches!(
-                args[end + i].to_str(),
+                word,
                 Some("reason" | "reduce" | "relax" | "materialize" | "classify" | "check")
             )
         })
@@ -1090,6 +1105,96 @@ mod tests {
                     !err_ansi.contains('\x1b'),
                     "Clap error with --color never leaked ANSI: {err_ansi:?}"
                 );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(feature = "ontology")]
+    #[test]
+    fn robot_subcommands_chaining_color_and_unsupported_commands() {
+        use super::super::commands::robot::{RobotCmd, SUPPORTED_COMMANDS};
+        use super::super::style::ColorChoice;
+
+        std::thread::Builder::new()
+            .stack_size(crate::THREAD_STACK)
+            .spawn(|| {
+                let reason = parse_line(
+                    "sparkles robot reason -r ELK -i in.ofn relax reduce -o out.ofn",
+                )
+                .unwrap();
+                let crate::Cmd::Robot {
+                    cmd: RobotCmd::Reason(r),
+                } = reason.cmd
+                else {
+                    panic!("expected RobotCmd::Reason");
+                };
+                assert_eq!(r.reasoner.as_deref(), Some("ELK"));
+                assert_eq!(r.io.input, Some(PathBuf::from("in.ofn")));
+                assert_eq!(r.io.rest, vec!["relax", "reduce", "-o", "out.ofn"]);
+
+                for line in [
+                    "sparkles robot reduce -i in.ofn -o out.ofn",
+                    "sparkles robot relax -i in.ofn -o out.ofn",
+                    "sparkles robot materialize -i in.ofn -t BFO:0000050 -o out.ofn",
+                    "sparkles robot convert -i in.ofn -o out.owl",
+                    "sparkles robot convert -i in.ofn -f ttl -o out.txt",
+                    "sparkles robot extract -i in.ofn --method BOT --term http://ex.org/A -o out.ofn",
+                    "sparkles robot extract -i in.ofn -m STAR -T terms.txt reason -r ELK -o out.ofn",
+                    "sparkles robot validate-profile -i in.ofn --profile EL",
+                ] {
+                    let cli = parse_line(line).unwrap_or_else(|e| panic!("{line}: {e:#}"));
+                    assert!(matches!(cli.cmd, crate::Cmd::Robot { .. }), "{line}");
+                }
+
+                // `--color never` works in every global/group/subcommand position without
+                // leaking into trailing chain args.
+                for line in [
+                    "sparkles --color never robot reason -r ELK -i in.ofn relax reduce -o out.ofn",
+                    "sparkles robot --color never reason -r ELK -i in.ofn relax reduce -o out.ofn",
+                    "sparkles robot --color=never reason -r ELK -i in.ofn relax reduce -o out.ofn",
+                    "sparkles robot reason --color never -r ELK -i in.ofn relax reduce -o out.ofn",
+                ] {
+                    let cli = parse_line(line).unwrap_or_else(|e| panic!("{line}: {e:#}"));
+                    assert_eq!(cli.color, ColorChoice::Never, "{line}");
+                    let crate::Cmd::Robot {
+                        cmd: RobotCmd::Reason(r),
+                    } = cli.cmd
+                    else {
+                        panic!("expected RobotCmd::Reason for {line}");
+                    };
+                    assert_eq!(r.io.input, Some(PathBuf::from("in.ofn")));
+                    assert_eq!(r.io.rest, vec!["relax", "reduce", "-o", "out.ofn"]);
+                }
+
+                // Unsupported real ROBOT commands fail cleanly with supported list.
+                for unsupported in ["merge", "verify", "filter", "annotate", "report"] {
+                    let line = format!("sparkles robot {unsupported} -i a.owl -o b.owl");
+                    let err = parse_line(&line)
+                        .err()
+                        .unwrap_or_else(|| panic!("expected error for {line}"))
+                        .downcast::<clap::Error>()
+                        .unwrap();
+                    assert_eq!(err.kind(), ErrorKind::InvalidSubcommand);
+                    let msg = err.to_string();
+                    assert!(
+                        msg.contains(&format!("unsupported ROBOT command \"{unsupported}\"")),
+                        "{msg}"
+                    );
+                    for name in SUPPORTED_COMMANDS {
+                        assert!(msg.contains(name), "missing {name} in: {msg}");
+                    }
+                }
+
+                // Unknown non-ROBOT subcommand also lists supported commands.
+                let err = parse_line("sparkles robot not-a-cmd")
+                    .err()
+                    .unwrap()
+                    .downcast::<clap::Error>()
+                    .unwrap();
+                assert_eq!(err.kind(), ErrorKind::InvalidSubcommand);
+                assert!(err.to_string().contains("unknown ROBOT command \"not-a-cmd\""));
             })
             .unwrap()
             .join()
