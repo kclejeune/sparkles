@@ -163,7 +163,7 @@ Shape authoring, shape-driven data entry forms, schema browsing, and dataset or 
 
 ![Schema browser showing a class hierarchy, observed instance counts, and properties of the Person class](../images/schema.png)
 
-![Dataset Validate panel running a ShEx schema and shape map beside OWL 2 RL consistency checks](../images/validate.png)
+![Dataset Validate panel showing ShEx validation results with a schema editor, shape map, and nonconformant node details](../images/validate.png)
 
 ![Resource explorer with SHACL violation badges on drawn nodes, severity legend, and a guard-checked fix preview](../images/validation-overlay.png)
 
@@ -227,7 +227,7 @@ Dataset consoles group overview statistics, data and branches, validation, reaso
 
 ![Sources catalog listing versioned vocabularies and datasets, shared chunk storage savings, and licence badges](../images/sources-catalog.png)
 
-![Sources External registries tab previewing OBO Foundry ontologies with licence badges, distribution sizes, and fetch or install actions](../images/sources-registries.png)
+![Sources External registries tab previewing OBO Foundry ontologies with catalog-matched metadata for registered entries, single OWL distributions, and fetch or install actions](../images/sources-registries.png)
 
 ![Gene Ontology source detail showing catalog metadata, fetch and mirror promotion tasks, and pinned versions](../images/sources-detail.png)
 

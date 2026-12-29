@@ -1088,6 +1088,7 @@ INSERT DATA {
       )
       .toBe('rdfs');
   }
+  await page.addInitScript(seedLayout);
   await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), ds);
   await page.goto(
     `/ui/explore?ds=${ds}&iri=${encodeURIComponent('http://example.org/resource/alice')}`,
@@ -1100,6 +1101,13 @@ INSERT DATA {
       return (g.edges as [string, string, string][]).some(([, , i]) => i === 'inferred');
     })
     .toBe(true);
+  await expect
+    .poll(async () => {
+      const g = JSON.parse((await graph.getAttribute('data-graph')) ?? '{"nodes":[]}');
+      return (g.nodes as [string][]).map(([l]) => l);
+    })
+    .toEqual(expect.arrayContaining(['Alice Ng', 'ex:Person']));
+  await settle(page, graph);
   const at = await page
     .locator('.wrap canvas')
     .first()

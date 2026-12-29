@@ -558,19 +558,9 @@ async function serveCatalog(page: Page, wantsTasks: () => boolean) {
                 title: 'Gene Ontology',
                 version: '2026-12-15',
                 namespace: 'http://purl.obolibrary.org/obo/GO_',
-                license: 'CC-BY-4.0',
-                description:
-                  'Structured vocabulary describing biological processes, molecular functions and cellular components.',
                 distributions: [
                   {
                     url: 'https://release.geneontology.org/2026-12-15/ontology/go.owl',
-                    mediaType: 'application/rdf+xml',
-                    byteSize: 151_519_232,
-                  },
-                  {
-                    url: 'https://release.geneontology.org/2026-12-15/ontology/go-basic.obo',
-                    mediaType: 'text/obo',
-                    byteSize: 33_980_416,
                   },
                 ],
               },
@@ -579,19 +569,9 @@ async function serveCatalog(page: Page, wantsTasks: () => boolean) {
                 title: 'Human Phenotype Ontology',
                 version: '2026-11-20',
                 namespace: 'http://purl.obolibrary.org/obo/HP_',
-                license: 'HP-License',
-                description:
-                  'Standardized vocabulary of phenotypic abnormalities encountered in human disease.',
                 distributions: [
                   {
                     url: 'https://purl.obolibrary.org/obo/hp/releases/2026-11-20/hp.owl',
-                    mediaType: 'application/rdf+xml',
-                    byteSize: 48_234_496,
-                  },
-                  {
-                    url: 'https://purl.obolibrary.org/obo/hp/releases/2026-11-20/hp.obo',
-                    mediaType: 'text/obo',
-                    byteSize: 14_680_064,
                   },
                 ],
               },
@@ -600,14 +580,9 @@ async function serveCatalog(page: Page, wantsTasks: () => boolean) {
                 title: 'Chemical Entities of Biological Interest',
                 version: '2026-12-01',
                 namespace: 'http://purl.obolibrary.org/obo/CHEBI_',
-                license: 'CC-BY-4.0',
-                description:
-                  'Dictionary of molecular entities focused on small chemical compounds.',
                 distributions: [
                   {
                     url: 'https://purl.obolibrary.org/obo/chebi/2026-12-01/chebi_lite.owl.gz',
-                    mediaType: 'application/rdf+xml',
-                    byteSize: 112_197_632,
                   },
                 ],
               },
@@ -616,19 +591,9 @@ async function serveCatalog(page: Page, wantsTasks: () => boolean) {
                 title: 'Sequence Ontology',
                 version: '2026-10-18',
                 namespace: 'http://purl.obolibrary.org/obo/SO_',
-                license: 'CC-BY-4.0',
-                description:
-                  'Definitions and relations used to describe features and attributes of biological sequences.',
                 distributions: [
                   {
                     url: 'https://purl.obolibrary.org/obo/so/releases/2026-10-18/so.owl',
-                    mediaType: 'application/rdf+xml',
-                    byteSize: 6_815_744,
-                  },
-                  {
-                    url: 'https://purl.obolibrary.org/obo/so/releases/2026-10-18/so.obo',
-                    mediaType: 'text/obo',
-                    byteSize: 2_359_296,
                   },
                 ],
               },
