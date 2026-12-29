@@ -6,7 +6,7 @@ import type {
   QueryOptions,
   UpdateOptions,
   CommitReceipt,
-} from '@sparkles-rdf/common';
+} from '@sparkles-db/common';
 
 export type Configuration = Record<string, unknown>;
 /** What a clone made with `jobs: true` took of its source's job records. */

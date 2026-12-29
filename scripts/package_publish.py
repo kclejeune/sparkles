@@ -32,10 +32,10 @@ PLATFORMS = (
     "win32-x64-msvc",
     "win32-arm64-msvc",
 )
-NPM = [f"@sparkles-rdf/engine-{platform}" for platform in PLATFORMS] + [
-    "@sparkles-rdf/common",
-    "@sparkles-rdf/engine",
-    "@sparkles-rdf/client",
+NPM = [f"@sparkles-db/engine-{platform}" for platform in PLATFORMS] + [
+    "@sparkles-db/common",
+    "@sparkles-db/engine",
+    "@sparkles-db/client",
 ]
 JVM = {
     f"{os_name}-{arch}": lib
@@ -76,13 +76,13 @@ def check_tag(registry, tag, root=ROOT):
 def python_metadata(data, version):
     metadata = BytesParser().parsebytes(data)
     require(
-        metadata["Name"] == "sparkles-rdf" and metadata["Version"] == version,
+        metadata["Name"] == "sparkles-db" and metadata["Version"] == version,
         "Python distribution metadata mismatch",
     )
 
 
 def check_sdist(path, version):
-    root = f"sparkles_rdf-{version}/"
+    root = f"sparkles_db-{version}/"
     with tarfile.open(path, "r:gz") as archive:
         python_metadata(archive.extractfile(root + "PKG-INFO").read(), version)
         for member in (
@@ -97,7 +97,7 @@ def check_sdist(path, version):
 
 
 def wheel_platform(path, version):
-    prefix = f"sparkles_rdf-{version}-cp310-abi3-"
+    prefix = f"sparkles_db-{version}-cp310-abi3-"
     require(path.name.startswith(prefix) and path.suffix == ".whl", f"invalid wheel {path}")
     tags = path.name[len(prefix) : -4].split(".")
     supported = {"win_amd64", "win_arm64"}
@@ -107,7 +107,7 @@ def wheel_platform(path, version):
     matches = supported.intersection(tags)
     require(len(matches) == 1 and len(tags) == 1, f"unexpected wheel platform {tags}")
     with zipfile.ZipFile(path) as wheel:
-        python_metadata(wheel.read(f"sparkles_rdf-{version}.dist-info/METADATA"), version)
+        python_metadata(wheel.read(f"sparkles_db-{version}.dist-info/METADATA"), version)
         for name in ("py.typed", "aio.pyi", "_sparkles.pyi"):
             wheel.getinfo("sparkles/" + name)
         extension = ".pyd" if tags[0].startswith("win_") else ".so"
@@ -130,8 +130,8 @@ def npm_name(path, version):
             and path.name == f"{name[1:].replace('/', '-')}-{version}.tgz",
             f"wrong npm package {path}",
         )
-        if name.startswith("@sparkles-rdf/engine-"):
-            target = name.removeprefix("@sparkles-rdf/engine-")
+        if name.startswith("@sparkles-db/engine-"):
+            target = name.removeprefix("@sparkles-db/engine-")
             system, cpu, *_ = target.split("-")
             require(
                 pkg["os"] == [system] and pkg["cpu"] == [cpu] and pkg["main"] == f"sparkles.{target}.node",
@@ -144,13 +144,13 @@ def npm_name(path, version):
         else:
             for entry in ("index.js", "index.d.ts"):
                 require(archive.getmember("package/dist/" + entry).size, f"missing {entry}")
-            if name == "@sparkles-rdf/engine":
+            if name == "@sparkles-db/engine":
                 require(
                     pkg["optionalDependencies"] == {key: version for key in NPM[:-3]},
                     "incomplete engine dependencies",
                 )
-            if name != "@sparkles-rdf/common":
-                require(pkg["dependencies"]["@sparkles-rdf/common"] == version, "wrong common dependency")
+            if name != "@sparkles-db/common":
+                require(pkg["dependencies"]["@sparkles-db/common"] == version, "wrong common dependency")
     return name
 
 
@@ -198,7 +198,7 @@ def collect(registry, source, out, version):
     else:
         for path in sorted(source.glob("*/*")):
             if registry == "pypi":
-                if path.name == f"sparkles_rdf-{version}.tar.gz":
+                if path.name == f"sparkles_db-{version}.tar.gz":
                     key = "sdist"
                     check_sdist(path, version)
                 else:
@@ -239,7 +239,7 @@ def remote(url, *, binary=False):
 def missing(registry, dist, version):
     files = {p.name: p for p in dist.iterdir() if p.name != "SHA256SUMS"}
     if registry == "pypi":
-        record = remote(f"https://pypi.org/pypi/sparkles-rdf/{version}/json")
+        record = remote(f"https://pypi.org/pypi/sparkles-db/{version}/json")
         for entry in record["urls"] if record is not None else []:
             name = entry["filename"]
             require(

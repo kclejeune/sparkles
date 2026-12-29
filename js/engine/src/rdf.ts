@@ -8,7 +8,7 @@ import {
   decodeTerm,
   encodeTerm,
   nativeError,
-} from '@sparkles-rdf/common';
+} from '@sparkles-db/common';
 import { capture } from './options.js';
 import { native, type NativeRdfParser, type NativeRdfSerializer } from './native.js';
 

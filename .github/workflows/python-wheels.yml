@@ -294,7 +294,7 @@ jobs:
         run: |
           pip install --quiet "maturin==$MATURIN_VERSION"
           python scripts/py-sdist.py dist
-      - name: Build a wheel from the sdist and test it, as `pip install sparkles-rdf` would
+      - name: Build a wheel from the sdist and test it, as `pip install sparkles-db` would
         run: scripts/py-wheel-test.sh dist/*.tar.gz python3.14
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

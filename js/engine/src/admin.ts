@@ -9,7 +9,7 @@ import type {
   QueryOptions,
   UpdateOptions,
   CommitReceipt,
-} from '@sparkles-rdf/common';
+} from '@sparkles-db/common';
 import {
   InvalidInputError,
   QueryTimeoutError,
@@ -18,7 +18,7 @@ import {
   supportedOptions,
   aggregateSetting,
   describeOptions,
-} from '@sparkles-rdf/common';
+} from '@sparkles-db/common';
 import type {
   AdminCall,
   Configuration,
@@ -163,7 +163,7 @@ export class Administration {
       name: string,
       params: Configuration,
       options: any,
-    ) => Promise<import('@sparkles-rdf/common').QueryResult>,
+    ) => Promise<import('@sparkles-db/common').QueryResult>,
   ) {
     this.prefixes = {
       list: (o?: OperationOptions) => call<Record<string, string>>('prefixes.list', {}, o, false),
@@ -994,7 +994,7 @@ export class Administration {
       run: (
         name: string,
         params: Configuration = {},
-        options: import('@sparkles-rdf/common').QueryOptions & { version?: number | bigint } = {},
+        options: import('@sparkles-db/common').QueryOptions & { version?: number | bigint } = {},
       ) => runQuery(name, params, options),
       list: (o?: OperationOptions) => call<[string, Configuration][]>('queries.list', {}, o, false),
       get: (name: string, version?: number | bigint, o?: OperationOptions) =>

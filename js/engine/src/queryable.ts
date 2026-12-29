@@ -12,7 +12,7 @@ import {
   type QueryResult,
   type BindingsResult,
   type QuadsResult,
-} from '@sparkles-rdf/common';
+} from '@sparkles-db/common';
 import type { NativeResult } from './native.js';
 import { defaults } from './options.js';
 import { PullResult, resultInfo } from './results.js';

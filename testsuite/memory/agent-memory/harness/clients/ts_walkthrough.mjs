@@ -3,7 +3,7 @@
  * TypeScript / JavaScript client walkthrough for Flagship Demo 2.1 (item 462).
  *
  * Uses the exact shared dataset/branch/graph IDs, HTTP routes, idempotency
- * replay semantics, and `@sparkles-rdf/client` error hierarchy (`ConflictError`,
+ * replay semantics, and `@sparkles-db/client` error hierarchy (`ConflictError`,
  * `WriteRejectedError`, `PermissionDeniedError`, `NotFoundError`).
  *
  * Run offline metadata and error-mapping checks (no server or build required):
@@ -167,11 +167,11 @@ async function main() {
 
   const shared = manifest.sharedIds;
   const steps = [
-    ['runnable-today', `SparklesClient.select(Q01..Q05) against ${shared.datasetName} using @sparkles-rdf/client`],
+    ['runnable-today', `SparklesClient.select(Q01..Q05) against ${shared.datasetName} using @sparkles-db/client`],
     ['runnable-today', `SparklesClient.request('/${shared.datasetName}/claims', { method: 'POST', ... }) with idempotencyKey replay`],
     ['runnable-today', `SparklesClient.request('/${shared.datasetName}/claims/resolve', ...) verifying 422 WriteRejectedError (evidence-unavailable)`],
     ['runnable-today', `SparklesClient.commits() pinning historical reads for rollback audit (commit 12 vs 15)`],
-    ['items-509/462', 'Typed evidence & Vercel AI SDK / LangChain.js adapters over @sparkles-rdf/client (items 509, 462)'],
+    ['items-509/462', 'Typed evidence & Vercel AI SDK / LangChain.js adapters over @sparkles-db/client (items 509, 462)'],
     ['items-341/395', 'C27 temporal projection helper & C29 bounded permission preparation (items 341, 395)'],
   ];
 

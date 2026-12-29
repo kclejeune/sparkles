@@ -24,7 +24,7 @@ function resolveNativePath() {
   const target = `${process.platform}-${process.arch}${process.platform === 'linux' ? '-' + libc : process.platform === 'win32' ? '-msvc' : ''}`;
   const local = fileURLToPath(new URL(`../native/sparkles.${target}.node`, NATIVE_MODULE_URL));
   if (existsSync(local)) return local;
-  return nativeRequire.resolve(`@sparkles-rdf/engine-${target}`);
+  return nativeRequire.resolve(`@sparkles-db/engine-${target}`);
 }
 
 function inspectElf64Tls(buf) {

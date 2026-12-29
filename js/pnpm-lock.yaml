@@ -60,7 +60,7 @@ importers:
       '@rdfjs/types':
         specifier: 2.0.1
         version: 2.0.1
-      '@sparkles-rdf/common':
+      '@sparkles-db/common':
         specifier: workspace:*
         version: link:../common
       openapi-fetch:
@@ -78,32 +78,32 @@ importers:
       '@rdfjs/types':
         specifier: 2.0.1
         version: 2.0.1
-      '@sparkles-rdf/common':
+      '@sparkles-db/common':
         specifier: workspace:*
         version: link:../common
     optionalDependencies:
-      '@sparkles-rdf/engine-darwin-arm64':
+      '@sparkles-db/engine-darwin-arm64':
         specifier: workspace:*
         version: link:npm/darwin-arm64
-      '@sparkles-rdf/engine-darwin-x64':
+      '@sparkles-db/engine-darwin-x64':
         specifier: workspace:*
         version: link:npm/darwin-x64
-      '@sparkles-rdf/engine-linux-arm64-gnu':
+      '@sparkles-db/engine-linux-arm64-gnu':
         specifier: workspace:*
         version: link:npm/linux-arm64-gnu
-      '@sparkles-rdf/engine-linux-arm64-musl':
+      '@sparkles-db/engine-linux-arm64-musl':
         specifier: workspace:*
         version: link:npm/linux-arm64-musl
-      '@sparkles-rdf/engine-linux-x64-gnu':
+      '@sparkles-db/engine-linux-x64-gnu':
         specifier: workspace:*
         version: link:npm/linux-x64-gnu
-      '@sparkles-rdf/engine-linux-x64-musl':
+      '@sparkles-db/engine-linux-x64-musl':
         specifier: workspace:*
         version: link:npm/linux-x64-musl
-      '@sparkles-rdf/engine-win32-arm64-msvc':
+      '@sparkles-db/engine-win32-arm64-msvc':
         specifier: workspace:*
         version: link:npm/win32-arm64-msvc
-      '@sparkles-rdf/engine-win32-x64-msvc':
+      '@sparkles-db/engine-win32-x64-msvc':
         specifier: workspace:*
         version: link:npm/win32-x64-msvc
 

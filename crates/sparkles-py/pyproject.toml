@@ -3,7 +3,7 @@ requires = ["maturin>=1.9,<2"]
 build-backend = "maturin"
 
 [project]
-name = "sparkles-rdf"
+name = "sparkles-db"
 description = "An embedded RDF database with SPARQL 1.2, reasoning and SHACL and ShEx validation (Python bindings for Sparkles)"
 requires-python = ">=3.10"
 license = "Apache-2.0"

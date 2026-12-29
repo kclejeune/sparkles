@@ -12,7 +12,7 @@
  * a named node or an anonymous individual.
  *
  * ```ts
- * import { owl } from '@sparkles-rdf/engine';
+ * import { owl } from '@sparkles-db/engine';
  * const ax = owl.SubClassOf(
  *   owl.Class('http://ex.org/Professor'),
  *   owl.ObjectSomeValuesFrom(owl.ObjectProperty('http://ex.org/teaches'), owl.Class('http://ex.org/Course')),

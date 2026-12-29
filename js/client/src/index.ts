@@ -38,7 +38,7 @@ import {
   type UpdateResult,
   type CommitReceipt,
   type SparqlDataset,
-} from '@sparkles-rdf/common';
+} from '@sparkles-db/common';
 import { jsonRows, parseNQuad } from './parsers.js';
 import { batchText, validPrefix } from './batch.js';
 import {
@@ -57,7 +57,7 @@ import {
   fetchControlled,
   operationSignal,
 } from './transport.js';
-export * from '@sparkles-rdf/common';
+export * from '@sparkles-db/common';
 export type { paths, components };
 export type InferencePolicy = components['schemas']['QueryReasoningSetting'];
 /** What a read answered from (spec C35). No route returns it yet. */

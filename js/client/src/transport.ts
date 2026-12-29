@@ -3,8 +3,8 @@ import {
   InvalidInputError,
   QueryTimeoutError,
   SparklesError,
-} from '@sparkles-rdf/common';
-import type { OperationOptions } from '@sparkles-rdf/common';
+} from '@sparkles-db/common';
+import type { OperationOptions } from '@sparkles-db/common';
 
 export function abortError(signal: AbortSignal): Error {
   return signal.reason?.name === 'TimeoutError' ? new QueryTimeoutError() : new CancelledError();

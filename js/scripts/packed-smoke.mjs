@@ -9,8 +9,8 @@ import {
   parseQuery,
   format,
   previewSchedule,
-} from '@sparkles-rdf/engine';
-import { SparklesClient } from '@sparkles-rdf/client';
+} from '@sparkles-db/engine';
+import { SparklesClient } from '@sparkles-db/client';
 const ds = Dataset.memory();
 await ds.load('<urn:s> <urn:p> "installed" .', { format: 'nt' });
 assert.equal(await ds.count(), 1n);

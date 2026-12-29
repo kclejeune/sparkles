@@ -16,7 +16,7 @@ import {
   type BindingsResult,
   type QuadsResult,
   type QueryDefaults,
-} from '@sparkles-rdf/common';
+} from '@sparkles-db/common';
 import type { Dataset } from './dataset.js';
 import { native, type NativeDataset, type NativePreparedQuery } from './native.js';
 import {

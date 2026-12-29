@@ -1,5 +1,5 @@
 {
-  "name": "@sparkles-rdf/engine",
+  "name": "@sparkles-db/engine",
   "version": "0.1.0",
   "type": "module",
   "license": "Apache-2.0",
@@ -29,7 +29,7 @@
     "native": "napi build --manifest-path ../../crates/sparkles-node/Cargo.toml --platform --release --output-dir native"
   },
   "dependencies": {
-    "@sparkles-rdf/common": "workspace:*",
+    "@sparkles-db/common": "workspace:*",
     "@rdfjs/types": "2.0.1"
   },
   "napi": {
@@ -46,13 +46,13 @@
     ]
   },
   "optionalDependencies": {
-    "@sparkles-rdf/engine-linux-x64-gnu": "workspace:*",
-    "@sparkles-rdf/engine-linux-arm64-gnu": "workspace:*",
-    "@sparkles-rdf/engine-linux-x64-musl": "workspace:*",
-    "@sparkles-rdf/engine-linux-arm64-musl": "workspace:*",
-    "@sparkles-rdf/engine-darwin-arm64": "workspace:*",
-    "@sparkles-rdf/engine-darwin-x64": "workspace:*",
-    "@sparkles-rdf/engine-win32-x64-msvc": "workspace:*",
-    "@sparkles-rdf/engine-win32-arm64-msvc": "workspace:*"
+    "@sparkles-db/engine-linux-x64-gnu": "workspace:*",
+    "@sparkles-db/engine-linux-arm64-gnu": "workspace:*",
+    "@sparkles-db/engine-linux-x64-musl": "workspace:*",
+    "@sparkles-db/engine-linux-arm64-musl": "workspace:*",
+    "@sparkles-db/engine-darwin-arm64": "workspace:*",
+    "@sparkles-db/engine-darwin-x64": "workspace:*",
+    "@sparkles-db/engine-win32-x64-msvc": "workspace:*",
+    "@sparkles-db/engine-win32-arm64-msvc": "workspace:*"
   }
 }

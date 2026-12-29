@@ -1,5 +1,5 @@
 {
-  "name": "@sparkles-rdf/common",
+  "name": "@sparkles-db/common",
   "version": "0.1.0",
   "type": "module",
   "license": "Apache-2.0",

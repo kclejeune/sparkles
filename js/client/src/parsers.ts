@@ -5,7 +5,7 @@ import {
   RdfSyntaxError,
   factory,
   isVariableName,
-} from '@sparkles-rdf/common';
+} from '@sparkles-db/common';
 import type { BodyReader } from './transport.js';
 
 const LIMIT = 64 << 20;

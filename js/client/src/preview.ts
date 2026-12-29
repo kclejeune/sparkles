@@ -1,4 +1,4 @@
-import { RdfSyntaxError, unsigned, type UpdateOptions } from '@sparkles-rdf/common';
+import { RdfSyntaxError, unsigned, type UpdateOptions } from '@sparkles-db/common';
 import type { components } from './openapi.js';
 
 export type UpdatePreviewOptions = Omit<UpdateOptions, 'dryRun'> & {

@@ -1,4 +1,4 @@
-import type { OperationOptions } from '@sparkles-rdf/common';
+import type { OperationOptions } from '@sparkles-db/common';
 import type { Configuration } from './types.js';
 
 /** Evidence settings status and currently protected or detached role graphs (spec C25). */

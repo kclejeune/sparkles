@@ -1,4 +1,4 @@
-import { InvalidInputError, unsigned } from '@sparkles-rdf/common';
+import { InvalidInputError, unsigned } from '@sparkles-db/common';
 import type { Configuration } from './types.js';
 
 // Native numeric strings avoid lossy JSON parsing. Convert only numeric schema fields,

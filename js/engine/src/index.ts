@@ -2,7 +2,7 @@ export * from './admin.js';
 export * as owl from './owl.js';
 export * from './utilities.js';
 export type { BackupPolicy, PolicyRun, RetentionReport, RetentionBackup } from './policy.js';
-export * from '@sparkles-rdf/common';
+export * from '@sparkles-db/common';
 export {
   configure,
   type EngineConfiguration,

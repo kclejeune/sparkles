@@ -12,7 +12,7 @@ otherwise reach for, in the same language and through the same API.
   operation.
 * Python: the native `sparkles` API against pyoxigraph's `Store`, and rdflib over the
   Sparkles store plugin against rdflib's default `Memory` store.
-* Node.js: @sparkles-rdf/engine against Oxigraph's JavaScript package and N3.js's
+* Node.js: @sparkles-db/engine against Oxigraph's JavaScript package and N3.js's
   `Store`, with Comunica over the N3 store for SPARQL.
 
 The data and the 28 queries are those of scripts/bench.sh (scripts/gen-data.py at
@@ -78,7 +78,7 @@ LABEL = {
     "python:pyoxigraph": "pyoxigraph",
     "python:rdflib-sparkles": "rdflib on Sparkles",
     "python:rdflib-memory": "rdflib Memory",
-    "node:sparkles": "@sparkles-rdf/engine",
+    "node:sparkles": "@sparkles-db/engine",
     "node:oxigraph": "oxigraph (JS)",
     "node:n3": "N3.js Store + Comunica",
 }

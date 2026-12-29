@@ -4,7 +4,7 @@ import {
   QueryTimeoutError,
   ownOptions,
   type OperationOptions,
-} from '@sparkles-rdf/common';
+} from '@sparkles-db/common';
 import { native, type NativeRepository } from './native.js';
 import { adminResult, type Configuration } from './admin.js';
 import { makeProgress } from './options.js';

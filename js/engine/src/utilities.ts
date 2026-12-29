@@ -1,4 +1,4 @@
-import { nativeError, InvalidInputError } from '@sparkles-rdf/common';
+import { nativeError, InvalidInputError } from '@sparkles-db/common';
 import { native } from './native.js';
 
 async function helper<T>(op: string, args: object): Promise<T> {

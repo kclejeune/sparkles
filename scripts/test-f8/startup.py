@@ -190,7 +190,7 @@ def main():
                 build={k: build[k] for k in ("commit", "profile", "target")},
             )
         else:
-            dist = distribution("sparkles-rdf")
+            dist = distribution("sparkles-db")
             info.update(
                 version=dist.version,
                 installed_bytes=sum(

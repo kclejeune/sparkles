@@ -1,4 +1,4 @@
-import { InvalidInputError, UnsupportedError } from '@sparkles-rdf/common';
+import { InvalidInputError, UnsupportedError } from '@sparkles-db/common';
 
 const trivia = /(?:[ \t\r\n]+|#[^\r\n]*)*/y;
 const iri = /<(?:[^<>"{}|^`\\\u0000-\u0020]|\\u[\da-fA-F]{4}|\\U[\da-fA-F]{8})*>/y;

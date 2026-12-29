@@ -84,7 +84,7 @@ fn a_source_distribution_in_an_unrelated_repository_has_no_commit() {
     // maturin puts the path dependencies directly below the archive's root
     let flat = package(
         dir.path()
-            .join("sparkles_rdf-0.1.0/sparkles-binding-support"),
+            .join("sparkles_db-0.1.0/sparkles-binding-support"),
     );
     assert!(flat.join("../../.git").exists());
     assert_eq!(build::revision(&flat), None);
@@ -100,7 +100,7 @@ fn a_source_distribution_in_a_sparkles_checkout_has_no_commit() {
     repository(dir.path());
     let flat = package(
         dir.path()
-            .join("sparkles_rdf-0.1.0/sparkles-binding-support"),
+            .join("sparkles_db-0.1.0/sparkles-binding-support"),
     );
     assert_eq!(build::revision(&flat), None);
 }

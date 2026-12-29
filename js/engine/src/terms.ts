@@ -1,6 +1,6 @@
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import type * as RDF from '@rdfjs/types';
-import { InvalidInputError } from '@sparkles-rdf/common';
+import { InvalidInputError } from '@sparkles-db/common';
 
 // The binary form of quads that JavaScript sends to the addon, which reads it in
 // crates/sparkles-node/src/input.rs. It has the layout of a result batch: one string of

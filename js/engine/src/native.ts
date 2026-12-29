@@ -286,4 +286,4 @@ export const native: NativeModule = override
   ? require(override)
   : existsSync(local)
     ? require(local)
-    : require(`@sparkles-rdf/engine-${target}`);
+    : require(`@sparkles-db/engine-${target}`);

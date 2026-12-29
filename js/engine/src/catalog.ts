@@ -10,7 +10,7 @@ import {
   type OperationOptions,
   type UpdateOptions,
   type QueryDefaults,
-} from '@sparkles-rdf/common';
+} from '@sparkles-db/common';
 import { native, type NativeCatalog, type NativeReservationHandle } from './native.js';
 import { adminResult, type Configuration } from './admin.js';
 import { policyResult, type BackupPolicy, type PolicyRun, type RetentionReport } from './policy.js';

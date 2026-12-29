@@ -19,7 +19,7 @@ for (const target of targets) {
   const path = join(engine, 'npm', target);
   await mkdir(path, { recursive: true });
   const pkg = {
-    name: `@sparkles-rdf/engine-${target}`,
+    name: `@sparkles-db/engine-${target}`,
     version,
     license: 'Apache-2.0',
     // npm checks the provenance statement against this repository

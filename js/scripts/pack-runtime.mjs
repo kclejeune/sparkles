@@ -29,11 +29,11 @@ function pack(path) {
   path = realpathSync(path);
   const pkg = JSON.parse(readFileSync(join(path, 'package.json')));
   if (seen.has(pkg.name)) return;
-  if (pkg.name.startsWith('@sparkles-rdf/engine'))
+  if (pkg.name.startsWith('@sparkles-db/engine'))
     for (const name of ['LICENSE', 'THIRD_PARTY_LICENSES.md'])
       if (!existsSync(join(path, name))) throw Error(`Missing ${name} for ${pkg.name}`);
   seen.add(pkg.name);
-  if (pkg.name.startsWith('@sparkles-rdf/'))
+  if (pkg.name.startsWith('@sparkles-db/'))
     run('pnpm', ['--dir', path, 'pack', '--pack-destination', out]);
   else {
     // npm extraction ignores hard-link entries. pnpm stores identical declaration
@@ -48,7 +48,7 @@ function pack(path) {
   }
   const require = createRequire(join(path, 'package.json'));
   for (const name of Object.keys(pkg.dependencies ?? {})) {
-    if (name.startsWith('@sparkles-rdf/')) continue;
+    if (name.startsWith('@sparkles-db/')) continue;
     const dirs = require.resolve.paths(name) ?? [];
     const dependency = dirs
       .map((dir) => join(dir, name))

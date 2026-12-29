@@ -1,5 +1,5 @@
 {
-  "name": "@sparkles-rdf/engine-linux-x64-musl",
+  "name": "@sparkles-db/engine-linux-x64-musl",
   "version": "0.1.0",
   "license": "Apache-2.0",
   "repository": {

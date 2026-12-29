@@ -22,7 +22,7 @@ import {
   type QueryOptions,
   type UpdateOptions,
   type UpdateResult,
-} from '@sparkles-rdf/common';
+} from '@sparkles-db/common';
 import {
   native,
   type NativeCancellation,

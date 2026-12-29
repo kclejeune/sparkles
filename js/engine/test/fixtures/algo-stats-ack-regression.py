@@ -35,7 +35,7 @@ def main():
         dest.mkdir(parents=True)
         shutil.copytree(package / 'dist', dest / 'dist')
         shutil.copy2(package / 'package.json', dest / 'package.json')
-    scope = copied / 'js/engine/node_modules/@sparkles-rdf'
+    scope = copied / 'js/engine/node_modules/@sparkles-db'
     scope.mkdir(parents=True)
     (scope / 'common').symlink_to(copied / 'js/common', target_is_directory=True)
     child = copied / 'js/engine/test/fixtures/algo-stats-child.mjs'

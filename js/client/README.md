@@ -1,4 +1,4 @@
-# @sparkles-rdf/client
+# @sparkles-db/client
 
 Use this TypeScript client when a server owns the dataset. It uses Fetch and
 Web Streams in Node.js 22.12 or later and in browsers. For a database directory
@@ -19,7 +19,7 @@ from the repository root. The first query prints `false` on an empty dataset.
 The insert makes the second query print `A book`.
 
 ```js
-import { SparklesClient } from '@sparkles-rdf/client';
+import { SparklesClient } from '@sparkles-db/client';
 
 const client = new SparklesClient('http://127.0.0.1:3030');
 const books = client.dataset('books');

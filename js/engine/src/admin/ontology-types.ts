@@ -1,4 +1,4 @@
-import type { OperationOptions, UpdateOptions, CommitReceipt } from '@sparkles-rdf/common';
+import type { OperationOptions, UpdateOptions, CommitReceipt } from '@sparkles-db/common';
 import type { Configuration } from './types.js';
 
 /** A graph an ontology reads: `"default"` or an IRI. */

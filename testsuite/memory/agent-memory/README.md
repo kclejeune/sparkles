@@ -70,7 +70,7 @@ visibility boundaries.
 | [harness/verify_fixtures.py](harness/verify_fixtures.py) | This stdlib-only verifier checks digests, syntax, replay and rollback invariants, an independent reference model, and real execution through a prebuilt `sparkles` CLI when present on `PATH`. |
 | [harness/walkthrough.sh](harness/walkthrough.sh) | This shell script runs the verifier and offline contract checks in `--dry-run` mode, or exercises live HTTP settings, proposal replay, review acceptance, withdrawal, stateless MCP template discovery, and authenticated resolve checks against a disposable dataset in `--live` mode. |
 | [harness/clients/python_walkthrough.py](harness/clients/python_walkthrough.py) | This Python script verifies shared metadata and error mappings offline with `--dry-run`, runs embedded `sparkles` binding checks with `--embedded`, and runs live HTTP settings, replay, and `Q01` checks against a disposable dataset with `--live`. |
-| [harness/clients/ts_walkthrough.mjs](harness/clients/ts_walkthrough.mjs) | This Node script verifies shared metadata and `@sparkles-rdf/client` error mappings offline with `--dry-run`, and runs live HTTP settings, replay, and `Q01` checks against a disposable dataset with `--live`. |
+| [harness/clients/ts_walkthrough.mjs](harness/clients/ts_walkthrough.mjs) | This Node script verifies shared metadata and `@sparkles-db/client` error mappings offline with `--dry-run`, and runs live HTTP settings, replay, and `Q01` checks against a disposable dataset with `--live`. |
 
 ## Running the deterministic verifier
 

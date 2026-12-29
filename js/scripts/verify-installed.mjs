@@ -7,11 +7,11 @@ import { resolve } from 'node:path';
 const [, , version, target, directory = '.'] = process.argv;
 const { packages } = JSON.parse(readFileSync('node_modules/.package-lock.json', 'utf8'));
 for (const name of ['common', 'client', 'engine', `engine-${target}`]) {
-  const path = `node_modules/@sparkles-rdf/${name}`;
+  const path = `node_modules/@sparkles-db/${name}`;
   const installed = packages[path];
   assert.equal(installed?.version, version, path);
   const hash = createHash('sha512');
-  const archive = resolve(directory, `sparkles-rdf-${name}-${version}.tgz`);
+  const archive = resolve(directory, `sparkles-db-${name}-${version}.tgz`);
   for await (const chunk of createReadStream(archive)) hash.update(chunk);
   assert.equal(installed.integrity, 'sha512-' + hash.digest('base64'), archive);
 }

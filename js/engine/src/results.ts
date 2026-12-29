@@ -12,7 +12,7 @@ import {
   CancelledError,
   type QueryOptions,
   type QuadsResult,
-} from '@sparkles-rdf/common';
+} from '@sparkles-db/common';
 import type { NativeBatch, NativeResult } from './native.js';
 import type { TermCache } from './terms.js';
 import { defaults, scanInfo } from './options.js';

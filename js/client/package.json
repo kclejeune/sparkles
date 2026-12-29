@@ -1,5 +1,5 @@
 {
-  "name": "@sparkles-rdf/client",
+  "name": "@sparkles-db/client",
   "version": "0.1.0",
   "type": "module",
   "license": "Apache-2.0",
@@ -25,7 +25,7 @@
     "build": "tsc -p tsconfig.json && node -e \"require('node:fs').copyFileSync('src/openapi.d.ts', 'dist/openapi.d.ts')\""
   },
   "dependencies": {
-    "@sparkles-rdf/common": "workspace:*",
+    "@sparkles-db/common": "workspace:*",
     "openapi-fetch": "0.17.0",
     "@rdfjs/types": "2.0.1"
   },

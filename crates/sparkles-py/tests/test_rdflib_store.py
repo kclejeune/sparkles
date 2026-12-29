@@ -1046,6 +1046,6 @@ def test_entry_point() -> None:
     eps = importlib.metadata.entry_points(group="rdflib.plugins.store")
     found = [ep for ep in eps if ep.name == "Sparkles"]
     if not found:
-        pytest.skip("sparkles-rdf is not installed (the test build has no entry points)")
+        pytest.skip("sparkles-db is not installed (the test build has no entry points)")
     assert found[0].load() is SparklesStore
     assert isinstance(Graph("Sparkles").store, SparklesStore)

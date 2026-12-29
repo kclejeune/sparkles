@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { Dataset } from '@sparkles-rdf/engine';
-import { SparklesClient } from '@sparkles-rdf/client';
-import { factory } from '@sparkles-rdf/common';
+import { Dataset } from '@sparkles-db/engine';
+import { SparklesClient } from '@sparkles-db/client';
+import { factory } from '@sparkles-db/common';
 
 assert(SparklesClient && factory);
 const ds = Dataset.memory();

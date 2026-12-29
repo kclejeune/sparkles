@@ -1,7 +1,7 @@
 // Compiled by types.test.mjs and never run. An `@ts-expect-error` whose line compiles is
 // an error too, so these lines also check that the types refuse what the factory does.
 import type * as RDF from '@rdfjs/types';
-import { factory, type DataFactory, type Literal } from '@sparkles-rdf/common';
+import { factory, type DataFactory, type Literal } from '@sparkles-db/common';
 
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;

@@ -4,7 +4,7 @@
 //
 // Engines:
 //
-// * `sparkles`: the @sparkles-rdf/engine package (`Dataset.memory()`), from `engine_module`;
+// * `sparkles`: the @sparkles-db/engine package (`Dataset.memory()`), from `engine_module`;
 // * `oxigraph`: Oxigraph's JavaScript package (`oxigraph.Store`, WebAssembly, in memory);
 // * `n3`: N3.js's `Store`, with Comunica (`@comunica/query-sparql-rdfjs`) over it for SPARQL.
 //

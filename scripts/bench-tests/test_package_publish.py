@@ -68,19 +68,19 @@ class Packages(unittest.TestCase):
             "musllinux_1_2_x86_64",
             "musllinux_1_2_aarch64",
         ):
-            wheel = self.build / f"sparkles_rdf-{VERSION}-cp310-abi3-{os_tag}.whl"
+            wheel = self.build / f"sparkles_db-{VERSION}-cp310-abi3-{os_tag}.whl"
             with zipfile.ZipFile(wheel, "w") as z:
                 z.writestr(
-                    f"sparkles_rdf-{VERSION}.dist-info/METADATA", f"Name: sparkles-rdf\nVersion: {VERSION}\n"
+                    f"sparkles_db-{VERSION}.dist-info/METADATA", f"Name: sparkles-db\nVersion: {VERSION}\n"
                 )
                 for entry in ("py.typed", "_sparkles.pyi", "aio.pyi"):
                     z.writestr("sparkles/" + entry, b"stub")
                 ext = ".pyd" if os_tag.startswith("win_") else ".abi3.so"
                 z.writestr("sparkles/_sparkles" + ext, b"native")
         tar(
-            self.build / f"sparkles_rdf-{VERSION}.tar.gz",
+            self.build / f"sparkles_db-{VERSION}.tar.gz",
             {
-                f"sparkles_rdf-{VERSION}/" + path: b"source"
+                f"sparkles_db-{VERSION}/" + path: b"source"
                 for path in (
                     "sparkles-py/Cargo.toml",
                     "sparkles-py/Cargo.lock",
@@ -89,7 +89,7 @@ class Packages(unittest.TestCase):
                     "vendor/oxrdfxml/Cargo.toml",
                 )
             }
-            | {f"sparkles_rdf-{VERSION}/PKG-INFO": f"Name: sparkles-rdf\nVersion: {VERSION}\n".encode()},
+            | {f"sparkles_db-{VERSION}/PKG-INFO": f"Name: sparkles-db\nVersion: {VERSION}\n".encode()},
         )
 
     def test_python_matrix_duplicates_and_manifest(self):
@@ -112,8 +112,8 @@ class Packages(unittest.TestCase):
             pub.check_manifest(self.dist)
 
     def test_source_metadata_rejects_a_relabelled_version(self):
-        path = self.build / f"sparkles_rdf-{VERSION}.tar.gz"
-        tar(path, {f"sparkles_rdf-{VERSION}/PKG-INFO": b"Name: sparkles-rdf\nVersion: 99.0.1\n"})
+        path = self.build / f"sparkles_db-{VERSION}.tar.gz"
+        tar(path, {f"sparkles_db-{VERSION}/PKG-INFO": b"Name: sparkles-db\nVersion: 99.0.1\n"})
         with self.assertRaisesRegex(ValueError, "metadata"):
             self.collect("pypi")
 
@@ -149,7 +149,7 @@ class Packages(unittest.TestCase):
                 files["package/" + json.loads(manifest)["main"]] = b"native"
             else:
                 files.update({"package/dist/index.js": b"js", "package/dist/index.d.ts": b"types"})
-            tar(self.build / f"sparkles-rdf-{pkg}-{VERSION}.tgz", files)
+            tar(self.build / f"sparkles-db-{pkg}-{VERSION}.tgz", files)
 
     def test_npm_missing_target_and_empty_addon(self):
         self.npm()

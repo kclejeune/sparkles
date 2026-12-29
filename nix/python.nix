@@ -16,7 +16,7 @@ let
     cargoLock = ../crates/sparkles-py/Cargo.lock;
   };
   package = python3.pkgs.buildPythonPackage {
-    pname = "sparkles-rdf";
+    pname = "sparkles-db";
     inherit (crate) version;
     pyproject = true;
 

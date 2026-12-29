@@ -20,8 +20,8 @@ import {
   type BackupPolicy,
   type PolicyRun,
   type RetentionReport,
-} from '@sparkles-rdf/engine';
-import { SparklesClient, type UpdatePreview } from '@sparkles-rdf/client';
+} from '@sparkles-db/engine';
+import { SparklesClient, type UpdatePreview } from '@sparkles-db/client';
 const local = Dataset.memory();
 const ds: SparqlDataset = local;
 const term: RDF.NamedNode = factory.namedNode('urn:typed');
@@ -155,7 +155,7 @@ import type {
   OntologyFrameClassification,
   OntologyClassification,
   KeptClassification,
-} from '@sparkles-rdf/engine';
+} from '@sparkles-db/engine';
 declare const frameClassification: OntologyFrameClassification;
 const excluded: ClassificationExcluded = frameClassification.frame.excluded.items[0]!;
 if (excluded.gap.kind === 'omitted') {

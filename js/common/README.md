@@ -1,4 +1,4 @@
-# @sparkles-rdf/common
+# @sparkles-db/common
 
 Use `SparqlDataset` for code that should run against either an
 [embedded Node.js dataset](../engine/README.md#query-a-local-file) or a
@@ -11,7 +11,7 @@ itself needs neither Node.js APIs nor a native addon at runtime.
 Write query helpers against `SparqlDataset` so the same function runs on either an embedded `Dataset` or a remote `SparklesClient`.
 
 ```ts
-import type { SparqlDataset } from '@sparkles-rdf/common';
+import type { SparqlDataset } from '@sparkles-db/common';
 
 export function hasTitle(dataset: SparqlDataset) {
   return dataset.ask('ASK { <https://example.org/book> <https://example.org/title> ?title }');
@@ -49,7 +49,7 @@ Unsupported controls raise `UnsupportedError`. Malformed values raise
 Construct large integer literals from `bigint` and build directional RDF 1.2 language literals without losing lexical form or precision.
 
 ```ts
-import { factory } from '@sparkles-rdf/common';
+import { factory } from '@sparkles-db/common';
 
 const id = factory.fromJs(9007199254740993n);
 console.log(id.value); // "9007199254740993"

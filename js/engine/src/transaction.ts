@@ -19,7 +19,7 @@ import {
   type QueryResult,
   type BindingsResult,
   type QuadsResult,
-} from '@sparkles-rdf/common';
+} from '@sparkles-db/common';
 import { adminResult, type Configuration } from './admin.js';
 import {
   native,

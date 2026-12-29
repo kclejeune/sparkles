@@ -254,7 +254,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: node-${{ matrix.platform }}
-          path: ${{ matrix.platform == 'linux-x64' && 'packed/sparkles-rdf-*.tgz' || 'packed/sparkles-rdf-engine-*-*.tgz' }}
+          path: ${{ matrix.platform == 'linux-x64' && 'packed/sparkles-db-*.tgz' || 'packed/sparkles-db-engine-*-*.tgz' }}
           if-no-files-found: error
   # The standalone default-feature server has a different feature graph from the
   # workspace's nextest binary. Reuse only an exact match from this job on main.
@@ -318,8 +318,8 @@ jobs:
       - run: pnpm --dir js install --frozen-lockfile
       - name: Build the remote client
         run: |
-          pnpm --dir js --filter @sparkles-rdf/common build
-          pnpm --dir js --filter @sparkles-rdf/client build
+          pnpm --dir js --filter @sparkles-db/common build
+          pnpm --dir js --filter @sparkles-db/client build
       - name: Build the standalone default-feature server on a cache miss
         if: steps.server.outputs.cache-hit != 'true'
         env:
@@ -371,7 +371,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: node-musl-${{ matrix.arch }}
-          path: packed/sparkles-rdf-engine-linux-*-musl-*.tgz
+          path: packed/sparkles-db-engine-linux-*-musl-*.tgz
           if-no-files-found: error
   collect:
     needs: [native, client-server, musl]

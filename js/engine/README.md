@@ -1,4 +1,4 @@
-# @sparkles-rdf/engine
+# @sparkles-db/engine
 
 Open a local RDF dataset in Node.js and query it without a server. If another
 process owns the database directory, connect to its [HTTP endpoint](../client/README.md)
@@ -20,7 +20,7 @@ Save this as `example.mjs` there and run `node example.mjs`. It prints `A book`
 and closes the dataset. The files in `books-node` persist after the process exits.
 
 ```js
-import { Dataset } from '@sparkles-rdf/engine';
+import { Dataset } from '@sparkles-db/engine';
 
 const ds = await Dataset.open('books-node');
 try {

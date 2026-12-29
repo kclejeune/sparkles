@@ -36,7 +36,7 @@ import {
   type QueryResult,
   type BindingsResult,
   type QuadsResult,
-} from '@sparkles-rdf/common';
+} from '@sparkles-db/common';
 import {
   Administration,
   adminResult,
