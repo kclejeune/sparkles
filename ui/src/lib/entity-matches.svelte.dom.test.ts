@@ -479,3 +479,28 @@ it('speaks of the proposal and not of the whole cluster', async () => {
   expect(cards()[0].querySelector('h3')?.textContent).toContain('x100');
   expect(cards()[0].querySelector('.badge.info')).toBeNull();
 });
+
+it('shows the quiet unavailable note only when policy discovery fails with 404 or 501', async () => {
+  for (const status of [404, 501]) {
+    vi.mocked(api.json).mockRejectedValueOnce(new api.ApiError(status, 'Not found'));
+    await show();
+    expect(target.querySelector('.error-box')).toBeNull();
+    expect(target.querySelector('p.faint')?.textContent).toBe(
+      'Entity matching is not available on this server.',
+    );
+    await unmount(component!);
+    component = undefined;
+  }
+
+  vi.mocked(api.json).mockRejectedValueOnce(new api.ApiError(500, 'Settings store failed'));
+  await show();
+  expect(target.querySelector('.error-box')?.textContent).toContain('Settings store failed');
+  expect(target.textContent).not.toContain('not available on this server');
+  await unmount(component!);
+  component = undefined;
+
+  vi.mocked(api.query).mockRejectedValueOnce(new api.ApiError(404, 'Branch not found'));
+  await show();
+  expect(target.querySelector('.error-box')?.textContent).toContain('Branch not found');
+  expect(target.textContent).not.toContain('not available on this server');
+});

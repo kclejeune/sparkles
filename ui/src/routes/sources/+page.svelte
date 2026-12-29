@@ -544,7 +544,7 @@
                           >{/if}
                       </td>
                       <td
-                        ><span class="tw:whitespace-nowrap">{r.license ?? 'Unknown'}</span>
+                        ><span class="wrap">{r.license ?? 'Unknown'}</span>
                         {#if r.licenseClass === 'restricted' && !r.acceptance}<span
                             class="badge warn">terms not accepted</span
                           >{/if}</td
@@ -631,6 +631,7 @@
     margin-right: 6px;
   }
   .wrap {
+    white-space: normal;
     overflow-wrap: anywhere;
   }
   .note {

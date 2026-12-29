@@ -1080,6 +1080,7 @@
     flex-wrap: wrap;
     gap: 4px;
     align-items: center;
+    min-width: 0;
   }
   .chip {
     padding: 1px 7px;
@@ -1089,6 +1090,9 @@
     background: color-mix(in srgb, var(--iri) 10%, transparent);
   }
   .chip.model {
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
     background: color-mix(in srgb, var(--literal) 12%, transparent);
   }
   .form > .segmented {

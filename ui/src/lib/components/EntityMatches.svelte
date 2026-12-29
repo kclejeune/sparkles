@@ -81,8 +81,10 @@
     const signal = runs.signal('matches');
     loading = true;
     error = null;
+    let discovering = true;
     try {
       const found = await matchPolicies(target, signal);
+      discovering = false;
       if (!owns()) return;
       const policy = found.find((p) => p.name === wanted) ?? found[0];
       let next = policy ? await readMatches(target, policy, { settled, signal }) : null;
@@ -98,7 +100,7 @@
       policies = [];
       const status = e instanceof api.ApiError ? e.status : 0;
       error =
-        status === 404
+        discovering && (status === 404 || status === 501)
           ? UNAVAILABLE
           : status === 401 || status === 403
             ? NEEDS_ADMIN

@@ -621,7 +621,12 @@ export function wrapLabel(
   if (overflowed && lines.length === maxLines) {
     const last = lines[maxLines - 1];
     if (!last.endsWith('…')) {
-      lines[maxLines - 1] = last.length >= maxChars ? truncateText(last, maxChars) : `${last}…`;
+      lines[maxLines - 1] =
+        last.length >= maxChars
+          ? maxChars === 1
+            ? '…'
+            : `${last.slice(0, maxChars - 1).trimEnd()}…`
+          : `${last}…`;
     }
   }
 

@@ -608,6 +608,13 @@ it('breaks a long IRI over lines in the narrow layout', () => {
   for (const line of lines) expect(line.length).toBeLessThanOrEqual(20);
 });
 
+it('ends a truncated uninterrupted narrow label with an ellipsis', () => {
+  const lines = wrapLabel('a'.repeat(101), 20, 5, true);
+  expect(lines).toHaveLength(5);
+  for (const line of lines) expect(line.length).toBeLessThanOrEqual(20);
+  expect(lines[4].endsWith('…')).toBe(true);
+});
+
 it('handles unavailable and rejected clipboard cleanly and cleans up timers on unmount', async () => {
   vi.useFakeTimers();
   try {

@@ -395,6 +395,10 @@
     flex: 1;
     min-width: 0;
   }
+  .reason {
+    flex: 0 1 180px;
+    min-width: 0;
+  }
   /* the bar would cover a third of a phone's screen, so it ends the list there */
   @media (max-width: 760px) {
     .actions {
@@ -403,10 +407,6 @@
     .reason {
       flex-grow: 1;
     }
-  }
-  .reason {
-    flex: 0 1 180px;
-    min-width: 0;
   }
   .reports {
     margin: 4px 0 0;
