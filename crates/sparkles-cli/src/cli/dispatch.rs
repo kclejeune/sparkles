@@ -1169,7 +1169,15 @@ mod tests {
                 }
 
                 // Unsupported real ROBOT commands fail cleanly with supported list.
-                for unsupported in ["merge", "verify", "filter", "annotate", "report"] {
+                for unsupported in [
+                    "merge",
+                    "verify",
+                    "filter",
+                    "annotate",
+                    "report",
+                    "export-prefixes",
+                    "python",
+                ] {
                     let line = format!("sparkles robot {unsupported} -i a.owl -o b.owl");
                     let err = parse_line(&line)
                         .err()

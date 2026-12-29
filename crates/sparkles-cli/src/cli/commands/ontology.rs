@@ -2380,41 +2380,61 @@ fn print_entity(j: &J, format: &str) -> Result<()> {
     Ok(())
 }
 
-fn print_check(j: &J, format: &str) -> Result<()> {
+pub(crate) fn format_check(j: &J, format: &str) -> Result<String> {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
     match format {
-        "json" => println!("{}", serde_json::to_string_pretty(j)?),
+        "json" => {
+            out.push_str(&serde_json::to_string_pretty(j)?);
+            out.push('\n');
+        }
         "text" => {
             if let Some(inf) = format_inferences(j) {
-                println!("inferences: {inf}");
+                let _ = writeln!(out, "inferences: {inf}");
             }
             for r in j["reports"].as_array().into_iter().flatten() {
                 let title = r["title"].as_str().unwrap_or("");
                 if r["conforms"].as_bool() == Some(true) {
-                    println!("{title}: conforms ({} axioms checked)", r["checked"]);
+                    let _ = writeln!(out, "{title}: conforms ({} axioms checked)", r["checked"]);
                     continue;
                 }
-                println!("{title}: {} violations", r["total"]);
+                let _ = writeln!(out, "{title}: {} violations", r["total"]);
                 for v in r["violations"].as_array().into_iter().flatten() {
                     match v["axiom"].as_str() {
-                        Some(a) => println!(
-                            "  {}: {}\n    {a}",
-                            v["rule"].as_str().unwrap_or(""),
-                            v["message"].as_str().unwrap_or("")
-                        ),
-                        None => println!(
-                            "  {}: {}",
-                            v["rule"].as_str().unwrap_or(""),
-                            v["message"].as_str().unwrap_or("")
-                        ),
+                        Some(a) => {
+                            let _ = writeln!(
+                                out,
+                                "  {}: {}\n    {a}",
+                                v["rule"].as_str().unwrap_or(""),
+                                v["message"].as_str().unwrap_or("")
+                            );
+                        }
+                        None => {
+                            let _ = writeln!(
+                                out,
+                                "  {}: {}",
+                                v["rule"].as_str().unwrap_or(""),
+                                v["message"].as_str().unwrap_or("")
+                            );
+                        }
                     }
                 }
                 if r["truncated"].as_bool() == Some(true) {
-                    println!("  (more violations not listed)");
+                    let _ = writeln!(out, "  (more violations not listed)");
                 }
             }
         }
-        f => bail!("unknown --format {f}: text or json"),
+        f => bail!(
+            "unknown --format {}: text or json",
+            crate::cli::style::sanitize_inline(f)
+        ),
     }
+    Ok(out)
+}
+
+fn print_check(j: &J, format: &str) -> Result<()> {
+    print!("{}", format_check(j, format)?);
     Ok(())
 }
 

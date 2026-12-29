@@ -1758,9 +1758,13 @@ file and is refused with `--server`.
 For standalone files, choose the output syntax by extension. Chained
 operations pass their result to the next operation in the same process.
 Sparkles exposes these pipelines under `sparkles graph ontology` and through
-the top-level `sparkles robot` front door, which accepts ROBOT 1.9.11
-subcommands (`reason`, `reduce`, `relax`, `materialize`, `convert`, `extract`
-and `validate-profile`) with in-memory chaining.
+the top-level `sparkles robot` front door, which implements the seven
+supported ROBOT 1.9.11 subcommands (`reason`, `reduce`, `relax`,
+`materialize`, `convert`, `extract`, and `validate-profile`) with in-memory
+chaining. Two behaviors intentionally differ from ROBOT 1.9.11:
+`validate-profile` defaults to OWL 2 DL and covers EL, QL, RL, and DL
+instead of OWL Full, and `convert` allows repeated `--output` paths as well
+as intermediate chaining.
 
 ```sh
 sparkles robot reason --reasoner ELK --input go.owl relax reduce --output release.ofn

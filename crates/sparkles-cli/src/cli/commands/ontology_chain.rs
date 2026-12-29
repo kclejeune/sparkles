@@ -7,10 +7,11 @@
 //! again as the next command, so that an option's value that is also a command's name
 //! stays the option's value.
 
-use super::ontology::{Read, classify_body_of_file, finish_check, finish_classify};
+use super::ontology::{Read, classify_body_of_file, finish_check, finish_classify, format_check};
 use super::robot;
+use crate::cli::style;
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind};
 use sparkles::handles::ontology::classify::ClassifyRequest;
 use sparkles::handles::ontology::transform::{
     OutputFormat, TransformError, WorkingOntology, write_axioms_reported,
@@ -299,9 +300,9 @@ pub struct ValidateProfileArgs {
     /// The most violations each report lists
     #[arg(long, default_value_t = 1000)]
     pub max_violations: usize,
-    /// text or json
-    #[arg(long, default_value = "text")]
-    pub format: String,
+    /// Report format: text or json (defaults to json for .json --output paths, text otherwise)
+    #[arg(long)]
+    pub format: Option<String>,
     #[command(flatten)]
     pub io: Io,
 }
@@ -456,15 +457,24 @@ pub(crate) fn execute_robot(first: Step, opts: StoreOptions) -> Result<bool> {
     Ok(true)
 }
 
-fn parse_robot_chain(mut rest: Vec<String>) -> Result<Vec<Step>> {
+fn parse_robot_chain(rest: Vec<String>) -> Result<Vec<Step>> {
+    let clap_color = style::clap_color_choice_from_env(style::choice());
+    parse_robot_chain_with_color(rest, clap_color)
+}
+
+pub(crate) fn parse_robot_chain_with_color(
+    mut rest: Vec<String>,
+    clap_color: clap::ColorChoice,
+) -> Result<Vec<Step>> {
     let mut steps = Vec::new();
-    let clap_color = crate::cli::style::clap_color_choice_from_env(crate::cli::style::choice());
     while !rest.is_empty() {
+        let mut cmd = NextRobot::command();
+        cmd.build();
+        let mut cmd = style::apply_clap_color(cmd, clap_color);
         if let Some(first_word) = rest.first()
             && !first_word.starts_with('-')
             && !robot::SUPPORTED_COMMANDS.contains(&first_word.as_str())
         {
-            let mut cmd = crate::cli::style::apply_clap_color(NextRobot::command(), clap_color);
             return Err(cmd
                 .error(
                     ErrorKind::InvalidSubcommand,
@@ -473,12 +483,23 @@ fn parse_robot_chain(mut rest: Vec<String>) -> Result<Vec<Step>> {
                 .into());
         }
         let args = std::iter::once("sparkles robot".to_string()).chain(rest);
-        let step = NextRobot::try_parse_from(args)?.step.into_step();
+        let matches = cmd.try_get_matches_from_mut(args)?;
+        let step = NextRobot::from_arg_matches(&matches)?.step.into_step();
         if step.io().server.is_some() {
-            bail!("CHAINED INPUT ERROR use --server only on the first command");
+            return Err(cmd
+                .error(
+                    ErrorKind::ArgumentConflict,
+                    "CHAINED INPUT ERROR use --server only on the first command",
+                )
+                .into());
         }
         if step.io().input.is_some() || step.io().loc.is_some() {
-            bail!("CHAINED INPUT ERROR do not use an --input option for chained commands");
+            return Err(cmd
+                .error(
+                    ErrorKind::ArgumentConflict,
+                    "CHAINED INPUT ERROR do not use an --input option for chained commands",
+                )
+                .into());
         }
         rest = step.io().rest.clone();
         steps.push(step);
@@ -552,16 +573,36 @@ pub fn resume(
     follow(&mut Some(w), rest, &opts)
 }
 
+#[cfg(test)]
+pub(crate) fn parse_ontology_next_with_color(
+    rest: Vec<String>,
+    clap_color: clap::ColorChoice,
+) -> std::result::Result<Step, clap::Error> {
+    parse_ontology_step_with_color(rest, clap_color)
+}
+
+fn parse_ontology_step_with_color(
+    rest: Vec<String>,
+    clap_color: clap::ColorChoice,
+) -> std::result::Result<Step, clap::Error> {
+    let mut cmd = Next::command();
+    cmd.build();
+    let mut cmd = style::apply_clap_color(cmd, clap_color);
+    let args = std::iter::once("sparkles ontology".to_string()).chain(rest);
+    let matches = cmd.try_get_matches_from_mut(args)?;
+    Ok(Next::from_arg_matches(&matches)?.step.into_step())
+}
+
 /// Run the commands of `rest` on the working ontology, one after another.
 fn follow(
     state: &mut Option<WorkingOntology>,
     mut rest: Vec<String>,
     opts: &StoreOptions,
 ) -> Result<()> {
+    let clap_color = style::clap_color_choice_from_env(style::choice());
     while !rest.is_empty() {
-        let args = std::iter::once("sparkles ontology".to_string()).chain(rest);
-        let step = match Next::try_parse_from(args) {
-            Ok(n) => n.step.into_step(),
+        let step = match parse_ontology_step_with_color(rest, clap_color) {
+            Ok(step) => step,
             Err(e) => crate::cli::report::usage(e),
         };
         rest = step.io().rest.clone();
@@ -588,7 +629,7 @@ fn run_step(
         Step::Convert(a) => a.format.as_deref().map(parse_output_format).transpose()?,
         _ => None,
     };
-    if explicit_convert_format.is_none() {
+    if explicit_convert_format.is_none() && !matches!(step, Step::ValidateProfile(_)) {
         for o in &io.output {
             OutputFormat::of(o)?;
         }
@@ -603,14 +644,24 @@ fn run_step(
         {
             bail!(
                 "unknown --format {}: ofn, owx, omn, obo, obographs, json or text",
-                a.format
+                style::sanitize_inline(&a.format)
             );
         }
         Step::Check(a) if !["json", "text"].contains(&a.format.as_str()) => {
-            bail!("unknown --format {}: json or text", a.format);
+            bail!(
+                "unknown --format {}: json or text",
+                style::sanitize_inline(&a.format)
+            );
         }
-        Step::ValidateProfile(a) if !["json", "text"].contains(&a.format.as_str()) => {
-            bail!("unknown --format {}: json or text", a.format);
+        Step::ValidateProfile(a)
+            if a.format
+                .as_deref()
+                .is_some_and(|fmt| !["json", "text"].contains(&fmt)) =>
+        {
+            bail!(
+                "unknown --format {}: json or text",
+                style::sanitize_inline(a.format.as_deref().unwrap_or_default())
+            );
         }
         _ => {}
     }
@@ -711,10 +762,27 @@ fn run_step(
                 &reports,
                 check.assertions,
             );
-            for o in &io.output {
-                write_working(&w, o)?;
+            if io.output.is_empty() {
+                ok = finish_check(&j, a.format.as_deref().unwrap_or("text"))?;
+            } else {
+                for o in &io.output {
+                    let fmt = a.format.as_deref().unwrap_or_else(|| {
+                        if o.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                        {
+                            "json"
+                        } else {
+                            "text"
+                        }
+                    });
+                    let rendered = format_check(&j, fmt)?;
+                    std::fs::write(o, rendered).with_context(|| {
+                        format!("cannot write validation report {}", o.display())
+                    })?;
+                }
+                ok = j["conforms"].as_bool().unwrap_or(false);
             }
-            ok = finish_check(&j, &a.format)?;
             *state = Some(w);
             return Ok(ok);
         }
@@ -801,7 +869,7 @@ fn write_working_with_format(
     Ok(())
 }
 
-fn parse_output_format(spec: &str) -> Result<OutputFormat> {
+pub(crate) fn parse_output_format(spec: &str) -> Result<OutputFormat> {
     match spec.trim().to_ascii_lowercase().as_str() {
         "ofn" | "functional" => Ok(OutputFormat::Functional),
         "owl" | "rdf" | "rdfxml" => Ok(OutputFormat::RdfXml),
@@ -812,16 +880,28 @@ fn parse_output_format(spec: &str) -> Result<OutputFormat> {
         "obo" => Ok(OutputFormat::Obo),
         "json" | "obographs" => Ok(OutputFormat::OboGraphsJson),
         _ => bail!(
-            "INVALID FORMAT ERROR unknown format: {spec}; expected ofn, owl, ttl, nt, owx, omn, obo or json"
+            "INVALID FORMAT ERROR unknown format: {}; expected ofn, owl, ttl, nt, owx, omn, obo or json",
+            style::sanitize_inline(spec)
         ),
     }
+}
+
+pub(crate) fn format_extract_warning(warning: &str) -> String {
+    format!("WARN {}", style::sanitize_inline(warning))
+}
+
+pub(crate) fn format_unknown_seed_warning(unknown: &str) -> String {
+    format!(
+        "WARN the ontology does not mention <{}>",
+        style::sanitize_inline(unknown)
+    )
 }
 
 fn extract_step(w: &mut WorkingOntology, a: &ExtractArgs) -> Result<()> {
     let kind = ModuleKind::parse(a.method.trim()).ok_or_else(|| {
         anyhow!(
             "INVALID METHOD ERROR unknown extract method: {}; supported methods: BOT, TOP, STAR",
-            a.method
+            style::sanitize_inline(&a.method)
         )
     })?;
     let copy_ontology_annotations =
@@ -838,7 +918,7 @@ fn extract_step(w: &mut WorkingOntology, a: &ExtractArgs) -> Result<()> {
         seed.extend(resolve_terms(&text, &w.prefixes, &mut warnings));
     }
     for warning in &warnings {
-        progress_note!("WARN {warning}");
+        progress_note!("{}", format_extract_warning(warning));
     }
     if seed.is_empty() {
         bail!("EXTRACT TERMS ERROR extract requires at least one valid --term or --term-file");
@@ -852,6 +932,25 @@ fn extract_step(w: &mut WorkingOntology, a: &ExtractArgs) -> Result<()> {
     let seed_refs: Vec<&str> = seed.iter().map(String::as_str).collect();
     let module = locality::extract(&given, &seed_refs, kind, a.max_axioms, &|| false, &|_| true)
         .map_err(|e| anyhow!("EXTRACT ERROR {e}"))?;
+    if module.unknown.len() == seed.len() {
+        const MAX_REPORTED_UNKNOWN: usize = 10;
+        let mut missing = module
+            .unknown
+            .iter()
+            .take(MAX_REPORTED_UNKNOWN)
+            .map(|u| format!("<{}>", style::sanitize_inline(u)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if module.unknown.len() > MAX_REPORTED_UNKNOWN {
+            missing.push_str(&format!(
+                " (and {} more)",
+                module.unknown.len() - MAX_REPORTED_UNKNOWN
+            ));
+        }
+        bail!(
+            "EXTRACT TERMS ERROR none of the requested seed terms appear in the ontology: {missing}"
+        );
+    }
     let mut kept: BTreeSet<Axiom> = module.axioms.into_iter().cloned().collect();
     if include_annotations {
         for ax in &w.doc.axioms {
@@ -873,7 +972,7 @@ fn extract_step(w: &mut WorkingOntology, a: &ExtractArgs) -> Result<()> {
         }
     }
     for unknown in &module.unknown {
-        progress_note!("WARN the ontology does not mention <{unknown}>");
+        progress_note!("{}", format_unknown_seed_warning(unknown));
     }
     if !copy_ontology_annotations {
         w.doc.header.annotations.clear();
@@ -927,17 +1026,17 @@ fn log_write_report(
     renderer: &sparkles::owl::ofn::Renderer,
     report: &sparkles::owl::WriteReport,
 ) {
+    let display_path = style::sanitize_inline(&path.display().to_string());
     if report.skipped_count > 0 {
         progress_note!(
-            "WARN {}: {} axioms could not be represented in the target syntax and were omitted",
-            path.display(),
+            "WARN {display_path}: {} axioms could not be represented in the target syntax and were omitted",
             report.skipped_count
         );
         for s in report.skipped.iter().take(UNMAPPED_LOGGED) {
             progress_note!(
                 "WARN   omitted ({}): {}",
-                s.reason,
-                renderer.axiom(&s.axiom)
+                style::sanitize_inline(&s.reason.to_string()),
+                style::sanitize_terminal_text(&renderer.axiom(&s.axiom))
             );
         }
         if report.skipped_count > UNMAPPED_LOGGED {
@@ -949,12 +1048,11 @@ fn log_write_report(
     }
     if report.skipped_header_count > 0 {
         progress_note!(
-            "WARN {}: {} header annotations could not be represented in the target syntax and were omitted",
-            path.display(),
+            "WARN {display_path}: {} header annotations could not be represented in the target syntax and were omitted",
             report.skipped_header_count
         );
         for reason in report.skipped_header.iter().take(UNMAPPED_LOGGED) {
-            progress_note!("WARN   omitted header: {reason}");
+            progress_note!("WARN   omitted header: {}", style::sanitize_inline(reason));
         }
         if report.skipped_header_count > UNMAPPED_LOGGED {
             progress_note!(
@@ -1020,27 +1118,31 @@ fn reasoner(name: Option<&str>, emr: bool) -> Result<bool> {
         return Ok(false);
     };
     let n = name.trim().to_lowercase();
+    let safe_name = style::sanitize_inline(name);
     match n.as_str() {
         "elk" => Ok(true),
         "hermit" | "jfact" => {
             progress_note!(
-                "WARN --reasoner {name} is ignored: the classifier runs with its Horn rules in its place, and refuses an incomplete answer unless --strict false is given"
+                "WARN --reasoner {safe_name} is ignored: the classifier runs with its Horn rules in its place, and refuses an incomplete answer unless --strict false is given"
             );
             Ok(false)
         }
         "whelk" | "structural" => {
             progress_note!(
-                "WARN --reasoner {name} is ignored: the classifier runs with its Horn rules in its place"
+                "WARN --reasoner {safe_name} is ignored: the classifier runs with its Horn rules in its place"
             );
             Ok(false)
         }
         "emr" if emr => {
             progress_note!(
-                "WARN --reasoner {name} is ignored: the OWL 2 EL classifier runs, as ELK would, and asserts named superclasses only"
+                "WARN --reasoner {safe_name} is ignored: the OWL 2 EL classifier runs, as ELK would, and asserts named superclasses only"
             );
             Ok(true)
         }
-        _ => bail!("INVALID REASONER ERROR unknown reasoner: {n}"),
+        _ => bail!(
+            "INVALID REASONER ERROR unknown reasoner: {}",
+            style::sanitize_inline(&n)
+        ),
     }
 }
 
@@ -1099,7 +1201,7 @@ fn materialize_options(a: &MaterializeArgs) -> Result<MaterializeOptions> {
         iris.extend(parse_terms(&text, &mut warnings));
     }
     for w in &warnings {
-        progress_note!("WARN {w}");
+        progress_note!("{}", format_extract_warning(w));
     }
     if iris.is_empty() && !(a.term.is_empty() && a.term_file.is_empty()) {
         progress_note!(
@@ -1119,7 +1221,7 @@ const UNMAPPED_LOGGED: usize = 5;
 /// which a classification counts as left out.
 fn log(r: &Report, unmapped: &sparkles::owl::classify::Unmapped) {
     for w in &r.warnings {
-        progress_note!("WARN {w}");
+        progress_note!("WARN {}", style::sanitize_terminal_text(w));
     }
     if !r.excluded.is_empty() {
         progress_note!(
@@ -1133,7 +1235,10 @@ fn log(r: &Report, unmapped: &sparkles::owl::classify::Unmapped) {
             unmapped.count
         );
         for t in unmapped.triples.iter().take(UNMAPPED_LOGGED) {
-            progress_note!("WARN   unmapped: {t} .");
+            progress_note!(
+                "WARN   unmapped: {} .",
+                style::sanitize_inline(&t.to_string())
+            );
         }
         if unmapped.count > UNMAPPED_LOGGED {
             progress_note!(

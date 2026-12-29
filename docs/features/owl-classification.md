@@ -91,7 +91,9 @@ Preview and atomically apply ROBOT-template or DOSDP/Cellfie parameterized axiom
 
 ## ROBOT pipelines and openCAESAR
 
-Sparkles provides a top-level `sparkles robot` command compatible with ROBOT 1.9.11 for reasoning, reduction, relaxation, materialization, syntax conversion, locality module extraction, and profile validation. Operations chain in memory inside one process without intermediate files. Selecting ELK runs EL rules alone; selecting HermiT or JFact enables strict completeness by default.
+The top-level `sparkles robot` command implements seven ROBOT 1.9.11 subcommands: reason, reduce, relax, materialize, convert, extract, and validate-profile. Operations chain in memory inside one process without intermediate files. Selecting ELK runs EL rules alone, and selecting HermiT or JFact enables strict completeness by default.
+
+Two commands intentionally differ from ROBOT 1.9.11. The `validate-profile` command defaults to OWL 2 DL and checks the EL, QL, RL, and DL profiles instead of OWL Full. The `convert` command allows repeated output files and runs either standalone or as an intermediate step in a chain.
 
 Chain a full release pipeline on a local file or against a live server with conditional `If-Match` write-back:
 
