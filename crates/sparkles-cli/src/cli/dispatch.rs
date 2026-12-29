@@ -1250,34 +1250,38 @@ mod tests {
                 assert!(infer.args.run.check);
 
                 // Remote `graph reason run` routes through `infer` (server defaults to RDFS)
-                // and rejects `--check`.
-                let remote_run =
-                    parse_line("sparkles graph reason run --server http://localhost --dataset ds")
-                        .unwrap();
-                let crate::Cmd::Infer(remote_infer) = remote_run.cmd else {
-                    panic!("expected remote Cmd::Infer");
-                };
-                assert!(remote_infer.args.run.profile.is_none());
-                assert_eq!(
-                    remote_infer.remote.server.as_deref(),
-                    Some("http://localhost")
-                );
-                assert_eq!(remote_infer.remote.dataset.as_deref(), Some("ds"));
+                // and rejects `--check`. `--server`/`--dataset` come from `OwlOptions`.
+                #[cfg(feature = "ontology")]
+                {
+                    let remote_run = parse_line(
+                        "sparkles graph reason run --server http://localhost --dataset ds",
+                    )
+                    .unwrap();
+                    let crate::Cmd::Infer(remote_infer) = remote_run.cmd else {
+                        panic!("expected remote Cmd::Infer");
+                    };
+                    assert!(remote_infer.args.run.profile.is_none());
+                    assert_eq!(
+                        remote_infer.remote.server.as_deref(),
+                        Some("http://localhost")
+                    );
+                    assert_eq!(remote_infer.remote.dataset.as_deref(), Some("ds"));
 
-                let remote_check_err = parse_line(
-                    "sparkles graph reason run --server http://localhost --dataset ds --check",
-                )
-                .err()
-                .expect("remote --check must fail")
-                .downcast::<clap::Error>()
-                .expect("expected clap::Error");
-                assert_eq!(remote_check_err.kind(), ErrorKind::ArgumentConflict);
-                assert!(
-                    remote_check_err
-                        .to_string()
-                        .contains("remote materialization does not support --check"),
-                    "unexpected error: {remote_check_err}"
-                );
+                    let remote_check_err = parse_line(
+                        "sparkles graph reason run --server http://localhost --dataset ds --check",
+                    )
+                    .err()
+                    .expect("remote --check must fail")
+                    .downcast::<clap::Error>()
+                    .expect("expected clap::Error");
+                    assert_eq!(remote_check_err.kind(), ErrorKind::ArgumentConflict);
+                    assert!(
+                        remote_check_err
+                            .to_string()
+                            .contains("remote materialization does not support --check"),
+                        "unexpected error: {remote_check_err}"
+                    );
+                }
 
                 for bad in [
                     "sparkles graph reason export --server http://localhost --dataset ds --count-only",
