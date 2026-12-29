@@ -243,7 +243,7 @@ def run(a):
         base = f"http://localhost:{a.port}"
         for _ in range(3000):
             try:
-                urllib.request.urlopen(base + "/$/ready", timeout=2)
+                urllib.request.urlopen(base + "/api/v1/server/ready", timeout=2)
                 break
             except Exception:
                 if srv.poll() is not None:

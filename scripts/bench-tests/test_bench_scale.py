@@ -921,7 +921,7 @@ class BenchScaleTests(unittest.TestCase):
                 srv1.engine = "sparkles"
                 srv1.port = 28100
                 srv1.endpoint_url = "http://127.0.0.1:28100/smoke/sparql"
-                srv1.ready_url = "http://127.0.0.1:28100/$/ready"
+                srv1.ready_url = "http://127.0.0.1:28100/api/v1/server/ready"
                 srv1.external = False
                 srv1.rss_mib.return_value = 64
 
@@ -929,7 +929,7 @@ class BenchScaleTests(unittest.TestCase):
                 srv2.engine = "sparkles"
                 srv2.port = 28101
                 srv2.endpoint_url = "http://127.0.0.1:28101/smoke/sparql"
-                srv2.ready_url = "http://127.0.0.1:28101/$/ready"
+                srv2.ready_url = "http://127.0.0.1:28101/api/v1/server/ready"
                 srv2.external = False
                 srv2.rss_mib.return_value = 64
 

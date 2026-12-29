@@ -397,7 +397,7 @@ def _run_comparator(
         q_url = f"http://127.0.0.1:{port}/bench/sparql"
         u_url = f"http://127.0.0.1:{port}/bench/update"
         c_url = f"http://127.0.0.1:{port}/$/compact/bench"
-        r_url = f"http://127.0.0.1:{port}/$/ready"
+        r_url = f"http://127.0.0.1:{port}/api/v1/server/ready"
     elif comp == "oxigraph":
         load_res = sc.run_managed_command(
             [tools["bin"], "load", "--location", str(store), "--format", "nt"],

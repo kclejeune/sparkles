@@ -156,7 +156,7 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     srv = sc.start_managed_server(
         "graph-sparkles",
         [bin_path, "--result-cache-mb", "0", "serve", "--loc", f"bench={store}", "--host", "127.0.0.1", "--port", str(port)],
-        port, f"http://127.0.0.1:{port}/bench/sparql", f"http://127.0.0.1:{port}/$/ready",
+        port, f"http://127.0.0.1:{port}/bench/sparql", f"http://127.0.0.1:{port}/api/v1/server/ready",
         logs / "graph-serve-sparkles.log",
         memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, allow_uncapped=allow_uncapped, disk_paths=[store],
     )

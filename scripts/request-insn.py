@@ -341,7 +341,7 @@ def wait_ready(port, proc, timeout=60):
             raise RuntimeError("the server exited, see its log")
         try:
             c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-            c.request("GET", "/$/ready")
+            c.request("GET", "/api/v1/server/ready")
             if c.getresponse().status == 200:
                 c.close()
                 return

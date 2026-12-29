@@ -141,7 +141,7 @@ exec sleep 30
                 capture_output=True, text=True, timeout=10,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(requests, ["/$/ready"])
+            self.assertEqual(requests, ["/api/v1/server/ready"])
             self.assertEqual(proxy_requests, [])
 
     def test_ui_seeds_never_contact_an_occupied_port(self):
@@ -231,7 +231,7 @@ sys.stdin.readline()
                         sparkles_test_server.wait_for_ready(
                             child, f"http://127.0.0.1:{port}", "server.log", time.monotonic() + 2,
                         )
-                    self.assertEqual(requests, ["/$/ready"])
+                    self.assertEqual(requests, ["/api/v1/server/ready"])
             finally:
                 if child.poll() is None:
                     child.terminate()

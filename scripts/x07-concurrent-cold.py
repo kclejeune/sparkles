@@ -82,7 +82,7 @@ def server(a, prefix=()):
             if proc.poll() is not None:
                 raise RuntimeError(f"server exited with {proc.returncode}, see {log_path}")
             try:
-                urllib.request.urlopen(f"http://127.0.0.1:{a.port}/$/ready", timeout=1).close()
+                urllib.request.urlopen(f"http://127.0.0.1:{a.port}/api/v1/server/ready", timeout=1).close()
                 break
             except OSError:
                 time.sleep(0.05)

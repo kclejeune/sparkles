@@ -2,7 +2,7 @@
 """A stand-in for the sparkles binary in tests of the benchmark runners.
 
 It answers `--version`, `load --create --loc DIR FILE` and `serve ... --loc NAME=DIR --port P`. The
-server answers /$/ready and POST /NAME/sparql with one row, as TSV or as the native JSON
+server answers /api/v1/server/ready and POST /NAME/sparql with one row, as TSV or as the native JSON
 format with `meta.timing.execMs`, and appends one line per query request to requests.tsv
 in its working directory: the binary's IDENTITY, the store it serves, the execution field
 (or "-") and the Accept header. It speaks HTTP/1.1 with kept-alive connections and appends

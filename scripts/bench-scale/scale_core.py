@@ -333,7 +333,7 @@ def _run_comparator(
             "--timeout", str(args.timeout_s),
         ]
         endpoint_url = f"http://127.0.0.1:{port}/bench/sparql"
-        ready_url = f"http://127.0.0.1:{port}/$/ready"
+        ready_url = f"http://127.0.0.1:{port}/api/v1/server/ready"
         extra_fields = None
     elif comp == "oxigraph":
         load_cmd = [tools["bin"], "load", "--location", str(store), "--format", "nt"]

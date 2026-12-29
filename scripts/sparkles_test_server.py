@@ -38,7 +38,7 @@ def wait_for_ready(process, base, log, deadline, *, poll_interval=0.2):
             raise RuntimeError(f"sparkles serve did not become ready; see {log}")
         try:
             with DIRECT_HTTP.open(
-                f"{base}/$/ready", timeout=min(remaining, 1)
+                f"{base}/api/v1/server/ready", timeout=min(remaining, 1)
             ) as response:
                 if response.status == 200 and process.poll() is None:
                     return

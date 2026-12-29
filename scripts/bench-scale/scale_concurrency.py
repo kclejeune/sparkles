@@ -231,7 +231,7 @@ def _eval_sparkles(
     )
     q_url = f"http://127.0.0.1:{port}/bench/sparql"
     u_url = f"http://127.0.0.1:{port}/bench/update"
-    r_url = f"http://127.0.0.1:{port}/$/ready"
+    r_url = f"http://127.0.0.1:{port}/api/v1/server/ready"
     srv = sc.start_managed_server(
         "cc-sparkles", serve_cmd, port, q_url, r_url,
         logs / "cc-serve-sparkles.log",

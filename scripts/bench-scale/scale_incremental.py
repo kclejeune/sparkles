@@ -251,7 +251,7 @@ def _eval_sparkles(cfg: dict[str, Any], args: argparse.Namespace, out_dir: Path,
     base_url = f"http://127.0.0.1:{port}"
     upd_url = f"{base_url}/bench/update"
     sparql_url = f"{base_url}/bench/sparql"
-    ready_url = f"{base_url}/$/ready"
+    ready_url = f"{base_url}/api/v1/server/ready"
     srv = sc.start_managed_server(
         "inc-sparkles", serve_cmd, port, sparql_url, ready_url,
         logs / "inc-serve-sparkles.log",

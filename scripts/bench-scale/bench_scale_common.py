@@ -880,7 +880,7 @@ def start_engine_server(
             *shlex.split(sparkles_args),
         ]
         endpoint = f"http://127.0.0.1:{port}/{dataset_name}/sparql"
-        ready = f"http://127.0.0.1:{port}/$/ready"
+        ready = f"http://127.0.0.1:{port}/api/v1/server/ready"
     elif engine == "qlever":
         idx_dir = workdir / ENGINE_STORE_DIR["qlever"]
         cwd = idx_dir

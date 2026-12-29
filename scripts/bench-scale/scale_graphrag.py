@@ -221,7 +221,7 @@ def _eval_sparkles(
         "--timeout", str(args.timeout_s),
     ]
     endpoint = f"http://127.0.0.1:{port}/bench/sparql"
-    ready = f"http://127.0.0.1:{port}/$/ready"
+    ready = f"http://127.0.0.1:{port}/api/v1/server/ready"
     srv = sc.start_managed_server(
         "graphrag-sparkles", serve_cmd, port, endpoint, ready,
         logs / "graphrag-serve-sparkles.log",

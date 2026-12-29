@@ -22,7 +22,7 @@ sparkles_wait_ready() {
     if [[ -z "$url" ]]; then
       url=$(sparkles_listener "$log")
     fi
-    if [[ -n "$url" ]] && curl --noproxy '*' -fsS --max-time 1 "$url/\$/ready" > /dev/null 2>&1 &&
+    if [[ -n "$url" ]] && curl --noproxy '*' -fsS --max-time 1 "$url/api/v1/server/ready" > /dev/null 2>&1 &&
       kill -0 "$pid" 2> /dev/null; then
       printf '%s\n' "$url"
       return

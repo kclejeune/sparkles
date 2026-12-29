@@ -324,7 +324,7 @@ def _run_comparator(
         ),
         port,
         f"http://127.0.0.1:{port}/bench/sparql",
-        f"http://127.0.0.1:{port}/$/ready",
+        f"http://127.0.0.1:{port}/api/v1/server/ready",
         logs / "stream-serve-sparkles.log",
         memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, allow_uncapped=allow_uncapped,
         disk_paths=[store],

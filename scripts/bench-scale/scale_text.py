@@ -330,7 +330,7 @@ def _run_comparator(
             "--loc", f"bench={store}", "--host", "127.0.0.1", "--port", str(port), "--timeout", str(args.timeout_s),
         ]
         endpoint = f"http://127.0.0.1:{port}/bench/sparql"
-        ready = f"http://127.0.0.1:{port}/$/ready"
+        ready = f"http://127.0.0.1:{port}/api/v1/server/ready"
         queries = SPARKLES_QUERIES
         extra = None
     elif comp == "qlever":

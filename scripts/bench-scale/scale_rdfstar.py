@@ -277,7 +277,7 @@ def _run_comparator(
             ],
             core_pin,
         ),
-        port, f"http://127.0.0.1:{port}/bench/sparql", f"http://127.0.0.1:{port}/$/ready",
+        port, f"http://127.0.0.1:{port}/bench/sparql", f"http://127.0.0.1:{port}/api/v1/server/ready",
         logs / "rdfstar-serve-sparkles.log",
         memory_cap_gb=args.memory_cap_gb, use_systemd=use_systemd, allow_uncapped=args.allow_uncapped, disk_paths=[store],
     )
