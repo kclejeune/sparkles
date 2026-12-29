@@ -793,8 +793,13 @@ mod tests {
             .unwrap();
     }
 
+    /// Verify the internal typed `Cli` parser hides overlapping handlers (`infer`,
+    /// `ontology classify`, `ontology dl-query`) from internal help while still accepting
+    /// them as typed rewrite/routing targets. Public CLI enforcement (accepting only
+    /// `sparkles graph reason ...` and rejecting retired spellings) is tested through
+    /// `dispatch::parse` in `cli::dispatch::tests`.
     #[test]
-    fn hidden_compatibility_aliases_excluded_from_help_but_still_parse() {
+    fn internal_typed_handlers_hidden_from_help_while_parsing_directly() {
         use clap::CommandFactory;
 
         std::thread::Builder::new()
@@ -803,7 +808,7 @@ mod tests {
                 let mut cmd = Cli::command();
                 cmd.build();
 
-                // `infer` is hidden from top-level help while `reason` (with `export`) is visible.
+                // `infer` is hidden from internal typed root help while `reason` (with `export`) is visible.
                 assert!(cmd.find_subcommand("infer").unwrap().is_hide_set());
                 assert!(!cmd.find_subcommand("reason").unwrap().is_hide_set());
                 let root_help = cmd.render_help().to_string();
@@ -826,7 +831,9 @@ mod tests {
                     "reason help missing export: {reason_help}"
                 );
 
-                // Hidden `infer` and `infer export` still parse identically.
+                // Internal typed `infer` and `infer export` handlers still parse for
+                // `dispatch::parse` rewrite targets and direct internal tests (the public
+                // CLI rejects `sparkles infer ...` in `dispatch::parse`).
                 assert!(matches!(
                     Cli::try_parse_from(["sparkles", "infer", "--loc", "db", "--status"])
                         .unwrap()

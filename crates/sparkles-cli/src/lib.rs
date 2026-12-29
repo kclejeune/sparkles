@@ -88,9 +88,9 @@ use std::process::ExitCode;
 ///
 /// # Safety
 ///
-/// For `serve`, `infer` and `reason run` this function sets an option of the allocator that
-/// allocating threads read without synchronization. Call it only during single-threaded process startup, before
-/// any other thread exists that could allocate.
+/// For `serve`, `infer`, `reason run` and `reason export` this function sets an option of
+/// the allocator that allocating threads read without synchronization. Call it only during
+/// single-threaded process startup, before any other thread exists that could allocate.
 pub unsafe fn main(app: Application) -> Result<ExitCode> {
     // a PDF or Office conversion child of a server (spec C18 §7.1.1), before anything
     // else of the binary starts

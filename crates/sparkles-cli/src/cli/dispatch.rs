@@ -1227,12 +1227,125 @@ mod tests {
                 assert_eq!(exp.output, Some(PathBuf::from("derived.nt")));
                 assert!(exp.quiet.quiet);
 
+                let stdout_cli =
+                    parse_line("sparkles graph reason export --store db --output -").unwrap();
+                let crate::Cmd::Reason {
+                    cmd: ReasonCmd::Export(exp),
+                } = stdout_cli.cmd
+                else {
+                    panic!("expected ReasonCmd::Export for stdout");
+                };
+                assert_eq!(exp.output, Some(PathBuf::from("-")));
+                assert!(!exp.count_only);
+
+                // Local `graph reason run` defaults to `auto` and accepts `--check`.
+                let local_run = parse_line("sparkles graph reason run --store db --check").unwrap();
+                let crate::Cmd::Reason { cmd } = local_run.cmd else {
+                    panic!("expected ReasonCmd::Run");
+                };
+                let crate::Cmd::Infer(infer) = cmd.route().unwrap() else {
+                    panic!("expected routed Cmd::Infer");
+                };
+                assert_eq!(infer.args.run.profile.as_deref(), Some("auto"));
+                assert!(infer.args.run.check);
+
+                // Remote `graph reason run` routes through `infer` (server defaults to RDFS)
+                // and rejects `--check`.
+                let remote_run =
+                    parse_line("sparkles graph reason run --server http://localhost --dataset ds")
+                        .unwrap();
+                let crate::Cmd::Infer(remote_infer) = remote_run.cmd else {
+                    panic!("expected remote Cmd::Infer");
+                };
+                assert!(remote_infer.args.run.profile.is_none());
+                assert_eq!(
+                    remote_infer.remote.server.as_deref(),
+                    Some("http://localhost")
+                );
+                assert_eq!(remote_infer.remote.dataset.as_deref(), Some("ds"));
+
+                let remote_check_err = parse_line(
+                    "sparkles graph reason run --server http://localhost --dataset ds --check",
+                )
+                .err()
+                .expect("remote --check must fail")
+                .downcast::<clap::Error>()
+                .expect("expected clap::Error");
+                assert_eq!(remote_check_err.kind(), ErrorKind::ArgumentConflict);
+                assert!(
+                    remote_check_err
+                        .to_string()
+                        .contains("remote materialization does not support --check"),
+                    "unexpected error: {remote_check_err}"
+                );
+
                 for bad in [
                     "sparkles graph reason export --server http://localhost --dataset ds --count-only",
                     "sparkles graph reason export --store db --dry-run --count-only",
                     "sparkles graph reason export --store db",
+                    "sparkles graph reason export --store db --count-only --output derived.nt",
                 ] {
                     assert!(parse_line(bad).is_err(), "{bad}");
+                }
+
+                // Retired and internal-only spellings are rejected on the public CLI surface.
+                for (retired, expected_hint) in [
+                    ("sparkles infer --store db --status", Some("sparkles graph reason")),
+                    (
+                        "sparkles infer export --store db --count-only",
+                        Some("sparkles graph reason"),
+                    ),
+                    (
+                        "sparkles reason export --store db --count-only",
+                        Some("sparkles graph reason"),
+                    ),
+                    ("sparkles graph ontology classify --store db", None),
+                    (
+                        "sparkles graph ontology dl-query ex:Animal --store db",
+                        None,
+                    ),
+                ] {
+                    let err = parse_line(retired)
+                        .err()
+                        .unwrap_or_else(|| panic!("public CLI unexpectedly accepted: {retired}"))
+                        .downcast::<clap::Error>()
+                        .unwrap_or_else(|e| panic!("expected clap::Error for {retired}: {e:#}"));
+                    assert_eq!(err.kind(), ErrorKind::InvalidSubcommand, "{retired}");
+                    if let Some(hint) = expected_hint {
+                        assert!(
+                            err.to_string().contains(hint),
+                            "missing hint {hint:?} for {retired}: {err}"
+                        );
+                    }
+                }
+
+                #[cfg(feature = "ontology")]
+                {
+                    use super::super::commands::ontology::OntologyCmd;
+
+                    let classify_cli =
+                        parse_line("sparkles graph reason classify --store db").unwrap();
+                    let crate::Cmd::Reason { cmd } = classify_cli.cmd else {
+                        panic!("expected ReasonCmd::Classify");
+                    };
+                    assert!(matches!(
+                        cmd.route().unwrap(),
+                        crate::Cmd::Ontology {
+                            cmd: OntologyCmd::Classify(_)
+                        }
+                    ));
+
+                    let dl_cli =
+                        parse_line("sparkles graph reason dl-query ex:Animal --store db").unwrap();
+                    let crate::Cmd::Reason { cmd } = dl_cli.cmd else {
+                        panic!("expected ReasonCmd::DlQuery");
+                    };
+                    assert!(matches!(
+                        cmd.route().unwrap(),
+                        crate::Cmd::Ontology {
+                            cmd: OntologyCmd::DlQuery(_)
+                        }
+                    ));
                 }
 
                 let mut public = surface::command(false);
@@ -1255,10 +1368,23 @@ mod tests {
                     assert!(onto.find_subcommand("classify").is_none());
                     assert!(onto.find_subcommand("dl-query").is_none());
                 }
-                assert!(
-                    surface::search("reason export")
-                        .any(|line| line == "reason export    Use sparkles graph reason export.")
-                );
+                for (term, expected) in [
+                    ("reason export", "reason export    Use sparkles graph reason export."),
+                    ("infer export", "infer export    Use sparkles graph reason export."),
+                    (
+                        "ontology classify",
+                        "ontology classify    Use sparkles graph reason classify.",
+                    ),
+                    (
+                        "ontology dl-query",
+                        "ontology dl-query    Use sparkles graph reason dl-query.",
+                    ),
+                ] {
+                    assert!(
+                        surface::search(term).any(|line| line == expected),
+                        "missing search hint for {term:?}: expected {expected:?}"
+                    );
+                }
             })
             .unwrap()
             .join()

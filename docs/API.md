@@ -13177,7 +13177,10 @@ subset checks, which can exhaust the allowance sooner than monotone contraction.
 finding, or `null` when no support was certified within the allowance, together with
 `justificationComplete`. `justificationsComplete` and `justificationChecks` cover the
 whole report. Diagnostics and supports share one retained snapshot and deadline.
-The CLI adds `--justify` to `graph reason diagnostics` and `graph reason run --check`. Python exposes
+The CLI adds `--justify` to `graph reason diagnostics` for both local and remote
+datasets, and to local `graph reason run --check`. Remote materialization with
+`graph reason run --server` defaults to RDFS when no profile or rules file is supplied
+and rejects `--check`. Python exposes
 `ds.reasoning.justify(target, options=options)`, Node exposes
 `ds.reasoning.justify(target, options)`, and the JVM exposes
 `ds.reasoning().justify(request)`.

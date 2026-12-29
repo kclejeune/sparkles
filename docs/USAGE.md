@@ -1650,13 +1650,17 @@ sparkles dataset clone   --store db --to part --graph default --graph 'http://ex
 
 The `sparkles graph reason` family handles rule materialization, read-only export,
 consistency checks, entailment diffs, explanations, OWL 2 classification and DL queries.
-Running `graph reason run` writes derived facts, using `auto` profile selection when no
-profile or rules file is supplied. Adding `--check` runs consistency diagnostics after
-materialization, and `graph reason diagnostics` checks the current data without writing.
-Read-only saturation with `graph reason export` reports exact derived counts with
-`--count-only` or streams derived N-Triples to `--output` without modifying the database.
-The legacy `sparkles infer` spelling stays wired as a hidden compatibility alias in the
-internal parser, and `sparkles help --search infer` maps its old flags to
+For a local database, `graph reason run` writes derived facts using `auto` profile
+selection when no profile or rules file is supplied, and `--check` runs consistency
+diagnostics after materialization. Remote materialization with `--server` defaults to
+RDFS when no profile or rules file is supplied and rejects `--check`. To check the
+current data without writing, locally or on a server, `graph reason diagnostics` runs
+consistency diagnostics on its own. Read-only saturation with `graph reason export`
+reports exact derived counts with `--count-only` or streams derived N-Triples to
+`--output` without modifying the local database. The public CLI rejects retired
+spellings such as `sparkles infer`, `graph ontology classify` and
+`graph ontology dl-query`, and `sparkles help --search infer` or
+`sparkles help --search ontology` maps the old flags and subcommands to
 `sparkles graph reason`.
 
 ```sh

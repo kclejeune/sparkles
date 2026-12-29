@@ -1499,12 +1499,12 @@ fn term_display(t: &oxrdf::Term) -> String {
     }
 }
 
-/// Read-only `sparkles graph reason export` (and hidden `infer export` / `--count-only`
-/// / `--export FILE|-`): runs full saturation with compact symmetric+transitive
-/// components without writing to the store, reports exact derived counts in `O(N)` RAM,
-/// or streams N-Triples directly. Regular file outputs are written atomically via a
-/// sibling temporary file and renamed; non-regular paths such as FIFOs, `/dev/null`, and
-/// devices are streamed directly.
+/// Read-only `sparkles graph reason export` (and the internal typed `infer export`,
+/// `--count-only` and `--export FILE|-` handlers): runs full saturation with compact
+/// symmetric+transitive components without writing to the store, reports exact derived
+/// counts in `O(N)` RAM, or streams N-Triples directly. Regular file outputs are written
+/// atomically via a sibling temporary file and renamed; non-regular paths such as FIFOs,
+/// `/dev/null`, and devices are streamed directly.
 #[cfg(feature = "reasoning")]
 pub(crate) fn export(args: InferExportArgs, opts: StoreOptions) -> Result<()> {
     use std::io::Write;
