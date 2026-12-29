@@ -580,7 +580,7 @@ fn is_emoji_zwj_component(c: char) -> bool {
 pub(crate) fn visible_width(s: &str) -> usize {
     let mut width = 0;
     let mut chars = s.chars().peekable();
-    let mut has_prev = false;
+    let mut prev_is_emoji = false;
     let mut after_zwj = false;
     let mut in_regional_pair = false;
 
@@ -602,19 +602,19 @@ pub(crate) fn visible_width(s: &str) -> usize {
         let cp = c as u32;
         if (0x1F1E6..=0x1F1FF).contains(&cp) {
             after_zwj = false;
+            prev_is_emoji = false;
             if in_regional_pair {
                 in_regional_pair = false;
             } else {
                 width += 2;
                 in_regional_pair = true;
-                has_prev = true;
             }
             continue;
         }
         in_regional_pair = false;
 
         if c == '\u{200D}' {
-            if has_prev {
+            if prev_is_emoji {
                 after_zwj = true;
             }
             continue;
@@ -622,13 +622,20 @@ pub(crate) fn visible_width(s: &str) -> usize {
 
         if after_zwj && is_emoji_zwj_component(c) {
             after_zwj = false;
+            prev_is_emoji = true;
+            continue;
+        }
+
+        if c.is_control() {
+            after_zwj = false;
+            prev_is_emoji = false;
             continue;
         }
 
         let w = char_display_width(c);
         if w > 0 {
             after_zwj = false;
-            has_prev = true;
+            prev_is_emoji = is_emoji_zwj_component(c);
             width += w;
         }
     }
@@ -1244,6 +1251,8 @@ mod tests {
         assert_eq!(visible_width("👩🏽‍💻"), 2);
         assert_eq!(visible_width("👨‍👩‍👧‍👦"), 2);
         assert_eq!(visible_width("🤷‍♀️"), 2);
+        assert_eq!(visible_width("A\u{200D}🚀"), 3);
+        assert_eq!(visible_width("🚀\u{200D}A"), 3);
         assert_eq!(visible_width("🇺🇸"), 2);
         assert_eq!(visible_width("🇺🇸🇯🇵"), 4);
         assert_eq!(visible_width("👍🏽"), 2);

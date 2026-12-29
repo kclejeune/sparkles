@@ -927,6 +927,27 @@ fn write_local_explain(
     }
 }
 
+/// Escape DEL (`\x7f`) and C1 control characters (`U+0080..=U+009F`) inside already
+/// serialized JSON using valid RFC 8259 `\u00XX` escapes so human terminal output
+/// neutralizes C1 control sequences without corrupting JSON syntax.
+#[cfg(any(feature = "auth", test))]
+fn escape_json_terminal_controls(json: &str) -> String {
+    let needs_escape = |c: char| c == '\x7f' || ('\u{0080}'..='\u{009f}').contains(&c);
+    if !json.chars().any(needs_escape) {
+        return json.to_owned();
+    }
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if needs_escape(c) {
+            use std::fmt::Write as _;
+            let _ = write!(out, "\\u{:04x}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(any(feature = "auth", test))]
 fn write_remote_explain(
     j: &serde_json::Value,
@@ -936,17 +957,25 @@ fn write_remote_explain(
 ) -> Result<()> {
     use crate::cli::style::sanitize_terminal_text;
 
+    let is_text = fmt == "text";
     let style = explain_style_for(None, fmt, style);
-    let algebra = sanitize_terminal_text(j["algebra"].as_str().unwrap_or_default());
-    let plan_pretty = sanitize_terminal_text(&serde_json::to_string_pretty(&j["plan"])?);
+    let raw_algebra = j["algebra"].as_str().unwrap_or_default();
+    let plan_json = serde_json::to_string_pretty(&j["plan"])?;
     if style.is_enabled() {
+        let algebra = sanitize_terminal_text(raw_algebra);
+        let plan_pretty = escape_json_terminal_controls(&plan_json);
         writeln!(out, "{}", style.dim("SPARQL Algebra"))?;
         writeln!(out, "{}\n", style.dim(&algebra))?;
         writeln!(out, "{}", style.bold_accent("SPARQL Plan"))?;
         writeln!(out, "{plan_pretty}")?;
-    } else {
+    } else if is_text {
+        let algebra = sanitize_terminal_text(raw_algebra);
+        let plan_pretty = escape_json_terminal_controls(&plan_json);
         writeln!(out, "{algebra}")?;
         writeln!(out, "{plan_pretty}")?;
+    } else {
+        writeln!(out, "{raw_algebra}")?;
+        writeln!(out, "{plan_json}")?;
     }
     Ok(())
 }
@@ -1357,7 +1386,11 @@ mod tests {
             );
             assert!(stripped.contains("\\u{1b}[31mred"));
             assert!(stripped.contains("\\u{9b}31m"));
-            assert!(stripped.contains("\\u{9b}1m"));
+            assert!(stripped.contains("\\u009b1m"));
+            let plan_start = stripped.find("\n{\n").expect("plan JSON object") + 1;
+            let parsed_plan: serde_json::Value =
+                serde_json::from_str(&stripped[plan_start..]).unwrap();
+            assert_eq!(parsed_plan, remote_doc["plan"]);
         }
 
         let snap = Store::in_memory(StoreOptions::default()).snapshot();
@@ -1405,5 +1438,34 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
         assert_eq!(parsed["plan"]["operator"], "Filter\x1b[31m");
         assert_eq!(parsed["plan"]["description"], plan.description);
+    }
+
+    #[test]
+    fn remote_explain_json_preserves_valid_json_with_c1_controls() {
+        use crate::cli::style::Style;
+
+        let remote_doc = json!({
+            "algebra": "(bgp (triple ?s <urn:p> ?o))",
+            "plan": {
+                "operator": "Scan\u{009b}1m",
+                "description": "val\x1b]0;title\x07\u{009b}31m"
+            }
+        });
+        let expected_plan_json = serde_json::to_string_pretty(&remote_doc["plan"]).unwrap();
+
+        for style in [Style::plain(), Style::styled()] {
+            let mut buf = Vec::new();
+            write_remote_explain(&remote_doc, "json", style, &mut buf).unwrap();
+            let rendered = String::from_utf8(buf).unwrap();
+            let plan_part = rendered
+                .strip_prefix("(bgp (triple ?s <urn:p> ?o))\n")
+                .expect("algebra prefix")
+                .trim_end_matches('\n');
+            assert_eq!(plan_part, expected_plan_json);
+            assert!(!plan_part.contains("\\u{9b}"));
+            let parsed: serde_json::Value = serde_json::from_str(plan_part).unwrap();
+            assert_eq!(parsed, remote_doc["plan"]);
+            assert_eq!(parsed["operator"], "Scan\u{009b}1m");
+        }
     }
 }

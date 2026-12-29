@@ -78,7 +78,7 @@ pub(super) fn run(cmd: GateCmd, opts: StoreOptions, actor: &crate::audit::Actor)
                 }
                 None => remote(&target, "GET", &name, "", None)?,
             };
-            print(&j, &format, print_suites)
+            print(&j, &format, write_suites)
         }
         GateCmd::Set {
             target,
@@ -105,7 +105,7 @@ pub(super) fn run(cmd: GateCmd, opts: StoreOptions, actor: &crate::audit::Actor)
                     Some(&json!({ "suites": suites })),
                 )?,
             };
-            print(&j, &format, print_suites)
+            print(&j, &format, write_suites)
         }
         GateCmd::Runs {
             target,
@@ -130,7 +130,7 @@ pub(super) fn run(cmd: GateCmd, opts: StoreOptions, actor: &crate::audit::Actor)
                     )?
                 }
             };
-            print(&j, &format, print_runs)
+            print(&j, &format, write_runs)
         }
     }
 }
@@ -226,18 +226,47 @@ fn remote(target: &Target, method: &str, name: &str, rest: &str, body: Option<&J
     Err(refusal(status, &text))
 }
 
+/// Format the error of a refused request, with the server's code when its body gives one.
+///
+/// When `structured` is false, server-provided error codes, error messages, and fallback
+/// response bodies have terminal control sequences neutralized. When `structured` is true,
+/// raw strings are preserved unchanged for JSON output.
+#[cfg(feature = "auth")]
+fn refusal_message(status: reqwest::StatusCode, body: &str, structured: bool) -> String {
+    let j: J = serde_json::from_str(body).unwrap_or_default();
+    let clean_code = |s: &str| {
+        if structured {
+            s.to_owned()
+        } else {
+            crate::cli::style::sanitize_inline(s)
+        }
+    };
+    let clean_text = |s: &str| {
+        if structured {
+            s.to_owned()
+        } else {
+            crate::cli::style::sanitize_terminal_text(s)
+        }
+    };
+    match (j["code"].as_str(), j["error"].as_str()) {
+        (Some(code), Some(error)) => {
+            format!("{status}: {}: {}", clean_code(code), clean_text(error))
+        }
+        (None, Some(error)) => format!("{status}: {}", clean_text(error)),
+        _ => {
+            let excerpt: String = body.trim().chars().take(300).collect();
+            format!("{status}: {}", clean_text(&excerpt))
+        }
+    }
+}
+
 /// The error of a refused request, with the server's code when its body gives one.
 #[cfg(feature = "auth")]
 pub(super) fn refusal(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
-    let j: J = serde_json::from_str(body).unwrap_or_default();
-    match (j["code"].as_str(), j["error"].as_str()) {
-        (Some(code), Some(error)) => anyhow::anyhow!("{status}: {code}: {error}"),
-        (None, Some(error)) => anyhow::anyhow!("{status}: {error}"),
-        _ => anyhow::anyhow!(
-            "{status}: {}",
-            body.trim().chars().take(300).collect::<String>()
-        ),
-    }
+    anyhow::anyhow!(
+        "{}",
+        refusal_message(status, body, crate::cli::report::structured())
+    )
 }
 
 #[cfg(not(feature = "auth"))]
@@ -245,21 +274,31 @@ fn remote(_: &Target, _: &str, _: &str, _: &str, _: Option<&J>) -> Result<J> {
     crate::cli::common::remote_unavailable()
 }
 
-fn print(j: &J, format: &str, text: fn(&J)) -> Result<()> {
+fn print_to<W: std::io::Write>(
+    w: &mut W,
+    j: &J,
+    format: &str,
+    text: impl FnOnce(&mut W, &J) -> std::io::Result<()>,
+) -> Result<()> {
     if format == "json" {
-        println!("{}", serde_json::to_string_pretty(j)?);
+        serde_json::to_writer_pretty(&mut *w, j)?;
+        writeln!(w)?;
     } else {
-        text(j);
+        text(w, j)?;
     }
     Ok(())
 }
 
-fn str_of(j: &J) -> &str {
-    j.as_str().unwrap_or_default()
+fn print(
+    j: &J,
+    format: &str,
+    text: impl FnOnce(&mut std::io::StdoutLock<'static>, &J) -> std::io::Result<()>,
+) -> Result<()> {
+    print_to(&mut std::io::stdout().lock(), j, format, text)
 }
 
-fn print_suites(j: &J) {
-    let _ = write_suites(&mut std::io::stdout().lock(), j);
+fn str_of(j: &J) -> &str {
+    j.as_str().unwrap_or_default()
 }
 
 fn write_suites(w: &mut impl std::io::Write, j: &J) -> std::io::Result<()> {
@@ -283,10 +322,6 @@ fn write_suites(w: &mut impl std::io::Write, j: &J) -> std::io::Result<()> {
         )?;
     }
     Ok(())
-}
-
-fn print_runs(j: &J) {
-    let _ = write_runs(&mut std::io::stdout().lock(), j);
 }
 
 fn write_runs(w: &mut impl std::io::Write, j: &J) -> std::io::Result<()> {
@@ -375,5 +410,78 @@ mod tests {
         assert!(!runs_text.contains('\x1b'));
         assert!(!runs_text.contains('\x07'));
         assert!(!runs_text.contains('\u{9b}'));
+    }
+
+    #[cfg(feature = "auth")]
+    #[test]
+    fn refusal_sanitizes_control_sequences_for_human_output_and_preserves_structured() {
+        let status = reqwest::StatusCode::FORBIDDEN;
+
+        let coded_json = json!({
+            "code": "gate-failed\x1b[31m\nspoof",
+            "error": "denied\x1b]0;pwn\x07\u{9b}31m"
+        })
+        .to_string();
+        let human_coded = refusal(status, &coded_json).to_string();
+        assert!(!human_coded.contains('\x1b'));
+        assert!(!human_coded.contains('\x07'));
+        assert!(!human_coded.contains('\u{9b}'));
+        assert!(!human_coded.contains('\n'));
+        assert!(human_coded.contains("\\u{1b}[31m"));
+        assert!(human_coded.contains("\\u{9b}31m"));
+
+        let structured_coded = refusal_message(status, &coded_json, true);
+        assert!(structured_coded.contains("gate-failed\x1b[31m\nspoof"));
+        assert!(structured_coded.contains("denied\x1b]0;pwn\x07\u{9b}31m"));
+
+        let error_only_json = json!({
+            "error": "blocked\x1b[31m\u{9b}1m"
+        })
+        .to_string();
+        let human_error_only = refusal(status, &error_only_json).to_string();
+        assert!(!human_error_only.contains('\x1b'));
+        assert!(!human_error_only.contains('\u{9b}'));
+        assert!(human_error_only.contains("\\u{1b}[31m"));
+        assert!(human_error_only.contains("\\u{9b}1m"));
+        assert!(refusal_message(status, &error_only_json, true).contains("\x1b[31m\u{9b}1m"));
+
+        let raw_body = "  <html>\x1b[31mForbidden\x1b]0;title\x07\u{9b}2J</html>  ";
+        let human_raw = refusal(status, raw_body).to_string();
+        assert!(!human_raw.contains('\x1b'));
+        assert!(!human_raw.contains('\x07'));
+        assert!(!human_raw.contains('\u{9b}'));
+        assert!(human_raw.contains("\\u{1b}[31mForbidden"));
+        assert!(human_raw.contains("\\u{9b}2J"));
+
+        let structured_raw = refusal_message(status, raw_body, true);
+        assert!(structured_raw.contains("\x1b[31mForbidden\x1b]0;title\x07\u{9b}2J"));
+    }
+
+    #[test]
+    fn gate_print_propagates_writer_errors() {
+        struct FailingWriter;
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "write failed",
+                ))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let suites_doc = json!({ "branch": "main", "suites": [] });
+        let err = print_to(&mut FailingWriter, &suites_doc, "text", write_suites).unwrap_err();
+        assert!(err.to_string().contains("write failed"));
+
+        let runs_doc = json!({ "branch": "main", "runs": [] });
+        let err = print_to(&mut FailingWriter, &runs_doc, "text", write_runs).unwrap_err();
+        assert!(err.to_string().contains("write failed"));
+
+        let err = print_to(&mut FailingWriter, &suites_doc, "json", write_suites).unwrap_err();
+        assert!(err.to_string().contains("write failed"));
     }
 }
