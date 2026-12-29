@@ -151,6 +151,7 @@
         <ProofFlowDiagram
           justification={{
             facts: support.facts,
+            incomplete: search.complete === false,
             ...targetMeta,
           }}
           {syntax}

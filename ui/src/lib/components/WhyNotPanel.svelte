@@ -115,7 +115,19 @@
               </p>{/if}
             <details>
               <summary>Verified derivation</summary>
-              <ProofTree tree={h.tree} {prefixes} {onopen} root />
+              <ProofTree
+                tree={h.tree}
+                {prefixes}
+                {onopen}
+                flowOptions={{
+                  hypothetical: true,
+                  heading: `Hypothesis ${i + 1}: ${h.missing.length} missing fact${h.missing.length === 1 ? '' : 's'}`,
+                  inconsistent: h.inconsistent,
+                  consistencyComplete: h.consistencyComplete,
+                  incompleteSearch: result.complete === false,
+                }}
+                root
+              />
             </details>
           </details>
         {/each}

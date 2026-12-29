@@ -306,6 +306,24 @@ fn write_text_report(
 }
 
 #[cfg(feature = "shacl")]
+fn shacl_absent_value_label(constraint_raw: &str) -> Option<&'static str> {
+    let local = constraint_raw
+        .trim_matches(|c| c == '<' || c == '>')
+        .rsplit(['#', '/', ':'])
+        .next()
+        .unwrap_or(constraint_raw);
+    match local {
+        "MinCountConstraintComponent"
+        | "QualifiedMinCountConstraintComponent"
+        | "HasValueConstraintComponent" => Some("(missing)"),
+        "MaxCountConstraintComponent" | "QualifiedMaxCountConstraintComponent" => {
+            Some("(too many)")
+        }
+        _ => None,
+    }
+}
+
+#[cfg(feature = "shacl")]
 #[allow(clippy::too_many_arguments)]
 fn write_shacl_trace(
     out: &mut impl Write,
@@ -322,6 +340,7 @@ fn write_shacl_trace(
     let focus = sanitize_inline(&diagnostic.compact(focus_raw));
     let path = path_raw.map(|p| sanitize_inline(&diagnostic.compact(p)));
     let value = value_raw.map(|v| sanitize_inline(&diagnostic.compact(v)));
+    let absent_label = shacl_absent_value_label(constraint_raw);
     let constraint = sanitize_inline(&diagnostic.compact(constraint_raw));
     let mark = match severity {
         "Warning" => "⚠",
@@ -332,7 +351,10 @@ fn write_shacl_trace(
     if !style.is_enabled() {
         let arrow = match (&path, &value) {
             (Some(p), Some(v)) => format!("{focus} ──{p}──▶ {v}"),
-            (Some(p), None) => format!("{focus} ──{p}──▶ (missing)"),
+            (Some(p), None) => match absent_label {
+                Some(lbl) => format!("{focus} ──{p}──▶ {lbl}"),
+                None => format!("{focus} ──{p}"),
+            },
             (None, Some(v)) => format!("{focus} ──▶ {v}"),
             (None, None) => focus,
         };
@@ -348,14 +370,22 @@ fn write_shacl_trace(
             style.dim("──▶"),
             style.code(v)
         ),
-        (Some(p), None) => format!(
-            "{} {}{}{} {}",
-            style.bold(&focus),
-            style.dim("──"),
-            style.accent(p),
-            style.dim("──▶"),
-            style.dim("(missing)")
-        ),
+        (Some(p), None) => match absent_label {
+            Some(lbl) => format!(
+                "{} {}{}{} {}",
+                style.bold(&focus),
+                style.dim("──"),
+                style.accent(p),
+                style.dim("──▶"),
+                style.dim(lbl)
+            ),
+            None => format!(
+                "{} {}{}",
+                style.bold(&focus),
+                style.dim("──"),
+                style.accent(p)
+            ),
+        },
         (None, Some(v)) => format!(
             "{} {} {}",
             style.bold(&focus),
@@ -848,6 +878,84 @@ mod shacl_cli_tests {
                 "└─ trace  ex:alice ──ex:age──▶ \"not-a-number\"  ✗ sh:DatatypeConstraintComponent"
             ),
             "{styled}"
+        );
+    }
+
+    #[cfg(feature = "shacl")]
+    #[test]
+    fn shacl_trace_distinguishes_min_count_max_count_and_other_valueless_constraints() {
+        use crate::cli::style::{Style, strip_ansi};
+        use oxrdf::{NamedNode, Term};
+
+        let mk_result = |component: &str| sparkles_shacl::ValidationResult {
+            focus_node: Term::NamedNode(NamedNode::new_unchecked("http://example.org/alice")),
+            result_path: Some(sparkles_shacl::PropertyPath::Predicate(
+                NamedNode::new_unchecked("http://example.org/tag"),
+            )),
+            value: None,
+            source_shape: Term::NamedNode(NamedNode::new_unchecked(
+                "http://example.org/PersonShape",
+            )),
+            source_constraint_component: NamedNode::new_unchecked(format!(
+                "http://www.w3.org/ns/shacl#{component}"
+            )),
+            source_constraint: None,
+            severity: NamedNode::new_unchecked("http://www.w3.org/ns/shacl#Violation"),
+            messages: vec![],
+            details: vec![],
+        };
+        let report = sparkles_shacl::ValidationReport {
+            conforms: false,
+            results: vec![
+                mk_result("MinCountConstraintComponent"),
+                mk_result("MaxCountConstraintComponent"),
+                mk_result("ClosedConstraintComponent"),
+            ],
+        };
+        let prefixes = [("ex".to_string(), "http://example.org/".to_string())];
+
+        let mut plain_buf = Vec::new();
+        write_text_report(&mut plain_buf, &report, prefixes.clone(), Style::plain()).unwrap();
+        let plain = String::from_utf8(plain_buf).unwrap();
+        assert!(
+            plain.contains(
+                "trace  ex:alice ──ex:tag──▶ (missing)  ✗ sh:MinCountConstraintComponent"
+            ),
+            "{plain}"
+        );
+        assert!(
+            plain.contains(
+                "trace  ex:alice ──ex:tag──▶ (too many)  ✗ sh:MaxCountConstraintComponent"
+            ),
+            "{plain}"
+        );
+        assert!(
+            !plain.contains("(missing)  ✗ sh:MaxCountConstraintComponent"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("trace  ex:alice ──ex:tag  ✗ sh:ClosedConstraintComponent"),
+            "{plain}"
+        );
+
+        let mut styled_buf = Vec::new();
+        write_text_report(&mut styled_buf, &report, prefixes, Style::styled()).unwrap();
+        let stripped = strip_ansi(&String::from_utf8(styled_buf).unwrap());
+        assert!(
+            stripped.contains(
+                "└─ trace  ex:alice ──ex:tag──▶ (missing)  ✗ sh:MinCountConstraintComponent"
+            ),
+            "{stripped}"
+        );
+        assert!(
+            stripped.contains(
+                "└─ trace  ex:alice ──ex:tag──▶ (too many)  ✗ sh:MaxCountConstraintComponent"
+            ),
+            "{stripped}"
+        );
+        assert!(
+            stripped.contains("└─ trace  ex:alice ──ex:tag  ✗ sh:ClosedConstraintComponent"),
+            "{stripped}"
         );
     }
 }

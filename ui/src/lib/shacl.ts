@@ -67,6 +67,29 @@ export function shapesPrefixes(text: string, syntax: ShaclSyntax): Record<string
   return out;
 }
 
+/**
+ * Determine trace-strip display guidance when a SHACL validation result has no offending value.
+ * Only genuine missing-value constraints (`MinCount`, `QualifiedMinCount`, `HasValue`) render as
+ * `(missing)`; `MaxCount` / `QualifiedMaxCount` render as `(too many)` and all other constraints
+ * omit the placeholder.
+ */
+export function shaclTraceAbsence(component: string): {
+  value: string | null;
+  missingValue: boolean;
+} {
+  const norm = component
+    .replace(/^.*[#/:]/, '')
+    .replace(/ConstraintComponent$/i, '')
+    .toLowerCase();
+  if (norm === 'mincount' || norm === 'qualifiedmincount' || norm === 'hasvalue') {
+    return { value: null, missingValue: true };
+  }
+  if (norm === 'maxcount' || norm === 'qualifiedmaxcount') {
+    return { value: '(too many)', missingValue: false };
+  }
+  return { value: null, missingValue: false };
+}
+
 /** The example shapes of a new SHACLC editor (the Turtle example, in SHACLC). */
 export const DEFAULT_SHACLC = `PREFIX foaf: <http://xmlns.com/foaf/0.1/>
 PREFIX ex:   <http://example.org/>

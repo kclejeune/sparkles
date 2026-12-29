@@ -1,9 +1,10 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { SupportFact, Term } from './api';
+import type { ShexReport, SupportFact, Term } from './api';
 import JustificationPanel from './components/JustificationPanel.svelte';
 import ProofFlowDiagram from './components/ProofFlowDiagram.svelte';
 import ProofTree from './components/ProofTree.svelte';
+import ShexResults from './components/ShexResults.svelte';
 import ValidationTraceStrip from './components/ValidationTraceStrip.svelte';
 import WhyNotPanel from './components/WhyNotPanel.svelte';
 import WhyPanel from './components/WhyPanel.svelte';
@@ -13,8 +14,11 @@ import {
   buildJustificationFlow,
   computeActivePath,
   flowToMermaid,
+  layoutFlowGraph,
+  wrapLabel,
 } from './proof-flow';
 import { RDF_TYPE, WELL_KNOWN } from './rdf';
+import { shaclTraceAbsence } from './shacl';
 import type { Derivation, WhyTriple } from './why';
 
 const EX = 'http://example.org/';
@@ -89,8 +93,9 @@ it('toggles ProofTree between Tree and interactive Flow DAG views', () => {
   expect(target.querySelector('ul[aria-label="Derivation"]')).toBeNull();
   const flow = target.querySelector('[data-testid="proof-flow"]')!;
   expect(flow).not.toBeNull();
-  const svg = flow.querySelector('svg[role="img"]')!;
+  const svg = flow.querySelector('svg[role="group"]')!;
   expect(svg).not.toBeNull();
+  expect(flow.querySelector('svg[role="img"]')).toBeNull();
   expect(svg.getAttribute('aria-label')).toContain('Proof flow for tom is an Animal');
   expect(flow.querySelectorAll('[data-node-kind="asserted"]')).toHaveLength(3);
   expect(flow.querySelectorAll('[data-node-kind="rule"]')).toHaveLength(2);
@@ -402,4 +407,340 @@ it('renders missing-value placeholder on ValidationTraceStrip when value is abse
 
   const strip = target.querySelector('[data-testid="validation-trace-strip"]')!;
   expect(text(strip)).toBe('ex:bob → ex:name → (missing) ⚠ sh:minCount');
+});
+
+it('preserves single-hypothesis whyNot, inconsistency, incomplete search, and stale/partial metadata in Mermaid export', async () => {
+  const missingFact = t('tom', RDF_TYPE, 'Cat');
+  const missingLeaf = leaf(missingFact, { missing: true, graph: undefined });
+  const hypothesisTree = sco('tom', 'Cat', 'Animal', missingLeaf);
+
+  // Single-hypothesis whyNot via WhyNotPanel with inconsistency + incomplete search
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () =>
+      Response.json({
+        mode: 'whyNot',
+        entailed: false,
+        commit: 5,
+        complete: false,
+        rules: [],
+        hypotheses: [
+          {
+            missing: [missingFact],
+            placeholders: [],
+            tree: hypothesisTree,
+            inconsistent: true,
+          },
+        ],
+      }),
+    ),
+  );
+
+  component = mount(WhyNotPanel, {
+    target,
+    props: { ds: 'org', subject: iri('tom'), prefixes },
+  });
+  flushSync();
+
+  const valInput = target.querySelector<HTMLInputElement>('input[aria-label="Why not value"]')!;
+  valInput.value = 'ex:Animal';
+  valInput.dispatchEvent(new Event('input', { bubbles: true }));
+  flushSync();
+  target
+    .querySelector('form')!
+    .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+
+  await vi.waitFor(() => {
+    flushSync();
+    expect(target.querySelector('[data-testid="proof-view-toggle"]')).not.toBeNull();
+  });
+
+  clickButton('Flow');
+  const flowEl = target.querySelector('[data-testid="proof-flow"]')!;
+  const mmd = flowEl.getAttribute('data-mermaid') ?? '';
+  expect(mmd).toContain('subgraph H1["Hypothesis 1: 1 missing fact"]');
+  expect(mmd).toContain('? Hypothetical:');
+  expect(mmd).toContain(':::hypothetical');
+  expect(mmd).not.toContain('✓');
+  expect(mmd).toContain('Inconsistency warning');
+  expect(mmd).toContain('Search incomplete');
+  expect(flowEl.querySelector('[data-node-kind="hypothetical"]')).not.toBeNull();
+  expect(flowEl.querySelector('[data-node-kind="conclusion"]')).toBeNull();
+
+  // Stale & partial why explanation in Mermaid export
+  const staleGraph = buildDerivationFlow(chain(), 'plain', prefixes, {
+    stale: true,
+    partial: true,
+    partialReason: 'timeout',
+    readAtHead: true,
+  });
+  const staleMmd = flowToMermaid(staleGraph);
+  expect(staleMmd).toContain('Partial derivation: timeout');
+  expect(staleMmd).toContain('Stale inferences');
+  expect(staleMmd).toContain('History fallback');
+  expect(staleMmd).toContain(':::warning');
+
+  // Incomplete justification in Mermaid export
+  const incompleteJust = buildJustificationFlow(
+    {
+      facts: [{ triple: [iri('a'), iri(RDF_TYPE), iri('A')], graph: 'default', role: 'assertion' }],
+      targetLabel: '✗ cax-dw at ex:a',
+      incomplete: true,
+    },
+    'plain',
+    prefixes,
+  );
+  expect(flowToMermaid(incompleteJust)).toContain('Support search incomplete');
+});
+
+it('resolves cross-tree shared premises and labels unavailable shared IDs explicitly', () => {
+  const sharedPremise = sco('tom', 'Cat', 'Pet', leaf(t('tom', RDF_TYPE, 'Cat')));
+  const tree1: Derivation = {
+    id: 1,
+    triple: t('tom', RDF_TYPE, 'Animal'),
+    kind: 'derived',
+    depth: 2,
+    rule: { name: 'cax-sco', profile: 'owl-rl' },
+    premises: [leaf(t('Pet', SUB, 'Animal')), sharedPremise],
+  };
+  const sharedRef: Derivation = {
+    id: sharedPremise.id,
+    triple: sharedPremise.triple,
+    kind: 'derived',
+    depth: 0,
+    shared: true,
+    premises: [],
+  };
+  const tree2: Derivation = {
+    id: 20,
+    triple: t('tom', RDF_TYPE, 'Animal'),
+    kind: 'derived',
+    depth: 2,
+    rule: { name: 'custom-alt', profile: 'custom' },
+    premises: [leaf(t('Pet', 'alias', 'Animal')), sharedRef],
+  };
+
+  // With sharedTrees from the full answer, tree2 resolves the shared premise with its rule & leaves.
+  const resolved = buildDerivationFlow(tree2, 'plain', prefixes, { sharedTrees: [tree1, tree2] });
+  expect(resolved.nodes.some((n) => n.kind === 'shared')).toBe(false);
+  expect(resolved.nodes.some((n) => n.kind === 'asserted' && n.label === 'tom is a Cat')).toBe(
+    true,
+  );
+
+  // Without sharedTrees (referenced shared ID unavailable), emits explicit shared ref node, not ordinary derived.
+  const unresolved = buildDerivationFlow(tree2, 'plain', prefixes);
+  const sharedNode = unresolved.nodes.find((n) => n.kind === 'shared');
+  expect(sharedNode).toBeDefined();
+  expect(sharedNode?.badge).toBe('shared ref (*)');
+  expect(sharedNode?.dashed).toBe(true);
+  expect(unresolved.nodes.some((n) => n.kind === 'derived' && n.label === 'tom is a Pet')).toBe(
+    false,
+  );
+  expect(flowToMermaid(unresolved)).toContain(':::shared');
+});
+
+it('bounds every wrapped SVG text line and long badge while keeping full text in title and aria-label', () => {
+  const longIri = `<http://example.org/${'segment/'.repeat(12)}ResourceName>`;
+  const wrapped = wrapLabel(`a ${longIri} tail`, 34, 3);
+  expect(wrapped.length).toBeLessThanOrEqual(3);
+  for (const line of wrapped) {
+    expect(line.length).toBeLessThanOrEqual(34);
+  }
+
+  const longGraph = `http://example.org/${'very-long-graph-segment/'.repeat(5)}g`;
+  const longLeaf = leaf(
+    t(`http://example.org/${'long-subject/'.repeat(6)}alice`, RDF_TYPE, 'Cat'),
+    { graph: longGraph },
+  );
+  const longTree = sco('tom', 'Cat', 'Animal', longLeaf);
+  const graph = buildDerivationFlow(longTree, 'raw', prefixes);
+  const layout = layoutFlowGraph(graph);
+  for (const node of layout.nodes) {
+    const maxChars = node.pill ? 28 : 34;
+    expect(node.badgeText.length).toBeLessThanOrEqual(maxChars);
+    for (const line of node.lines) {
+      expect(line.length).toBeLessThanOrEqual(maxChars);
+    }
+  }
+
+  component = mount(ProofFlowDiagram, {
+    target,
+    props: { tree: longTree, syntax: 'raw', prefixes },
+  });
+  flushSync();
+
+  const assertedNode = [
+    ...target.querySelectorAll<SVGGElement>('[data-node-kind="asserted"]'),
+  ].find((el) => (el.getAttribute('aria-label') ?? '').includes('very-long-graph-segment'))!;
+  expect(assertedNode).toBeDefined();
+  const renderedBadge = text(assertedNode.querySelector('.node-badge'));
+  expect(renderedBadge.length).toBeLessThanOrEqual(34);
+  expect(renderedBadge.endsWith('…')).toBe(true);
+  expect(assertedNode.querySelector('title')?.textContent).toContain(longGraph);
+  expect(assertedNode.getAttribute('aria-label')).toContain('long-subject');
+});
+
+it('handles unavailable and rejected clipboard cleanly and cleans up timers on unmount', async () => {
+  vi.useFakeTimers();
+  try {
+    // 1. Clipboard unavailable
+    vi.stubGlobal('navigator', {});
+    const tree = sco('tom', 'Cat', 'Animal', leaf(t('tom', RDF_TYPE, 'Cat')));
+    component = mount(ProofFlowDiagram, {
+      target,
+      props: { tree, syntax: 'plain', prefixes },
+    });
+    flushSync();
+
+    const btn = target.querySelector<HTMLButtonElement>('[data-testid="copy-mermaid"]')!;
+    btn.click();
+    await Promise.resolve();
+    flushSync();
+
+    expect(btn.getAttribute('data-copy-state')).toBe('failed');
+    expect(text(btn)).toBe('Copy failed');
+    expect(text(btn)).not.toContain('Copied');
+    expect(text(target.querySelector('[data-testid="copy-status"]'))).toContain('Copy failed');
+
+    await unmount(component);
+    component = undefined;
+    expect(vi.getTimerCount()).toBe(0);
+
+    // 2. Clipboard writeText rejects
+    const writeText = vi.fn(async () => {
+      throw new Error('denied');
+    });
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    component = mount(ProofFlowDiagram, {
+      target,
+      props: { tree, syntax: 'plain', prefixes },
+    });
+    flushSync();
+
+    const btn2 = target.querySelector<HTMLButtonElement>('[data-testid="copy-mermaid"]')!;
+    btn2.click();
+    await vi.waitFor(() => {
+      expect(writeText).toHaveBeenCalledTimes(1);
+    });
+    await Promise.resolve();
+    flushSync();
+
+    expect(btn2.getAttribute('data-copy-state')).toBe('failed');
+    expect(text(btn2)).toBe('Copy failed');
+    expect(text(target.querySelector('[data-testid="copy-status"]'))).toContain('Copy failed');
+
+    await unmount(component);
+    component = undefined;
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('exposes interactive SVG flow nodes without conflicting role="img" ancestor', () => {
+  const tree = sco('tom', 'Cat', 'Animal', leaf(t('tom', RDF_TYPE, 'Cat')));
+  component = mount(ProofFlowDiagram, {
+    target,
+    props: { tree, syntax: 'plain', prefixes },
+  });
+  flushSync();
+
+  const flow = target.querySelector('[data-testid="proof-flow"]')!;
+  expect(flow.querySelector('[role="img"] [role="button"]')).toBeNull();
+  expect(flow.querySelector('svg[role="img"]')).toBeNull();
+
+  const svg = flow.querySelector('svg.flow-svg')!;
+  expect(svg.getAttribute('role')).toBe('group');
+  expect(svg.getAttribute('aria-label')).toContain('Proof flow for');
+  const descId = svg.getAttribute('aria-describedby');
+  expect(descId).toBeTruthy();
+  expect(svg.querySelector(`desc#${CSS.escape(descId!)}`)).not.toBeNull();
+
+  const buttons = [...svg.querySelectorAll('[role="button"]')];
+  expect(buttons.length).toBeGreaterThanOrEqual(4);
+  for (const btn of buttons) {
+    expect(btn.getAttribute('tabindex')).toBe('0');
+    expect(btn.getAttribute('aria-pressed')).toBe('false');
+    expect(btn.getAttribute('aria-label')).toBeTruthy();
+  }
+});
+
+it('renders accurate SHACL/ShEx cardinality trace guidance without mislabeling maxCount as missing', () => {
+  // SHACL case-insensitive MinCount / MaxCount helper
+  expect(shaclTraceAbsence('MinCount')).toEqual({ value: null, missingValue: true });
+  expect(shaclTraceAbsence('minCount')).toEqual({ value: null, missingValue: true });
+  expect(shaclTraceAbsence('MinCountConstraintComponent')).toEqual({
+    value: null,
+    missingValue: true,
+  });
+  expect(shaclTraceAbsence('MaxCount')).toEqual({ value: '(too many)', missingValue: false });
+  expect(shaclTraceAbsence('QualifiedMaxCount')).toEqual({
+    value: '(too many)',
+    missingValue: false,
+  });
+  expect(shaclTraceAbsence('Datatype')).toEqual({ value: null, missingValue: false });
+
+  // ShEx results: excessive cardinality vs zero-count missing cardinality
+  const report: ShexReport = {
+    conforms: false,
+    counts: { conformant: 0, nonconformant: 2 },
+    millis: 3,
+    warnings: [],
+    results: [
+      {
+        node: iri('alice'),
+        shape: iri('MaxOne'),
+        status: 'nonconformant',
+        reason: 'too many tags',
+        appinfo: {
+          failures: [
+            {
+              kind: 'cardinality',
+              predicate: `${EX}tag`,
+              inverse: false,
+              min: 0,
+              max: 1,
+              count: 3,
+            },
+          ],
+        },
+      },
+      {
+        node: iri('bob'),
+        shape: iri('NeedOne'),
+        status: 'nonconformant',
+        reason: 'missing tag',
+        appinfo: {
+          failures: [
+            {
+              kind: 'cardinality',
+              predicate: `${EX}tag`,
+              inverse: false,
+              min: 1,
+              max: 1,
+              count: 0,
+            },
+          ],
+        },
+      },
+    ],
+  };
+
+  component = mount(ShexResults, {
+    target,
+    props: { report, prefixes, explore: (u) => `/explore?iri=${encodeURIComponent(u)}` },
+  });
+  flushSync();
+
+  const toggles = [...target.querySelectorAll<HTMLButtonElement>('button.toggle')];
+  expect(toggles).toHaveLength(2);
+  toggles[0].click();
+  toggles[1].click();
+  flushSync();
+
+  const strips = [...target.querySelectorAll('[data-testid="validation-trace-strip"]')];
+  expect(strips).toHaveLength(2);
+  expect(text(strips[0])).toContain('(too many: 3/1)');
+  expect(text(strips[0])).not.toContain('(missing)');
+  expect(text(strips[1])).toContain('(missing)');
 });

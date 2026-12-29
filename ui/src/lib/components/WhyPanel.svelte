@@ -336,6 +336,15 @@
           {onopen}
           {expanding}
           onexpand={expandRef}
+          flowOptions={{
+            sharedTrees: trees,
+            stale: explanation?.stale,
+            staleMessage: stale,
+            partial: explanation?.partial,
+            partialReason: explanation?.reason,
+            readAtHead: explanation?.readAtHead,
+            more: explanation?.more,
+          }}
           bind:chosen
           bind:view
         />

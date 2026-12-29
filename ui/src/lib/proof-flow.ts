@@ -25,11 +25,40 @@ export type FlowNodeKind =
   | 'builtin'
   | 'derived'
   | 'conclusion'
+  | 'hypothetical'
   | 'ref'
+  | 'shared'
   | 'unexplained'
   | 'tbox'
   | 'abox'
-  | 'finding';
+  | 'finding'
+  | 'warning';
+
+export type FlowNotice = {
+  level: 'warning' | 'error' | 'info';
+  text: string;
+};
+
+export type DerivationFlowOptions = {
+  missingLabel?: string;
+  /** Mark this flow as hypothetical (e.g. --why-not); never renders ✓ conclusion. */
+  hypothetical?: boolean;
+  /** Optional heading / Mermaid subgraph title (e.g. "Hypothesis 1: 1 missing fact"). */
+  heading?: string;
+  /** All trees from the same explanation answer so cross-tree shared IDs resolve cleanly. */
+  sharedTrees?: Derivation[];
+  /** Explicit metadata notices to preserve in Mermaid export. */
+  notices?: FlowNotice[];
+  stale?: boolean | null;
+  staleMessage?: string | null;
+  partial?: boolean;
+  partialReason?: string;
+  readAtHead?: boolean;
+  incompleteSearch?: boolean;
+  inconsistent?: boolean | null;
+  consistencyComplete?: boolean;
+  more?: boolean;
+};
 
 export type FlowNode = {
   id: string;
@@ -57,6 +86,10 @@ export type FlowGraph = {
   nodes: FlowNode[];
   edges: FlowEdge[];
   summary: string;
+  /** Optional subgraph heading for Mermaid export (always set for hypothetical proofs). */
+  subgraphTitle?: string;
+  /** Warning/status metadata preserved in Mermaid export (inconsistency, incomplete, stale, partial). */
+  notices?: FlowNotice[];
 };
 
 export type PositionedNode = FlowNode & {
@@ -65,6 +98,8 @@ export type PositionedNode = FlowNode & {
   y: number;
   width: number;
   height: number;
+  /** Badge text bounded to fit inside the SVG node box; full text stays in `badge`/`title`. */
+  badgeText: string;
   lines: string[];
   pill: boolean;
 };
@@ -141,17 +176,53 @@ function ruleTitle(rule: Derivation['rule']): { label: string; badge: string } {
   };
 }
 
+function hasMissingNode(d: Derivation): boolean {
+  if (d.kind === 'asserted' && d.missing) return true;
+  return (d.premises ?? []).some(hasMissingNode);
+}
+
+function indexSharedDefinitions(trees: readonly Derivation[]): Map<number, Derivation> {
+  const defs = new Map<number, Derivation>();
+  const collect = (d: Derivation) => {
+    if (!d.shared && !defs.has(d.id)) {
+      defs.set(d.id, d);
+    }
+    for (const p of d.premises ?? []) collect(p);
+  };
+  for (const t of trees) collect(t);
+  return defs;
+}
+
+function collectTriples(trees: readonly Derivation[]): WhyTriple[] {
+  const out: WhyTriple[] = [];
+  const collect = (d: Derivation) => {
+    if (!d.relation) out.push(d.triple);
+    for (const p of d.premises ?? []) collect(p);
+  };
+  for (const t of trees) collect(t);
+  return out;
+}
+
 /** Build a directed acyclic proof flow graph from a derivation tree (`--why` or `--why-not`). */
 export function buildDerivationFlow(
   tree: Derivation,
   syntax: ProofSyntax,
   prefixes: PrefixMap,
-  missingLabel = 'missing',
+  missingOrOpts: string | DerivationFlowOptions = 'missing',
 ): FlowGraph {
-  const name = proofNamer(tree, prefixes);
+  const opts: DerivationFlowOptions =
+    typeof missingOrOpts === 'string' ? { missingLabel: missingOrOpts } : missingOrOpts;
+  const missingLabel = opts.missingLabel ?? 'missing';
+  const allTrees = opts.sharedTrees?.length ? opts.sharedTrees : [tree];
+  const name =
+    allTrees.length > 1 ? namer(collectTriples(allTrees), prefixes) : proofNamer(tree, prefixes);
+  const definitionsById = indexSharedDefinitions(allTrees);
+  const isHypothetical = opts.hypothetical ?? hasMissingNode(tree);
+
   const nodes: FlowNode[] = [];
   const edges: FlowEdge[] = [];
   const seenDerivationIds = new Map<number, string>();
+  const expandingShared = new Set<number>();
   const edgeKeys = new Set<string>();
   let seq = 0;
 
@@ -164,8 +235,31 @@ export function buildDerivationFlow(
   };
 
   function visit(d: Derivation, isRoot: boolean): string {
-    if (d.shared && seenDerivationIds.has(d.id)) {
-      return seenDerivationIds.get(d.id)!;
+    if (d.shared) {
+      if (seenDerivationIds.has(d.id)) {
+        return seenDerivationIds.get(d.id)!;
+      }
+      const def = definitionsById.get(d.id);
+      if (def && !expandingShared.has(d.id)) {
+        expandingShared.add(d.id);
+        const resolvedId = visit({ ...def, shared: false }, false);
+        expandingShared.delete(d.id);
+        return resolvedId;
+      }
+      const label = formatNodeFact(d, syntax, name, prefixes);
+      const subjectIri = !d.relation && d.triple.s.type === 'uri' ? d.triple.s.value : undefined;
+      const id = nextId('S');
+      nodes.push({
+        id,
+        kind: 'shared',
+        label,
+        badge: 'shared ref (*)',
+        title: `Shared premise (proved in an earlier derivation, #${d.id}): ${label}`,
+        iri: subjectIri,
+        dashed: true,
+      });
+      seenDerivationIds.set(d.id, id);
+      return id;
     }
 
     const label = formatNodeFact(d, syntax, name, prefixes);
@@ -182,7 +276,7 @@ export function buildDerivationFlow(
         iri: subjectIri,
         dashed: true,
       });
-      if (!d.shared) seenDerivationIds.set(d.id, id);
+      seenDerivationIds.set(d.id, id);
       return id;
     }
 
@@ -197,7 +291,7 @@ export function buildDerivationFlow(
         title: `${badge}: ${label}`,
         iri: subjectIri,
       });
-      if (!d.shared) seenDerivationIds.set(d.id, id);
+      seenDerivationIds.set(d.id, id);
       return id;
     }
 
@@ -212,7 +306,7 @@ export function buildDerivationFlow(
         title: `Axiom (${rule}): ${label}`,
         iri: subjectIri,
       });
-      if (!d.shared) seenDerivationIds.set(d.id, id);
+      seenDerivationIds.set(d.id, id);
       return id;
     }
 
@@ -228,51 +322,61 @@ export function buildDerivationFlow(
         iri: subjectIri,
         dashed: true,
       });
-      if (!d.shared) seenDerivationIds.set(d.id, id);
+      seenDerivationIds.set(d.id, id);
       return id;
     }
 
     const factId = nextId(isRoot ? 'C' : 'N');
-    nodes.push({
-      id: factId,
-      kind: isRoot ? 'conclusion' : 'derived',
-      label,
-      badge: isRoot ? '✓ conclusion' : 'derived',
-      title: `${isRoot ? 'Conclusion' : 'Derived fact'}: ${label}`,
-      iri: subjectIri,
-    });
-    if (!d.shared) seenDerivationIds.set(d.id, factId);
-
-    if (!d.shared) {
-      const { label: rLabel, badge: rBadge } = ruleTitle(d.rule);
-      const ruleId = nextId('R');
+    if (isRoot && isHypothetical) {
       nodes.push({
-        id: ruleId,
-        kind: 'rule',
-        label: rLabel,
-        badge: rBadge,
-        title: `Rule ${d.rule?.name ?? 'rule'}${d.rule?.profile ? ` (${d.rule.profile})` : ''}`,
+        id: factId,
+        kind: 'hypothetical',
+        label,
+        badge: '? Hypothetical',
+        title: `Hypothetical conclusion: ${label}`,
+        iri: subjectIri,
+        dashed: true,
       });
-      addEdge(ruleId, factId, false);
+    } else {
+      nodes.push({
+        id: factId,
+        kind: isRoot ? 'conclusion' : 'derived',
+        label,
+        badge: isRoot ? '✓ conclusion' : 'derived',
+        title: `${isRoot ? 'Conclusion' : 'Derived fact'}: ${label}`,
+        iri: subjectIri,
+      });
+    }
+    seenDerivationIds.set(d.id, factId);
 
-      for (const b of d.builtins ?? []) {
-        const bid = nextId('B');
-        nodes.push({
-          id: bid,
-          kind: 'builtin',
-          label: b.call,
-          badge: 'where ✓',
-          title: `Condition: ${b.call}`,
-          dashed: true,
-        });
-        addEdge(bid, ruleId, true);
-      }
+    const { label: rLabel, badge: rBadge } = ruleTitle(d.rule);
+    const ruleId = nextId('R');
+    nodes.push({
+      id: ruleId,
+      kind: 'rule',
+      label: rLabel,
+      badge: rBadge,
+      title: `Rule ${d.rule?.name ?? 'rule'}${d.rule?.profile ? ` (${d.rule.profile})` : ''}`,
+    });
+    addEdge(ruleId, factId, isRoot && isHypothetical);
 
-      for (const p of d.premises ?? []) {
-        const pid = visit(p, false);
-        const isMissing = p.kind === 'asserted' && !!p.missing;
-        addEdge(pid, ruleId, isMissing);
-      }
+    for (const b of d.builtins ?? []) {
+      const bid = nextId('B');
+      nodes.push({
+        id: bid,
+        kind: 'builtin',
+        label: b.call,
+        badge: 'where ✓',
+        title: `Condition: ${b.call}`,
+        dashed: true,
+      });
+      addEdge(bid, ruleId, true);
+    }
+
+    for (const p of d.premises ?? []) {
+      const pid = visit(p, false);
+      const isMissing = p.kind === 'asserted' && !!p.missing;
+      addEdge(pid, ruleId, isMissing);
     }
 
     return factId;
@@ -282,12 +386,67 @@ export function buildDerivationFlow(
 
   const rootLabel = formatNodeFact(tree, syntax, name, prefixes);
   const missingCount = nodes.filter((n) => n.kind === 'missing').length;
-  const summary =
-    missingCount > 0
-      ? `Proof flow for ${rootLabel}: ${nodes.length} nodes, ${edges.length} edges, ${missingCount} missing fact${missingCount === 1 ? '' : 's'}.`
-      : `Proof flow for ${rootLabel}: ${nodes.length} nodes, ${edges.length} edges.`;
+  const notices: FlowNotice[] = [...(opts.notices ?? [])];
+  if (opts.inconsistent === true) {
+    notices.push({
+      level: 'error',
+      text: 'Inconsistency warning: adding these facts introduces a new inconsistency',
+    });
+  } else if (opts.consistencyComplete === false || (isHypothetical && opts.inconsistent === null)) {
+    notices.push({
+      level: 'warning',
+      text: 'Note: consistency check is incomplete',
+    });
+  }
+  if (opts.incompleteSearch) {
+    notices.push({
+      level: 'warning',
+      text: 'Search incomplete: other hypotheses may exist',
+    });
+  }
+  if (opts.partial) {
+    notices.push({
+      level: 'warning',
+      text: `Partial derivation: ${opts.partialReason || 'a limit was reached'}`,
+    });
+  } else if (opts.more) {
+    notices.push({
+      level: 'info',
+      text: 'Additional derivations exist',
+    });
+  }
+  if (opts.stale) {
+    notices.push({
+      level: 'warning',
+      text: opts.staleMessage || 'Stale inferences: explains closure as previously computed',
+    });
+  }
+  if (opts.readAtHead) {
+    notices.push({
+      level: 'warning',
+      text: 'History fallback: explains current data at head',
+    });
+  }
 
-  return { nodes, edges, summary };
+  const subgraphTitle =
+    opts.heading ??
+    (isHypothetical
+      ? missingCount > 0
+        ? `Hypothesis: ${missingCount} missing fact${missingCount === 1 ? '' : 's'}`
+        : 'Hypothesis'
+      : undefined);
+
+  const summary = isHypothetical
+    ? `Hypothetical proof flow for ${rootLabel}: ${nodes.length} nodes, ${edges.length} edges, ${missingCount} missing fact${missingCount === 1 ? '' : 's'}.`
+    : `Proof flow for ${rootLabel}: ${nodes.length} nodes, ${edges.length} edges.`;
+
+  return {
+    nodes,
+    edges,
+    summary,
+    ...(subgraphTitle ? { subgraphTitle } : {}),
+    ...(notices.length ? { notices } : {}),
+  };
 }
 
 export type JustificationFlowInput = {
@@ -295,6 +454,10 @@ export type JustificationFlowInput = {
   targetLabel: string;
   targetBadge?: string;
   targetIri?: string;
+  incomplete?: boolean;
+  stale?: boolean;
+  heading?: string;
+  notices?: FlowNotice[];
 };
 
 /** Build a directed flow graph for an EL/DL minimal justification (TBox + ABox → finding). */
@@ -359,38 +522,88 @@ export function buildJustificationFlow(
     for (const f of dataFacts) pushFact(f, false);
   }
 
+  const notices: FlowNotice[] = [...(input.notices ?? [])];
+  if (input.incomplete) {
+    notices.push({
+      level: 'warning',
+      text: 'Support search incomplete: other justifications may exist',
+    });
+  }
+  if (input.stale) {
+    notices.push({
+      level: 'warning',
+      text: 'Stale inferences: findings using inferences may be outdated',
+    });
+  }
+
   const summary = `Justification flow for ${input.targetLabel}: ${input.facts.length} support fact${input.facts.length === 1 ? '' : 's'}.`;
-  return { nodes, edges, summary };
+  return {
+    nodes,
+    edges,
+    summary,
+    ...(input.heading ? { subgraphTitle: input.heading } : {}),
+    ...(notices.length ? { notices } : {}),
+  };
 }
 
-/** Wrap text into at most `maxLines` lines of at most `maxChars` characters. */
-function wrapLabel(text: string, maxChars: number, maxLines: number): string[] {
+/** Truncate single-line text to at most `maxChars` characters with an ellipsis. */
+export function truncateText(text: string, maxChars: number): string {
   const clean = text.replace(/\s+/g, ' ').trim();
+  if (maxChars <= 0) return '';
+  if (clean.length <= maxChars) return clean;
+  if (maxChars === 1) return '…';
+  return clean.slice(0, maxChars - 1) + '…';
+}
+
+/** Wrap text into at most `maxLines` lines, each strictly bounded to `maxChars` characters. */
+export function wrapLabel(text: string, maxChars: number, maxLines: number): string[] {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (maxChars <= 0 || maxLines <= 0) return [''];
   if (clean.length <= maxChars) return [clean];
   const words = clean.split(' ');
   const lines: string[] = [];
   let cur = '';
-  for (const word of words) {
+  let overflowed = false;
+
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i];
     const candidate = cur ? `${cur} ${word}` : word;
     if (candidate.length <= maxChars) {
       cur = candidate;
-    } else if (!cur) {
-      lines.push(word.slice(0, maxChars - 1) + '…');
-    } else {
-      lines.push(cur);
-      cur = word;
+      continue;
     }
-    if (lines.length === maxLines) break;
+    if (cur) {
+      lines.push(cur);
+      cur = '';
+      if (lines.length === maxLines) {
+        overflowed = true;
+        break;
+      }
+    }
+    if (word.length <= maxChars) {
+      cur = word;
+    } else {
+      lines.push(truncateText(word, maxChars));
+      if (lines.length === maxLines) {
+        if (i + 1 < words.length) overflowed = true;
+        break;
+      }
+    }
   }
-  if (lines.length < maxLines && cur) {
-    lines.push(cur.length > maxChars ? cur.slice(0, maxChars - 1) + '…' : cur);
-  } else if (lines.length === maxLines && cur) {
+
+  if (cur && lines.length < maxLines) {
+    lines.push(truncateText(cur, maxChars));
+  } else if (cur) {
+    overflowed = true;
+  }
+
+  if (overflowed && lines.length === maxLines) {
     const last = lines[maxLines - 1];
     if (!last.endsWith('…')) {
-      lines[maxLines - 1] =
-        last.length >= maxChars ? last.slice(0, maxChars - 1) + '…' : `${last}…`;
+      lines[maxLines - 1] = last.length >= maxChars ? truncateText(last, maxChars) : `${last}…`;
     }
   }
+
   return lines.length ? lines : [''];
 }
 
@@ -471,19 +684,20 @@ export function layoutFlowGraph(graph: FlowGraph): FlowLayout {
 
   const sized = new Map<
     string,
-    { width: number; height: number; lines: string[]; pill: boolean }
+    { width: number; height: number; badgeText: string; lines: string[]; pill: boolean }
   >();
   for (const n of graph.nodes) {
     const pill = n.kind === 'rule' || n.kind === 'builtin';
     const maxChars = pill ? 28 : 34;
     const maxLines = pill ? 2 : 3;
+    const badgeText = truncateText(n.badge, maxChars);
     const lines = wrapLabel(n.label, maxChars, maxLines);
-    const longest = Math.max(n.badge.length, ...lines.map((l) => l.length));
+    const longest = Math.max(badgeText.length, ...lines.map((l) => l.length));
     const width = pill
       ? Math.max(144, Math.min(240, longest * 7 + 28))
       : Math.max(176, Math.min(280, longest * 6.8 + 28));
     const height = (pill ? 28 : 32) + lines.length * LINE_H;
-    sized.set(n.id, { width, height, lines, pill });
+    sized.set(n.id, { width, height, badgeText, lines, pill });
   }
 
   const rowWidths = layers.map((row) =>
@@ -509,6 +723,7 @@ export function layoutFlowGraph(graph: FlowGraph): FlowLayout {
         y: Math.round(curY + (rowH - s.height) / 2),
         width: Math.round(s.width),
         height: Math.round(s.height),
+        badgeText: s.badgeText,
         lines: s.lines,
         pill: s.pill,
       };
@@ -678,19 +893,40 @@ function escapeMermaidLabel(text: string): string {
 export function flowToMermaid(graph: FlowGraph): string {
   const lines: string[] = ['flowchart TD'];
   const classes = new Set<FlowNodeKind>();
+  const hasSubgraph = !!graph.subgraphTitle;
+  const pad = hasSubgraph ? '    ' : '  ';
+
+  if (graph.subgraphTitle) {
+    lines.push(`  subgraph H1["${escapeMermaidLabel(graph.subgraphTitle)}"]`);
+  }
 
   for (const n of graph.nodes) {
     classes.add(n.kind);
     const full = n.badge ? `${n.badge}: ${n.label}` : n.label;
     const escaped = escapeMermaidLabel(full);
     if (n.kind === 'rule' || n.kind === 'builtin') {
-      lines.push(`  ${n.id}(["${escaped}"]):::${n.kind}`);
+      lines.push(`${pad}${n.id}(["${escaped}"]):::${n.kind}`);
     } else {
-      lines.push(`  ${n.id}["${escaped}"]:::${n.kind}`);
+      lines.push(`${pad}${n.id}["${escaped}"]:::${n.kind}`);
     }
   }
   for (const e of graph.edges) {
-    lines.push(`  ${e.from} ${e.dashed ? '-.->' : '-->'} ${e.to}`);
+    lines.push(`${pad}${e.from} ${e.dashed ? '-.->' : '-->'} ${e.to}`);
+  }
+
+  if (hasSubgraph) {
+    lines.push('  end');
+  }
+
+  for (const [idx, notice] of (graph.notices ?? []).entries()) {
+    const cls: FlowNodeKind = notice.level === 'error' ? 'finding' : 'warning';
+    classes.add(cls);
+    const prefix = notice.level === 'info' ? 'Note' : '⚠';
+    const label =
+      notice.text.startsWith('⚠') || notice.text.startsWith('Note:')
+        ? notice.text
+        : `${prefix} ${notice.text}`;
+    lines.push(`  W${idx + 1}["${escapeMermaidLabel(label)}"]:::${cls}`);
   }
 
   const classDefs: Record<FlowNodeKind, string> = {
@@ -701,12 +937,17 @@ export function flowToMermaid(graph: FlowGraph): string {
     builtin: 'classDef builtin fill:#fefce8,stroke:#ca8a04,color:#854d0e',
     derived: 'classDef derived fill:#f8fafc,stroke:#475569,color:#0f172a',
     conclusion: 'classDef conclusion fill:#ecfdf5,stroke:#059669,stroke-width:2px,color:#064e3b',
+    hypothetical:
+      'classDef hypothetical fill:#fffbeb,stroke:#d97706,stroke-width:2px,stroke-dasharray:5 5,color:#92400e',
     ref: 'classDef ref fill:#f1f5f9,stroke:#64748b,stroke-dasharray:3 3,color:#334155',
+    shared: 'classDef shared fill:#f1f5f9,stroke:#64748b,stroke-dasharray:3 3,color:#334155',
     unexplained:
       'classDef unexplained fill:#f1f5f9,stroke:#64748b,stroke-dasharray:3 3,color:#334155',
     tbox: 'classDef tbox fill:#fdf4ff,stroke:#9333ea,color:#6b21a8',
     abox: 'classDef abox fill:#ecfeff,stroke:#0891b2,color:#155e75',
     finding: 'classDef finding fill:#fef2f2,stroke:#dc2626,stroke-width:2px,color:#991b1b',
+    warning:
+      'classDef warning fill:#fffbeb,stroke:#d97706,stroke-width:1.5px,stroke-dasharray:4 4,color:#92400e',
   };
 
   for (const kind of classes) {

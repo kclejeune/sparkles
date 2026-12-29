@@ -905,7 +905,10 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
             reasoning::diagnostics_json(&name, diagnostic_dataset.store(), info.as_ref(), &dopts)
         }) {
         Ok(r) => r,
-        Err(e) => crate::cli::report::invalid(format_args!("error: {e:#}")),
+        Err(e) => crate::cli::report::invalid(format_args!(
+            "{}",
+            format_cli_error(&format!("{e:#}"), crate::cli::report::structured())
+        )),
     };
     if let Some(supports) = &supports {
         supports.attach(&mut j);
@@ -1088,12 +1091,14 @@ fn explain_cli(
     use sparkles::reasoning::explain as ex;
     if !matches!(format, "text" | "json" | "mermaid") {
         crate::cli::report::invalid(format_args!(
-            "error: unknown format '{format}' (expected text, json or mermaid)"
+            "{}",
+            format_unknown_explain_format(format, crate::cli::report::structured())
         ))
     }
     if raw && format != "text" {
         crate::cli::report::invalid(format_args!(
-            "error: --raw and --format {format} cannot be used together"
+            "{}",
+            format_raw_format_conflict(format, crate::cli::report::structured())
         ))
     }
     if !(1..=ex::MAX_TREES).contains(&max_trees) {
@@ -1160,7 +1165,10 @@ fn explain_cli(
             // two refusals are answers, and any other 404 is a missing dataset
             Err(e) => {
                 if let Some(message) = remote_refusal(&e, 422, ex::REASONING_BUDGET) {
-                    crate::cli::report::invalid(format_args!("error: {message}"))
+                    crate::cli::report::invalid(format_args!(
+                        "{}",
+                        format_cli_error(&message, crate::cli::report::structured())
+                    ))
                 }
                 if mode != "why" || remote_refusal(&e, 404, ex::NO_VISIBLE_DERIVATION).is_none() {
                     return Err(e);
@@ -1189,7 +1197,10 @@ fn explain_cli(
     let e = match ds.reasoning().explain(&req) {
         Ok(e) => e,
         Err(sparkles::Error::Component(c)) if c.code == ex::REASONING_BUDGET => {
-            crate::cli::report::invalid(format_args!("error: {}", c.message))
+            crate::cli::report::invalid(format_args!(
+                "{}",
+                format_cli_error(&c.message, crate::cli::report::structured())
+            ))
         }
         Err(e) => return Err(e.into()),
     };
@@ -1281,9 +1292,61 @@ fn print_reasoning_status(loc: &std::path::Path, store: &Store, format: &str) ->
     Ok(())
 }
 
+/// Format an untrusted error message for human terminal output or structured JSON.
+///
+/// Human output neutralizes ESC, C0/C1 controls, and DEL so remote or data-derived
+/// messages cannot inject terminal escape sequences; structured JSON output keeps
+/// the original string intact for `serde_json` escaping.
+#[cfg(feature = "reasoning")]
+fn format_cli_error(message: &str, structured: bool) -> String {
+    if structured {
+        format!("error: {message}")
+    } else {
+        format!(
+            "error: {}",
+            crate::cli::style::sanitize_terminal_text(message)
+        )
+    }
+}
+
+#[cfg(feature = "reasoning")]
+fn format_unknown_explain_format(format: &str, structured: bool) -> String {
+    if structured {
+        format!("error: unknown format '{format}' (expected text, json or mermaid)")
+    } else {
+        format!(
+            "error: unknown format '{}' (expected text, json or mermaid)",
+            crate::cli::style::sanitize_inline(format)
+        )
+    }
+}
+
+#[cfg(feature = "reasoning")]
+fn format_raw_format_conflict(format: &str, structured: bool) -> String {
+    if structured {
+        format!("error: --raw and --format {format} cannot be used together")
+    } else {
+        format!(
+            "error: --raw and --format {} cannot be used together",
+            crate::cli::style::sanitize_inline(format)
+        )
+    }
+}
+
 /// Text form of a diagnostics report.
 #[cfg(feature = "reasoning")]
 fn print_diagnostics(r: &sparkles_reasoner::diagnostics::DiagnosticsReport, j: &serde_json::Value) {
+    let mut out = std::io::stdout().lock();
+    let _ = write_diagnostics(&mut out, r, j);
+}
+
+#[cfg(feature = "reasoning")]
+fn write_diagnostics(
+    out: &mut impl std::io::Write,
+    r: &sparkles_reasoner::diagnostics::DiagnosticsReport,
+    j: &serde_json::Value,
+) -> std::io::Result<()> {
+    use crate::cli::style::{sanitize_inline, sanitize_terminal_text};
     use sparkles_reasoner::diagnostics::{Basis, CheckStatus, Severity};
     for f in &r.findings {
         let sev = if f.severity == Severity::Warning {
@@ -1296,20 +1359,27 @@ fn print_diagnostics(r: &sparkles_reasoner::diagnostics::DiagnosticsReport, j: &
         } else {
             ""
         };
-        println!("{:<14} {}{sev}{basis}", f.rule, f.message);
+        writeln!(
+            out,
+            "{:<14} {}{sev}{basis}",
+            sanitize_inline(f.rule),
+            sanitize_inline(&f.message)
+        )?;
     }
     for c in &r.checks {
+        let id = sanitize_inline(c.id);
         match c.status {
-            CheckStatus::Truncated => println!(
-                "{}: the first {} findings are shown; raise --limit for more",
-                c.id, c.findings
-            ),
-            CheckStatus::Timeout => println!("{}: timed out", c.id),
-            CheckStatus::Error => println!(
-                "{}: error: {}",
-                c.id,
-                c.error.as_deref().unwrap_or_default()
-            ),
+            CheckStatus::Truncated => writeln!(
+                out,
+                "{id}: the first {} findings are shown; raise --limit for more",
+                c.findings
+            )?,
+            CheckStatus::Timeout => writeln!(out, "{id}: timed out")?,
+            CheckStatus::Error => writeln!(
+                out,
+                "{id}: error: {}",
+                sanitize_terminal_text(c.error.as_deref().unwrap_or_default())
+            )?,
             _ => {}
         }
     }
@@ -1319,16 +1389,19 @@ fn print_diagnostics(r: &sparkles_reasoner::diagnostics::DiagnosticsReport, j: &
         && !fresh
         && r.findings.iter().any(|f| f.basis == Basis::UsesInferences)
     {
-        println!(
+        writeln!(
+            out,
             "note: the inferences are not known to be up to date; findings marked (uses inferences) may be outdated"
-        );
+        )?;
     }
     if !r.graphs.is_empty() {
-        println!("checked graphs: {}", r.graphs.join(", "));
+        let graphs: Vec<String> = r.graphs.iter().map(|g| sanitize_inline(g)).collect();
+        writeln!(out, "checked graphs: {}", graphs.join(", "))?;
     }
     let n = r.findings.len();
     let checks = r.checks.len();
-    println!(
+    writeln!(
+        out,
         "{}{} ({checks} check{}; this is not a full OWL consistency check)",
         r.status.name(),
         if n > 0 {
@@ -1337,7 +1410,7 @@ fn print_diagnostics(r: &sparkles_reasoner::diagnostics::DiagnosticsReport, j: &
             String::new()
         },
         if checks == 1 { "" } else { "s" }
-    );
+    )
 }
 
 #[cfg(feature = "reasoning")]
@@ -2533,6 +2606,99 @@ ex:c ex:sameTown ex:d .
                 .any(|r| r == "promotion-capped-by-ceiling"),
             "expected promotion-capped-by-ceiling, got {:?}",
             rec2.route_reasons
+        );
+    }
+
+    #[cfg(feature = "reasoning")]
+    #[test]
+    fn diagnostics_and_error_paths_sanitize_terminal_controls_without_altering_json() {
+        use sparkles_reasoner::diagnostics::{
+            Basis, CheckOutcome, CheckStatus, Closure, DiagnosticsReport, Finding, ReportStatus,
+            Severity,
+        };
+
+        let raw_msg = "ex:a is invalid \x1b[31mred\x1b]0;pwn\x07\r\n\u{9b}1mC1";
+        let raw_rule = "cax-\x1b[31mdw\u{9b}0m";
+        let raw_err = "boom \x1b[2J\u{9d}osc\x07";
+        let raw_graph = "http://ex.org/g\x1b[31m\u{9b}m";
+
+        let report = DiagnosticsReport {
+            commit: 1,
+            computed_at: "2026-01-01T00:00:00Z".to_owned(),
+            inferences: false,
+            closure: Closure::Subclass,
+            status: ReportStatus::ViolationsFound,
+            graphs: vec![raw_graph.to_owned()],
+            checks: vec![CheckOutcome {
+                id: "chk\x1b[31m",
+                rules: &["cax-dw"],
+                severity: Severity::Inconsistency,
+                status: CheckStatus::Error,
+                findings: 1,
+                millis: 1,
+                error: Some(raw_err.to_owned()),
+            }],
+            findings: vec![Finding {
+                check: "cax-dw",
+                rule: raw_rule,
+                severity: Severity::Inconsistency,
+                basis: Basis::Asserted,
+                focus: oxrdf::NamedNode::new_unchecked("http://ex.org/a").into(),
+                evidence: Vec::new(),
+                message: raw_msg.to_owned(),
+            }],
+        };
+        let json_payload = serde_json::json!({
+            "findings": [{ "rule": raw_rule, "message": raw_msg }],
+            "scope": { "inferences": { "included": false, "stale": false } }
+        });
+
+        let mut buf = Vec::new();
+        write_diagnostics(&mut buf, &report, &json_payload).unwrap();
+        let rendered = String::from_utf8(buf).unwrap();
+        assert!(!rendered.contains('\x1b'), "{rendered}");
+        assert!(!rendered.contains('\x07'), "{rendered}");
+        assert!(!rendered.contains('\r'), "{rendered}");
+        assert!(!rendered.contains('\u{9b}'), "{rendered}");
+        assert!(!rendered.contains('\u{9d}'), "{rendered}");
+        assert!(rendered.contains("\\u{1b}"), "{rendered}");
+        assert!(rendered.contains("\\u{9b}"), "{rendered}");
+        // Structured JSON value remains completely untouched.
+        assert_eq!(json_payload["findings"][0]["message"], raw_msg);
+
+        // Remote budget refusal & unknown format errors sanitize human output, keep structured JSON untouched.
+        let human_budget = format_cli_error("budget \x1b[31mexceeded\u{9b}0m\x07", false);
+        assert!(!human_budget.contains('\x1b'), "{human_budget}");
+        assert!(!human_budget.contains('\u{9b}'), "{human_budget}");
+        assert!(!human_budget.contains('\x07'), "{human_budget}");
+        assert!(human_budget.contains("\\u{1b}"), "{human_budget}");
+
+        let json_budget = format_cli_error("budget \x1b[31mexceeded\u{9b}0m\x07", true);
+        assert_eq!(json_budget, "error: budget \x1b[31mexceeded\u{9b}0m\x07");
+
+        let bad_fmt = "bogus\x1b[31m\n\u{9b}1m";
+        let human_fmt = format_unknown_explain_format(bad_fmt, false);
+        assert!(!human_fmt.contains('\x1b'), "{human_fmt}");
+        assert!(!human_fmt.contains('\u{9b}'), "{human_fmt}");
+        assert!(!human_fmt.contains('\n'), "{human_fmt}");
+        assert!(human_fmt.contains("\\u{1b}"), "{human_fmt}");
+
+        let json_fmt = format_unknown_explain_format(bad_fmt, true);
+        assert_eq!(
+            json_fmt,
+            format!("error: unknown format '{bad_fmt}' (expected text, json or mermaid)")
+        );
+
+        let human_raw_conflict = format_raw_format_conflict(bad_fmt, false);
+        assert!(!human_raw_conflict.contains('\x1b'), "{human_raw_conflict}");
+        assert!(
+            !human_raw_conflict.contains('\u{9b}'),
+            "{human_raw_conflict}"
+        );
+        let json_raw_conflict = format_raw_format_conflict(bad_fmt, true);
+        assert_eq!(
+            json_raw_conflict,
+            format!("error: --raw and --format {bad_fmt} cannot be used together")
         );
     }
 }

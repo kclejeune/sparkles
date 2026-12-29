@@ -691,16 +691,34 @@
               {#if r.constraint}· <span class="mono">{r.constraint}</span>{/if}
             </div>
             {#if r.path || r.pathText || r.value}
+              {@const isTooMany =
+                !r.value &&
+                (r.kind === 'maxCount' ||
+                  (r.kind === 'cardinality' && r.max != null && (r.count ?? 0) > r.max))}
+              {@const isMissing =
+                !r.value &&
+                (r.kind === 'minCount' ||
+                  (r.kind === 'cardinality' && (r.count ?? 0) === 0 && (r.min ?? 0) > 0))}
+              {@const underMinCount =
+                !r.value &&
+                r.kind === 'cardinality' &&
+                (r.count ?? 0) > 0 &&
+                (r.count ?? 0) < (r.min ?? 0)}
               <div class="vo-trace">
                 <ValidationTraceStrip
                   focus={r.focus}
                   path={r.path ?? r.pathText ?? null}
-                  value={r.value ?? null}
+                  value={r.value ??
+                    (isTooMany
+                      ? r.kind === 'cardinality' && r.count != null && r.max != null
+                        ? `(too many: ${r.count}/${r.max})`
+                        : '(too many)'
+                      : underMinCount
+                        ? `(${r.count} found, need ≥ ${r.min})`
+                        : null)}
                   constraint={r.constraint ?? kindName(r)}
                   severity={r.severity}
-                  missingValue={!r.value &&
-                    (r.kind === 'minCount' ||
-                      (r.kind === 'cardinality' && (r.count ?? 0) < (r.min ?? 0)))}
+                  missingValue={isMissing}
                   {prefixes}
                 />
               </div>

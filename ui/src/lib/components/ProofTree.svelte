@@ -4,6 +4,7 @@
   import { displayIri, toSparql, type PrefixMap } from '$lib/rdf';
   import { iriForm } from '$lib/iri-form.svelte';
   import { proofNamer, proofSummary, statement, type ProofSyntax } from '$lib/proof-text';
+  import type { DerivationFlowOptions } from '$lib/proof-flow';
   import { ruleGloss, type Derivation, type RelationAtom } from '$lib/why';
   import ProofFact from './ProofFact.svelte';
   import ProofFlowDiagram from './ProofFlowDiagram.svelte';
@@ -16,6 +17,7 @@
     onexpand,
     expanding,
     missing = 'missing',
+    flowOptions,
     root = false,
     chosen = $bindable(null),
     view = $bindable('tree'),
@@ -28,6 +30,8 @@
     expanding?: ReadonlySet<number>;
     /** What a fact that is not in the data is called. */
     missing?: string;
+    /** Optional metadata and cross-tree shared definitions for Flow view and Mermaid export. */
+    flowOptions?: DerivationFlowOptions;
     /** Repeat the conclusion at the root, where nothing above the tree shows it. */
     root?: boolean;
     /** The syntax chosen for this proof. Until then it follows the page's Raw RDF switch. */
@@ -176,7 +180,7 @@
     </div>
   </div>
   {#if view === 'flow'}
-    <ProofFlowDiagram {tree} {syntax} {prefixes} {missing} {onopen} />
+    <ProofFlowDiagram {tree} {syntax} {prefixes} {missing} {flowOptions} {onopen} />
   {:else}
     <ul class="tree" aria-label="Derivation">
       {@render node(tree, true, `${tree.id}`)}

@@ -193,6 +193,41 @@ export function failureRow(f: ShexFailure, prefixes: PrefixMap): FailureRow {
   return { kind, detail: JSON.stringify(f) };
 }
 
+/**
+ * Compute trace-strip value, constraint label, and missing-value flag for a ShEx failure.
+ * Excessive cardinality (`count > max`) is labeled `(too many: …)` rather than `(missing)`.
+ */
+export function shexTraceProps(
+  failure: ShexFailure,
+  row: FailureRow,
+): { value: Term | string | null; constraint: string; missingValue: boolean } {
+  if (row.value) {
+    return { value: row.value, constraint: row.kind, missingValue: false };
+  }
+  if (failure.kind === 'cardinality') {
+    const constraint = `cardinality (${expected(failure.min, failure.max)})`;
+    if (failure.count < failure.min) {
+      if (failure.count === 0) {
+        return { value: null, constraint, missingValue: true };
+      }
+      return {
+        value: `(${failure.count} found, need ≥ ${failure.min})`,
+        constraint,
+        missingValue: false,
+      };
+    }
+    if (failure.max != null && failure.count > failure.max) {
+      return {
+        value: `(too many: ${failure.count}/${failure.max})`,
+        constraint,
+        missingValue: false,
+      };
+    }
+    return { value: `(${failure.count} found)`, constraint, missingValue: false };
+  }
+  return { value: null, constraint: row.kind, missingValue: false };
+}
+
 /** `N conformant · M nonconformant · X ms` (the server's time). */
 export function countsLine(
   counts: { conformant: number; nonconformant: number },

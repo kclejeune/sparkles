@@ -489,11 +489,18 @@ mod enabled {
                     Some(m) => format!("{min}..{m}"),
                     None => format!("{min}..*"),
                 };
-                (
-                    Some(p),
-                    Some(format!("({count} found)")),
-                    format!("cardinality {expected}"),
-                )
+                let value_note = if *count < u64::from(*min) {
+                    if *count == 0 {
+                        "(missing)".to_owned()
+                    } else {
+                        format!("({count} found, need ≥ {min})")
+                    }
+                } else if max.is_some_and(|m| *count > u64::from(m)) {
+                    format!("(too many: {count} found)")
+                } else {
+                    format!("({count} found)")
+                };
+                (Some(p), Some(value_note), format!("cardinality {expected}"))
             }
             Some(ShexFailure::Closed { predicate, value }) => (
                 Some(sanitize_inline(&diagnostic.compact(predicate))),
@@ -554,7 +561,7 @@ mod enabled {
         if !style.is_enabled() {
             let arrow = match (&path, &value) {
                 (Some(p), Some(v)) => format!("{focus} ──{p}──▶ {v}"),
-                (Some(p), None) => format!("{focus} ──{p}──▶ (missing)"),
+                (Some(p), None) => format!("{focus} ──{p}"),
                 (None, Some(v)) => format!("{focus} ──▶ {v}"),
                 (None, None) => focus,
             };
@@ -571,12 +578,10 @@ mod enabled {
                 style.code(v)
             ),
             (Some(p), None) => format!(
-                "{} {}{}{} {}",
+                "{} {}{}",
                 style.bold(&focus),
                 style.dim("──"),
-                style.accent(p),
-                style.dim("──▶"),
-                style.dim("(missing)")
+                style.accent(p)
             ),
             (None, Some(v)) => format!(
                 "{} {} {}",
@@ -957,5 +962,77 @@ mod tests {
         assert!(!styled.contains('\r'));
         assert!(!styled.contains('\u{9b}'));
         assert!(!strip_ansi(&styled).contains('\x1b'));
+    }
+
+    #[cfg(feature = "shex")]
+    #[test]
+    fn shex_cardinality_trace_marks_excessive_values_as_too_many_not_missing() {
+        use crate::cli::style::Style;
+        use sparkles::store::Store;
+
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[sparkles::io::Source::from_bytes(
+                b"@prefix ex: <http://ex.org/> .\n\
+                  ex:tooMany ex:tag \"a\", \"b\", \"c\" .\n\
+                  ex:missing a ex:Thing .\n"
+                    .to_vec(),
+                sparkles::io::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let schema_src = "\
+            PREFIX ex: <http://ex.org/>\n\
+            PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n\
+            ex:MaxOne { ex:tag xsd:string ? }\n\
+            ex:NeedOne { ex:tag xsd:string }\n";
+        let parsed = sparkles_shex::parse_schema(schema_src, None, None).unwrap();
+        let compiled =
+            sparkles_shex::compile(&parsed, &sparkles_shex::FileResolver::default()).unwrap();
+        let snap = store.snapshot();
+
+        let max_map =
+            sparkles_shex::ShapeMap::parse("ex:tooMany@ex:MaxOne", compiled.prefixes(), None)
+                .unwrap();
+        let max_res =
+            sparkles_shex::validate(&snap, &compiled, &max_map, &Default::default()).unwrap();
+        let mut max_buf = Vec::new();
+        enabled::write_text_report(
+            &mut max_buf,
+            &max_res,
+            compiled.prefixes(),
+            false,
+            Style::plain(),
+        )
+        .unwrap();
+        let max_text = String::from_utf8(max_buf).unwrap();
+        assert!(
+            max_text.contains("(too many: 3 found)"),
+            "expected too-many label, got:\n{max_text}"
+        );
+        assert!(
+            !max_text.contains("(missing)"),
+            "must not label max cardinality violation as missing:\n{max_text}"
+        );
+
+        let min_map =
+            sparkles_shex::ShapeMap::parse("ex:missing@ex:NeedOne", compiled.prefixes(), None)
+                .unwrap();
+        let min_res =
+            sparkles_shex::validate(&snap, &compiled, &min_map, &Default::default()).unwrap();
+        let mut min_buf = Vec::new();
+        enabled::write_text_report(
+            &mut min_buf,
+            &min_res,
+            compiled.prefixes(),
+            false,
+            Style::plain(),
+        )
+        .unwrap();
+        let min_text = String::from_utf8(min_buf).unwrap();
+        assert!(
+            min_text.contains("(missing)"),
+            "expected missing label for 0 found / min 1, got:\n{min_text}"
+        );
     }
 }

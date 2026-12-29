@@ -3,6 +3,7 @@
   // Renders derivations (--why / --why-not) and EL/DL minimal justifications using only
   // Sparkles' CSS design tokens, with ancestor+descendant path highlighting, keyboard
   // navigation, syntax switching support, and one-click Mermaid export.
+  import { onDestroy } from 'svelte';
   import type { PrefixMap } from '$lib/rdf';
   import type { ProofSyntax } from '$lib/proof-text';
   import type { Derivation } from '$lib/why';
@@ -12,6 +13,7 @@
     computeActivePath,
     flowToMermaid,
     layoutFlowGraph,
+    type DerivationFlowOptions,
     type JustificationFlowInput,
     type PositionedNode,
   } from '$lib/proof-flow';
@@ -23,6 +25,7 @@
     syntax,
     prefixes,
     missing = 'missing',
+    flowOptions,
     onopen,
   }: {
     tree?: Derivation;
@@ -30,6 +33,7 @@
     syntax: ProofSyntax;
     prefixes: PrefixMap;
     missing?: string;
+    flowOptions?: DerivationFlowOptions;
     onopen?: (iri: string) => void;
   } = $props();
 
@@ -37,12 +41,13 @@
   const arrowId = `flow-arrow-${uid}`;
   const arrowActiveId = `flow-arrow-active-${uid}`;
   const arrowMissingId = `flow-arrow-missing-${uid}`;
+  const descId = `flow-desc-${uid}`;
 
   const graph = $derived(
     justification
       ? buildJustificationFlow(justification, syntax, prefixes)
       : tree
-        ? buildDerivationFlow(tree, syntax, prefixes, missing)
+        ? buildDerivationFlow(tree, syntax, prefixes, { missingLabel: missing, ...flowOptions })
         : { nodes: [], edges: [], summary: 'Empty proof flow.' },
   );
   const layout = $derived(layoutFlowGraph(graph));
@@ -51,14 +56,27 @@
   let hoveredId = $state<string | null>(null);
   let focusedId = $state<string | null>(null);
   let pinnedId = $state<string | null>(null);
-  let copied = $state(false);
+  let copyState = $state<'idle' | 'copied' | 'failed'>('idle');
+  let copyAnnouncement = $state('');
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearCopyTimer() {
+    if (copyTimer !== null) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+  }
+
+  onDestroy(clearCopyTimer);
 
   $effect(() => {
     void graph;
     hoveredId = null;
     focusedId = null;
     pinnedId = null;
+    clearCopyTimer();
+    copyState = 'idle';
+    copyAnnouncement = '';
   });
 
   const activeId = $derived(hoveredId ?? focusedId ?? pinnedId);
@@ -83,15 +101,38 @@
   }
 
   async function copyMermaid() {
-    try {
-      await navigator.clipboard?.writeText(mermaid);
-      copied = true;
-      if (copyTimer) clearTimeout(copyTimer);
+    clearCopyTimer();
+    const writeText =
+      typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function'
+        ? navigator.clipboard.writeText.bind(navigator.clipboard)
+        : null;
+    if (!writeText) {
+      copyState = 'failed';
+      copyAnnouncement = 'Copy failed: clipboard is unavailable.';
       copyTimer = setTimeout(() => {
-        copied = false;
+        copyState = 'idle';
+        copyAnnouncement = '';
+        copyTimer = null;
+      }, 2400);
+      return;
+    }
+    try {
+      await writeText(mermaid);
+      copyState = 'copied';
+      copyAnnouncement = 'Copied Mermaid diagram to clipboard.';
+      copyTimer = setTimeout(() => {
+        copyState = 'idle';
+        copyAnnouncement = '';
+        copyTimer = null;
       }, 1800);
     } catch {
-      copied = false;
+      copyState = 'failed';
+      copyAnnouncement = 'Copy failed: could not write to clipboard.';
+      copyTimer = setTimeout(() => {
+        copyState = 'idle';
+        copyAnnouncement = '';
+        copyTimer = null;
+      }, 2400);
     }
   }
 </script>
@@ -116,12 +157,23 @@
       type="button"
       class="btn xs ghost"
       data-testid="copy-mermaid"
+      data-copy-state={copyState}
       aria-label="Copy Mermaid diagram"
       onclick={() => void copyMermaid()}
     >
-      <Icon name={copied ? 'check' : 'copy'} size={12} />
-      {copied ? 'Copied Mermaid' : 'Copy Mermaid'}
+      <Icon
+        name={copyState === 'copied' ? 'check' : copyState === 'failed' ? 'alert' : 'copy'}
+        size={12}
+      />
+      {copyState === 'copied'
+        ? 'Copied Mermaid'
+        : copyState === 'failed'
+          ? 'Copy failed'
+          : 'Copy Mermaid'}
     </button>
+    <span class="sr-only" role="status" aria-live="polite" data-testid="copy-status"
+      >{copyAnnouncement}</span
+    >
   </div>
 
   <div class="flow-canvas">
@@ -130,10 +182,15 @@
       viewBox={`0 0 ${layout.width} ${layout.height}`}
       width={layout.width}
       height={layout.height}
-      role="img"
+      role="group"
       aria-label={graph.summary}
+      aria-describedby={descId}
     >
       <title>{graph.summary}</title>
+      <desc id={descId}
+        >Interactive proof flow diagram. Focus any node and press Enter or Space to pin its
+        inference path.</desc
+      >
       <defs>
         <marker
           id={arrowId}
@@ -225,7 +282,7 @@
               ry={node.pill ? Math.round(node.height / 2) : 8}
             />
             <text class="node-badge" x={node.width / 2} y={15} text-anchor="middle">
-              {node.badge}
+              {node.badgeText}
             </text>
             {#each node.lines as line, li (li)}
               <text
@@ -346,10 +403,20 @@
     stroke: var(--ok);
     stroke-width: 2;
   }
-  .kind-missing .node-box {
+  .kind-hypothetical .node-box {
+    fill: var(--warn-soft);
+    stroke: var(--warn);
+    stroke-width: 2;
+  }
+  .kind-missing .node-box,
+  .kind-warning .node-box {
     fill: var(--warn-soft);
     stroke: var(--warn);
     stroke-width: 1.75;
+  }
+  .kind-shared .node-box {
+    fill: var(--surface);
+    stroke: var(--border-strong);
   }
   .kind-rule .node-box {
     fill: var(--inferred-soft);
@@ -389,7 +456,9 @@
     font-size: var(--fs-xs);
     font-weight: 600;
   }
-  .kind-missing .node-badge {
+  .kind-missing .node-badge,
+  .kind-hypothetical .node-badge,
+  .kind-warning .node-badge {
     fill: var(--warn);
   }
   .kind-asserted .node-badge,

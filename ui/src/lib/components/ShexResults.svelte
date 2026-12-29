@@ -5,7 +5,7 @@
   import type { ShexReport, ShexResult } from '$lib/api';
 
   import { displayIri, type PrefixMap } from '$lib/rdf';
-  import { countsLine, failureRow, shapeText } from '$lib/shex';
+  import { countsLine, failureRow, shapeText, shexTraceProps } from '$lib/shex';
   import Icon from './Icon.svelte';
   import TermView from './TermView.svelte';
   import ValidationTraceStrip from './ValidationTraceStrip.svelte';
@@ -93,17 +93,18 @@
                 <tr class="detail">
                   <td colspan="4">
                     {#if r.appinfo?.failures.length}
-                      {@const firstFailure = failureRow(r.appinfo.failures[0], prefixes)}
-                      {#if firstFailure.predicate || firstFailure.value}
+                      {@const rawFailure = r.appinfo.failures[0]}
+                      {@const firstFailure = failureRow(rawFailure, prefixes)}
+                      {@const trace = shexTraceProps(rawFailure, firstFailure)}
+                      {#if firstFailure.predicate || trace.value || trace.missingValue}
                         <div class="shex-trace">
                           <ValidationTraceStrip
                             focus={r.node}
                             path={firstFailure.predicate ?? null}
-                            value={firstFailure.value ?? null}
-                            constraint={firstFailure.kind}
+                            value={trace.value}
+                            constraint={trace.constraint}
                             severity="violation"
-                            missingValue={!firstFailure.value &&
-                              firstFailure.kind === 'cardinality'}
+                            missingValue={trace.missingValue}
                             {prefixes}
                           />
                         </div>

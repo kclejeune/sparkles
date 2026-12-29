@@ -867,12 +867,28 @@ impl ProofTree {
     /// Render a `--why` or `--why-not` explanation as a Mermaid `flowchart TD` diagram.
     pub fn explanation_mermaid(mut self, asked: &J, answer: &J) -> String {
         let mut flow = MermaidFlow::default();
+        if let Some(commit) = answer["commit"].as_u64() {
+            flow.comment(&format!("commit: {commit}"));
+        }
         if answer["mode"] == "whyNot" {
             let fact = self.triple(asked);
             if answer["entailed"] == true {
                 let id = flow.node("C", &format!("✓ Already entailed: {fact}"), "conclusion");
                 let _ = id;
             } else {
+                for rule in answer["rules"].as_array().into_iter().flatten() {
+                    for block in rule["blockedBy"].as_array().into_iter().flatten() {
+                        let call = self
+                            .names
+                            .compact(block["call"].as_str().unwrap_or_default());
+                        let msg = format!(
+                            "⚠ Blocked rule: {} blocked by {}",
+                            plain(rule["name"].as_str().unwrap_or("a rule")),
+                            plain(&call)
+                        );
+                        let _ = flow.node("W", &msg, "warning");
+                    }
+                }
                 let found = items(&answer["hypotheses"]);
                 if found.is_empty() {
                     let target = flow.node("C", &format!("✗ Not entailed: {fact}"), "missing");
@@ -880,7 +896,6 @@ impl ProofTree {
                         flow.node("N", "No verified hypotheses within limits", "unexplained");
                     flow.edge(&note, &target, true);
                 } else {
-                    let multi = found.len() > 1;
                     for (i, h) in found.iter().enumerate() {
                         let missing = items(&h["missing"]);
                         let n = missing.len();
@@ -889,13 +904,12 @@ impl ProofTree {
                             i + 1,
                             if n == 1 { "" } else { "s" }
                         );
-                        if multi {
-                            flow.open_subgraph(&format!("H{}", i + 1), &title);
-                        }
+                        flow.open_subgraph(&format!("H{}", i + 1), &title);
                         let mut seen_ids = HashMap::new();
                         let mut emitted_missing = BTreeSet::new();
                         let root_id = self.mermaid_node(
                             &h["tree"],
+                            true,
                             true,
                             &mut flow,
                             &mut seen_ids,
@@ -908,48 +922,125 @@ impl ProofTree {
                                 flow.edge(&mid, &root_id, true);
                             }
                         }
-                        if multi {
-                            flow.close_subgraph();
+                        match h["inconsistent"].as_bool() {
+                            Some(true) => {
+                                let wid = flow.node(
+                                    "W",
+                                    "⚠ Inconsistency warning: adding these facts introduces a new inconsistency",
+                                    "finding",
+                                );
+                                flow.edge(&root_id, &wid, true);
+                            }
+                            Some(false) if h["consistencyComplete"] == false => {
+                                let wid = flow.node(
+                                    "W",
+                                    "⚠ Note: consistency check is incomplete",
+                                    "warning",
+                                );
+                                flow.edge(&root_id, &wid, true);
+                            }
+                            Some(false) => {}
+                            None => {
+                                let wid = flow.node(
+                                    "W",
+                                    "⚠ Note: consistency check is incomplete",
+                                    "warning",
+                                );
+                                flow.edge(&root_id, &wid, true);
+                            }
                         }
+                        flow.close_subgraph();
                     }
                 }
+                if answer["complete"] == false {
+                    let _ = flow.node(
+                        "W",
+                        "⚠ Search incomplete: other hypotheses may exist",
+                        "warning",
+                    );
+                }
             }
+            self.emit_mermaid_answer_notes(answer, &mut flow);
             return flow.finish();
         }
         if answer["entailed"] != true {
             let fact = self.triple(asked);
             let _ = flow.node("C", &format!("✗ Not entailed: {fact}"), "missing");
+            self.emit_mermaid_answer_notes(answer, &mut flow);
             return flow.finish();
         }
         let trees = answer["trees"].as_array().map_or(&[][..], Vec::as_slice);
         let multi = trees.len() > 1;
+        let mut seen_ids = HashMap::new();
         for (i, tree) in trees.iter().enumerate() {
             if multi {
                 flow.open_subgraph(&format!("D{}", i + 1), &format!("Derivation {}", i + 1));
             }
-            let mut seen_ids = HashMap::new();
             let mut emitted_missing = BTreeSet::new();
-            let _ = self.mermaid_node(tree, true, &mut flow, &mut seen_ids, &mut emitted_missing);
+            let _ = self.mermaid_node(
+                tree,
+                true,
+                false,
+                &mut flow,
+                &mut seen_ids,
+                &mut emitted_missing,
+            );
             if multi {
                 flow.close_subgraph();
             }
         }
+        self.emit_mermaid_answer_notes(answer, &mut flow);
         flow.finish()
+    }
+
+    fn emit_mermaid_answer_notes(&self, answer: &J, flow: &mut MermaidFlow) {
+        if answer["partial"] == true {
+            let reason = plain(answer["reason"].as_str().unwrap_or("a limit was reached"));
+            let _ = flow.node("W", &format!("⚠ Partial derivation: {reason}"), "warning");
+        } else if answer["more"] == true {
+            let _ = flow.node(
+                "W",
+                "Note: other rules also derive this fact (raise --max-trees)",
+                "unexplained",
+            );
+        }
+        if answer["stale"] == true {
+            let _ = flow.node(
+                "W",
+                "⚠ Stale inferences: explains closure as previously computed",
+                "warning",
+            );
+        }
+        if answer["readAtHead"] == true {
+            let _ = flow.node(
+                "W",
+                "⚠ History fallback: explains current data at head",
+                "warning",
+            );
+        }
     }
 
     fn mermaid_node(
         &mut self,
         node: &J,
         is_root: bool,
+        hypothetical: bool,
         flow: &mut MermaidFlow,
         seen_ids: &mut HashMap<u64, String>,
         emitted_missing: &mut BTreeSet<String>,
     ) -> String {
-        if node["shared"] == true
-            && let Some(nid) = node["id"].as_u64()
-            && let Some(existing) = seen_ids.get(&nid)
-        {
-            return existing.clone();
+        if node["shared"] == true {
+            if let Some(nid) = node["id"].as_u64()
+                && let Some(existing) = seen_ids.get(&nid)
+            {
+                return existing.clone();
+            }
+            let fact = self.fact(node);
+            let sid = flow.node("S", &format!("shared ref (*): {fact}"), "shared");
+            if let Some(nid) = node["id"].as_u64() {
+                seen_ids.entry(nid).or_insert_with(|| sid.clone());
+            }
+            return sid;
         }
         let fact = self.fact(node);
         let kind = node["kind"].as_str().unwrap_or("derived");
@@ -969,32 +1060,34 @@ impl ProofTree {
             "ref" => flow.node("U", &format!("{fact} …"), "unexplained"),
             "unexplained" => flow.node("U", &format!("{fact} [not explained]"), "unexplained"),
             _ => {
-                let class = if is_root { "conclusion" } else { "derived" };
-                let label = if is_root { format!("✓ {fact}") } else { fact };
-                let fid = flow.node(if is_root { "C" } else { "N" }, &label, class);
-                if node["shared"] != true {
-                    let rule_label = Self::rule(node);
-                    let rid = flow.rule_node(&rule_label);
-                    flow.edge(&rid, &fid, false);
-                    for b in node["builtins"].as_array().into_iter().flatten() {
-                        if let Some(call) = b["call"].as_str() {
-                            let compacted = plain(&self.names.compact(call));
-                            let bid = flow.node("B", &format!("where {compacted}"), "builtin");
-                            flow.edge(&bid, &rid, true);
-                        }
+                let (prefix, label, class) = if is_root && hypothetical {
+                    ("C", format!("? Hypothetical: {fact}"), "hypothetical")
+                } else if is_root {
+                    ("C", format!("✓ {fact}"), "conclusion")
+                } else {
+                    ("N", fact, "derived")
+                };
+                let fid = flow.node(prefix, &label, class);
+                let rule_label = Self::rule(node);
+                let rid = flow.rule_node(&rule_label);
+                flow.edge(&rid, &fid, is_root && hypothetical);
+                for b in node["builtins"].as_array().into_iter().flatten() {
+                    if let Some(call) = b["call"].as_str() {
+                        let compacted = plain(&self.names.compact(call));
+                        let bid = flow.node("B", &format!("where {compacted}"), "builtin");
+                        flow.edge(&bid, &rid, true);
                     }
-                    for p in node["premises"].as_array().into_iter().flatten() {
-                        let is_missing = p["kind"] == "asserted" && p["missing"] == true;
-                        let pid = self.mermaid_node(p, false, flow, seen_ids, emitted_missing);
-                        flow.edge(&pid, &rid, is_missing);
-                    }
+                }
+                for p in node["premises"].as_array().into_iter().flatten() {
+                    let is_missing = p["kind"] == "asserted" && p["missing"] == true;
+                    let pid =
+                        self.mermaid_node(p, false, hypothetical, flow, seen_ids, emitted_missing);
+                    flow.edge(&pid, &rid, is_missing);
                 }
                 fid
             }
         };
-        if node["shared"] != true
-            && let Some(nid) = node["id"].as_u64()
-        {
+        if let Some(nid) = node["id"].as_u64() {
             seen_ids.entry(nid).or_insert_with(|| id.clone());
         }
         id
@@ -1006,6 +1099,7 @@ impl ProofTree {
         let results = report["results"].as_array().map_or(&[][..], Vec::as_slice);
         if !results.is_empty() {
             let multi_results = results.len() > 1;
+            let mut emitted_incomplete = false;
             for (ri, result) in results.iter().enumerate() {
                 let finding = &result["finding"];
                 let check = plain(finding["check"].as_str().unwrap_or("finding"));
@@ -1053,10 +1147,29 @@ impl ProofTree {
                         flow.close_subgraph();
                     }
                 }
+                if result["complete"] == false {
+                    emitted_incomplete = true;
+                    let wid = flow.node(
+                        "W",
+                        "⚠ Support search incomplete: other justifications may exist",
+                        "warning",
+                    );
+                    flow.edge(&wid, &finding_id, true);
+                }
                 if multi_results {
                     flow.close_subgraph();
                 }
             }
+            if !emitted_incomplete
+                && (report["complete"] == false || report["justificationsComplete"] == false)
+            {
+                let _ = flow.node(
+                    "W",
+                    "⚠ Support search incomplete: other justifications may exist",
+                    "warning",
+                );
+            }
+            self.emit_mermaid_report_notes(report, &mut flow);
             return flow.finish();
         }
         // Fallback for diagnostics JSON (`findings` array, with or without attached justification)
@@ -1089,7 +1202,53 @@ impl ProofTree {
                 flow.edge(&rid, &finding_id, false);
             }
         }
+        if report["complete"] == false || report["justificationsComplete"] == false {
+            let _ = flow.node(
+                "W",
+                "⚠ Support search incomplete: other justifications may exist",
+                "warning",
+            );
+        }
+        self.emit_mermaid_report_notes(report, &mut flow);
         flow.finish()
+    }
+
+    fn emit_mermaid_report_notes(&self, report: &J, flow: &mut MermaidFlow) {
+        if report["status"] == "incomplete" {
+            let _ = flow.node(
+                "W",
+                "⚠ Diagnostics incomplete: one or more checks did not finish",
+                "warning",
+            );
+        }
+        for check in report["checks"].as_array().into_iter().flatten() {
+            let id = plain(check["id"].as_str().unwrap_or("check"));
+            match check["status"].as_str() {
+                Some("truncated") => {
+                    let _ = flow.node(
+                        "W",
+                        &format!("⚠ Check {id} truncated: raise --limit for more findings"),
+                        "warning",
+                    );
+                }
+                Some("timeout") => {
+                    let _ = flow.node("W", &format!("⚠ Check {id} timed out"), "warning");
+                }
+                Some("error") => {
+                    let err = plain(check["error"].as_str().unwrap_or("error"));
+                    let _ = flow.node("W", &format!("⚠ Check {id} error: {err}"), "warning");
+                }
+                _ => {}
+            }
+        }
+        let inf = &report["scope"]["inferences"];
+        if inf["included"] == true && inf["stale"].as_bool() != Some(false) {
+            let _ = flow.node(
+                "W",
+                "⚠ Stale inferences: findings using inferences may be outdated",
+                "warning",
+            );
+        }
     }
 
     fn finish(mut self) -> String {
@@ -1170,6 +1329,10 @@ impl MermaidFlow {
             .push(format!("{}{from} {arrow} {to}", self.pad()));
     }
 
+    fn comment(&mut self, text: &str) {
+        self.lines.push(format!("{}%% {}", self.pad(), plain(text)));
+    }
+
     fn open_subgraph(&mut self, id: &str, title: &str) {
         let escaped = mermaid_label(title);
         self.lines
@@ -1197,8 +1360,17 @@ impl MermaidFlow {
                 "conclusion" => {
                     "classDef conclusion fill:#ecfdf5,stroke:#059669,stroke-width:2px,color:#064e3b"
                 }
+                "hypothetical" => {
+                    "classDef hypothetical fill:#fffbeb,stroke:#d97706,stroke-width:2px,stroke-dasharray:5 5,color:#92400e"
+                }
                 "missing" => {
                     "classDef missing fill:#fffbeb,stroke:#d97706,stroke-dasharray:5 5,color:#92400e"
+                }
+                "warning" => {
+                    "classDef warning fill:#fffbeb,stroke:#d97706,stroke-width:1.5px,stroke-dasharray:4 4,color:#92400e"
+                }
+                "shared" => {
+                    "classDef shared fill:#f1f5f9,stroke:#64748b,stroke-dasharray:3 3,color:#334155"
                 }
                 "builtin" => "classDef builtin fill:#fefce8,stroke:#ca8a04,color:#854d0e",
                 "unexplained" => {
@@ -1920,6 +2092,13 @@ note: support search incomplete
         let wn_mmd = ProofTree::new([("ex".into(), "http://ex.org/".into())])
             .explanation_mermaid(&triple_json(&fact("tom", RDF_TYPE, "Pet")), &why_not);
         assert!(wn_mmd.starts_with("flowchart TD\n"), "{wn_mmd}");
+        assert!(
+            wn_mmd.contains("subgraph H1[\"Hypothesis 1: 1 missing fact\"]"),
+            "{wn_mmd}"
+        );
+        assert!(wn_mmd.contains("? Hypothetical:"), "{wn_mmd}");
+        assert!(wn_mmd.contains(":::hypothetical"), "{wn_mmd}");
+        assert!(!wn_mmd.contains("✓"), "{wn_mmd}");
         assert!(wn_mmd.contains(":::missing"), "{wn_mmd}");
         assert!(wn_mmd.contains(" -.-> "), "{wn_mmd}");
         assert!(wn_mmd.contains("stroke-dasharray"), "{wn_mmd}");
@@ -1973,5 +2152,164 @@ note: support search incomplete
         assert!(just_mmd.contains(":::tbox"), "{just_mmd}");
         assert!(just_mmd.contains(":::abox"), "{just_mmd}");
         assert!(just_mmd.contains(":::finding"), "{just_mmd}");
+    }
+
+    #[test]
+    fn mermaid_preserves_single_hypothesis_inconsistency_incomplete_and_stale_partial_notes() {
+        let mut gap = leaf("tom", RDF_TYPE, "Cat");
+        gap.missing = true;
+        let missing = triple_json(&gap.triple);
+        let asked = triple_json(&fact("tom", RDF_TYPE, "Pet"));
+
+        // Single-hypothesis whyNot with inconsistency + incomplete search
+        let why_not_inconsistent = json!({
+            "mode": "whyNot",
+            "entailed": false,
+            "complete": false,
+            "commit": 9,
+            "rules": [],
+            "hypotheses": [{
+                "missing": [missing.clone()],
+                "placeholders": [],
+                "tree": derivation_json(&sco("tom", "Cat", "Pet", gap.clone())),
+                "inconsistent": true
+            }]
+        });
+        let mmd = ProofTree::new([("ex".into(), "http://ex.org/".into())])
+            .explanation_mermaid(&asked, &why_not_inconsistent);
+        assert!(
+            mmd.contains("subgraph H1[\"Hypothesis 1: 1 missing fact\"]"),
+            "{mmd}"
+        );
+        assert!(mmd.contains("? Hypothetical: ex:tom a ex:Pet"), "{mmd}");
+        assert!(mmd.contains(":::hypothetical"), "{mmd}");
+        assert!(!mmd.contains("✓"), "{mmd}");
+        assert!(mmd.contains("Inconsistency warning"), "{mmd}");
+        assert!(mmd.contains("Search incomplete"), "{mmd}");
+        assert!(mmd.contains("%% commit: 9"), "{mmd}");
+
+        // Single-hypothesis whyNot with unknown consistency (inconsistent: null)
+        let why_not_unknown = json!({
+            "mode": "whyNot",
+            "entailed": false,
+            "complete": true,
+            "rules": [],
+            "hypotheses": [{
+                "missing": [missing],
+                "placeholders": [],
+                "tree": derivation_json(&sco("tom", "Cat", "Pet", gap)),
+                "inconsistent": null
+            }]
+        });
+        let mmd_unknown = ProofTree::new([("ex".into(), "http://ex.org/".into())])
+            .explanation_mermaid(&asked, &why_not_unknown);
+        assert!(
+            mmd_unknown.contains("consistency check is incomplete"),
+            "{mmd_unknown}"
+        );
+
+        // Stale + partial + readAtHead why explanation
+        let mut trees = vec![sco("tom", "Cat", "Pet", leaf("tom", RDF_TYPE, "Cat"))];
+        finish(&mut trees, 32);
+        let stale_partial = json!({
+            "mode": "why",
+            "entailed": true,
+            "commit": 11,
+            "partial": true,
+            "reason": "timeout",
+            "stale": true,
+            "readAtHead": true,
+            "trees": trees.iter().map(derivation_json).collect::<Vec<_>>(),
+        });
+        let sp_mmd = ProofTree::new([("ex".into(), "http://ex.org/".into())])
+            .explanation_mermaid(&asked, &stale_partial);
+        assert!(sp_mmd.contains("Partial derivation: timeout"), "{sp_mmd}");
+        assert!(sp_mmd.contains("Stale inferences"), "{sp_mmd}");
+        assert!(sp_mmd.contains("History fallback"), "{sp_mmd}");
+        assert!(sp_mmd.contains(":::warning"), "{sp_mmd}");
+
+        // Incomplete justification and stale diagnostics report
+        let t = |s: &str, p: &str, o: &str| {
+            json!([term_json(&iri(s)), term_json(&iri(p)), term_json(&iri(o))])
+        };
+        let incomplete_just = json!({
+            "complete": false,
+            "scope": {"inferences": {"included": true, "stale": true}},
+            "results": [{
+                "finding": {"check": "cax-dw", "focus": term_json(&iri("x"))},
+                "complete": false,
+                "justifications": [{
+                    "facts": [{"triple": t("x", RDF_TYPE, "A"), "graph": "default", "role": "assertion"}]
+                }]
+            }]
+        });
+        let ij_mmd = ProofTree::new([("ex".into(), "http://ex.org/".into())])
+            .justifications_mermaid(&incomplete_just);
+        assert!(ij_mmd.contains("Support search incomplete"), "{ij_mmd}");
+        assert!(ij_mmd.contains("Stale inferences"), "{ij_mmd}");
+    }
+
+    #[test]
+    fn mermaid_resolves_shared_premises_across_trees_and_marks_unresolved_shared_refs() {
+        // Two trees sharing the same derived premise `ex:tom a ex:Pet` across the answer.
+        let shared_base = || sco("tom", "Cat", "Pet", leaf("tom", RDF_TYPE, "Cat"));
+        let tree1 = Derivation::derived(
+            fact("tom", RDF_TYPE, "Animal"),
+            rule("cax-sco", "owl-rl"),
+            vec![leaf("Pet", SUB, "Animal"), shared_base()],
+        );
+        let tree2 = Derivation::derived(
+            fact("tom", RDF_TYPE, "Animal"),
+            rule("custom-alt", "custom"),
+            vec![leaf("Pet", "alias", "Animal"), shared_base()],
+        );
+        let mut trees = vec![tree1, tree2];
+        finish(&mut trees, 32);
+        let answer = json!({
+            "mode": "why",
+            "entailed": true,
+            "trees": trees.iter().map(derivation_json).collect::<Vec<_>>(),
+        });
+        let asked = triple_json(&fact("tom", RDF_TYPE, "Animal"));
+        let mmd = ProofTree::new([("ex".into(), "http://ex.org/".into())])
+            .explanation_mermaid(&asked, &answer);
+
+        // `ex:tom a ex:Pet` must be emitted ONCE as a derived node and referenced by both rules.
+        let pet_node_defs: Vec<&str> = mmd
+            .lines()
+            .filter(|l| l.contains("[\"ex:tom a ex:Pet\"]:::derived"))
+            .collect();
+        assert_eq!(
+            pet_node_defs.len(),
+            1,
+            "expected 1 shared derived node, got:\n{mmd}"
+        );
+        let pet_id = pet_node_defs[0].trim().split('[').next().unwrap();
+        let outgoing_from_pet = mmd
+            .lines()
+            .filter(|l| l.trim().starts_with(&format!("{pet_id} --> ")))
+            .count();
+        assert_eq!(
+            outgoing_from_pet, 2,
+            "expected shared premise {pet_id} to feed both trees, got:\n{mmd}"
+        );
+
+        // If only Tree 2 is rendered alone (so the referenced shared ID is unavailable),
+        // it must be labeled explicitly as a shared reference rather than an unsupported derived node.
+        let orphan_answer = json!({
+            "mode": "why",
+            "entailed": true,
+            "trees": [derivation_json(&trees[1])],
+        });
+        let orphan_mmd = ProofTree::new([("ex".into(), "http://ex.org/".into())])
+            .explanation_mermaid(&asked, &orphan_answer);
+        assert!(
+            orphan_mmd.contains("shared ref #40;*#41;: ex:tom a ex:Pet\"]:::shared"),
+            "expected explicit shared ref node, got:\n{orphan_mmd}"
+        );
+        assert!(
+            !orphan_mmd.contains("[\"ex:tom a ex:Pet\"]:::derived"),
+            "must not emit unresolved shared premise as ordinary derived node:\n{orphan_mmd}"
+        );
     }
 }

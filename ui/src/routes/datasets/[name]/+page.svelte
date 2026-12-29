@@ -39,6 +39,7 @@
     DEFAULT_SHACLC,
     readShaclSyntax,
     shaclSyntaxKey,
+    shaclTraceAbsence,
     shapesFormatLanguage,
     shapesLintRequest,
     shapesLabel,
@@ -2256,18 +2257,21 @@ ex:PersonShape a sh:NodeShape ;
                                   <td class="cell msg" title={r.messages.join('\n')}>
                                     {#if r.messages[0]}<div>{r.messages[0]}</div>{/if}
                                     {#if r.resultPath || r.value}
+                                      {@const comp = componentName(r.sourceConstraintComponent)}
+                                      {@const absence = r.value
+                                        ? { value: null, missingValue: false }
+                                        : shaclTraceAbsence(comp)}
                                       <ValidationTraceStrip
                                         focus={r.focusNode}
                                         path={r.resultPath ?? null}
-                                        value={r.value ?? null}
-                                        constraint={componentName(r.sourceConstraintComponent)}
+                                        value={r.value ?? absence.value}
+                                        constraint={comp}
                                         severity={severityClass(r.severity) === 'warn'
                                           ? 'warning'
                                           : severityClass(r.severity) === 'iri'
                                             ? 'info'
                                             : 'violation'}
-                                        missingValue={!r.value &&
-                                          componentName(r.sourceConstraintComponent) === 'minCount'}
+                                        missingValue={absence.missingValue}
                                         prefixes={reportPrefixes}
                                       />
                                     {/if}
