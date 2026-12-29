@@ -6,6 +6,7 @@
   import { proofNamer, proofSummary, statement, type ProofSyntax } from '$lib/proof-text';
   import { ruleGloss, type Derivation, type RelationAtom } from '$lib/why';
   import ProofFact from './ProofFact.svelte';
+  import ProofFlowDiagram from './ProofFlowDiagram.svelte';
   import SyntaxToggle from './SyntaxToggle.svelte';
 
   let {
@@ -17,6 +18,7 @@
     missing = 'missing',
     root = false,
     chosen = $bindable(null),
+    view = $bindable('tree'),
   }: {
     tree: Derivation;
     prefixes: PrefixMap;
@@ -30,6 +32,8 @@
     root?: boolean;
     /** The syntax chosen for this proof. Until then it follows the page's Raw RDF switch. */
     chosen?: ProofSyntax | null;
+    /** Whether to render the nested list (`tree`) or the interactive SVG DAG (`flow`). */
+    view?: 'tree' | 'flow';
   } = $props();
 
   const syntax = $derived<ProofSyntax>(chosen ?? (iriForm.raw ? 'raw' : 'plain'));
@@ -160,10 +164,24 @@
 
 <div class="proof">
   <p class="summary" data-testid="proof-summary">{proofSummary(tree, name, prefixes)}</p>
-  <SyntaxToggle bind:value={() => syntax, (s) => (chosen = s)} />
-  <ul class="tree" aria-label="Derivation">
-    {@render node(tree, true, `${tree.id}`)}
-  </ul>
+  <div class="controls">
+    <SyntaxToggle bind:value={() => syntax, (s) => (chosen = s)} />
+    <div class="segmented" aria-label="Proof view" data-testid="proof-view-toggle">
+      <button type="button" aria-pressed={view === 'tree'} onclick={() => (view = 'tree')}
+        >Tree</button
+      >
+      <button type="button" aria-pressed={view === 'flow'} onclick={() => (view = 'flow')}
+        >Flow</button
+      >
+    </div>
+  </div>
+  {#if view === 'flow'}
+    <ProofFlowDiagram {tree} {syntax} {prefixes} {missing} {onopen} />
+  {:else}
+    <ul class="tree" aria-label="Derivation">
+      {@render node(tree, true, `${tree.id}`)}
+    </ul>
+  {/if}
 </div>
 
 <style>
@@ -176,6 +194,12 @@
   .summary {
     margin: 0;
     overflow-wrap: anywhere;
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2);
   }
   ul {
     list-style: none;

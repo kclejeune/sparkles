@@ -9,6 +9,7 @@
     }
   }
   import ValidationQueue from '$components/ValidationQueue.svelte';
+  import ValidationTraceStrip from '$components/ValidationTraceStrip.svelte';
   import { findingText } from '$lib/validation-queue';
   import ReportHistory from '$components/ReportHistory.svelte';
   import { type ValidationRun, sameInputs, downloadValidation } from '$lib/validation-queue';
@@ -2252,9 +2253,25 @@ ex:PersonShape a sh:NodeShape ;
                                       >{shName(r.severity)}</span
                                     ></td
                                   >
-                                  <td class="cell msg" title={r.messages.join('\n')}
-                                    >{r.messages[0] ?? ''}</td
-                                  >
+                                  <td class="cell msg" title={r.messages.join('\n')}>
+                                    {#if r.messages[0]}<div>{r.messages[0]}</div>{/if}
+                                    {#if r.resultPath || r.value}
+                                      <ValidationTraceStrip
+                                        focus={r.focusNode}
+                                        path={r.resultPath ?? null}
+                                        value={r.value ?? null}
+                                        constraint={componentName(r.sourceConstraintComponent)}
+                                        severity={severityClass(r.severity) === 'warn'
+                                          ? 'warning'
+                                          : severityClass(r.severity) === 'iri'
+                                            ? 'info'
+                                            : 'violation'}
+                                        missingValue={!r.value &&
+                                          componentName(r.sourceConstraintComponent) === 'minCount'}
+                                        prefixes={reportPrefixes}
+                                      />
+                                    {/if}
+                                  </td>
                                 </tr>
                               {/each}
                             </tbody>

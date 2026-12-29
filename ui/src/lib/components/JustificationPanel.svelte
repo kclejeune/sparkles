@@ -2,10 +2,12 @@
   import { onDestroy } from 'svelte';
   import * as api from '$lib/api';
   import { JustificationPanelState } from '$lib/justification-panel.svelte';
-  import type { PrefixMap } from '$lib/rdf';
+  import { displayIri, type PrefixMap } from '$lib/rdf';
   import { iriForm } from '$lib/iri-form.svelte';
+  import { termShort } from '$lib/proof-flow';
   import { namer, type ProofSyntax } from '$lib/proof-text';
   import ProofFact from './ProofFact.svelte';
+  import ProofFlowDiagram from './ProofFlowDiagram.svelte';
   import SyntaxToggle from './SyntaxToggle.svelte';
   import TermView from './TermView.svelte';
   let {
@@ -44,7 +46,30 @@
   const search = new JustificationPanelState();
   /** The syntax chosen here. Until then the panel follows the page's Raw RDF switch. */
   let chosen = $state<ProofSyntax | null>(null);
+  let view = $state<'list' | 'flow'>('list');
   const syntax = $derived<ProofSyntax>(chosen ?? (iriForm.raw ? 'raw' : 'plain'));
+  const targetMeta = $derived.by(() => {
+    if (classIri) {
+      const label = displayIri(classIri, prefixes);
+      return {
+        targetLabel: `⊥ ${label}`,
+        targetBadge: '⊥ unsatisfiable',
+        targetIri: classIri,
+      };
+    }
+    if (finding) {
+      return {
+        targetLabel: `${finding.check} at ${termShort(finding.focus, prefixes)}`,
+        targetBadge: '✗ finding',
+        targetIri: finding.focus.type === 'uri' ? finding.focus.value : undefined,
+      };
+    }
+    return {
+      targetLabel: 'Entailed finding',
+      targetBadge: '⊥ finding',
+      targetIri: undefined,
+    };
+  });
   const asTriple = ({ triple: [s, p, o] }: api.SupportFact) => ({ s, p, o });
   const name = $derived(
     namer(
@@ -97,33 +122,61 @@
   </div>
   {#if scopeNotice}<p class="faint scope-notice">{scopeNotice}</p>{/if}
   {#if search.error}<p class="error-box">{search.error}</p>{/if}
-  {#if search.results.some((r) => r.facts.length)}<SyntaxToggle
-      bind:value={() => syntax, (s) => (chosen = s)}
-    />{/if}
+  {#if search.results.length}
+    <div class="controls">
+      {#if search.results.some((r) => r.facts.length)}<SyntaxToggle
+          bind:value={() => syntax, (s) => (chosen = s)}
+        />{/if}
+      <div
+        class="segmented"
+        aria-label="Justification view"
+        data-testid="justification-view-toggle"
+      >
+        <button type="button" aria-pressed={view === 'list'} onclick={() => (view = 'list')}
+          >List</button
+        >
+        <button type="button" aria-pressed={view === 'flow'} onclick={() => (view = 'flow')}
+          >Flow</button
+        >
+      </div>
+    </div>
+  {/if}
   {#each search.results as support, i (i)}
     <section aria-label={`Justification ${i + 1}`}>
       <h4>Justification {i + 1}</h4>
       {#if !support.facts.length}<p class="faint">
           The rule program entails this without asserted facts.
         </p>{:else}<p>{summary(support.facts)}</p>{/if}
-      {#each ['schema', 'assertion'] as role (role)}
-        {@const facts = support.facts.filter((fact) => fact.role === role)}
-        {#if facts.length}<h5>{role === 'schema' ? 'Schema axioms' : 'Data assertions'}</h5>
-          <ul>
-            {#each facts as fact, j (j)}<li>
-                <ProofFact triple={asTriple(fact)} {syntax} {name} {prefixes} {onopen} /><span
-                  class="faint"
-                  >in {#if fact.graph === 'default'}default graph{:else}<TermView
-                      term={fact.graph}
-                      {prefixes}
-                      {onopen}
-                    />{/if}</span
-                >{#if onremove}<button class="btn ghost sm" onclick={() => onremove?.(fact)}
-                    >Remove on a branch</button
-                  >{/if}
-              </li>{/each}
-          </ul>{/if}
-      {/each}
+      {#if view === 'flow'}
+        <ProofFlowDiagram
+          justification={{
+            facts: support.facts,
+            ...targetMeta,
+          }}
+          {syntax}
+          {prefixes}
+          {onopen}
+        />
+      {:else}
+        {#each ['schema', 'assertion'] as role (role)}
+          {@const facts = support.facts.filter((fact) => fact.role === role)}
+          {#if facts.length}<h5>{role === 'schema' ? 'Schema axioms' : 'Data assertions'}</h5>
+            <ul>
+              {#each facts as fact, j (j)}<li>
+                  <ProofFact triple={asTriple(fact)} {syntax} {name} {prefixes} {onopen} /><span
+                    class="faint"
+                    >in {#if fact.graph === 'default'}default graph{:else}<TermView
+                        term={fact.graph}
+                        {prefixes}
+                        {onopen}
+                      />{/if}</span
+                  >{#if onremove}<button class="btn ghost sm" onclick={() => onremove?.(fact)}
+                      >Remove on a branch</button
+                    >{/if}
+                </li>{/each}
+            </ul>{/if}
+        {/each}
+      {/if}
     </section>
   {/each}
   {#if search.complete === false}<p class="faint">
@@ -153,6 +206,12 @@
     gap: 8px;
     align-items: center;
     margin: 6px 0;
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2);
   }
   h5 {
     color: var(--text-2);

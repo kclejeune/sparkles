@@ -8,6 +8,7 @@
   import { countsLine, failureRow, shapeText } from '$lib/shex';
   import Icon from './Icon.svelte';
   import TermView from './TermView.svelte';
+  import ValidationTraceStrip from './ValidationTraceStrip.svelte';
 
   let {
     report,
@@ -92,6 +93,21 @@
                 <tr class="detail">
                   <td colspan="4">
                     {#if r.appinfo?.failures.length}
+                      {@const firstFailure = failureRow(r.appinfo.failures[0], prefixes)}
+                      {#if firstFailure.predicate || firstFailure.value}
+                        <div class="shex-trace">
+                          <ValidationTraceStrip
+                            focus={r.node}
+                            path={firstFailure.predicate ?? null}
+                            value={firstFailure.value ?? null}
+                            constraint={firstFailure.kind}
+                            severity="violation"
+                            missingValue={!firstFailure.value &&
+                              firstFailure.kind === 'cardinality'}
+                            {prefixes}
+                          />
+                        </div>
+                      {/if}
                       <table class="failures">
                         <thead>
                           <tr><th>Failure</th><th>Predicate</th><th>Value</th><th>Detail</th></tr>
@@ -196,6 +212,9 @@
   .failures {
     width: 100%;
     font-size: 12px;
+  }
+  .shex-trace {
+    margin-bottom: var(--sp-2);
   }
   .failures th {
     font-weight: 500;

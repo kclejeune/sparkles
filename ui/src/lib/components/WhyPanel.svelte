@@ -167,6 +167,7 @@
   const tree = $derived(trees[index] ?? null);
   /** The syntax chosen for the proof, which its conclusion above follows too. */
   let chosen = $state<ProofSyntax | null>(null);
+  let view = $state<'tree' | 'flow'>('tree');
   const syntax = $derived<ProofSyntax>(chosen ?? (iriForm.raw ? 'raw' : 'plain'));
   const name = $derived(tree ? proofNamer(tree, prefixes) : namer([triple], prefixes));
   const stale = $derived(explanation ? staleNote(explanation) : null);
@@ -329,7 +330,15 @@
     <!-- another explanation starts unfolded, and an expansion keeps the folds -->
     {#key result}
       <div class="proof">
-        <ProofTree {tree} {prefixes} {onopen} {expanding} onexpand={expandRef} bind:chosen />
+        <ProofTree
+          {tree}
+          {prefixes}
+          {onopen}
+          {expanding}
+          onexpand={expandRef}
+          bind:chosen
+          bind:view
+        />
       </div>
     {/key}
     {#if refError}<p class="msg pad" role="status">{refError}</p>{/if}

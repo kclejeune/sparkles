@@ -50,6 +50,7 @@
   import { hasReceiptFields, sameRevision } from '$lib/reviewed-revision';
   import DiffLines from './DiffLines.svelte';
   import Icon from './Icon.svelte';
+  import ValidationTraceStrip from './ValidationTraceStrip.svelte';
 
   type SourceKind = 'guard' | 'graph' | 'editor';
 
@@ -689,6 +690,21 @@
                 no value{/if}
               {#if r.constraint}· <span class="mono">{r.constraint}</span>{/if}
             </div>
+            {#if r.path || r.pathText || r.value}
+              <div class="vo-trace">
+                <ValidationTraceStrip
+                  focus={r.focus}
+                  path={r.path ?? r.pathText ?? null}
+                  value={r.value ?? null}
+                  constraint={r.constraint ?? kindName(r)}
+                  severity={r.severity}
+                  missingValue={!r.value &&
+                    (r.kind === 'minCount' ||
+                      (r.kind === 'cardinality' && (r.count ?? 0) < (r.min ?? 0)))}
+                  {prefixes}
+                />
+              </div>
+            {/if}
             {#each r.messages as m, mi (mi)}<div class="small faint msg">{m}</div>{/each}
             <div class="row vo-actions">
               <button class="btn sm" onclick={() => showTriples(r)}>Show triples</button>
@@ -867,6 +883,9 @@
   }
   .sev {
     font-weight: 600;
+  }
+  .vo-trace {
+    margin: var(--sp-1) 0;
   }
   .msg {
     margin-top: 2px;
