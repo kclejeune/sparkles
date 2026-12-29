@@ -74,7 +74,7 @@ test('A10: a click on a dashed edge shows its tree, and Show on graph draws the 
   const at = await edgeOn(page, `${EX}alice`, `${EX}Manager`);
   await page.mouse.click(at.x, at.y);
   await expect(panel(page)).toBeVisible();
-  const tree = panel(page).getByRole('tree', { name: 'Derivation' });
+  const tree = panel(page).getByRole('list', { name: 'Derivation' });
   // alice a Manager by rdfs2, from her manages triple and the domain of manages
   await expect(tree).toContainText('derived by rdfs2 (domain)');
   await expect(tree.locator('li.asserted')).toHaveCount(2);
@@ -160,7 +160,7 @@ test('at a past state Why? says that it explains the latest commit', async ({ pa
   await expect(panel(page).getByRole('status')).toContainText(
     'Why? explains inferences at the latest commit only.',
   );
-  await expect(panel(page).getByRole('tree')).toHaveCount(0);
+  await expect(panel(page).getByRole('list', { name: 'Derivation' })).toHaveCount(0);
   await expect(panel(page).getByRole('button', { name: 'Show on graph' })).toBeDisabled();
   expect(asked).toBe(0);
 });
@@ -219,7 +219,7 @@ test('Expand refuses a subtree from inferences computed since the tree was read'
   await open(page, 'why1');
   const at = await edgeOn(page, `${EX}alice`, `${EX}Manager`);
   await page.mouse.click(at.x, at.y);
-  const tree = panel(page).getByRole('tree', { name: 'Derivation' });
+  const tree = panel(page).getByRole('list', { name: 'Derivation' });
   await expect(tree.locator('li.ref')).toHaveCount(1);
   await panel(page).getByRole('button', { name: 'Expand' }).click();
   await expect(panel(page).getByRole('status')).toContainText('The inferences have changed.');
@@ -243,7 +243,7 @@ test('a triple with no visible derivation says only that', async ({ page }) => {
   const at = await edgeOn(page, `${EX}alice`, `${EX}Manager`);
   await page.mouse.click(at.x, at.y);
   await expect(panel(page).getByRole('status')).toHaveText('No derivation found.');
-  await expect(panel(page).getByRole('tree')).toHaveCount(0);
+  await expect(panel(page).getByRole('list', { name: 'Derivation' })).toHaveCount(0);
 });
 
 test('A12: the keyboard opens Why? from the properties with W, and Escape closes it', async ({
@@ -290,7 +290,7 @@ test('A12: at 390 px Why? is a full-height sheet opened by a tap, without scroll
   const box = await panel(page).boundingBox();
   expect(box?.height).toBeGreaterThan(800);
   expect(box?.width).toBeLessThanOrEqual(390);
-  await expect(panel(page).getByRole('tree')).toBeVisible();
+  await expect(panel(page).getByRole('list', { name: 'Derivation' })).toBeVisible();
   await expectNoSidewaysScroll(page, 'the Why? sheet');
   await panel(page).getByRole('button', { name: 'Close Why?' }).tap();
   await expect(panel(page)).toHaveCount(0);
@@ -374,7 +374,7 @@ test('a mixed historical generalized ref expands using its original read', async
   await open(page, 'why1');
   const at = await edgeOn(page, `${EX}alice`, `${EX}Manager`);
   await page.mouse.click(at.x, at.y);
-  const tree = panel(page).getByRole('tree', { name: 'Derivation' });
+  const tree = panel(page).getByRole('list', { name: 'Derivation' });
   await expect(tree.locator('li.ref')).toHaveCount(1);
   await panel(page).getByRole('button', { name: 'Expand' }).click();
   await expect(tree.locator('li.ref')).toHaveCount(0);

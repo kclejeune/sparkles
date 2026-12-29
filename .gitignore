@@ -4,6 +4,7 @@
 /crates/sparkles-py/target
 *.db/
 /data/
+/crates/sparkles-server/data/
 .playwright-mcp/
 /result
 /result-*

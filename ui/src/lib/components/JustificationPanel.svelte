@@ -42,7 +42,9 @@
     autoStart?: boolean;
   } = $props();
   const search = new JustificationPanelState();
-  let syntax = $state<ProofSyntax>(iriForm.raw ? 'raw' : 'plain');
+  /** The syntax chosen here. Until then the panel follows the page's Raw RDF switch. */
+  let chosen = $state<ProofSyntax | null>(null);
+  const syntax = $derived<ProofSyntax>(chosen ?? (iriForm.raw ? 'raw' : 'plain'));
   const asTriple = ({ triple: [s, p, o] }: api.SupportFact) => ({ s, p, o });
   const name = $derived(
     namer(
@@ -95,7 +97,9 @@
   </div>
   {#if scopeNotice}<p class="faint scope-notice">{scopeNotice}</p>{/if}
   {#if search.error}<p class="error-box">{search.error}</p>{/if}
-  {#if search.results.some((r) => r.facts.length)}<SyntaxToggle bind:value={syntax} />{/if}
+  {#if search.results.some((r) => r.facts.length)}<SyntaxToggle
+      bind:value={() => syntax, (s) => (chosen = s)}
+    />{/if}
   {#each search.results as support, i (i)}
     <section aria-label={`Justification ${i + 1}`}>
       <h4>Justification {i + 1}</h4>

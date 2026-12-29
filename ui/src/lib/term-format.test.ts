@@ -10,6 +10,7 @@ import {
   type Literal,
 } from './term-format';
 import { labelsOfBindings } from './ontology';
+import { isInteger, isNumeric, numberStep, typeBounds, validLexical } from './xsd';
 
 const XSD = WELL_KNOWN.xsd;
 const lit = (value: string, type?: string, more: Partial<Literal> = {}): Literal => ({
@@ -186,4 +187,23 @@ it('prefers rdfs:label, then skos:prefLabel, then schema:name', () => {
     row(WELL_KNOWN.rdfs + 'label', 'C label'),
   ]).get('urn:a');
   expect(names?.map((l) => l['@value'])).toEqual(['C label', 'B preferred', 'A name']);
+});
+
+describe('datatypes that are not known', () => {
+  it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty', 'valueOf', 'myType'])(
+    'reads a literal of xsd:%s as written',
+    (local) => {
+      const datatype = `http://www.w3.org/2001/XMLSchema#${local}`;
+      const t = { type: 'literal' as const, value: '1', datatype };
+      expect(humanLiteral(t, {})).toMatchObject({ kind: 'typed', text: '1', datatype });
+      expect(isNumber(t)).toBe(false);
+      expect([isNumeric(datatype), isInteger(datatype), numberStep(datatype)]).toEqual([
+        false,
+        false,
+        'any',
+      ]);
+      expect(typeBounds(datatype)).toEqual({});
+      expect(validLexical('anything', datatype)).toBe(true);
+    },
+  );
 });

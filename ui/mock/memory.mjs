@@ -506,7 +506,7 @@ function recall(live, body) {
       if (at) prov.at = at.value;
       if (by) prov.by = by.value;
       if (conf) prov.confidence = Number(conf.value);
-      if (quote) prov.quote = quote.value;
+      if (quote) prov.quote = c.term(ox.literal(quote.value));
     }
     const key = `${g} ${JSON.stringify({ ...prov, reifier: undefined })}`;
     let cit = citationKey.get(key);

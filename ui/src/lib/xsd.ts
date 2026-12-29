@@ -44,6 +44,9 @@ const RANGES: Record<string, [bigint | null, bigint | null]> = {
   unsignedByte: [0n, 255n],
 };
 
+/** Whether a local name is an integer type. A name of `Object.prototype` is not one. */
+const isIntegerType = (local: string) => Object.hasOwn(RANGES, local);
+
 /** The local name of an XSD datatype IRI, or null for another namespace. */
 export function xsdLocal(dt: string | undefined | null): string | null {
   return dt && dt.startsWith(XSD) ? dt.slice(XSD.length) : null;
@@ -81,7 +84,7 @@ export function validLexical(value: string, datatype: string): boolean {
   const local = xsdLocal(datatype);
   if (datatype === RDF_LANG_STRING) return true;
   if (local === null) return true;
-  if (local in RANGES) {
+  if (isIntegerType(local)) {
     if (!INTEGER.test(value)) return false;
     const n = BigInt(value);
     const [lo, hi] = RANGES[local];
@@ -130,13 +133,13 @@ export function validLexical(value: string, datatype: string): boolean {
 /** Whether a datatype is numeric (a number input fits it). */
 export function isNumeric(datatype: string | undefined | null): boolean {
   const l = xsdLocal(datatype);
-  return l !== null && (l in RANGES || l === 'decimal' || l === 'float' || l === 'double');
+  return l !== null && (isIntegerType(l) || l === 'decimal' || l === 'float' || l === 'double');
 }
 
 /** Whether a datatype holds whole numbers. */
 export function isInteger(datatype: string | undefined | null): boolean {
   const l = xsdLocal(datatype);
-  return l !== null && l in RANGES;
+  return l !== null && isIntegerType(l);
 }
 
 /** The `step` of a number input for a datatype: 1 for integers, `any` otherwise. */
@@ -147,7 +150,7 @@ export function numberStep(datatype: string | undefined | null): string {
 /** The `min` and `max` an integer type implies, for a number input. */
 export function typeBounds(datatype: string | undefined | null): { min?: string; max?: string } {
   const l = xsdLocal(datatype);
-  if (l === null || !(l in RANGES)) return {};
+  if (l === null || !isIntegerType(l)) return {};
   const [lo, hi] = RANGES[l];
   return { min: lo === null ? undefined : String(lo), max: hi === null ? undefined : String(hi) };
 }

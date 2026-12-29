@@ -106,6 +106,29 @@ export function parseCompact(s: string, prefixes: Prefixes = {}): Term {
   return { type: 'literal', value: s };
 }
 
+/** Whether the server cut a term of this compact string, which it marks as `…(+12 chars)`. */
+export const isCut = (s: string): boolean =>
+  /…\(\+\d+ chars\)/.test(s.replace(/"(?:[^"\\]|\\.)*"|<[^<>\s]*>/g, ''));
+
+/** The most characters of a quotation that a recall result returns. */
+const QUOTE_MAX = 300;
+
+/**
+ * The text of a recall citation's `quote`, which is a literal in the compact syntax, and
+ * whether the server cut it.
+ */
+export function quotation(quote: string): { text: string; cut: boolean } {
+  const [, body, marker] = /^("(?:[^"\\]|\\.)*")(…\(\+\d+ chars\))?$/.exec(quote) ?? [];
+  const t = body ? parseCompact(body) : null;
+  if (t?.type !== 'literal') return { text: quote, cut: isCut(quote) };
+  // a long quotation ends in an ellipsis inside its quotes, before any cut of the term
+  const short = [...t.value].length > QUOTE_MAX && t.value.endsWith('…');
+  return {
+    text: marker ? `${t.value.replace(/…$/, '')}…` : t.value,
+    cut: marker !== undefined || short,
+  };
+}
+
 /** The full IRI of a compact IRI (`ex:ana` or `<…>`), or null for anything else. */
 export function compactIri(s: string, prefixes: Prefixes = {}): string | null {
   const t = parseCompact(s, prefixes);

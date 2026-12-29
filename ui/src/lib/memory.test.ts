@@ -36,16 +36,59 @@ const none = { graphs: new Set<string>(), agents: new Set<string>() };
 
 describe('groupByPredicate', () => {
   it('groups values by predicate and merges their citations', () => {
-    expect(groupByPredicate(facts)).toEqual([
+    expect(groupByPredicate(facts, 'ex:ana')).toEqual([
       {
         p: 'org:memberOf',
-        values: [{ o: 'res:payments', citations: [1, 2], status: 'reviewed' }],
+        incoming: false,
+        values: [{ s: 'ex:ana', o: 'res:payments', citations: [1, 2], status: 'reviewed' }],
       },
       {
         p: 'schema:email',
-        values: [{ o: '"ana@example.org"', citations: [2], status: 'reviewed' }],
+        incoming: false,
+        values: [{ s: 'ex:ana', o: '"ana@example.org"', citations: [2], status: 'reviewed' }],
       },
-      { p: 'ex:worksOn', values: [{ o: 'res:proj-17', citations: [1, 3], status: undefined }] },
+      {
+        p: 'ex:worksOn',
+        incoming: false,
+        values: [{ s: 'ex:ana', o: 'res:proj-17', citations: [1, 3], status: undefined }],
+      },
+    ]);
+  });
+});
+
+describe('facts that point at the entity', () => {
+  const lead = (s: string, citation: number): RecallFact => ({
+    s,
+    p: 'ex:manages',
+    o: 'ex:ana',
+    citation,
+  });
+  const own: RecallFact = { s: 'ex:ana', p: 'ex:manages', o: 'ex:kai', citation: 3 };
+
+  it('keep their subjects apart from each other and from the entity', () => {
+    const groups = groupByPredicate([lead('ex:bo', 1), own, lead('ex:cy', 2)], 'ex:ana');
+    expect(groups.map((g) => [g.incoming, g.values.map((v) => [v.s, v.o, v.citations])])).toEqual([
+      [
+        true,
+        [
+          ['ex:bo', 'ex:ana', [1]],
+          ['ex:cy', 'ex:ana', [2]],
+        ],
+      ],
+      [false, [['ex:ana', 'ex:kai', [3]]]],
+    ]);
+  });
+
+  it('change one subject at a time', () => {
+    const changes = factChanges(
+      [lead('ex:bo', 1), lead('ex:cy', 2)],
+      [lead('ex:cy', 2), lead('ex:di', 4)],
+      'ex:ana',
+    );
+    // another subject's fact does not replace the one that is gone
+    expect(changes.map((c) => [c.kind, c.s])).toEqual([
+      ['added', 'ex:di'],
+      ['retracted', 'ex:bo'],
     ]);
   });
 });
@@ -187,26 +230,43 @@ describe('factChanges', () => {
       fact('org:memberOf', 'res:payments', 2),
       fact('schema:email', '"ana@example.org"'),
     ];
-    expect(factChanges(before, after)).toEqual([
-      { kind: 'added', p: 'org:memberOf', o: 'res:payments', citations: [2], status: undefined },
+    expect(factChanges(before, after, 'ex:ana')).toEqual([
+      {
+        kind: 'added',
+        s: 'ex:ana',
+        p: 'org:memberOf',
+        o: 'res:payments',
+        citations: [2],
+        status: undefined,
+      },
       {
         kind: 'superseded',
+        s: 'ex:ana',
         p: 'org:memberOf',
         o: 'res:platform',
         citations: [1],
         status: undefined,
       },
-      { kind: 'retracted', p: 'ex:nickname', o: '"A"', citations: [1], status: undefined },
+      {
+        kind: 'retracted',
+        s: 'ex:ana',
+        p: 'ex:nickname',
+        o: '"A"',
+        citations: [1],
+        status: undefined,
+      },
     ]);
   });
 
   it('reports nothing for equal reads, whatever the citations', () => {
-    expect(factChanges([fact('a', 'b', 1)], [fact('a', 'b', 9)])).toEqual([]);
-    expect(factChanges(undefined, undefined)).toEqual([]);
+    expect(factChanges([fact('a', 'b', 1)], [fact('a', 'b', 9)], 'ex:ana')).toEqual([]);
+    expect(factChanges(undefined, undefined, 'ex:ana')).toEqual([]);
   });
 
   it('treats an entity that did not exist before as all added', () => {
-    expect(factChanges(undefined, [fact('a', 'b')]).map((c) => c.kind)).toEqual(['added']);
+    expect(factChanges(undefined, [fact('a', 'b')], 'ex:ana').map((c) => c.kind)).toEqual([
+      'added',
+    ]);
   });
 });
 
@@ -244,17 +304,17 @@ describe('source-specific review', () => {
       truncated: false,
       citations: [{ id: 1, graph: 'g', reifier: 'r' }],
     };
-    const change = factChanges([facts[0]], [])[0];
+    const change = factChanges([facts[0]], [], 'ex:ana')[0];
     const after = {
       ...r,
       commit: 8,
       superseded: [{ ...facts[0], graph: 'g', reifier: 'r', invalidatedAt: '2026-01-01' }],
     };
-    expect(uncertainChange(change, 'ex:ana', r, r)).toBe(true);
-    expect(uncertainChange(change, 'ex:ana', r, after)).toBe(false);
-    expect(uncertainChange(change, 'ex:ana', r, { ...after, truncated: true })).toBe(true);
+    expect(uncertainChange(change, r, r)).toBe(true);
+    expect(uncertainChange(change, r, after)).toBe(false);
+    expect(uncertainChange(change, r, { ...after, truncated: true })).toBe(true);
     expect(
-      uncertainChange(change, 'ex:ana', r, {
+      uncertainChange(change, r, {
         ...after,
         superseded: [{ ...after.superseded[0], reifier: 'other' }],
       }),

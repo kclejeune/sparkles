@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { SupportFact, Term } from './api';
 import JustificationPanel from './components/JustificationPanel.svelte';
 import ProofTree from './components/ProofTree.svelte';
+import WhyPanel from './components/WhyPanel.svelte';
 import { iriForm } from './iri-form.svelte';
 import { manchesterParts, namer, plainParts, proofSummary, type Part } from './proof-text';
 import { RDF_TYPE, WELL_KNOWN } from './rdf';
@@ -260,4 +261,52 @@ it('summarizes a justification and switches the syntax of its facts', () => {
   expect(facts()).toEqual(['every Cat is an Animal', 'tom is a Cat']);
   choose('Manchester');
   expect(facts()).toEqual(['ex:Cat SubClassOf ex:Animal', 'ex:tom Type ex:Cat']);
+});
+
+it('follows the Raw RDF switch of the page until a syntax is chosen here', () => {
+  show(chain(), { root: true });
+  iriForm.setRaw(true);
+  flushSync();
+  expect(facts()[0]).toBe(`<${EX}tom> <${RDF_TYPE}> <${EX}Animal>`);
+  iriForm.setRaw(false);
+  flushSync();
+  expect(facts()[0]).toBe('tom is an Animal');
+  choose('Manchester');
+  iriForm.setRaw(true);
+  flushSync();
+  expect(facts()[0]).toBe('ex:tom Type ex:Animal');
+});
+
+it('is a native nested list', () => {
+  show(chain());
+  expect(target.querySelectorAll('[role="tree"], [role="group"], [role="treeitem"]')).toHaveLength(
+    0,
+  );
+  const list = target.querySelector('ul[aria-label="Derivation"]')!;
+  expect(list.querySelectorAll(':scope > li > ul > li')).toHaveLength(2);
+});
+
+it('writes the conclusion of the Why panel in the syntax of its proof', async () => {
+  const answer = { mode: 'why', entailed: true, commit: 4, source: 'demand', more: false };
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => Response.json({ ...answer, trees: [chain()] })),
+  );
+  try {
+    const triple = t('tom', RDF_TYPE, 'Animal');
+    component = mount(WhyPanel, { target, props: { ds: 'org', triple, prefixes } });
+    await vi.waitFor(() => {
+      flushSync();
+      expect(target.querySelector('[data-testid="proof-summary"]')).not.toBeNull();
+    });
+    const conclusion = () => text(target.querySelector('.target [data-syntax]'));
+    expect(conclusion()).toBe('tom is an Animal');
+    choose('Manchester');
+    expect(conclusion()).toBe('ex:tom Type ex:Animal');
+    expect(facts()[1]).toBe('ex:Mammal SubClassOf ex:Animal');
+    choose('Raw RDF');
+    expect(conclusion()).toBe(`<${EX}tom> <${RDF_TYPE}> <${EX}Animal>`);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

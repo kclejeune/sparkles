@@ -12,11 +12,12 @@
 - Memory cards state each fact in words with its confidence, source, time and state. The
   reifier, the source and both time intervals open behind **Inspect RDF & provenance**.
 - **Entity matches** on the Memory page reviews the possible matches of a matching policy,
-  with a comparison of the entities' attributes and Merge, Keep separate and Defer.
+  with a comparison of the entities' attributes and Accept match, Reject match and Defer.
 - `sparkles graph reason explain` prints proofs as a tree with a `via` branch for each rule,
   also with `--server`, which printed JSON for `--format text`. `--raw` keeps the earlier
   output, and `--format json` is unchanged. The supports of `--check --justify` print in the
-  same style.
+  same style. With `--server` the command exits with 1 when no derivation is found and 2
+  when the search passes its limits, as a local run does.
 - **Why is this inferred?** and the justification panels state facts in words, with a switch
   to Manchester syntax or raw RDF. A one-line summary stands above each proof, and an
   asserted fact opens to its exact statement.

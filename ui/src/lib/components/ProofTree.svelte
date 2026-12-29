@@ -3,8 +3,8 @@
   // rule in a badge, and an asserted fact opens to the exact statement and its graph.
   import { displayIri, toSparql, type PrefixMap } from '$lib/rdf';
   import { iriForm } from '$lib/iri-form.svelte';
-  import { namer, proofSummary, statement, type ProofSyntax } from '$lib/proof-text';
-  import { ruleGloss, walk, type Derivation, type RelationAtom } from '$lib/why';
+  import { proofNamer, proofSummary, statement, type ProofSyntax } from '$lib/proof-text';
+  import { ruleGloss, type Derivation, type RelationAtom } from '$lib/why';
   import ProofFact from './ProofFact.svelte';
   import SyntaxToggle from './SyntaxToggle.svelte';
 
@@ -14,9 +14,9 @@
     onopen,
     onexpand,
     expanding,
-    role = 'list',
     missing = 'missing',
     root = false,
+    chosen = $bindable(null),
   }: {
     tree: Derivation;
     prefixes: PrefixMap;
@@ -24,25 +24,21 @@
     /** Ask for the derivation of a fact that the answer cut. */
     onexpand?: (d: Derivation) => void;
     expanding?: ReadonlySet<number>;
-    role?: 'list' | 'tree';
     /** What a fact that is not in the data is called. */
     missing?: string;
     /** Repeat the conclusion at the root, where nothing above the tree shows it. */
     root?: boolean;
+    /** The syntax chosen for this proof. Until then it follows the page's Raw RDF switch. */
+    chosen?: ProofSyntax | null;
   } = $props();
 
-  let syntax = $state<ProofSyntax>(iriForm.raw ? 'raw' : 'plain');
+  const syntax = $derived<ProofSyntax>(chosen ?? (iriForm.raw ? 'raw' : 'plain'));
   /** Nodes folded by the person, by id. */
   let folded = $state(new Set<number>());
   /** Asserted facts opened to their statement. A repeated fact has one id, so by path. */
   let opened = $state(new Set<string>());
 
-  const name = $derived(
-    namer(
-      walk(tree).flatMap((d) => (d.relation ? [] : [d.triple])),
-      prefixes,
-    ),
-  );
+  const name = $derived(proofNamer(tree, prefixes));
   const graphLabel = (g: string) => (g === 'default' ? 'default' : displayIri(g, prefixes));
 
   function flip<T>(set: Set<T>, key: T): Set<T> {
@@ -153,7 +149,7 @@
         Intermediate rule fact. It is not stored as RDF.
       </p>{/if}
     {#if kids.length && open}
-      <ul class="premises" role={role === 'tree' ? 'group' : undefined}>
+      <ul class="premises">
         {#each kids as k, i (k.id + ':' + i)}
           {@render node(k, false, `${path}.${i}`)}
         {/each}
@@ -164,8 +160,8 @@
 
 <div class="proof">
   <p class="summary" data-testid="proof-summary">{proofSummary(tree, name, prefixes)}</p>
-  <SyntaxToggle bind:value={syntax} />
-  <ul class="tree" {role} aria-label="Derivation">
+  <SyntaxToggle bind:value={() => syntax, (s) => (chosen = s)} />
+  <ul class="tree" aria-label="Derivation">
     {@render node(tree, true, `${tree.id}`)}
   </ul>
 </div>

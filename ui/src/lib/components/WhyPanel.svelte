@@ -3,6 +3,8 @@
   // an inferred edge, with **Show on graph** to draw the premises, **Next** for another
   // derivation whose top rule differs, and the stale note of C08.
   import { onDestroy, untrack } from 'svelte';
+  import { iriForm } from '$lib/iri-form.svelte';
+  import { namer, proofNamer, type ProofSyntax } from '$lib/proof-text';
   import type { PrefixMap } from '$lib/rdf';
   import {
     explainsCommit,
@@ -24,8 +26,8 @@
     type WhyTriple,
   } from '$lib/why';
   import Icon from './Icon.svelte';
+  import ProofFact from './ProofFact.svelte';
   import ProofTree from './ProofTree.svelte';
-  import TermView from './TermView.svelte';
 
   let {
     ds,
@@ -163,6 +165,10 @@
     'Why? explains inferences at the latest commit only. Move the time slider to the latest commit to see how this edge was derived.';
   const explanation = $derived(result?.ok ? result.explanation : null);
   const tree = $derived(trees[index] ?? null);
+  /** The syntax chosen for the proof, which its conclusion above follows too. */
+  let chosen = $state<ProofSyntax | null>(null);
+  const syntax = $derived<ProofSyntax>(chosen ?? (iriForm.raw ? 'raw' : 'plain'));
+  const name = $derived(tree ? proofNamer(tree, prefixes) : namer([triple], prefixes));
   const stale = $derived(explanation ? staleNote(explanation) : null);
 
   function next() {
@@ -281,14 +287,6 @@
   }
 </script>
 
-{#snippet line(t: WhyTriple)}
-  <span class="triple mono">
-    <TermView term={t.s} {prefixes} {onopen} />
-    <TermView term={t.p} {prefixes} />
-    <TermView term={t.o} {prefixes} {onopen} />
-  </span>
-{/snippet}
-
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
   class="why"
@@ -311,7 +309,7 @@
     </div>
   {/if}
   <div class="target">
-    {@render line(triple)}
+    <ProofFact {triple} {syntax} {name} {prefixes} {onopen} />
     {#if onshow}
       <button class="btn sm" disabled={!tree} onclick={show}>
         <Icon name="graph" size={13} /> Show on graph
@@ -331,7 +329,7 @@
     <!-- another explanation starts unfolded, and an expansion keeps the folds -->
     {#key result}
       <div class="proof">
-        <ProofTree {tree} {prefixes} {onopen} {expanding} onexpand={expandRef} role="tree" />
+        <ProofTree {tree} {prefixes} {onopen} {expanding} onexpand={expandRef} bind:chosen />
       </div>
     {/key}
     {#if refError}<p class="msg pad" role="status">{refError}</p>{/if}
@@ -382,13 +380,6 @@
     justify-content: space-between;
     gap: 8px;
     padding: 4px 16px 10px;
-  }
-  .triple {
-    display: inline-flex;
-    flex-wrap: wrap;
-    gap: 0 6px;
-    min-width: 0;
-    overflow-wrap: anywhere;
   }
   .pad {
     padding: 4px 16px;

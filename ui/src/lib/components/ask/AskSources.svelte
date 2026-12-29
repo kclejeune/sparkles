@@ -14,7 +14,7 @@
     turnRevision,
     type ThreadTurn,
   } from '$lib/ask-thread';
-  import { compactIri, parseCompact } from '$lib/compact';
+  import { compactIri, parseCompact, quotation } from '$lib/compact';
   import { shortLabel } from '$lib/graph';
   import { confidence } from '$lib/memory';
   import { onBranch } from '$lib/branches';
@@ -109,7 +109,8 @@
                 s: term(f.s),
                 p: term(f.p),
                 o: term(f.o),
-                sLabel: e.label,
+                // an entity also lists the facts that point at it
+                sLabel: r.entities.find((x) => x.iri === f.s)?.label,
                 citation: { ...c, source },
               });
             }
@@ -174,7 +175,7 @@
               <span class="faint">{termText(f.p)}</span>
               {termText(f.o)}
             </div>
-            {#if f.citation?.quote}<blockquote>{f.citation.quote}</blockquote>{/if}
+            {#if f.citation?.quote}<blockquote>{quotation(f.citation.quote).text}</blockquote>{/if}
             <div class="prov small faint">
               {#if f.citation?.source}<span
                   >from {#if isLink(f.citation.source)}<a

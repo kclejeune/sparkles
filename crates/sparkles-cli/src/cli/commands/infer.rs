@@ -1062,7 +1062,8 @@ fn explain_cli(
     format: &str,
     raw: bool,
 ) -> Result<()> {
-    use crate::cli::proof_tree::{ProofTree, triple_json};
+    use crate::cli::common::remote_refusal;
+    use crate::cli::proof_tree::{ProofTree, check_answer, triple_json};
     use sparkles::reasoning::explain as ex;
     if raw && format == "json" {
         crate::cli::report::invalid("error: --raw and --format json cannot be used together")
@@ -1122,7 +1123,23 @@ fn explain_cli(
             "POST",
             |ds| format!("/api/v1/datasets/{ds}/reasoning/explain"),
             Some(&body),
-        )?;
+        );
+        let value = match value {
+            Ok(value) => {
+                check_answer(mode, &value).context("the server's answer is no explanation")?;
+                value
+            }
+            // two refusals are answers, and any other 404 is a missing dataset
+            Err(e) => {
+                if let Some(message) = remote_refusal(&e, 422, ex::REASONING_BUDGET) {
+                    crate::cli::report::invalid(format_args!("error: {message}"))
+                }
+                if mode != "why" || remote_refusal(&e, 404, ex::NO_VISIBLE_DERIVATION).is_none() {
+                    return Err(e);
+                }
+                serde_json::json!({"mode":"why","entailed":false})
+            }
+        };
         if raw || format == "json" {
             crate::cli::report::line(&mut std::io::stdout().lock(), &value)?;
         } else {

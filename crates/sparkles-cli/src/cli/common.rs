@@ -422,6 +422,23 @@ pub(crate) fn remote_dataset_json(
     }
 }
 
+/// The server's own message when `error` is its refusal with this status and `code`.
+#[cfg(feature = "reasoning")]
+pub(crate) fn remote_refusal(error: &anyhow::Error, status: u16, code: &str) -> Option<String> {
+    #[cfg(feature = "auth")]
+    {
+        error
+            .downcast_ref::<crate::remote::RemoteError>()
+            .filter(|e| e.status == status && e.code.as_deref() == Some(code))
+            .map(|e| e.message.clone())
+    }
+    #[cfg(not(feature = "auth"))]
+    {
+        let _ = (error, status, code);
+        None
+    }
+}
+
 /// Open a remote client for `server`/`dataset`, send a request whose response is text,
 /// and optionally extract one response header.
 #[cfg(feature = "ontology")]

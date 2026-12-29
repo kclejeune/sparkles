@@ -399,7 +399,13 @@
       {/key}
     {:else if tab === 'matches'}
       {#key target}
-        <EntityMatches ds={target} {prefixes} canWrite={auth.can(ds, 'write')} onopen={openIri} />
+        <EntityMatches
+          ds={target}
+          {prefixes}
+          canWrite={auth.can(ds, 'write')}
+          scope={{ at, graph }}
+          onopen={(iri) => openIri(iri, '')}
+        />
       {/key}
     {:else}
       <StatChips items={chips} label="Memory counts" />

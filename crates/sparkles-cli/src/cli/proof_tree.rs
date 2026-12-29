@@ -12,6 +12,7 @@
 //! ```
 
 use super::diagnostic::Diagnostic;
+use anyhow::{Result, ensure};
 use serde_json::Value as J;
 use sparkles::reasoning::explain::term_json;
 
@@ -343,17 +344,34 @@ impl ProofTree {
                 ));
             }
         }
-        let found = answer["hypotheses"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice);
+        let found = items(&answer["hypotheses"]);
         for (i, h) in found.iter().enumerate() {
-            let n = h["missing"].as_array().map_or(0, Vec::len);
+            let missing = items(&h["missing"]);
+            let n = missing.len();
             self.out.push_str(&format!(
                 "\nhypothesis {} of {}: {n} missing fact{} would entail it\n",
                 i + 1,
                 found.len(),
                 if n == 1 { "" } else { "s" }
             ));
+            // the tree can be cut above these facts, so the list does not depend on it
+            for t in missing {
+                let fact = self.triple(t);
+                self.out.push_str(&format!("+ {fact}\n"));
+            }
+            let holes: Vec<String> = items(&h["placeholders"])
+                .iter()
+                .filter_map(J::as_str)
+                .map(|p| format!("_:{}", plain(p)))
+                .collect();
+            if !holes.is_empty() {
+                self.out.push_str(&format!(
+                    "note: {} stand{} for any resource that satisfies these facts\n",
+                    holes.join(", "),
+                    if holes.len() == 1 { "s" } else { "" }
+                ));
+            }
+            self.out.push('\n');
             self.tree(&h["tree"]);
             match h["inconsistent"].as_bool() {
                 Some(true) => self
@@ -439,6 +457,78 @@ impl ProofTree {
             self.out.push_str(&format!("prefix {}\n", plain(&ns)));
         }
         self.out
+    }
+}
+
+fn items(list: &J) -> &[J] {
+    list.as_array().map_or(&[], Vec::as_slice)
+}
+
+/// Fail unless `answer` has the shape of an explanation in `mode`, so that an empty or
+/// unrelated document is not printed as "no derivation".
+pub(super) fn check_answer(mode: &str, answer: &J) -> Result<()> {
+    ensure!(answer["mode"] == mode, "its mode is not {mode}");
+    let Some(entailed) = answer["entailed"].as_bool() else {
+        anyhow::bail!("it does not say whether the triple is entailed");
+    };
+    if mode == "why" {
+        let trees = &answer["trees"];
+        if entailed {
+            ensure!(!items(trees).is_empty(), "it holds no derivation");
+        }
+        return items(trees).iter().try_for_each(check_node);
+    }
+    if entailed {
+        return Ok(());
+    }
+    ensure!(
+        answer["hypotheses"].is_array() && answer["complete"].is_boolean(),
+        "it holds no result of the search"
+    );
+    for h in items(&answer["hypotheses"]) {
+        let missing = items(&h["missing"]);
+        ensure!(!missing.is_empty(), "a hypothesis names no missing fact");
+        missing.iter().try_for_each(check_triple)?;
+        check_node(&h["tree"])?;
+    }
+    Ok(())
+}
+
+fn check_node(node: &J) -> Result<()> {
+    let kind = node["kind"].as_str().unwrap_or_default();
+    ensure!(
+        matches!(
+            kind,
+            "asserted" | "axiom" | "derived" | "ref" | "unexplained"
+        ),
+        "a derivation has a node of an unknown kind"
+    );
+    if node["relation"].is_object() {
+        ensure!(
+            node["relation"]["name"].is_string(),
+            "a relation has no name"
+        );
+        items(&node["relation"]["args"])
+            .iter()
+            .try_for_each(check_term)?;
+    } else {
+        check_triple(&node["triple"])?;
+    }
+    items(&node["premises"]).iter().try_for_each(check_node)
+}
+
+fn check_triple(t: &J) -> Result<()> {
+    ["s", "p", "o"].iter().try_for_each(|k| check_term(&t[*k]))
+}
+
+fn check_term(t: &J) -> Result<()> {
+    let v = &t["value"];
+    match t["type"].as_str() {
+        Some("uri" | "bnode" | "literal") if v.is_string() => Ok(()),
+        Some("triple") => ["subject", "predicate", "object"]
+            .iter()
+            .try_for_each(|k| check_term(&v[*k])),
+        _ => anyhow::bail!("a fact has a malformed term"),
     }
 }
 
@@ -583,12 +673,50 @@ depth 3, from commit 4
             none,
             "ex:tom a ex:Plant\n└─ no derivation from facts you can read was found\n"
         );
-        // an answer without trees prints no tree and does not fail
-        assert_eq!(render_answer(json!({"entailed":true})), "\n");
     }
 
-    fn render_answer(answer: J) -> String {
-        ProofTree::new([]).explanation(&triple_json(&fact("a", "b", "c")), &answer)
+    #[test]
+    fn an_answer_that_is_no_explanation_is_refused() {
+        let tree = derivation_json(&sco("tom", "Cat", "Pet", leaf("tom", RDF_TYPE, "Cat")));
+        let t = triple_json(&fact("tom", RDF_TYPE, "Cat"));
+        let hypothesis = json!({"missing":[t],"placeholders":[],"tree":tree});
+        for (mode, answer) in [
+            ("why", json!({"mode":"why","entailed":true,"trees":[tree]})),
+            ("why", json!({"mode":"why","entailed":false})),
+            ("whyNot", json!({"mode":"whyNot","entailed":true})),
+            (
+                "whyNot",
+                json!({"mode":"whyNot","entailed":false,"complete":true,"hypotheses":[]}),
+            ),
+            (
+                "whyNot",
+                json!({"mode":"whyNot","entailed":false,"complete":true,"hypotheses":[hypothesis]}),
+            ),
+        ] {
+            check_answer(mode, &answer).unwrap_or_else(|e| panic!("{answer}: {e}"));
+        }
+        let mut deep = tree.clone();
+        deep["premises"][1]["triple"]["o"] = json!({"value":"x"});
+        for (mode, answer) in [
+            ("why", J::Null),
+            ("why", json!({})),
+            ("why", json!([])),
+            ("why", json!({"status":"ok"})),
+            ("why", json!({"mode":"why"})),
+            ("why", json!({"mode":"whyNot","entailed":false})),
+            ("why", json!({"mode":"why","entailed":true})),
+            ("why", json!({"mode":"why","entailed":true,"trees":[]})),
+            ("why", json!({"mode":"why","entailed":true,"trees":[{}]})),
+            ("why", json!({"mode":"why","entailed":true,"trees":[deep]})),
+            ("whyNot", json!({"mode":"whyNot","entailed":false})),
+            (
+                "whyNot",
+                json!({"mode":"whyNot","entailed":false,"complete":true,
+                    "hypotheses":[{"missing":[{}],"tree":tree}]}),
+            ),
+        ] {
+            assert!(check_answer(mode, &answer).is_err(), "{answer}");
+        }
     }
 
     #[test]
@@ -676,17 +804,59 @@ prefix ns2: <http://ex.org/a/>
     fn why_not_marks_the_missing_facts() {
         let mut gap = leaf("tom", RDF_TYPE, "Cat");
         gap.missing = true;
+        let missing = triple_json(&gap.triple);
         let tree = derivation_json(&sco("tom", "Cat", "Pet", gap));
         let asked = triple_json(&fact("tom", RDF_TYPE, "Pet"));
         let names = [("ex".to_owned(), "http://ex.org/".to_owned())];
         let text = ProofTree::new(names).explanation(
             &asked,
             &json!({"mode":"whyNot","entailed":false,"complete":false,"rules":[],
-                "hypotheses":[{"missing":[{}],"tree":tree,"inconsistent":false}]}),
+                "hypotheses":[{"missing":[missing],"placeholders":[],"tree":tree,"inconsistent":false}]}),
         );
-        assert!(text.starts_with("ex:tom a ex:Pet\n└─ not entailed\n\nhypothesis 1 of 1: 1 missing fact would entail it\n"), "{text}");
+        assert!(text.starts_with("ex:tom a ex:Pet\n└─ not entailed\n\nhypothesis 1 of 1: 1 missing fact would entail it\n+ ex:tom a ex:Cat\n\nex:tom a ex:Pet\n"), "{text}");
         assert!(text.contains("└─ missing: ex:tom a ex:Cat\n"), "{text}");
+        assert!(!text.contains("any resource"), "{text}");
         assert!(text.contains("the search is incomplete"), "{text}");
+    }
+
+    #[test]
+    fn why_not_lists_missing_facts_that_the_tree_does_not_reach() {
+        let hole = || Term::from(oxrdf::BlankNode::new_unchecked("y1"));
+        let owns = [iri("tom"), iri("owns"), hole()];
+        let toy = [hole(), iri(RDF_TYPE), iri("Toy")];
+        let missing = [triple_json(&owns), triple_json(&toy)];
+        let gap = |t: &[Term; 3]| {
+            let mut d = Derivation::asserted(t.clone(), None);
+            d.missing = true;
+            d
+        };
+        let mid = Derivation::derived(
+            fact("tom", RDF_TYPE, "Owner"),
+            rule("r", "custom"),
+            vec![gap(&owns), gap(&toy)],
+        );
+        // one tree is cut by the depth limit and the other by the search budget
+        let mut cut = vec![sco("tom", "Owner", "Pet", mid.clone())];
+        finish(&mut cut, 1);
+        let mut partial = sco("tom", "Owner", "Pet", mid);
+        partial.premises[1].kind = DerivationKind::Unexplained;
+        partial.premises[1].premises.clear();
+        for tree in [&cut[0], &partial] {
+            let text = ProofTree::new([("ex".into(), "http://ex.org/".into())]).explanation(
+                &triple_json(&fact("tom", RDF_TYPE, "Pet")),
+                &json!({"mode":"whyNot","entailed":false,"complete":true,"rules":[],
+                    "hypotheses":[{"missing":missing,"placeholders":["y1"],
+                        "tree":derivation_json(tree),"inconsistent":false}]}),
+            );
+            assert!(!text.contains("missing: "), "{text}");
+            assert!(
+                text.contains(
+                    "2 missing facts would entail it\n+ ex:tom ex:owns _:y1\n+ _:y1 a ex:Toy\n\
+                     note: _:y1 stands for any resource that satisfies these facts\n"
+                ),
+                "{text}"
+            );
+        }
     }
 
     #[test]

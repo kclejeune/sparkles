@@ -50,6 +50,13 @@ export function namer(triples: readonly WhyTriple[], prefixes: PrefixMap): Namer
   };
 }
 
+/** The names of a whole proof, so that its conclusion and its facts are written alike. */
+export const proofNamer = (tree: Derivation, prefixes: PrefixMap): Namer =>
+  namer(
+    walk(tree).flatMap((d) => (d.relation ? [] : [d.triple])),
+    prefixes,
+  );
+
 const CHARACTERISTICS: Record<string, [words: string, manchester: string]> = {
   TransitiveProperty: ['transitive', 'Transitive'],
   SymmetricProperty: ['symmetric', 'Symmetric'],

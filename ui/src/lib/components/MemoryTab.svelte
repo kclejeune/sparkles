@@ -170,7 +170,7 @@
 
     const oldFacts = filterFacts(previous?.facts ?? [], before.citations, filter);
     const newFacts = filterFacts(entity?.facts ?? [], result?.citations ?? [], filter);
-    return factChanges(oldFacts, newFacts);
+    return factChanges(oldFacts, newFacts, entity?.iri ?? iri);
   });
   const SIGN = { added: '+', superseded: '−', retracted: '−' } as const;
   const citationOf = (reifier: string | undefined) =>
@@ -280,10 +280,13 @@
           <p class="faint small">No changes in the returned facts.</p>
         {:else}
           <ul class="history">
-            {#each changes as c (JSON.stringify([c.kind, c.p, c.o]))}
-              {@const uncertain = before && uncertainChange(c, entity.iri, before, result)}
+            {#each changes as c (JSON.stringify([c.kind, c.s, c.p, c.o]))}
+              {@const uncertain = before && uncertainChange(c, before, result)}
               <li class="change {c.kind}">
                 <span class="sign" aria-hidden="true">{SIGN[c.kind]}</span>
+                {#if c.s !== entity.iri}<span class="mono"
+                    ><TermView term={parseCompact(c.s, all)} prefixes={all} {onopen} /></span
+                  >{/if}
                 <span class="mono"><TermView term={parseCompact(c.p, all)} prefixes={all} /></span>
                 <span class="mono"
                   ><TermView term={parseCompact(c.o, all)} prefixes={all} {onopen} /></span

@@ -5608,9 +5608,9 @@ depth 1, from commit 2
 
 `--raw` prints the indented listing of earlier releases. With `--server`, `--raw` prints the
 answer as one line of JSON, which was the only form there. The command exits with 1 when
-no derivation is found and 2 when the search runs out of its budget. The MCP tool
-`explain_inference` and the library call `Dataset::reasoning().explain` return the same
-trees as JSON.
+no derivation is found and 2 when the search runs out of its budget, also with `--server`.
+The MCP tool `explain_inference` and the library call `Dataset::reasoning().explain`
+return the same trees as JSON.
 
 A derived node also shows the conditions the instance passed, and in **Raw RDF** the values
 its rule bound. Generalized intermediate facts are labeled, and a partial response marks the
@@ -5625,9 +5625,11 @@ resource shared by those facts. A failed condition is shown with its blocking fa
 available. The search changes no data and says when other possibilities may exist.
 
 Use `sparkles graph reason explain --store DB --why-not '<http://ex.org/rex> a ex:Pet' --max-missing 2`
-for the same answer in the CLI. `--source demand` derives from current inputs, and
-`--profile owl-rl` selects a program when none is recorded. `--source materialized`
-explains the recorded materialization at its original commit, including stale facts.
+for the same answer in the CLI. Each hypothesis lists its missing facts with a `+` above the
+tree, also when `--max-depth` cuts the tree before it reaches them. `--source demand`
+derives from current inputs, and `--profile owl-rl` selects a program when none is
+recorded. `--source materialized` explains the recorded materialization at its original
+commit, including stale facts.
 
 The Diagnostics panel can show minimal supports for a finding and probe a class for
 unsatisfiability. Expand a support to see ontology axioms and assertions separately.

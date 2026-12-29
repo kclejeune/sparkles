@@ -28,7 +28,7 @@ const LABELS = [
 ];
 const ALIASES = [skos + 'altLabel', 'http://schema.org/alternateName', WELL_KNOWN.foaf + 'nick'];
 const LINKS = [owl + 'sameAs', skos + 'exactMatch', skos + 'closeMatch', owl + 'differentFrom'];
-/** The proposals one read lists, and the most statements it compares. */
+/** The proposals one page lists, and the most statements it compares. */
 export const MATCH_LIMIT = 50;
 const STATEMENT_LIMIT = 5000;
 
@@ -58,14 +58,24 @@ export type MatchPage = {
   commit: number;
   matches: EntityMatch[];
   statements: EntityStatement[];
+  /** More statements about the entities exist than were read. */
   truncated: boolean;
+  /** The accepted and rejected matches are listed too. */
+  settled: boolean;
+  /** The rows read so far, and where the next page starts when there is one. */
+  rows: number;
+  next?: number;
 };
 
 type Row = Record<string, Term | undefined>;
 const text = (t: Term | undefined) => (t && t.type !== 'triple' ? t.value : undefined);
 
-/** The possible matches of a policy, undecided ones first, with their current decision. */
-export function matchesQuery(policy: MatchPolicy): string {
+/**
+ * One page of the possible matches of a policy, with their current decision. Undecided ones
+ * come first, then deferred ones. Accepted and rejected ones are left out before the page is
+ * cut, unless `settled` asks for them, so that they never hide a match that waits.
+ */
+export function matchesQuery(policy: MatchPolicy, settled = false, offset = 0): string {
   return `PREFIX ev: <${EV}>
 PREFIX prov: <http://www.w3.org/ns/prov#>
 SELECT ?proposal ?digest ?g ?preferred ?method ?version ?by ?decision ?disposition
@@ -87,10 +97,14 @@ WHERE {
       FILTER NOT EXISTS { ?later ev:supersedes ?decision }
     }
   }
+  BIND(COALESCE(?disposition IN (ev:Accepted, ev:Rejected), false) AS ?settled)${
+    settled ? '' : '\n  FILTER(!?settled)'
+  }
 }
-GROUP BY ?proposal ?digest ?g ?preferred ?method ?version ?by ?decision ?disposition
-ORDER BY BOUND(?decision) ?proposal
-LIMIT ${MATCH_LIMIT + 1}`;
+GROUP BY ?proposal ?digest ?g ?preferred ?method ?version ?by ?decision ?disposition ?settled
+ORDER BY ?settled BOUND(?decision) ?proposal ?g ?digest ?decision ?preferred ?method ?version ?by
+LIMIT ${MATCH_LIMIT + 1}
+OFFSET ${offset}`;
 }
 
 const DISPOSITIONS: Record<string, Disposition> = {
@@ -151,17 +165,31 @@ export async function matchPolicies(ds: string, signal?: AbortSignal): Promise<M
   return Object.entries(settings.matchingPolicies ?? {}).map(([name, p]) => ({ ...p, name }));
 }
 
-/** Read the matches of a policy, and their entities at the same commit. */
+/**
+ * Read a page of the matches of a policy, and their entities at the same commit. With
+ * `after`, read the page that follows it at its commit, and return both together.
+ */
 export async function readMatches(
   ds: string,
   policy: MatchPolicy,
-  signal?: AbortSignal,
+  {
+    settled = false,
+    after,
+    signal,
+  }: { settled?: boolean; after?: MatchPage; signal?: AbortSignal },
 ): Promise<MatchPage> {
-  const found = await api.query(ds, matchesQuery(policy), { signal, reasoning: false });
-  const commit = found.meta.commit;
+  const offset = after?.next ?? 0;
+  const found = await api.query(ds, matchesQuery(policy, settled, offset), {
+    signal,
+    at: after && `commit:${after.commit}`,
+    reasoning: false,
+  });
+  const commit = after?.commit ?? found.meta.commit;
   if (commit == null) throw new Error('The server did not say which commit it read.');
-  const all = matchesOf(api.bindings(found));
-  const matches = all.slice(0, MATCH_LIMIT);
+  // the offset counts rows, and a row need not be a match
+  const page = api.bindings(found);
+  const known = new Set(after?.matches.map((m) => m.proposal));
+  const matches = matchesOf(page.slice(0, MATCH_LIMIT)).filter((m) => !known.has(m.proposal));
   const entities = [...new Set(matches.flatMap((m) => m.entities))];
   const rows = entities.length
     ? await api.select(ds, statementsQuery(entities), {
@@ -173,12 +201,18 @@ export async function readMatches(
   return {
     policy,
     commit,
-    matches,
-    statements: rows.slice(0, STATEMENT_LIMIT).flatMap((r) => {
-      const [s, p] = [text(r.s), text(r.p)];
-      return s && p && r.o ? [{ s, p, o: r.o, g: text(r.g) }] : [];
-    }),
-    truncated: all.length > MATCH_LIMIT || rows.length > STATEMENT_LIMIT,
+    matches: [...(after?.matches ?? []), ...matches],
+    statements: [
+      ...(after?.statements ?? []),
+      ...rows.slice(0, STATEMENT_LIMIT).flatMap((r) => {
+        const [s, p] = [text(r.s), text(r.p)];
+        return s && p && r.o ? [{ s, p, o: r.o, g: text(r.g) }] : [];
+      }),
+    ],
+    truncated: !!after?.truncated || rows.length > STATEMENT_LIMIT,
+    settled,
+    rows: offset + Math.min(page.length, MATCH_LIMIT),
+    next: page.length > MATCH_LIMIT ? offset + MATCH_LIMIT : undefined,
   };
 }
 
@@ -191,10 +225,12 @@ export const decide = (
   page: Pick<MatchPage, 'policy' | 'commit'>,
   match: EntityMatch,
   disposition: Disposition,
+  beforeSend?: () => void,
 ) =>
   api.json<{ commit: number }>(`/api/v1/datasets/${encodeURIComponent(ds)}/claims/review`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    beforeSend,
     body: JSON.stringify({
       policy: page.policy.name,
       policyVersion: page.policy.version,
@@ -216,8 +252,11 @@ export const decide = (
 export type Agreement = 'same' | 'different' | 'partial';
 export type AttributeRow = { p: string; values: Term[][]; agreement: Agreement };
 export type MatchView = {
-  /** The entity that would stand for the others, first in every row of values. */
-  canonical: string;
+  /**
+   * The entity that this proposal puts first, in every row of values too. The policy selects
+   * the representative of a whole cluster of accepted matches, which can be another entity.
+   */
+  proposed: string;
   entities: string[];
   labels: Map<string, Lit[]>;
   aliases: string[];
@@ -235,9 +274,8 @@ const comparable = (t: Term) =>
 
 /** Compare the entities of a match attribute by attribute. */
 export function viewMatch(match: EntityMatch, statements: readonly EntityStatement[]): MatchView {
-  // with no preferred entity the server also selects the smallest IRI
-  const canonical = match.preferred ?? [...match.entities].sort()[0];
-  const entities = [canonical, ...match.entities.filter((e) => e !== canonical)];
+  const proposed = match.preferred ?? [...match.entities].sort()[0];
+  const entities = [proposed, ...match.entities.filter((e) => e !== proposed)];
   const members = new Set(entities);
   const own = statements.filter((x) => members.has(x.s));
   const labels = labelsOfBindings(
@@ -253,7 +291,7 @@ export function viewMatch(match: EntityMatch, statements: readonly EntityStateme
   const names = own
     .filter((x) => x.o.type === 'literal' && [...LABELS, ...ALIASES].includes(x.p))
     .map((x) => text(x.o)!);
-  const shownName = labels.get(canonical)?.[0]?.['@value'];
+  const shownName = labels.get(proposed)?.[0]?.['@value'];
   const skip = new Set([...LINKS, ...ALIASES]);
   const attributes: AttributeRow[] = [];
   for (const p of [...new Set(own.map((x) => x.p))].filter((p) => !skip.has(p))) {
@@ -280,7 +318,7 @@ export function viewMatch(match: EntityMatch, statements: readonly EntityStateme
   );
   const shared = attributes.filter((a) => a.agreement !== 'partial');
   return {
-    canonical,
+    proposed,
     entities,
     labels,
     aliases: [...new Set(names)].filter((n) => n !== shownName),

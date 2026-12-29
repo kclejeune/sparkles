@@ -917,7 +917,7 @@ INSERT DATA {
     });
   await page.mouse.click(at.x, at.y);
   const panel = page.getByTestId('why-panel');
-  await expect(panel.getByRole('tree')).toBeVisible();
+  await expect(panel.getByRole('list', { name: 'Derivation' })).toBeVisible();
   await panel.getByRole('button', { name: 'Show on graph' }).click();
   await expect
     .poll(async () => Number(await page.locator('.wrap').first().getAttribute('data-whymarked')))
@@ -981,7 +981,7 @@ INSERT DATA {
   const why = page.getByRole('button', { name: /Why is rdf:type inferred\?/ }).first();
   await why.click();
   const panel = page.getByTestId('why-panel');
-  await expect(panel.getByRole('tree')).toBeVisible();
+  await expect(panel.getByRole('list', { name: 'Derivation' })).toBeVisible();
   await expect(panel.getByRole('note')).toContainText('out of date');
   await panel.getByRole('button', { name: 'Next' }).click();
   await expect(panel).toContainText('2 of 2 derivations');

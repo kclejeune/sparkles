@@ -1,6 +1,6 @@
 <script lang="ts">
-  // One possible match: the name that would stand for the entities, how far their
-  // attributes agree, and the reviewer's three answers. The RDF waits behind a disclosure.
+  // One possible match: the entity it proposes first, how far the attributes agree, and the
+  // reviewer's three answers, which decide this proposal and not a whole cluster. The RDF waits behind a disclosure.
   import {
     entityName,
     matchRdf,
@@ -37,12 +37,12 @@
   } = $props();
 
   const view = $derived(viewMatch(match, statements));
-  const title = $derived(entityName(view.canonical, view, prefixes));
+  const title = $derived(entityName(view.proposed, view, prefixes));
   const readable = $derived(iriForm.mode === 'label' && !iriForm.raw);
   const share = $derived(view.shared ? view.agreeing / view.shared : null);
   const DECIDED = {
-    accepted: { label: 'merged', tone: 'ok' },
-    rejected: { label: 'kept separate', tone: '' },
+    accepted: { label: 'accepted', tone: 'ok' },
+    rejected: { label: 'rejected', tone: '' },
     needsEvidence: { label: 'deferred', tone: 'warn' },
   } as const;
   const SIGN = { same: '=', different: '≠', partial: '·' } as const;
@@ -87,7 +87,11 @@
           {#each view.entities as e, i (e)}
             <th scope="col">
               <TermView term={{ type: 'uri', value: e }} {prefixes} labels={view.labels} {onopen} />
-              {#if i === 0}<span class="badge info">canonical</span>{/if}
+              {#if e === match.preferred}<span
+                  class="badge info"
+                  title="This proposal prefers the entity. The representative of a cluster also depends on its other accepted matches."
+                  >proposed</span
+                >{/if}
               {#if readable && view.labels.has(e)}<span class="id" title={e}
                   >{shorten(e, prefixes) ?? e}</span
                 >{/if}
@@ -132,14 +136,16 @@
     <button
       class="btn primary sm"
       disabled={!canWrite || busy !== null || current === 'accepted'}
+      title="Accept this proposal, which joins the entities and whatever else accepted matches connect to them"
       onclick={() => ondecide('accepted')}
-      >{#if busy === 'accepted'}<span class="spinner"></span>{/if}Merge</button
+      >{#if busy === 'accepted'}<span class="spinner"></span>{/if}Accept match</button
     >
     <button
       class="btn sm"
       disabled={!canWrite || busy !== null || current === 'rejected'}
+      title="Reject this proposal. Other accepted matches can still join the entities."
       onclick={() => ondecide('rejected')}
-      >{#if busy === 'rejected'}<span class="spinner"></span>{/if}Keep separate</button
+      >{#if busy === 'rejected'}<span class="spinner"></span>{/if}Reject match</button
     >
     <button
       class="btn ghost sm"
@@ -156,7 +162,7 @@
       {view.links.length
         ? 'The data already links these entities.'
         : 'No owl:sameAs or skos:exactMatch link between these entities was found.'}
-      Merging records a reviewed decision and does not assert owl:sameAs.
+      Accepting records a reviewed decision about this proposal and does not assert owl:sameAs.
     </p>
   </RdfDisclosure>
 </article>

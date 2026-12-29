@@ -1246,7 +1246,11 @@ fn remote_validation_explanation_and_dataset_routes() {
             "DELETE /api/v1/datasets/books",
         ),
     ] {
-        let server = HttpProbe::new(Some(("200 OK", r#"{"conforms":true,"entailed":true}"#)));
+        let server = HttpProbe::new(Some((
+            "200 OK",
+            r#"{"conforms":true,"mode":"why","entailed":true,"trees":[{"kind":"asserted","graph":"default",
+                "triple":{"s":{"type":"uri","value":"urn:a"},"p":{"type":"uri","value":"urn:p"},"o":{"type":"uri","value":"urn:b"}}}]}"#,
+        )));
         ok(
             dir,
             &[
@@ -1492,6 +1496,91 @@ fn remote_snapshot_history_reads_retention_settings() {
         requests[0].line.trim(),
         "GET /api/v1/datasets/books/settings/retention HTTP/1.1"
     );
+}
+
+/// A server refuses an explanation with `404 no-visible-derivation` or `422
+/// reasoning-budget`, which are answers with the exit codes of a local run. Another 404 is
+/// a missing dataset, and a 200 that holds no explanation is an error.
+#[cfg(all(feature = "auth", feature = "reasoning"))]
+#[test]
+fn cli_remote_explanations_keep_the_exit_codes_of_a_local_run() {
+    use super::cli_update_support::HttpProbe;
+    let dir = tempfile::tempdir().unwrap();
+    let explain = |status, body, question: &str, format: &str| {
+        let server = HttpProbe::new(Some((status, body)));
+        let out = run(
+            dir.path(),
+            None,
+            &[
+                "graph",
+                "reason",
+                "explain",
+                "--server",
+                &server.url,
+                "--dataset",
+                "books",
+                question,
+                "<urn:a> <urn:p> <urn:b>",
+                "--format",
+                format,
+            ],
+        );
+        assert_eq!(server.finish().len(), 1);
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+
+    let none = r#"{"error":"no derivation from facts you can read was found","code":"no-visible-derivation"}"#;
+    let (code, out, err) = explain("404 Not Found", none, "--why", "text");
+    assert_eq!(code, Some(1), "{err}");
+    assert_eq!(
+        out,
+        "<urn:a> <urn:p> <urn:b>\n└─ no derivation from facts you can read was found\n"
+    );
+    assert_eq!(err, "");
+    let (code, out, err) = explain("404 Not Found", none, "--why", "json");
+    assert_eq!(code, Some(1), "{err}");
+    let answer: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(answer, serde_json::json!({"mode":"why","entailed":false}));
+    assert_eq!(err, "");
+
+    for body in [
+        r#"{"error":"no such dataset"}"#,
+        r#"{"error":"no such dataset","code":"not-found"}"#,
+        "not found",
+    ] {
+        let (code, out, err) = explain("404 Not Found", body, "--why", "text");
+        assert_eq!((code, out.as_str()), (Some(1), ""), "{err}");
+        assert!(err.contains("no such dataset: /books"), "{err}");
+    }
+
+    let budget = r#"{"error":"the search passed 10 steps","code":"reasoning-budget"}"#;
+    for question in ["--why", "--why-not"] {
+        let (code, out, err) = explain("422 Unprocessable Entity", budget, question, "text");
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+        assert!(err.contains("the search passed 10 steps"), "{err}");
+        assert!(!err.contains("422"), "{err}");
+    }
+    let other = r#"{"error":"bad profile","code":"unsupported-profile"}"#;
+    let (code, _, err) = explain("422 Unprocessable Entity", other, "--why", "text");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("bad profile"), "{err}");
+
+    for (question, body) in [
+        ("--why", "{}"),
+        ("--why", ""),
+        ("--why", "null"),
+        ("--why", r#"{"status":"ok"}"#),
+        ("--why", r#"{"mode":"why","entailed":true}"#),
+        ("--why-not", "{}"),
+        ("--why-not", r#"{"mode":"whyNot","entailed":false}"#),
+    ] {
+        for format in ["text", "json"] {
+            let (code, out, err) = explain("200 OK", body, question, format);
+            assert_eq!((code, out.as_str()), (Some(1), ""), "{body}: {err}");
+            assert!(!err.is_empty(), "{body}");
+        }
+    }
 }
 
 #[cfg(all(feature = "auth", feature = "reasoning"))]

@@ -31,6 +31,25 @@ pub struct RemoteTarget {
     pub dataset: String,
 }
 
+/// A refusal of the server, with the machine-readable `code` of its answer when it gave
+/// one, for the commands that treat a refusal as an answer.
+#[derive(Debug)]
+pub struct RemoteError {
+    pub status: u16,
+    pub code: Option<String>,
+    /// The server's own message.
+    pub message: String,
+    shown: String,
+}
+
+impl std::fmt::Display for RemoteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.shown)
+    }
+}
+
+impl std::error::Error for RemoteError {}
+
 /// A server, the token to use with it, and an HTTP client.
 pub struct Remote {
     pub base: String,
@@ -108,19 +127,26 @@ impl Remote {
         use std::io::Read;
         let mut body = String::new();
         let _ = r.take(64 << 10).read_to_string(&mut body);
-        let msg = serde_json::from_str::<J>(&body)
-            .ok()
-            .and_then(|j| j["error"].as_str().map(str::to_string))
-            .unwrap_or_else(|| body.trim().chars().take(300).collect());
-        match (status.as_u16(), dataset) {
+        let json = serde_json::from_str::<J>(&body).unwrap_or_default();
+        let msg = json["error"]
+            .as_str()
+            .map_or_else(|| body.trim().chars().take(300).collect(), str::to_string);
+        let shown = match (status.as_u16(), dataset) {
             (401, _) => bail!(
                 "not logged in to {} (run: sparkles auth login --server {})",
                 self.base,
                 self.base
             ),
-            (404, Some(ds)) => bail!("no such dataset: /{ds} (or no access)"),
-            _ => bail!("{status}: {msg}"),
+            (404, Some(ds)) => format!("no such dataset: /{ds} (or no access)"),
+            _ => format!("{status}: {msg}"),
+        };
+        Err(RemoteError {
+            status: status.as_u16(),
+            code: json["code"].as_str().map(str::to_string),
+            message: msg,
+            shown,
         }
+        .into())
     }
 
     pub fn get_json(&self, path: &str) -> Result<J> {

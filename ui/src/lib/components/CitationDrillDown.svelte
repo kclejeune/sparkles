@@ -9,6 +9,7 @@
   import { MAIN, onBranch } from '$lib/branches';
   import { CitationTrace } from '$lib/citation-trace.svelte';
   import { commitOf, MAX_ROW_CLAIMS, type CitationRequest, type Claim } from '$lib/citations';
+  import { quotation } from '$lib/compact';
   import { diffGraphHref } from '$lib/diff-graph';
   import { resourceParams } from '$lib/explore-scope';
   import { shortLabel } from '$lib/graph';
@@ -75,7 +76,7 @@
   const direct = $derived(trace.claims.some((c) => c.role === 'cited'));
   const context = $derived(trace.claims.some((c) => c.role === 'context'));
   const quotes = $derived([
-    ...new Set((claim?.evidence ?? []).flatMap((c) => (c.quote ? [c.quote] : []))),
+    ...new Set((claim?.evidence ?? []).flatMap((c) => (c.quote ? [quotation(c.quote).text] : []))),
   ]);
   const documents = $derived([
     ...new Set((claim?.evidence ?? []).flatMap((c) => (c.source ? [c.source] : []))),

@@ -2,7 +2,7 @@
   // A recall result (C17 §5.5) for people: each entity's facts grouped by predicate with
   // citation markers, status badges and conflicts, and the citations a marker expands.
   import type { RecallEntity, RecallResult, RecallSuperseded } from '$lib/ask-api';
-  import { parseCompact } from '$lib/compact';
+  import { parseCompact, quotation } from '$lib/compact';
   import {
     conflictsOf,
     confidence,
@@ -67,6 +67,14 @@
     const k = String(id);
     open = open.includes(k) ? open.filter((x) => x !== k) : [...open, k];
   };
+  /** Whether the filtered result also states another value for another subject's fact. */
+  const contested = (s: string, p: string, o: string) => {
+    const values =
+      conflictsOf(result.conflicts, s)
+        .find((c) => c.p === p)
+        ?.values.filter((v) => citationPasses(byId.get(String(v.citation)), filter)) ?? [];
+    return values.length > 1 && values.some((v) => v.o === o);
+  };
   const shown = $derived(entities ?? result.entities);
   const visible = $derived(
     new Set(
@@ -85,10 +93,13 @@
   <span class="badge {FACT_STATE[s].tone}" title={FACT_STATE[s].title}>{FACT_STATE[s].label}</span>
 {/snippet}
 
-{#snippet predicate(p: string)}
+{#snippet predicate(p: string, incoming = false)}
   <h5 class="pred">
     {#if readable}<span title={p}>{predicateWords(p, all)}</span>{:else}<span class="mono"
         ><TermView term={term(p)} prefixes={all} /></span
+      >{/if}
+    {#if incoming}<span class="badge" title="Another resource is the subject of these facts"
+        >incoming</span
       >{/if}
   </h5>
 {/snippet}
@@ -116,7 +127,7 @@
 <div class="recall">
   {#each shown as e (e.iri)}
     {@const facts = filterFacts(e.facts, result.citations, filter)}
-    {@const groups = groupByPredicate(facts)}
+    {@const groups = groupByPredicate(facts, e.iri)}
     {@const gone = superseded.filter((h) => h.s === e.iri)}
     <section class="entity" aria-label="Facts about {e.label ?? e.iri}">
       {#if showHeader}
@@ -134,27 +145,50 @@
         <p class="faint small">No facts to show.</p>
       {/if}
       <div class="cards">
-        {#each groups as g (g.p)}
-          {@const hist = gone.filter((h) => h.p === g.p)}
-          {@const conflict = conflictsOf(result.conflicts, e.iri).find((c) => c.p === g.p)}
+        {#each groups as g (`${g.incoming} ${g.p}`)}
+          {@const hist = g.incoming ? [] : gone.filter((h) => h.p === g.p)}
+          {@const conflict = g.incoming
+            ? undefined
+            : conflictsOf(result.conflicts, e.iri).find((c) => c.p === g.p)}
           {@const alternatives =
             conflict?.values.filter((v) =>
               facts.some(
-                (f) => f.p === g.p && f.o === v.o && String(f.citation) === String(v.citation),
+                (f) =>
+                  f.s === e.iri &&
+                  f.p === g.p &&
+                  f.o === v.o &&
+                  String(f.citation) === String(v.citation),
               ),
             ) ?? []}
           {@const clash = alternatives.length > 1}
-          <article class="fact" class:clash={!!clash} aria-label={g.p}>
-            {@render predicate(g.p)}
-            {#each g.values as v (v.o)}
+          <article
+            class="fact"
+            class:clash={!!clash}
+            aria-label={g.incoming ? `${g.p} (incoming)` : g.p}
+          >
+            {@render predicate(g.p, g.incoming)}
+            {#each g.values as v (`${v.s} ${v.o}`)}
               <div class="val" data-status={v.status ?? ''}>
                 <div class="vline">
                   <span class="vo"
-                    ><TermView term={term(v.o)} prefixes={all} {labels} {onopen} /></span
+                    >{#if g.incoming}<TermView
+                        term={term(v.s)}
+                        prefixes={all}
+                        {labels}
+                        {onopen}
+                      /><span class="faint">{' → '}</span>{/if}<TermView
+                      term={term(v.o)}
+                      prefixes={all}
+                      {labels}
+                      {onopen}
+                    /></span
                   >
                   <span class="chips">
                     {@render state(
-                      clash && alternatives.some((a) => a.o === v.o) ? 'disputed' : 'active',
+                      (clash && alternatives.some((a) => a.o === v.o)) ||
+                        (g.incoming && contested(v.s, g.p, v.o))
+                        ? 'disputed'
+                        : 'active',
                     )}
                     {#if v.status}<span class="badge status {v.status}">{v.status}</span>{/if}
                   </span>
@@ -173,10 +207,10 @@
                     {#if c?.source}<span class="src"
                         ><TermView term={term(c.source)} prefixes={all} {onopen} /></span
                       >{/if}
-                    {#if c?.quote}<q class="quote">{c.quote}</q>{/if}
+                    {#if c?.quote}<q class="quote">{quotation(c.quote).text}</q>{/if}
                   </p>
                   <FactProvenance
-                    fact={{ s: e.iri, p: g.p, o: v.o }}
+                    fact={{ s: v.s, p: g.p, o: v.o }}
                     record={c}
                     prefixes={all}
                     {onopen}
@@ -198,7 +232,7 @@
             {/if}
           </article>
         {/each}
-        {#each gone.filter((h) => !groups.some((g) => g.p === h.p)) as h (h.reifier)}
+        {#each gone.filter((h) => !groups.some((g) => !g.incoming && g.p === h.p)) as h (h.reifier)}
           <article class="fact" aria-label={h.p}>
             {@render predicate(h.p)}
             {@render past(h)}
@@ -232,7 +266,7 @@
               {/if}
               {#if c.quote}
                 <div class="kv">
-                  <span class="faint">quote</span><q>{c.quote}</q>
+                  <span class="faint">quote</span><q>{quotation(c.quote).text}</q>
                 </div>
               {/if}
               <div class="kv">

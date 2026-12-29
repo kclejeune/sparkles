@@ -112,7 +112,7 @@ open(
     const at = await edgeOn(page, 'alice', 'Employee');
     await page.mouse.click(at.x, at.y);
     const panel = whyPanel(page);
-    const tree = panel.getByRole('tree', { name: 'Derivation' });
+    const tree = panel.getByRole('list', { name: 'Derivation' });
     await expect(tree.locator('> li')).toHaveAttribute('data-rule', 'rdfs9');
     await expect(tree.locator('li[data-rule="rdfs2"]')).toHaveCount(1);
     await expect(tree).toContainText(/asserted · graph \S*hr/);
