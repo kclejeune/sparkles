@@ -495,6 +495,7 @@ pub(crate) fn char_display_width(c: char) -> usize {
                 | 0xFE00..=0xFE0F // Variation Selectors
                 | 0xFE20..=0xFE2F // Combining Half Marks
                 | 0xFEFF // BOM / ZWNBSP
+                | 0x1F3FB..=0x1F3FF // Emoji skin-tone modifiers
                 | 0xE0100..=0xE01EF // Variation Selectors Supplement
         )
     {
@@ -565,12 +566,24 @@ pub(crate) fn char_display_width(c: char) -> usize {
     1
 }
 
+fn is_emoji_zwj_component(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x2300..=0x23FF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x1F000..=0x1FAFF
+    )
+}
+
 /// Compute the visible column width of `s`, ignoring ANSI CSI escape sequences
-/// and accounting for Unicode character display widths.
+/// and accounting for Unicode character display widths, ZWJ emoji sequences,
+/// emoji skin-tone modifiers, variation selectors, and regional indicator flag pairs.
 #[allow(dead_code)]
 pub(crate) fn visible_width(s: &str) -> usize {
     let mut width = 0;
     let mut chars = s.chars().peekable();
+    let mut has_prev = false;
+    let mut after_zwj = false;
+    let mut in_regional_pair = false;
+
     while let Some(c) = chars.next() {
         if c == '\x1b' {
             if chars.peek() == Some(&'[') {
@@ -583,8 +596,40 @@ pub(crate) fn visible_width(s: &str) -> usize {
             } else {
                 let _ = chars.next();
             }
-        } else {
-            width += char_display_width(c);
+            continue;
+        }
+
+        let cp = c as u32;
+        if (0x1F1E6..=0x1F1FF).contains(&cp) {
+            after_zwj = false;
+            if in_regional_pair {
+                in_regional_pair = false;
+            } else {
+                width += 2;
+                in_regional_pair = true;
+                has_prev = true;
+            }
+            continue;
+        }
+        in_regional_pair = false;
+
+        if c == '\u{200D}' {
+            if has_prev {
+                after_zwj = true;
+            }
+            continue;
+        }
+
+        if after_zwj && is_emoji_zwj_component(c) {
+            after_zwj = false;
+            continue;
+        }
+
+        let w = char_display_width(c);
+        if w > 0 {
+            after_zwj = false;
+            has_prev = true;
+            width += w;
         }
     }
     width
@@ -1190,6 +1235,19 @@ mod tests {
         assert_eq!(visible_width("日本語"), 6);
         assert_eq!(visible_width("🚀 ok"), 5);
         assert_eq!(visible_width("\x1b[1m日本語\x1b[0m"), 6);
+
+        // ZWJ emoji sequences, skin-tone modifiers, variation selectors, and flag pairs.
+        assert_eq!(char_display_width('\u{1F3FD}'), 0);
+        assert_eq!(char_display_width('\u{FE0E}'), 0);
+        assert_eq!(char_display_width('\u{FE0F}'), 0);
+        assert_eq!(visible_width("👩‍💻"), 2);
+        assert_eq!(visible_width("👩🏽‍💻"), 2);
+        assert_eq!(visible_width("👨‍👩‍👧‍👦"), 2);
+        assert_eq!(visible_width("🤷‍♀️"), 2);
+        assert_eq!(visible_width("🇺🇸"), 2);
+        assert_eq!(visible_width("🇺🇸🇯🇵"), 4);
+        assert_eq!(visible_width("👍🏽"), 2);
+        assert_eq!(visible_width("\x1b[1m👩‍💻 🇺🇸 👍🏽\x1b[0m"), 8);
 
         let build = |st: Style| {
             let mut t = Table::new(

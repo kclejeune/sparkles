@@ -259,24 +259,42 @@ fn str_of(j: &J) -> &str {
 }
 
 fn print_suites(j: &J) {
+    let _ = write_suites(&mut std::io::stdout().lock(), j);
+}
+
+fn write_suites(w: &mut impl std::io::Write, j: &J) -> std::io::Result<()> {
+    use crate::cli::style::sanitize_inline;
+
     let suites = j["suites"].as_array().map_or(&[][..], Vec::as_slice);
     if suites.is_empty() {
-        println!("branch {} requires no gate suites", str_of(&j["branch"]));
+        writeln!(
+            w,
+            "branch {} requires no gate suites",
+            sanitize_inline(str_of(&j["branch"]))
+        )?;
     }
     for s in suites {
-        println!(
+        writeln!(
+            w,
             "{:<8} <{}>  {}",
-            str_of(&s["state"]),
-            str_of(&s["suite"]),
-            str_of(&s["revision"])
-        );
+            sanitize_inline(str_of(&s["state"])),
+            sanitize_inline(str_of(&s["suite"])),
+            sanitize_inline(str_of(&s["revision"]))
+        )?;
     }
+    Ok(())
 }
 
 fn print_runs(j: &J) {
+    let _ = write_runs(&mut std::io::stdout().lock(), j);
+}
+
+fn write_runs(w: &mut impl std::io::Write, j: &J) -> std::io::Result<()> {
+    use crate::cli::style::sanitize_inline;
+
     let runs = j["runs"].as_array().map_or(&[][..], Vec::as_slice);
     if runs.is_empty() {
-        println!("no gate runs");
+        writeln!(w, "no gate runs")?;
     }
     for r in runs {
         let overridden = &r["overridden"];
@@ -287,23 +305,75 @@ fn print_runs(j: &J) {
         } else {
             "failed"
         };
-        println!(
+        writeln!(
+            w,
             "{}  {verdict:<10}  <{}>  source commit {} onto commit {}{}",
-            r["created"].as_str().unwrap_or("-"),
-            str_of(&r["suite"]),
-            r["source"]["seq"],
-            r["target"]["parent"],
+            sanitize_inline(r["created"].as_str().unwrap_or("-")),
+            sanitize_inline(str_of(&r["suite"])),
+            sanitize_inline(&r["source"]["seq"].to_string()),
+            sanitize_inline(&r["target"]["parent"].to_string()),
             if r["stale"] == true { "  (stale)" } else { "" }
-        );
+        )?;
         if overridden.is_object() {
-            println!(
+            writeln!(
+                w,
                 "  by {}: {:?}",
-                str_of(&overridden["principal"]),
+                sanitize_inline(str_of(&overridden["principal"])),
                 str_of(&overridden["reason"])
-            );
+            )?;
         }
     }
     if let Some(next) = j["next"].as_u64() {
-        println!("more runs with --after {next}");
+        writeln!(w, "more runs with --after {next}")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_suites_and_runs_sanitize_control_sequences() {
+        let mut suites_buf = Vec::new();
+        write_suites(
+            &mut suites_buf,
+            &json!({
+                "branch": "main\x1b[31m",
+                "suites": [{
+                    "state": "ok\x1b[31m",
+                    "suite": "urn:s\x1b]0;pwn\x07",
+                    "revision": "r1\u{9b}1m"
+                }]
+            }),
+        )
+        .unwrap();
+        let suites_text = String::from_utf8(suites_buf).unwrap();
+        assert!(!suites_text.contains('\x1b'));
+        assert!(!suites_text.contains('\x07'));
+        assert!(!suites_text.contains('\u{9b}'));
+
+        let mut runs_buf = Vec::new();
+        write_runs(
+            &mut runs_buf,
+            &json!({
+                "runs": [{
+                    "created": "2026-01-01\x1b[31m",
+                    "passed": false,
+                    "suite": "urn:s\x1b]0;pwn\x07",
+                    "source": { "seq": 3 },
+                    "target": { "parent": 2 },
+                    "overridden": {
+                        "principal": "alice\u{9b}31m",
+                        "reason": "urgent\x1b[31m"
+                    }
+                }]
+            }),
+        )
+        .unwrap();
+        let runs_text = String::from_utf8(runs_buf).unwrap();
+        assert!(!runs_text.contains('\x1b'));
+        assert!(!runs_text.contains('\x07'));
+        assert!(!runs_text.contains('\u{9b}'));
     }
 }

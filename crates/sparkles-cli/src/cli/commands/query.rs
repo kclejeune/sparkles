@@ -934,12 +934,14 @@ fn write_remote_explain(
     style: crate::cli::style::Style,
     out: &mut (impl Write + ?Sized),
 ) -> Result<()> {
+    use crate::cli::style::sanitize_terminal_text;
+
     let style = explain_style_for(None, fmt, style);
-    let algebra = j["algebra"].as_str().unwrap_or_default();
-    let plan_pretty = serde_json::to_string_pretty(&j["plan"])?;
+    let algebra = sanitize_terminal_text(j["algebra"].as_str().unwrap_or_default());
+    let plan_pretty = sanitize_terminal_text(&serde_json::to_string_pretty(&j["plan"])?);
     if style.is_enabled() {
         writeln!(out, "{}", style.dim("SPARQL Algebra"))?;
-        writeln!(out, "{}\n", style.dim(algebra))?;
+        writeln!(out, "{}\n", style.dim(&algebra))?;
         writeln!(out, "{}", style.bold_accent("SPARQL Plan"))?;
         writeln!(out, "{plan_pretty}")?;
     } else {
@@ -955,12 +957,13 @@ fn print_explain(
     style: crate::cli::style::Style,
     out: &mut impl Write,
 ) -> io::Result<()> {
+    let sse = crate::cli::style::sanitize_terminal_text(sse);
     if !style.is_enabled() {
         writeln!(out, "{sse}\n")?;
         return print_plan(plan, out);
     }
     writeln!(out, "{}", style.dim("SPARQL Algebra"))?;
-    writeln!(out, "{}\n", style.dim(sse))?;
+    writeln!(out, "{}\n", style.dim(&sse))?;
     writeln!(out, "{}", style.bold_accent("SPARQL Plan"))?;
     print_plan_styled(plan, style, out)
 }
@@ -970,6 +973,8 @@ fn print_plan_styled(
     style: crate::cli::style::Style,
     out: &mut impl Write,
 ) -> io::Result<()> {
+    use crate::cli::style::sanitize_inline;
+
     // Non-recursive traversal preserves stack safety up to `MAX_PLAN_DEPTH`.
     let mut stack: Vec<(&sparkles::sparql::PlanInfo, Vec<bool>, bool)> = vec![(root, vec![], true)];
     while let Some((node, ancestors, is_last)) = stack.pop() {
@@ -978,15 +983,17 @@ fn print_plan_styled(
         } else {
             style.tree_prefix(&ancestors[..ancestors.len() - 1], is_last)
         };
-        let desc = if node.description.is_empty() {
+        let clean_desc = sanitize_inline(&node.description);
+        let desc = if clean_desc.is_empty() {
             String::new()
         } else {
-            format!(" {}", node.description)
+            format!(" {clean_desc}")
         };
+        let operator = sanitize_inline(&node.operator);
         writeln!(
             out,
             "{prefix}{}{desc}  {}{}{}{}{}",
-            style.bold_accent(&node.operator),
+            style.bold_accent(&operator),
             style.dim("[est "),
             style.code(node.estimated_rows),
             style.dim(" rows, cost "),
@@ -1005,6 +1012,8 @@ fn print_plan_styled(
 }
 
 fn print_plan(p: &sparkles::sparql::PlanInfo, out: &mut impl Write) -> io::Result<()> {
+    use crate::cli::style::sanitize_inline;
+
     let mut result = Ok(());
     plan_walk(p, |p, depth| {
         if result.is_err() {
@@ -1014,8 +1023,8 @@ fn print_plan(p: &sparkles::sparql::PlanInfo, out: &mut impl Write) -> io::Resul
             out,
             "{}{} {}  [est {} rows, cost {}]",
             "  ".repeat(depth),
-            p.operator,
-            p.description,
+            sanitize_inline(&p.operator),
+            sanitize_inline(&p.description),
             p.estimated_rows,
             p.estimated_cost
         );
@@ -1024,14 +1033,18 @@ fn print_plan(p: &sparkles::sparql::PlanInfo, out: &mut impl Write) -> io::Resul
 }
 
 fn print_plan_stderr(p: &sparkles::sparql::PlanInfo) {
-    let style = crate::cli::style::Style::stderr();
+    use crate::cli::style::{Style, sanitize_inline};
+
+    let style = Style::stderr();
     plan_walk(p, |p, depth| {
+        let operator = sanitize_inline(&p.operator);
+        let description = sanitize_inline(&p.description);
         if style.is_enabled() {
             eprintln!(
                 "{}{} {}  {}{}{}{}{}{}{}",
                 "  ".repeat(depth),
-                style.bold_accent(&p.operator),
-                p.description,
+                style.bold_accent(&operator),
+                description,
                 style.dim("["),
                 style.code(p.actual_rows),
                 style.dim(" rows (est "),
@@ -1044,8 +1057,8 @@ fn print_plan_stderr(p: &sparkles::sparql::PlanInfo) {
             eprintln!(
                 "{}{} {}  [{} rows (est {}), {:.2} ms]",
                 "  ".repeat(depth),
-                p.operator,
-                p.description,
+                operator,
+                description,
                 p.actual_rows,
                 p.estimated_rows,
                 p.time_ms
@@ -1313,5 +1326,84 @@ mod tests {
         write_remote_explain(&remote_doc, "text", Style::styled(), &mut text_buf).unwrap();
         let text = String::from_utf8(text_buf).unwrap();
         assert!(text.contains("\x1b[1;36mSPARQL Plan\x1b[0m"));
+    }
+
+    #[test]
+    fn explain_sanitizes_control_sequences_in_remote_and_local_text_while_preserving_json() {
+        use crate::cli::style::{Style, strip_ansi};
+
+        let evil_algebra = "(bgp\n  (triple ?s <urn:p> \"\x1b[31mred\x1b]0;pwn\x07\u{9b}31m\"))";
+        let remote_doc = json!({
+            "algebra": evil_algebra,
+            "plan": {"operator": "Scan\u{9b}1m", "description": "val\x1b]0;title\x07"}
+        });
+
+        for style in [Style::plain(), Style::styled()] {
+            let mut buf = Vec::new();
+            write_remote_explain(&remote_doc, "text", style, &mut buf).unwrap();
+            let rendered = String::from_utf8(buf).unwrap();
+            let stripped = strip_ansi(&rendered);
+            assert!(
+                !stripped.contains('\x1b'),
+                "remote explain leaked ESC: {rendered:?}"
+            );
+            assert!(
+                !stripped.contains('\x07'),
+                "remote explain leaked BEL: {rendered:?}"
+            );
+            assert!(
+                !stripped.contains('\u{9b}'),
+                "remote explain leaked C1 CSI: {rendered:?}"
+            );
+            assert!(stripped.contains("\\u{1b}[31mred"));
+            assert!(stripped.contains("\\u{9b}31m"));
+            assert!(stripped.contains("\\u{9b}1m"));
+        }
+
+        let snap = Store::in_memory(StoreOptions::default()).snapshot();
+        let (_, mut plan) = sparkles::sparql::explain(
+            snap,
+            "SELECT ?s ?o WHERE { ?s <urn:p> ?o }",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+        plan.operator = "Filter\x1b[31m".into();
+        plan.description = "x = \"\x1b]0;pwn\x07\u{9b}31m\"".into();
+        plan.children.clear();
+        for style in [Style::plain(), Style::styled()] {
+            let mut buf = Vec::new();
+            write_local_explain(evil_algebra, &plan, Some("text"), "text", style, &mut buf)
+                .unwrap();
+            let rendered = String::from_utf8(buf).unwrap();
+            let stripped = strip_ansi(&rendered);
+            assert!(
+                !stripped.contains('\x1b'),
+                "local text explain leaked ESC: {rendered:?}"
+            );
+            assert!(
+                !stripped.contains('\x07'),
+                "local text explain leaked BEL: {rendered:?}"
+            );
+            assert!(
+                !stripped.contains('\u{9b}'),
+                "local text explain leaked C1 CSI: {rendered:?}"
+            );
+            assert!(stripped.contains("\\u{1b}[31m"));
+        }
+
+        // Machine JSON local explain preserves raw plan payload untouched.
+        let mut json_buf = Vec::new();
+        write_local_explain(
+            evil_algebra,
+            &plan,
+            Some("json"),
+            "json",
+            Style::styled(),
+            &mut json_buf,
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(parsed["plan"]["operator"], "Filter\x1b[31m");
+        assert_eq!(parsed["plan"]["description"], plan.description);
     }
 }

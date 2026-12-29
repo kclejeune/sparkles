@@ -273,8 +273,11 @@ fn run_branch_inner(cmd: BranchCmd, opts: StoreOptions, actor: &crate::audit::Ac
             match format {
                 RelinkFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
                 RelinkFormat::Text => println!(
-                    "relinked branch {name} into {} ({} quads, base commit {})",
-                    report.generation, report.quads, report.base_commit
+                    "relinked branch {} into {} ({} quads, base commit {})",
+                    crate::cli::style::sanitize_inline(&name),
+                    crate::cli::style::sanitize_inline(&report.generation),
+                    report.quads,
+                    report.base_commit
                 ),
             }
             Ok(())
@@ -341,17 +344,7 @@ fn run_branch_inner(cmd: BranchCmd, opts: StoreOptions, actor: &crate::audit::Ac
                     remote_send(&target, "POST", "", Some(body))?
                 }
             };
-            eprintln!(
-                "created branch {} from {}@{}{}",
-                b["name"].as_str().unwrap_or_default(),
-                b["from"]["branch"].as_str().unwrap_or("?"),
-                b["from"]["seq"],
-                if b["storage"]["linked"] == true {
-                    " (linked: it shares its upstream's index)"
-                } else {
-                    ""
-                }
-            );
+            eprintln!("{}", format_created_branch_notice(&b));
             Ok(())
         }
         BranchCmd::Show {
@@ -419,7 +412,10 @@ fn run_branch_inner(cmd: BranchCmd, opts: StoreOptions, actor: &crate::audit::Ac
                     remote_send(&target, "DELETE", &format!("/{name}{q}"), None)?;
                 }
             }
-            eprintln!("deleted branch {name}");
+            eprintln!(
+                "deleted branch {}",
+                crate::cli::style::sanitize_inline(&name)
+            );
             Ok(())
         }
         BranchCmd::Exempt {
@@ -468,7 +464,7 @@ fn run_branch_inner(cmd: BranchCmd, opts: StoreOptions, actor: &crate::audit::Ac
                 println!("no predicates are exempt from conflicts");
             }
             for p in list {
-                println!("<{p}>");
+                println!("<{}>", crate::cli::style::sanitize_inline(&p));
             }
             Ok(())
         }
@@ -496,7 +492,11 @@ fn run_branch_inner(cmd: BranchCmd, opts: StoreOptions, actor: &crate::audit::Ac
                     }
                 }
             }
-            eprintln!("renamed branch {name} to {new_name}");
+            eprintln!(
+                "renamed branch {} to {}",
+                crate::cli::style::sanitize_inline(&name),
+                crate::cli::style::sanitize_inline(&new_name)
+            );
             Ok(())
         }
         BranchCmd::Protect { target, name, off } => {
@@ -514,7 +514,8 @@ fn run_branch_inner(cmd: BranchCmd, opts: StoreOptions, actor: &crate::audit::Ac
                 }
             }
             eprintln!(
-                "branch {name} is {}",
+                "branch {} is {}",
+                crate::cli::style::sanitize_inline(&name),
                 if off { "not protected" } else { "protected" }
             );
             Ok(())
@@ -561,7 +562,7 @@ fn remote_relink(target: &Target, name: &str, format: RelinkFormat) -> Result<()
         report = loop {
             let task = remote.get_json(&format!("/api/v1/server/tasks/{id}"))?;
             if let Some(next) = task["message"].as_str().filter(|m| *m != message) {
-                eprintln!("{next}");
+                eprintln!("{}", format_task_message(next));
                 message = next.to_owned();
             }
             match task["state"].as_str() {
@@ -569,12 +570,19 @@ fn remote_relink(target: &Target, name: &str, format: RelinkFormat) -> Result<()
                 Some("running" | "queued" | "pending") => {
                     std::thread::sleep(std::time::Duration::from_millis(200))
                 }
-                _ => bail!("relink task {id}: {}", task["message"]),
+                _ => bail!(
+                    "relink task {id}: {}",
+                    crate::cli::style::sanitize_inline(&task["message"].to_string())
+                ),
             }
         };
     }
     if let Some(why) = report["abandoned"].as_str() {
-        bail!("relink of {name} abandoned: {why}");
+        bail!(
+            "relink of {} abandoned: {}",
+            crate::cli::style::sanitize_inline(name),
+            crate::cli::style::sanitize_inline(why)
+        );
     }
     let generation = report["generation"]
         .as_str()
@@ -586,7 +594,11 @@ fn remote_relink(target: &Target, name: &str, format: RelinkFormat) -> Result<()
     match format {
         RelinkFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
         RelinkFormat::Text => {
-            println!("relinked branch {name} into {generation} ({quads} quads, base commit {base})")
+            println!(
+                "relinked branch {} into {} ({quads} quads, base commit {base})",
+                crate::cli::style::sanitize_inline(name),
+                crate::cli::style::sanitize_inline(generation)
+            )
         }
     }
     Ok(())
@@ -620,7 +632,7 @@ fn relink_controlled(
         .enable_all()
         .build()?;
     let control = Control {
-        progress: Progress::new(|_, message| eprintln!("{message}")),
+        progress: Progress::new(|_, message| eprintln!("{}", format_task_message(message))),
         ..Control::none()
     };
     let cancel = control.cancel.clone();
@@ -784,6 +796,26 @@ fn offline_list(loc: &Path) -> Result<Vec<J>> {
     Ok(out)
 }
 
+fn format_created_branch_notice(b: &J) -> String {
+    use crate::cli::style::sanitize_inline;
+
+    format!(
+        "created branch {} from {}@{}{}",
+        sanitize_inline(b["name"].as_str().unwrap_or_default()),
+        sanitize_inline(b["from"]["branch"].as_str().unwrap_or("?")),
+        sanitize_inline(&b["from"]["seq"].to_string()),
+        if b["storage"]["linked"] == true {
+            " (linked: it shares its upstream's index)"
+        } else {
+            ""
+        }
+    )
+}
+
+fn format_task_message(message: &str) -> String {
+    crate::cli::style::sanitize_terminal_text(message)
+}
+
 fn human(b: &J) -> String {
     b.as_u64()
         .map(sparkles::error::human_bytes)
@@ -832,8 +864,17 @@ fn write_branch_table(
         let name = sanitize_inline(raw_name);
         let head = num(&b["head"]);
         let from = match b["from"]["branch"].as_str() {
-            Some(f) => format!("{}@{}", sanitize_inline(f), b["from"]["seq"]),
-            None if b["from"].is_object() => format!("(deleted)@{}", b["from"]["seq"]),
+            Some(f) => format!(
+                "{}@{}",
+                sanitize_inline(f),
+                sanitize_inline(&b["from"]["seq"].to_string())
+            ),
+            None if b["from"].is_object() => {
+                format!(
+                    "(deleted)@{}",
+                    sanitize_inline(&b["from"]["seq"].to_string())
+                )
+            }
             None => "-".into(),
         };
         let ahead = if main { "-".into() } else { num(&b["ahead"]) };
@@ -1431,6 +1472,14 @@ fn refusal_text(j: &J) -> String {
     }
 }
 
+/// The human-facing error line for a refusal, with terminal controls neutralized.
+fn refusal_human_line(j: &J) -> String {
+    format!(
+        "Error: {}",
+        crate::cli::style::sanitize_terminal_text(&refusal_text(j))
+    )
+}
+
 fn print_merge(out: &Out, a: &MergeArgs) -> Result<()> {
     let j = out.json();
     if let Out::Refused(j) = out {
@@ -1440,7 +1489,7 @@ fn print_merge(out: &Out, a: &MergeArgs) -> Result<()> {
                 json!({"code":j["code"],"error":refusal_text(j),"hint":"Review the conflicting changes and validation findings."})
             );
         } else {
-            eprintln!("Error: {}", refusal_text(j));
+            eprintln!("{}", refusal_human_line(j));
         }
     }
     if a.format == "json" {
@@ -1458,28 +1507,56 @@ fn print_merge(out: &Out, a: &MergeArgs) -> Result<()> {
         );
         return crate::cli::report::line(&mut std::io::stdout().lock(), &doc);
     }
+    write_merge_text(
+        &mut std::io::stdout().lock(),
+        out,
+        &a.source,
+        &a.into,
+        a.dry_run,
+    )?;
+    Ok(())
+}
+
+fn write_merge_text(
+    w: &mut impl std::io::Write,
+    out: &Out,
+    source: &str,
+    into: &str,
+    dry_run: bool,
+) -> std::io::Result<()> {
+    use crate::cli::style::sanitize_inline;
+
+    let j = out.json();
     if let Out::Refused(j) = out {
-        print_gate(&j["gate"]);
-        if a.dry_run && !j["gate"].is_null() {
-            println!("the merge would be refused");
+        write_gate(w, &j["gate"])?;
+        if dry_run && !j["gate"].is_null() {
+            writeln!(w, "the merge would be refused")?;
         } else {
-            println!("nothing merged");
+            writeln!(w, "nothing merged")?;
         }
         return Ok(());
     }
     let base = match j["base"]["branch"].as_str() {
-        Some(b) => format!(", base {b}@{}", j["base"]["seq"]),
+        Some(b) => format!(
+            ", base {}@{}",
+            sanitize_inline(b),
+            sanitize_inline(&j["base"]["seq"].to_string())
+        ),
         None => String::new(),
     };
-    println!(
+    writeln!(
+        w,
         "merge {} (commit {}) into {} (commit {}){base}",
-        a.source, j["source"]["seq"], a.into, j["target"]["seq"]
-    );
+        sanitize_inline(source),
+        sanitize_inline(&j["source"]["seq"].to_string()),
+        sanitize_inline(into),
+        sanitize_inline(&j["target"]["seq"].to_string())
+    )?;
     match out {
-        Out::Done(j) if j["upToDate"] == true => println!("already up to date, nothing merged"),
+        Out::Done(j) if j["upToDate"] == true => writeln!(w, "already up to date, nothing merged")?,
         Out::Done(j) if gate_blocks(&j["gate"]) => {
-            print_gate(&j["gate"]);
-            println!("the merge would be refused");
+            write_gate(w, &j["gate"])?;
+            writeln!(w, "the merge would be refused")?;
         }
         Out::Done(j) => {
             let replayed = j["replayed"].as_array().map_or(0, Vec::len);
@@ -1492,23 +1569,28 @@ fn print_merge(out: &Out, a: &MergeArgs) -> Result<()> {
             } else {
                 "three-way merge"
             };
-            let verb = if a.dry_run { "would merge" } else { "merged" };
+            let verb = if dry_run { "would merge" } else { "merged" };
             let commit = match j["commit"].as_u64().or(j["commit"]["seq"].as_u64()) {
                 Some(c) => format!(" as commit {c}"),
                 None => String::new(),
             };
-            println!(
+            writeln!(
+                w,
                 "{verb} ({what}): +{} -{}{commit}; {} conflicts, {} resolved",
-                j["changes"]["inserted"],
-                j["changes"]["deleted"],
+                sanitize_inline(&j["changes"]["inserted"].to_string()),
+                sanitize_inline(&j["changes"]["deleted"].to_string()),
                 j["conflicts"]["found"].as_u64().unwrap_or(0),
                 j["conflicts"]["resolved"].as_u64().unwrap_or(0)
-            );
+            )?;
             if let Some(by) = j["gate"]["overridden"]["principal"].as_str() {
-                println!("the merge gate was overridden by {by}");
+                writeln!(
+                    w,
+                    "the merge gate was overridden by {}",
+                    sanitize_inline(by)
+                )?;
             }
         }
-        Out::Conflicts(j) => print_conflicts(j, &a.into, &a.source),
+        Out::Conflicts(j) => write_conflicts(w, j, into, source)?,
         Out::Refused(_) => {}
     }
     Ok(())
@@ -1516,14 +1598,20 @@ fn print_merge(out: &Out, a: &MergeArgs) -> Result<()> {
 
 /// The suites a gate verdict failed and, when an administrator can override it, the
 /// options that do, bound to the branches and heads the verdict is about.
-fn print_gate(gate: &J) {
+fn write_gate(w: &mut impl std::io::Write, gate: &J) -> std::io::Result<()> {
+    use crate::cli::style::sanitize_inline;
+
     let mut checks: Vec<&str> = Vec::new();
     let mut judged = true;
     for s in gate["suites"].as_array().into_iter().flatten() {
         if s["passed"] == true {
             continue;
         }
-        println!("GATE  <{}> failed", s["suite"].as_str().unwrap_or_default());
+        writeln!(
+            w,
+            "GATE  <{}> failed",
+            sanitize_inline(s["suite"].as_str().unwrap_or_default())
+        )?;
         let blocked: Vec<&str> = s["blocked"]
             .as_array()
             .into_iter()
@@ -1531,10 +1619,14 @@ fn print_gate(gate: &J) {
             .filter_map(J::as_str)
             .collect();
         for c in &blocked {
-            println!("  blocked by <{c}>");
+            writeln!(w, "  blocked by <{}>", sanitize_inline(c))?;
         }
         if let Some(code) = s["error"].as_str() {
-            println!("  not judged ({code}), which no override covers");
+            writeln!(
+                w,
+                "  not judged ({}), which no override covers",
+                sanitize_inline(code)
+            )?;
         }
         judged &= s["error"].is_null() && !blocked.is_empty();
         checks.extend(blocked);
@@ -1547,17 +1639,27 @@ fn print_gate(gate: &J) {
     ) {
         let mut options = vec![
             "--gate-override-reason REASON".to_string(),
-            format!("--expect-source {} --expect-source-id {sid}", source["seq"]),
-            format!("--expect-target {} --expect-target-id {tid}", target["seq"]),
+            format!(
+                "--expect-source {} --expect-source-id {}",
+                sanitize_inline(&source["seq"].to_string()),
+                sanitize_inline(sid)
+            ),
+            format!(
+                "--expect-target {} --expect-target-id {}",
+                sanitize_inline(&target["seq"].to_string()),
+                sanitize_inline(tid)
+            ),
         ];
-        options.extend(
-            checks
-                .iter()
-                .map(|c| format!("--gate-override-check {}", shell_quoted(c))),
-        );
-        println!("An administrator of the target can override it with:");
-        println!("  {}", options.join(" \\\n  "));
+        options.extend(checks.iter().map(|c| {
+            format!(
+                "--gate-override-check {}",
+                sanitize_inline(&shell_quoted(c))
+            )
+        }));
+        writeln!(w, "An administrator of the target can override it with:")?;
+        writeln!(w, "  {}", options.join(" \\\n  "))?;
     }
+    Ok(())
 }
 
 /// `s` as one word of a POSIX shell. An IRI may hold an apostrophe, which ends a quoted
@@ -1568,17 +1670,27 @@ fn shell_quoted(s: &str) -> String {
 
 /// The cells of a conflict report, and how to resolve them.
 fn print_conflicts(j: &J, ours: &str, theirs: &str) {
+    let _ = write_conflicts(&mut std::io::stdout().lock(), j, ours, theirs);
+}
+
+fn write_conflicts(
+    w: &mut impl std::io::Write,
+    j: &J,
+    ours: &str,
+    theirs: &str,
+) -> std::io::Result<()> {
     use crate::cli::style::sanitize_inline;
 
     let ours = sanitize_inline(j["target"]["branch"].as_str().unwrap_or(ours));
     let theirs = sanitize_inline(j["source"]["branch"].as_str().unwrap_or(theirs));
     for c in j["cells"].as_array().into_iter().flatten() {
         let graph = sanitize_inline(c["graph"].as_str().unwrap_or("(default graph)"));
-        println!(
+        writeln!(
+            w,
             "CONFLICT  {} {}  {graph}",
             sanitize_inline(c["subject"].as_str().unwrap_or_default()),
             sanitize_inline(c["predicate"].as_str().unwrap_or(""))
-        );
+        )?;
         let vals = |v: &J| {
             v.as_array()
                 .into_iter()
@@ -1587,18 +1699,19 @@ fn print_conflicts(j: &J, ours: &str, theirs: &str) {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        println!("  base    {}", vals(&c["base"]));
-        println!("  ours    {}   ({ours})", vals(&c["ours"]));
-        println!("  theirs  {}   ({theirs})", vals(&c["theirs"]));
+        writeln!(w, "  base    {}", vals(&c["base"]))?;
+        writeln!(w, "  ours    {}   ({ours})", vals(&c["ours"]))?;
+        writeln!(w, "  theirs  {}   ({theirs})", vals(&c["theirs"]))?;
     }
     let n = j["conflicts"]
         .as_u64()
         .or(j["conflictCount"].as_u64())
         .unwrap_or(0);
-    println!(
+    writeln!(
+        w,
         "{n} conflict{}, nothing merged. Resolve with --on-conflict or --resolve FILE.",
         if n == 1 { "" } else { "s" }
-    );
+    )
 }
 
 // ------------------------------------------------------ revert and cherry-pick ------
@@ -1691,7 +1804,7 @@ pub fn run_pick(pick: Pick, a: PickArgs, opts: StoreOptions) -> Result<i32> {
                 json!({"code":j["code"],"error":refusal_text(j),"hint":"Review the conflicting changes and validation findings."})
             );
         } else {
-            eprintln!("Error: {}", refusal_text(j));
+            eprintln!("{}", refusal_human_line(j));
         }
     }
     if a.format == "json" {
@@ -1703,12 +1816,22 @@ pub fn run_pick(pick: Pick, a: PickArgs, opts: StoreOptions) -> Result<i32> {
         return Ok(code);
     }
     let what = match &pick {
-        Pick::Revert { commit } => format!("revert commit {commit} on {branch}"),
+        Pick::Revert { commit } => format!(
+            "revert commit {commit} on {}",
+            crate::cli::style::sanitize_inline(&branch)
+        ),
         Pick::CherryPick { source, commit } => {
-            format!("cherry-pick commit {commit} of {source} into {branch}")
+            format!(
+                "cherry-pick commit {commit} of {} into {}",
+                crate::cli::style::sanitize_inline(source),
+                crate::cli::style::sanitize_inline(&branch)
+            )
         }
     };
-    println!("{what} (commit {})", j["target"]["seq"]);
+    println!(
+        "{what} (commit {})",
+        crate::cli::style::sanitize_inline(&j["target"]["seq"].to_string())
+    );
     match &out {
         Out::Done(j) if j["upToDate"] == true => println!("nothing to change"),
         Out::Done(j) => {
@@ -1719,8 +1842,8 @@ pub fn run_pick(pick: Pick, a: PickArgs, opts: StoreOptions) -> Result<i32> {
             };
             println!(
                 "{verb}: +{} -{}{commit}; {} conflicts, {} resolved",
-                j["changes"]["inserted"],
-                j["changes"]["deleted"],
+                crate::cli::style::sanitize_inline(&j["changes"]["inserted"].to_string()),
+                crate::cli::style::sanitize_inline(&j["changes"]["deleted"].to_string()),
                 j["conflicts"]["found"].as_u64().unwrap_or(0),
                 j["conflicts"]["resolved"].as_u64().unwrap_or(0)
             );
@@ -2121,5 +2244,79 @@ mod relink_tests {
         assert!(!styled.contains('\r'));
         assert!(!styled.contains('\u{9b}'));
         assert_eq!(strip_ansi(&styled), plain);
+    }
+
+    #[test]
+    fn branch_human_outputs_sanitize_control_sequences() {
+        let assert_clean = |label: &str, text: &str| {
+            assert!(!text.contains('\x1b'), "{label} leaked ESC: {text:?}");
+            assert!(!text.contains('\x07'), "{label} leaked BEL: {text:?}");
+            assert!(!text.contains('\u{9b}'), "{label} leaked C1 CSI: {text:?}");
+        };
+
+        // Branch creation notice (remote branch names).
+        let created = format_created_branch_notice(&json!({
+            "name": "feat\x1b[31m\x1b]0;pwn\x07",
+            "from": { "branch": "main\u{9b}31m", "seq": 7 },
+            "storage": { "linked": true }
+        }));
+        assert_clean("created notice", &created);
+        assert!(created.contains("\\u{1b}[31m"));
+        assert!(created.contains("\\u{9b}31m"));
+
+        // Remote relink / progress task message.
+        let task_msg = format_task_message("step 1\x1b[31m\x1b]0;title\x07\nstep 2\u{9b}2J");
+        assert_clean("task message", &task_msg);
+        assert!(task_msg.contains('\n'));
+        assert!(task_msg.contains("\\u{1b}[31m"));
+
+        // Merge refusal line (leaving refusal_text untouched for structured JSON).
+        let refusal_doc = json!({
+            "code": "gate-failed\x1b[31m",
+            "error": "blocked\x1b]0;pwn\x07\u{9b}31m"
+        });
+        assert!(refusal_text(&refusal_doc).contains('\x1b'));
+        let refusal_line = refusal_human_line(&refusal_doc);
+        assert_clean("refusal line", &refusal_line);
+        assert!(refusal_line.contains("\\u{1b}[31m"));
+
+        // Merge report with gate override and refused gate report.
+        let mut merge_buf = Vec::new();
+        let done = Out::Done(json!({
+            "source": { "seq": 2 },
+            "target": { "seq": 1 },
+            "base": { "branch": "base\x1b[31m", "seq": 1 },
+            "changes": { "inserted": 3, "deleted": 1 },
+            "conflicts": { "found": 0, "resolved": 0 },
+            "gate": { "overridden": { "principal": "admin\x1b]0;pwn\x07" } }
+        }));
+        write_merge_text(&mut merge_buf, &done, "src\x1b[31m", "dst\u{9b}1m", false).unwrap();
+        let merge_text = String::from_utf8(merge_buf).unwrap();
+        assert_clean("merge text", &merge_text);
+
+        let mut gate_buf = Vec::new();
+        write_gate(
+            &mut gate_buf,
+            &json!({
+                "suites": [{
+                    "suite": "urn:suite\x1b[31m",
+                    "passed": false,
+                    "blocked": ["urn:check\x1b]0;pwn\x07"],
+                    "error": null
+                }, {
+                    "suite": "urn:err\u{9b}31m",
+                    "passed": false,
+                    "blocked": [],
+                    "error": "boom\x1b[31m"
+                }],
+                "source": { "seq": 4, "branchId": "sid\x1b[31m" },
+                "target": { "seq": 2, "branchId": "tid\u{9b}31m" }
+            }),
+        )
+        .unwrap();
+        let gate_text = String::from_utf8(gate_buf).unwrap();
+        assert_clean("gate report", &gate_text);
+        assert!(gate_text.contains("\\u{1b}[31m"));
+        assert!(gate_text.contains("\\u{9b}31m"));
     }
 }

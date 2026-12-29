@@ -41,6 +41,15 @@ pub(super) fn switch(args: &mut Args, flag: &str) -> bool {
     }
 }
 
+fn clap_error(
+    cmd: &Command,
+    color: clap::ColorChoice,
+    kind: ErrorKind,
+    message: impl std::fmt::Display,
+) -> clap::Error {
+    super::style::apply_clap_color(cmd.clone(), color).error(kind, message)
+}
+
 struct CatalogTarget {
     dir: PathBuf,
     name: String,
@@ -96,7 +105,9 @@ fn resolve(
         && local
         && (has("--server") || has("--dataset") && !dir)
     {
-        return Err(clap::Error::raw(
+        return Err(clap_error(
+            cmd,
+            cmd.get_color(),
             ErrorKind::ArgumentConflict,
             "--store or --input conflicts with --server and --dataset",
         )
@@ -107,14 +118,20 @@ fn resolve(
         "load" | "query" | "update" | "patch" | "dump" | "log" | "diff"
     );
     if path == "serve" && store {
-        return Err(
-            clap::Error::raw(ErrorKind::UnknownArgument, "serve uses --mount NAME=PATH\n").into(),
-        );
+        return Err(clap_error(
+            cmd,
+            cmd.get_color(),
+            ErrorKind::UnknownArgument,
+            "serve uses --mount NAME=PATH",
+        )
+        .into());
     }
     if path == "graph reason run" && store && has("--server") {
-        return Err(clap::Error::raw(
+        return Err(clap_error(
+            cmd,
+            cmd.get_color(),
             ErrorKind::ArgumentConflict,
-            "--store conflicts with --server\n",
+            "--store conflicts with --server",
         )
         .into());
     }
@@ -291,7 +308,9 @@ fn resolve(
                 "graph reason explain"
                     if option(args, "--why").is_none() && option(args, "--why-not").is_none() =>
                 {
-                    return Err(clap::Error::raw(
+                    return Err(clap_error(
+                        cmd,
+                        cmd.get_color(),
                         ErrorKind::MissingRequiredArgument,
                         "expected --why or --why-not",
                     )
@@ -322,7 +341,9 @@ fn resolve(
                     }) =>
         {
             if option(args, "--check").is_some() {
-                return Err(clap::Error::raw(
+                return Err(clap_error(
+                    cmd,
+                    cmd.get_color(),
                     ErrorKind::ArgumentConflict,
                     "remote materialization does not support --check",
                 )
@@ -421,9 +442,11 @@ fn resolve(
             args.extend([name, to]);
         }
         "config check" if args.first().is_some_and(|v| v == "fuseki") => {
-            return Err(clap::Error::raw(
+            return Err(clap_error(
+                cmd,
+                cmd.get_color(),
                 ErrorKind::InvalidSubcommand,
-                "use sparkles config import fuseki FILE --check\n",
+                "use sparkles config import fuseki FILE --check",
             )
             .into());
         }
@@ -446,9 +469,11 @@ fn resolve(
         }
         "config import fuseki" => {
             if option(args, "--check").is_none() {
-                return Err(clap::Error::raw(
+                return Err(clap_error(
+                    cmd,
+                    cmd.get_color(),
                     ErrorKind::MissingRequiredArgument,
-                    "config import fuseki requires --check\n",
+                    "config import fuseki requires --check",
                 )
                 .into());
             }
@@ -465,9 +490,11 @@ fn resolve(
             } else if let Some(ds) = take(args, "--dataset")? {
                 args.insert(0, ds);
             } else if path != "config diff" {
-                return Err(clap::Error::raw(
+                return Err(clap_error(
+                    cmd,
+                    cmd.get_color(),
                     ErrorKind::MissingRequiredArgument,
-                    "use --dataset NAME or --scope server\n",
+                    "use --dataset NAME or --scope server",
                 )
                 .into());
             }
@@ -741,10 +768,13 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
             .iter()
             .find(|(old, _)| *old == term)
             .map_or("", |(_, hint)| *hint);
-        report::usage(clap::Error::raw(
+        return Err(clap_error(
+            &public,
+            clap_color,
             ErrorKind::InvalidSubcommand,
-            format!("unknown or incomplete command {term:?}. {hint}\nRun sparkles help --all.\n"),
-        ))
+            format!("unknown or incomplete command {term:?}. {hint}\nRun sparkles help --all."),
+        )
+        .into());
     };
     let mut step_end = args.len();
     if cmd.get_arguments().any(|a| a.is_trailing_var_arg_set())
@@ -774,9 +804,11 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
         if matches!(flag, "loc" | "data" | "results" | "out" | "global")
             || flag == "json" && !path.starts_with("catalog ")
         {
-            return Err(clap::Error::raw(
+            return Err(clap_error(
+                cmd,
+                clap_color,
                 ErrorKind::UnknownArgument,
-                format!("retired option, see sparkles help {path}\n"),
+                format!("retired option, see sparkles help {path}"),
             )
             .into());
         }
@@ -789,9 +821,11 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
             anyhow::bail!("unsupported-preview: {path} has no dry run");
         }
         if !public_arg.is_some_and(|arg| surface::accepts(cmd, arg)) {
-            return Err(clap::Error::raw(
+            return Err(clap_error(
+                cmd,
+                clap_color,
                 ErrorKind::UnknownArgument,
-                format!("unexpected argument '--{flag}' for {path}\n"),
+                format!("unexpected argument '--{flag}' for {path}"),
             )
             .into());
         }
@@ -827,10 +861,14 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
         tail.push("--yes".into());
     }
     if let Some(color) = color {
-        tail.extend(["--color".into(), color]);
+        // Restore `--color` in the root global position before the subcommand so
+        // trailing var-arg parsers (such as ontology chains) never swallow it.
+        args.extend(["--color".into(), color]);
     }
     if non_interactive && path == "config edit" {
-        return Err(clap::Error::raw(
+        return Err(clap_error(
+            leaf,
+            clap_color,
             ErrorKind::ArgumentConflict,
             "--non-interactive refuses to launch an editor. Use config set or apply.",
         )
@@ -1052,6 +1090,99 @@ mod tests {
                     !err_ansi.contains('\x1b'),
                     "Clap error with --color never leaked ANSI: {err_ansi:?}"
                 );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(feature = "ontology")]
+    #[test]
+    fn color_flag_stays_out_of_trailing_ontology_chain_args() {
+        use super::super::commands::ontology::OntologyCmd;
+        use super::super::style::ColorChoice;
+
+        std::thread::Builder::new()
+            .stack_size(crate::THREAD_STACK)
+            .spawn(|| {
+                let cli = parse_line(
+                    "sparkles graph ontology reason --color never --input x.owl relax reduce --output y.omn",
+                )
+                .unwrap();
+                assert_eq!(cli.color, ColorChoice::Never);
+                let crate::Cmd::Ontology {
+                    cmd: OntologyCmd::Reason(reason),
+                } = cli.cmd
+                else {
+                    panic!("expected OntologyCmd::Reason");
+                };
+                assert_eq!(reason.io.input, Some(PathBuf::from("x.owl")));
+                assert_eq!(reason.io.rest, vec!["relax", "reduce", "--output", "y.omn"]);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn dispatch_errors_attach_configured_clap_color_policy() {
+        std::thread::Builder::new()
+            .stack_size(crate::THREAD_STACK)
+            .spawn(|| {
+                // Unknown subcommand path (dispatch.rs invalid subcommand) and
+                // unexpected argument path (dispatch.rs leaf argument check).
+                for (args_always, args_never, expected_kind) in [
+                    (
+                        vec!["sparkles", "--color", "always", "no-such-command"],
+                        vec!["sparkles", "--color", "never", "no-such-command"],
+                        ErrorKind::InvalidSubcommand,
+                    ),
+                    (
+                        vec![
+                            "sparkles",
+                            "--color",
+                            "always",
+                            "tools",
+                            "openapi",
+                            "--cache-mb",
+                            "1",
+                        ],
+                        vec![
+                            "sparkles",
+                            "--color",
+                            "never",
+                            "tools",
+                            "openapi",
+                            "--cache-mb",
+                            "1",
+                        ],
+                        ErrorKind::UnknownArgument,
+                    ),
+                ] {
+                    let err_always = parse(args_always.iter().map(OsString::from).collect())
+                        .err()
+                        .expect("expected error for --color always")
+                        .downcast::<clap::Error>()
+                        .expect("expected clap::Error for --color always");
+                    assert_eq!(err_always.kind(), expected_kind);
+                    let styled = err_always.render().ansi().to_string();
+                    assert!(
+                        styled.contains('\x1b'),
+                        "expected ANSI styling under --color always for {args_always:?}, got: {styled:?}"
+                    );
+
+                    let err_never = parse(args_never.iter().map(OsString::from).collect())
+                        .err()
+                        .expect("expected error for --color never")
+                        .downcast::<clap::Error>()
+                        .expect("expected clap::Error for --color never");
+                    assert_eq!(err_never.kind(), expected_kind);
+                    let plain = err_never.render().ansi().to_string();
+                    assert!(
+                        !plain.contains('\x1b'),
+                        "unexpected ANSI styling under --color never for {args_never:?}, got: {plain:?}"
+                    );
+                }
             })
             .unwrap()
             .join()
