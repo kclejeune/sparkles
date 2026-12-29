@@ -1336,61 +1336,82 @@ mod tests {
         assert!(rewrite(&body(q), &no_calls, &|| MAX_COPIED_ROWS / 4).is_some());
     }
 
-    /// The largest estimate of an index scan in the plan of `q`: a pattern looked up with
-    /// the table's values has none, or a small one.
-    fn widest_scan(s: &crate::store::Store, q: &str) -> f64 {
-        use crate::sparql::PlanInfo;
-        fn widest(p: &PlanInfo) -> f64 {
-            let own = if p.operator == "IndexScan" {
-                p.estimated_rows
-            } else {
-                0.0
-            };
-            p.children.iter().map(widest).fold(own, f64::max)
-        }
-        let (_, plan) = crate::sparql::explain(s.snapshot(), q, &Default::default()).unwrap();
-        widest(&plan)
+    fn widest_scan(plan: &crate::sparql::PlanInfo) -> f64 {
+        let own = if plan.operator == "IndexScan" {
+            plan.estimated_rows
+        } else {
+            0.0
+        };
+        plan.children.iter().map(widest_scan).fold(own, f64::max)
     }
 
-    /// The queries of the shapes this rewrite added, over [`large_store`], with their
-    /// answer's size.
-    const NEW_SHAPES: [(&str, usize); 5] = [
+    // Without VALUES pushdown a UNION of two scans can still probe both on ?l
+    // from one table. A BIND or join in an arm rules out that shared probe.
+    enum WithoutPushdown {
+        WideScan,
+        UnionProbe,
+    }
+
+    /// Each query over [`large_store`], its answer size and its plan without the rewrite.
+    const NEW_SHAPES: [(&str, usize, WithoutPushdown); 5] = [
         // the reader's union with its graphs in a table, under its FILTER on ?g
         (
             "SELECT ?s ?g WHERE { VALUES ?g { <urn:g1> <urn:x> } VALUES ?l { \"v7\" \"v70000\" } { { ?s <urn:p> ?l } BIND(<urn:x-arq:DefaultGraph> AS ?g) } UNION { GRAPH ?g { ?s <urn:p> ?l } FILTER(?g != <urn:i>) } }",
             1,
+            WithoutPushdown::WideScan,
         ),
         // a FILTER on the table's variable over a join in a branch
         (
             "SELECT ?s WHERE { VALUES ?l { \"v7\" \"v70000\" } { ?s <urn:p> ?l FILTER(STRLEN(?l) > 1) } UNION { GRAPH ?g { ?s <urn:p> ?l . ?s <urn:q> ?n } FILTER(STRLEN(?l) > 1) } }",
             4,
+            WithoutPushdown::WideScan,
         ),
         // the table and the union under a named GRAPH in a group
         (
             "SELECT ?s WHERE { <urn:s7> <urn:p> ?n GRAPH <urn:g1> { VALUES ?l { \"v7\" \"v8\" } { ?s <urn:p> ?l } UNION { ?l <urn:p> ?s } } }",
             2,
+            WithoutPushdown::UnionProbe,
         ),
         // the table outside a named GRAPH that holds a union
         (
             "SELECT ?s WHERE { VALUES ?l { \"v7\" \"v8\" } GRAPH <urn:g2> { { ?s <urn:p> ?l } UNION { ?l <urn:p> ?s } } }",
             2,
+            WithoutPushdown::UnionProbe,
         ),
         // the table outside a GRAPH ?g that holds a union
         (
             "SELECT ?s ?g WHERE { VALUES ?l { \"v7\" \"v8\" } GRAPH ?g { { ?s <urn:p> ?l } UNION { ?l <urn:p> ?s } } }",
             4,
+            WithoutPushdown::UnionProbe,
         ),
     ];
 
     #[test]
     fn the_planner_looks_up_the_rows_of_the_tables_in_the_new_shapes() {
+        use crate::sparql::opt_tests::has_op;
+
         let s = large_store();
-        for (q, _) in NEW_SHAPES {
-            let on = widest_scan(&s, q);
+        let explain = |q| {
+            crate::sparql::explain(s.snapshot(), q, &Default::default())
+                .unwrap()
+                .1
+        };
+        for (q, _, expected) in NEW_SHAPES {
+            let on = explain(q);
             DISABLED.set(true);
-            let off = widest_scan(&s, q);
+            let off = explain(q);
             DISABLED.set(false);
-            assert!(on < 1_000.0 && off > 10_000.0, "{q}: {on} {off}");
+            assert!(
+                widest_scan(&on) < 1_000.0 && !has_op(&on, "UnionIndexJoin"),
+                "{q}: {on:#?}"
+            );
+            match expected {
+                WithoutPushdown::WideScan => assert!(widest_scan(&off) > 10_000.0, "{q}: {off:#?}"),
+                WithoutPushdown::UnionProbe => assert!(
+                    widest_scan(&off) < 1_000.0 && has_op(&off, "UnionIndexJoin"),
+                    "{q}: {off:#?}"
+                ),
+            }
         }
     }
 
@@ -1422,7 +1443,7 @@ mod tests {
     #[test]
     fn the_new_shapes_read_only_the_rows_of_their_tables() {
         let s = large_store();
-        for (q, n) in NEW_SHAPES {
+        for (q, n, expected) in NEW_SHAPES {
             let on = rows(&s, q, Some(1 << 20)).unwrap_or_else(|e| panic!("{q}: {e}"));
             assert_eq!(on.len(), n, "{q}: {on:?}");
             DISABLED.set(true);
@@ -1430,7 +1451,13 @@ mod tests {
             let off = rows(&s, q, Some(1 << 20));
             DISABLED.set(false);
             assert_eq!(unbounded.unwrap(), on, "{q}");
-            assert!(off.is_err(), "{q}: {off:?}");
+            match expected {
+                WithoutPushdown::WideScan => assert!(
+                    matches!(off, Err(crate::Error::BudgetExceeded(ref b)) if b.kind == crate::BudgetKind::Memory),
+                    "{q}: {off:?}"
+                ),
+                WithoutPushdown::UnionProbe => assert_eq!(off.unwrap(), on, "{q}"),
+            }
         }
     }
 
