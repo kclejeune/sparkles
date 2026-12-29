@@ -974,7 +974,7 @@ fn write_remote_explain(
         writeln!(out, "{algebra}")?;
         writeln!(out, "{plan_pretty}")?;
     } else {
-        writeln!(out, "{raw_algebra}")?;
+        writeln!(out, "{}", sanitize_terminal_text(raw_algebra))?;
         writeln!(out, "{plan_json}")?;
     }
     Ok(())
@@ -1445,22 +1445,29 @@ mod tests {
         use crate::cli::style::Style;
 
         let remote_doc = json!({
-            "algebra": "(bgp (triple ?s <urn:p> ?o))",
+            "algebra": "(bgp (triple ?s <urn:p> ?o))\x1b[31m\u{009b}1m",
             "plan": {
                 "operator": "Scan\u{009b}1m",
                 "description": "val\x1b]0;title\x07\u{009b}31m"
             }
         });
+        let expected_algebra =
+            crate::cli::style::sanitize_terminal_text(remote_doc["algebra"].as_str().unwrap());
         let expected_plan_json = serde_json::to_string_pretty(&remote_doc["plan"]).unwrap();
 
         for style in [Style::plain(), Style::styled()] {
             let mut buf = Vec::new();
             write_remote_explain(&remote_doc, "json", style, &mut buf).unwrap();
             let rendered = String::from_utf8(buf).unwrap();
-            let plan_part = rendered
-                .strip_prefix("(bgp (triple ?s <urn:p> ?o))\n")
-                .expect("algebra prefix")
-                .trim_end_matches('\n');
+            let (algebra_part, plan_part) = rendered
+                .split_once('\n')
+                .expect("algebra line followed by plan json");
+            let plan_part = plan_part.trim_end_matches('\n');
+            assert_eq!(algebra_part, expected_algebra);
+            assert!(!algebra_part.contains('\x1b'));
+            assert!(!algebra_part.contains('\u{009b}'));
+            assert!(algebra_part.contains("\\u{1b}[31m"));
+            assert!(algebra_part.contains("\\u{9b}1m"));
             assert_eq!(plan_part, expected_plan_json);
             assert!(!plan_part.contains("\\u{9b}"));
             let parsed: serde_json::Value = serde_json::from_str(plan_part).unwrap();
