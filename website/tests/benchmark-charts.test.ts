@@ -112,7 +112,7 @@ describe("benchmark-charts extraction", () => {
     const allOverview = overview.tabs!.flatMap((t) => t.charts);
 
     const load10m = allOverview.find((c) => c.id === "overview-load-10m")!;
-    assert.equal(load10m.bars.find((b) => b.label === "Sparkles")!.value, 2.71);
+    assert.equal(load10m.bars.find((b) => b.label === "Sparkles")!.value, 3);
     assert.equal(load10m.bars.find((b) => b.label === "QLever")!.value, 9.35);
 
     const watdiv = allOverview.find((c) => c.id === "overview-watdiv")!;
@@ -194,8 +194,8 @@ describe("benchmark-charts extraction", () => {
     const allElCharts = elSection.tabs!.flatMap((t) => t.charts);
 
     const elOre298 = allElCharts.find((c) => c.id === "el-ore298-total")!;
-    assert.equal(elOre298.bars.find((b) => b.label === "Sparkles (4T)")!.value, 73.84);
-    assert.equal(elOre298.bars.find((b) => b.label === "Sparkles (1T)")!.value, 87.11);
+    assert.equal(elOre298.bars.find((b) => b.label === "Sparkles (4T)")!.value, 70);
+    assert.equal(elOre298.bars.find((b) => b.label === "Sparkles (1T)")!.value, 92.8);
 
     const elGo = allElCharts.find((c) => c.id === "el-elk-go")!;
     assert.equal(elGo.scale, "log");
@@ -378,13 +378,13 @@ describe("benchmark-charts extraction", () => {
     assert.equal(ftRare.bars.find((b) => b.label === "QLever")!.value, 7.8);
     assert.equal(ftRare.bars.find((b) => b.label === "Fuseki (Lucene)")!.value, 15);
     const ftCommon = ftCharts.find((c) => c.id === "ft-10m-common-count")!;
-    assert.equal(ftCommon.badge, "2.5× above QLever");
+    assert.equal(ftCommon.badge, "2.0× vs QLever");
 
     const bindCharts = getBenchmarkCharts("benchmarks/bindings")!.tabs!.flatMap((t) => t.charts);
     const jvmStar = bindCharts.find((c) => c.id === "bind-jvm-star")!;
     assert.equal(jvmStar.badgeTone, "caution");
-    assert.equal(jvmStar.bars.find((b) => b.label === "Jena TIM")!.value, 0.426);
-    assert.equal(jvmStar.bars.find((b) => b.label === "Sparkles (disk)")!.value, 0.739);
+    assert.equal(jvmStar.bars.find((b) => b.label === "Jena TIM")!.value, 0.452);
+    assert.equal(jvmStar.bars.find((b) => b.label === "Sparkles (disk)")!.value, 0.832);
     assert.match(jvmStar.badge!, /above Jena TIM/);
   });
 
@@ -507,16 +507,12 @@ describe("benchmark-charts extraction", () => {
         );
       }
     }
-    assert.ok(trailingCount >= 30, `expected all trailing charts covered, got ${trailingCount}`);
+    assert.ok(trailingCount >= 20, `expected all trailing charts covered, got ${trailingCount}`);
 
     for (const [pageId, id] of [
       ["benchmarks/bsbm", "bsbm-bi-q3"],
-      ["benchmarks/bsbm", "bsbm-bi-q4"],
-      ["benchmarks/bsbm", "bsbm-bi-q6"],
       ["benchmarks/owl-rl-ql", "reas-lubm-q9"],
-      ["benchmarks/full-text", "ft-10m-common-count"],
       ["benchmarks/full-text", "ft-10m-highlight"],
-      ["benchmarks/full-text", "ft-1m-highlight"],
       ["benchmarks/writes", "writes-churn-1m"],
       ["benchmarks/writes", "writes-churn-10m"],
     ] as const) {
@@ -524,6 +520,19 @@ describe("benchmark-charts extraction", () => {
       const charts = section.tabs ? section.tabs.flatMap((t) => t.charts) : (section.charts ?? []);
       const chart = charts.find((c) => c.id === id)!;
       assert.equal(chart.badgeTone, "caution", `${id} must have badgeTone "caution"`);
+    }
+
+    // Post-perf eeff6c3 wins: BSBM BI q4/q6 and 10.5M full-text common-count now lead peers.
+    for (const [pageId, id] of [
+      ["benchmarks/bsbm", "bsbm-bi-q4"],
+      ["benchmarks/bsbm", "bsbm-bi-q6"],
+      ["benchmarks/full-text", "ft-10m-common-count"],
+    ] as const) {
+      const section = getBenchmarkCharts(pageId)!;
+      const charts = section.tabs ? section.tabs.flatMap((t) => t.charts) : (section.charts ?? []);
+      const chart = charts.find((c) => c.id === id)!;
+      assert.equal(isTrailingBadge(chart.badge), false, `${id} should now beat peers`);
+      assert.notEqual(chart.badgeTone, "caution", `${id} must not use caution tone after winning`);
     }
 
     const writesCharts = getBenchmarkCharts("benchmarks/writes")!.tabs!.flatMap((t) => t.charts);
@@ -689,29 +698,28 @@ describe("benchmark-charts extraction", () => {
     assert.equal(overviewGr.bars.filter((b) => b.highlight).length, 0);
 
     const grBm25 = allNl.find((c) => c.id === "nl-graphrag-vs-bm25")!;
-    assert.ok(Math.abs(grBm25.bars.find((b) => b.label === "Claude Opus 5.6")!.value - 95.25) < 0.01);
-    assert.ok(Math.abs(grBm25.bars.find((b) => b.label === "GPT-6.2 Sol")!.value - 89.5) < 0.01);
-    assert.ok(Math.abs(grBm25.bars.find((b) => b.label === "GPT-6.1 Terra")!.value - 87.75) < 0.01);
+    assert.ok(Math.abs(grBm25.bars.find((b) => b.label === "Gemini 4 Helium")!.value - 92.25) < 0.01);
+    assert.ok(Math.abs(grBm25.bars.find((b) => b.label === "Claude Sonnet 5.6")!.value - 91.5) < 0.01);
+    assert.ok(Math.abs(grBm25.bars.find((b) => b.label === "GPT-6.2 Sol")!.value - 87.25) < 0.01);
 
     // Median fine latency IS comparable across rows and keeps winner highlighting & badge.
     const grLat = allNl.find((c) => c.id === "nl-graphrag-latency")!;
-    assert.equal(grLat.badge, "GPT-6.1 Terra");
+    assert.equal(grLat.badge, "GPT-6.2 Sol");
     assert.deepEqual(
       grLat.bars.filter((b) => b.highlight).map((b) => b.label),
-      ["GPT-6.1 Terra"],
+      ["GPT-6.2 Sol"],
     );
-    assert.equal(grLat.bars.find((b) => b.label === "GPT-6.1 Terra")!.value, 13.7);
-    assert.equal(grLat.bars.find((b) => b.label === "GPT-6.2 Sol")!.value, 17.5);
-    assert.equal(grLat.bars.find((b) => b.label === "Gemini 4 Helium")!.value, 23.4);
-    assert.equal(grLat.bars.find((b) => b.label === "Claude Opus 5.6")!.value, 25.0);
+    assert.equal(grLat.bars.find((b) => b.label === "GPT-6.2 Sol")!.value, 17.3);
+    assert.equal(grLat.bars.find((b) => b.label === "Claude Sonnet 5.6")!.value, 20.9);
+    assert.equal(grLat.bars.find((b) => b.label === "Gemini 4 Helium")!.value, 22.0);
 
     const grSpend = allNl.find((c) => c.id === "nl-graphrag-spend")!;
     assert.equal(grSpend.bars.find((b) => b.label === "GPT-6.2 Sol")!.note, "all phases complete");
-    assert.match(grSpend.bars.find((b) => b.label === "Claude Opus 5.6")!.note!, /partial/);
-    assert.match(grSpend.bars.find((b) => b.label === "GPT-6.1 Terra")!.note!, /partial/);
+    assert.match(grSpend.bars.find((b) => b.label === "Claude Sonnet 5.6")!.note!, /partial/);
+    assert.match(grSpend.bars.find((b) => b.label === "Gemini 4 Helium")!.note!, /partial/);
 
     const grGrounding = allNl.find((c) => c.id === "nl-graphrag-grounding")!;
-    assert.equal(grGrounding.bars.find((b) => b.label === "Cited facts verified")!.display, "4,995/4,995 (100%)");
+    assert.equal(grGrounding.bars.find((b) => b.label === "Cited facts verified")!.display, "4,780/4,780 (100%)");
     assert.equal(grGrounding.bars.find((b) => b.label === "Global scope routing recall")!.value, 96.7);
 
     // Tab 4: DBpedia baselines preserved (includes Claude Haiku 5.5)
@@ -1099,7 +1107,7 @@ describe("benchmark-charts parsing and scaling helpers", () => {
       const spatialRel = "benchmarks/spatial/RESULTS.md";
       const owlElRel = "benchmarks/el-classification/RESULTS.md";
       const owlForgeDlRel = "benchmarks/el-classification/runs/2026-12-16-ore-dl-forge-daed58f82/summary.json";
-      const owlForgeElRel = "benchmarks/el-classification/runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json";
+      const owlForgeElRel = "benchmarks/el-classification/runs/2026-12-28-ore-el-dl-forge-27b2cd3/summary.json";
       const owlHornKonRel = "benchmarks/el-classification/runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json";
       const owlHornHerRel = "benchmarks/el-classification/runs/2026-12-07-horn-hermit-atlas/record.json";
       const loadingRel = "benchmarks/loading/RESULTS.md";
@@ -1126,7 +1134,7 @@ describe("benchmark-charts parsing and scaling helpers", () => {
         ["NaN s", /non-finite/i],
         ["-Infinity", /non-finite/i],
       ] as const) {
-        fs.writeFileSync(nlPath, origNl.replace("| 17.5 s |", `| ${bad} |`));
+        fs.writeFileSync(nlPath, origNl.replace("| **17.3 s** |", `| ${bad} |`));
         invalidateBenchmarkCharts();
         assert.throws(() => getBenchmarkCharts("benchmarks/natural-language", tmpDocs), pattern);
       }
@@ -1141,7 +1149,7 @@ describe("benchmark-charts parsing and scaling helpers", () => {
         ["-Infinity", /non-finite/i],
         ["6.4.5", /invalid plain-decimal/i],
       ] as const) {
-        fs.writeFileSync(sp2bPath, origSp2b.replace("339.7 ± 21.8 §", bad));
+        fs.writeFileSync(sp2bPath, origSp2b.replace("**329.9 ± 30.3**", bad));
         invalidateBenchmarkCharts();
         assert.throws(() => getBenchmarkCharts("benchmarks/sp2bench", tmpDocs), pattern);
       }

@@ -20,11 +20,11 @@ using 8 GB sort memory and no Jena or Oxigraph runs. See [Run environment](#run-
 
 | Load | sparkles | jena (tdb2.tdbloader) | qlever | fluree | oxigraph |
 |---|---:|---:|---:|---:|---:|
-| 1.05M triples, time | **0.56 s** | 4.80 s | 1.36 s | 1.38 s | 4.42 s |
-| 1.05M triples, peak RSS | **337 MiB** | 2,166 MiB | 629 MiB | 479 MiB | 826 MiB |
-| 10.5M triples, time | **2.71 s** | 45.70 s | 9.35 s | 10.20 s | 18.22 s |
-| 10.5M triples, peak RSS | **1,929 MiB** | 4,433 MiB | **1,929 MiB** | 3,007 MiB | 2,184 MiB |
-| SP²Bench, 10M triples, time | **3.37 s** | 44.88 s | 9.70 s | 8.90 s | 20.49 s |
+| 1.05M triples, time | **0.50 s** | 4.80 s | 1.36 s | 1.38 s | 4.42 s |
+| 1.05M triples, peak RSS | 509 MiB | 2,166 MiB | 629 MiB | **479 MiB** | 826 MiB |
+| 10.5M triples, time | **3.00 s** | 45.70 s | 9.35 s | 10.20 s | 18.22 s |
+| 10.5M triples, peak RSS | 2,107 MiB | 4,433 MiB | **1,929 MiB** | 3,007 MiB | 2,184 MiB |
+| SP²Bench, 10M triples, time | **3.26 s** | 44.88 s | 9.70 s | 8.90 s | 20.49 s |
 | LUBM(100) closure, 24.3M triples, time | **6.10 s** | 60.38 s | 18.96 s | 20.03 s | 48.23 s |
 | WatDiv, 10.97M triples, time | **2.94 s** | 33.77 s | 9.56 s | 8.92 s | 19.41 s |
 | DBpedia, 1.24B lines, time | **439 s** | — | 1,674 s | 2,919 s | — |
@@ -76,8 +76,8 @@ parse single-threaded):
 
 | Build | Time | Result |
 |---|---:|---|
-| Full-text index, 1.05M triples | **0.43 s** (Fuseki 4.53, QLever 1.88) | 12.3 MB (QLever **11.1**, Fuseki 24.9) |
-| Full-text index, 10.5M triples | **5.19 s** (Fuseki 25.98, QLever 19.35) | 116.6 MB (QLever **99.9**, Fuseki 227.8) |
+| Full-text index, 1.05M triples | **0.47 s** (Fuseki 4.53, QLever 1.88) | 12.3 MB (QLever **11.1**, Fuseki 24.9) |
+| Full-text index, 10.5M triples | **5.24 s** (Fuseki 25.98, QLever 19.35) | 116.5 MB (QLever **99.9**, Fuseki 227.8) |
 | Full-text document store, every string literal of 10.5M (1,540,012 documents) | 6.17 s with zstd, 6.07 s with LZ4 | 114.1 MB with zstd (the default), 117.3 MB with LZ4 |
 | HNSW vector index, 100,000 × 384 dimensions, `M=16`, `efConstruction=128` | 6.38 s | 211.3 MB of mapped files, 655.0 MB peak RSS |
 | HNSW vector index, 1,000,000 × 384 dimensions, in-process example | 63.5 s. USearch 2.26.2 in half precision takes 50.0 s. | Recall@10 is 0.963 at `ef=128`. Peak RSS is 12.6 GB. |
@@ -155,7 +155,8 @@ time, not full writer hold duration.
 
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
-| Bulk loading and compressed inputs Sparkles refresh (synthetic, SP²Bench, LUBM, WatDiv, DBpedia 1.24B) | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [compressed-load-10.5m-record.json](runs/2026-12-28-forge-27b2cd3/compressed-load-10.5m-record.json), [synthetic](../synthetic/RESULTS.md), [DBpedia](../dbpedia/RESULTS.md) |
+| Bulk loading Sparkles refresh (synthetic 1.05M and 10.5M, full-text index builds) | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `eeff6c3c50d1eb31d43e346b0e168a48d8754e15` (binary SHA-256 `9dbbeaf02ff573f7585cc7a7dcc6041d8cce3b25c7bb738e75705fa7c12dca21`) | [synthetic](../synthetic/RESULTS.md), [full-text](../full-text/RESULTS.md) |
+| Bulk loading and compressed inputs Sparkles `27b2cd3` refresh (SP²Bench 10M, LUBM, WatDiv, DBpedia 1.24B) | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [compressed-load-10.5m-record.json](runs/2026-12-28-forge-27b2cd3/compressed-load-10.5m-record.json), [SP²Bench](../sp2bench/RESULTS.md), [DBpedia](../dbpedia/RESULTS.md) |
 | Bulk loading peer baselines (synthetic, SP²Bench, LUBM, WatDiv) | `forge` | Sparkles `6699f27d` (2026-10-23); peer engines 2026-10-18 to 2026-10-20 | Workload records under `docs/benchmarks/` |
 | Bulk loading peer baselines (DBpedia 1.24B) | `forge` (14 GiB scope, performance cores pinned) | 2026-10-03 to 2026-10-09 | [DBpedia results](../dbpedia/RESULTS.md) |
 | Jena syntaxes (1.05M) | Shared laptop (Intel Core Ultra X7 358H) | First streaming loader build, 2026-10-30 | [2026-10-30-jena-syntaxes-local](runs/2026-10-30-jena-syntaxes-local/README.md) |

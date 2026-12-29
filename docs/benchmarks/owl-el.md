@@ -6,20 +6,20 @@ description: Published OWL 2 EL classification results on GO, ChEBI lite and ORE
 
 OWL 2 EL classification computes the full subclass and equivalence hierarchy of ontologies written in the polynomial-time EL profile, using the Gene Ontology, ChEBI lite, and the 298-ontology ORE 2015 EL corpus. Sparkles classifies OWL 2 EL ontologies in memory with a parallel saturation engine, and every comparison below ran on the quiet Intel `forge` benchmark host unless noted otherwise.
 
-On `forge` at 8 threads (post-parse), Sparkles classifies GO in 77 ms (ELK 579 ms, Konclude 1.32 s) and ChEBI lite in 393 ms (ELK 2,591 ms, Konclude 4.16 s), and completes all 298 ORE 2015 EL ontologies in 73.84 s at 4 threads with zero timeouts. ELK is faster on large structural removals in incremental edit benchmarks, while Konclude and HermiT also derive seven extra direct edges on GO from its single inverse-property axiom.
+On `forge` at 8 threads (post-parse), Sparkles classifies GO in 77 ms (ELK 579 ms, Konclude 1.32 s) and ChEBI lite in 393 ms (ELK 2,591 ms, Konclude 4.16 s), and completes all 298 ORE 2015 EL ontologies in 70.00 s at 4 threads on `27b2cd3` with zero timeouts. ELK is faster on large structural removals in incremental edit benchmarks, while Konclude and HermiT also derive seven extra direct edges on GO from its single inverse-property axiom.
 
 [Comparison methods](reference/README.md) · [Full EL and DL report](el-classification/RESULTS.md) · [Methodology](el-classification/README.md)
 
 ## ORE 2015 EL corpus on forge
 
-The full 298-ontology ORE 2015 EL corpus ran on quiet `forge` (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM, build `c02d0ffd8`). That `c02d0ffd8` sweep records 298 of 298 completion and wall timings (73.84 s at 4 threads and 87.11 s at 1 thread) with zero timeouts and zero errors, without re-running the external oracle. Exact 298 of 298 class-hierarchy agreement with ELK 0.6.0 and Konclude is established by the dedicated agreement runs in [reference agreement](el-classification/RESULTS.md#agreement).
+The full 298-ontology ORE 2015 EL corpus ran on quiet `forge` (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM, Linux `7.3.3`, build `27b2cd3`). That sweep completes 298 of 298 ontologies in 70.00 s at 4 threads and 92.80 s at 1 thread with zero timeouts, zero errors, and 298 of 298 byte-identical SHA-256 outputs between 1 and 4 threads, without re-running the external oracle. Exact 298 of 298 class-hierarchy agreement with ELK 0.6.0 and Konclude is established by the dedicated agreement runs in [reference agreement](el-classification/RESULTS.md#agreement).
 
 | Threads | Completed | Total wall (s) | Median (ms) | p95 (ms) |
 |---|---:|---:|---:|---:|
-| 4 | 298 / 298 | **73.84** | 44.7 | **1,542.9** |
-| 1 | 298 / 298 | 87.11 | **40.8** | 2,035.5 |
+| 4 | 298 / 298 | **70.00** | 45.5 | **1,558.3** |
+| 1 | 298 / 298 | 92.80 | **36.1** | 2,079.0 |
 
-The immutable summary record is [2026-12-15-ore-dl-el-forge-fae32d79b/summary.json](el-classification/runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json).
+The immutable summary record is [2026-12-28-ore-el-dl-forge-27b2cd3/summary.json](el-classification/runs/2026-12-28-ore-el-dl-forge-27b2cd3/summary.json) (prior `c02d0ffd8` baseline: [2026-12-15-ore-dl-el-forge-fae32d79b/summary.json](el-classification/runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json)).
 
 ## Biomedical and large ORE ontologies
 

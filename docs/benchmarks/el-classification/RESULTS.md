@@ -56,18 +56,25 @@ Representative hard ORE 2015 DL ontologies from the same `forge` run:
 | `ore_ont_10621.owl` | **4,465.3** | 9,913.7 | 8,850.4 | ok |
 | `ore_ont_1194.owl` | **53,932.6** | timeout | 23,951.5 | oom |
 
-On the same quiet `forge` host, build `c02d0ffd8` classified all 298 ORE 2015 EL ontologies
-at both thread counts in 73.84 s total (44.7 ms median, 1,542.9 ms p95) at 4 threads and
-87.11 s total (40.8 ms median, 2,035.5 ms p95) at 1 thread, recording completion and wall
-timings without re-running the external oracle. Dedicated ELK and Konclude agreement runs
-appear in [Agreement](#agreement).
+On the same quiet `forge` host, build `27b2cd3` classified all 298 ORE 2015 EL ontologies
+at both thread counts in 70.00 s total (45.5 ms median, 1,558.3 ms p95) at 4 threads and
+92.80 s total (36.1 ms median, 2,079.0 ms p95) at 1 thread, with 298 of 298 byte-identical
+1T/4T SHA-256 outputs and without re-running the external oracle. Dedicated ELK and
+Konclude agreement runs appear in [Agreement](#agreement). On the 315-file ORE 2015 DL
+competition subset under the same 120 s and 10 GiB caps, build `27b2cd3` completed 314 of
+315 files in strict mode at both 4 threads (122.77 s total, 63.1 ms median, 1,935.7 ms
+p95, with `ore_ont_1194.owl` in 20.97 s) and 1 thread (233.00 s total, 80.1 ms median,
+3,340.1 ms p95, with `ore_ont_1194.owl` in 62.63 s), with 314 of 314 byte-identical 1T/4T
+SHA-256 outputs and one strict invalid-IRI parse reject (`ore_ont_9881.owl`).
 
 | Corpus | Threads | Completed | Total wall (s) | Median (ms) | p95 (ms) |
 |---|---:|---:|---:|---:|---:|
-| ORE 2015 EL | 4 | 298 / 298 | **73.84** | 44.7 | **1,542.9** |
-| ORE 2015 EL | 1 | 298 / 298 | 87.11 | **40.8** | 2,035.5 |
+| ORE 2015 EL (`27b2cd3`) | 4 | 298 / 298 | **70.00** | 45.5 | **1,558.3** |
+| ORE 2015 EL (`27b2cd3`) | 1 | 298 / 298 | 92.80 | **36.1** | 2,079.0 |
+| ORE 2015 DL 315-file subset (`27b2cd3`) | 4 | 314 / 315 | **122.77** | **63.1** | **1,935.7** |
+| ORE 2015 DL 315-file subset (`27b2cd3`) | 1 | 314 / 315 | 233.00 | 80.1 | 3,340.1 |
 
-See [DL summary.json](runs/2026-12-16-ore-dl-forge-daed58f82/summary.json) and [EL summary.json](runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json) for the immutable records.
+See [DL 591-file summary.json](runs/2026-12-16-ore-dl-forge-daed58f82/summary.json), [EL 298 / DL 315 summary.json](runs/2026-12-28-ore-el-dl-forge-27b2cd3/summary.json) and [prior EL summary.json](runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json) for the immutable records.
 
 ## Checked finite models on the rooted wine ablations
 
@@ -895,7 +902,8 @@ The input for ORE 6446 is `pool_sample/files/ore_ont_6446.owl` in
 | Study | Host | Build | Inputs and digests | Evidence |
 |---|---|---|---|---|
 | [ORE 2015 DL corpus on forge](#quiet-forge-ore-2015-dl-and-el-corpus) | `forge` (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM; Sparkles DL on Linux 7.3.3; reused peer runs on Linux 7.2.9; host exclusivity is operational and not independently telemetry-logged in the summary) | Sparkles DL `daed58f82ddde36d82a0bb484562d4e4402c961e` (binary SHA-256 `f0a2f7b67929a3e018133f9a010ef6a6cc6af67d508a49ff764289987ac80daf`), reused Konclude 0.7.0-1138 and HermiT 1.4.5.519 | Full 591-ontology ORE 2015 DL corpus (`ore2015_sample.zip` SHA-256 `775064eb6dfee404d8f0b0e8500974eb420006b656f5cf413e05a9b33c2252e7`) | [DL summary.json](runs/2026-12-16-ore-dl-forge-daed58f82/summary.json) |
-| [ORE 2015 EL corpus on forge](#quiet-forge-ore-2015-dl-and-el-corpus) | `forge` (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM, Linux 7.2.9) | Sparkles EL `c02d0ffd8fcfe3a9fdb00f532ad1609dec09f12b`, Konclude 0.7.0-1138, ELK 0.6.0 | 298-ontology ORE 2015 EL corpus (`ore2015_sample.zip` SHA-256 `775064eb6dfee404d8f0b0e8500974eb420006b656f5cf413e05a9b33c2252e7`) | [EL summary.json](runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json) |
+| [ORE 2015 EL 298 and DL 315-file subset on forge](#quiet-forge-ore-2015-dl-and-el-corpus) | `forge` (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM, Linux 7.3.3, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (`el_classify` SHA-256 `4c39d410a755f17b7642782088906ae2f1a68c763c7344cd8cbdaa2ce27a6764`) | 298 ORE 2015 EL and 315 ORE 2015 DL subset files (`ore2015_sample.zip` SHA-256 `775064eb6dfee404d8f0b0e8500974eb420006b656f5cf413e05a9b33c2252e7`) | [EL/DL summary.json](runs/2026-12-28-ore-el-dl-forge-27b2cd3/summary.json) |
+| [ORE 2015 EL corpus on forge (prior baseline)](#quiet-forge-ore-2015-dl-and-el-corpus) | `forge` (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM, Linux 7.2.9) | Sparkles EL `c02d0ffd8fcfe3a9fdb00f532ad1609dec09f12b`, Konclude 0.7.0-1138, ELK 0.6.0 | 298-ontology ORE 2015 EL corpus (`ore2015_sample.zip` SHA-256 `775064eb6dfee404d8f0b0e8500974eb420006b656f5cf413e05a9b33c2252e7`) | [EL summary.json](runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json) |
 | [ORE 2015 DL held-out and final set](#ore-2015-dl-held-out-and-final-set) | Boat `bx_azx7qhs7` | Commit `d8c62b2128351aae5e5363701121db32e8208ed8` | `ore2015_sample.zip` SHA-256 `775064eb6dfee404d8f0b0e8500974eb420006b656f5cf413e05a9b33c2252e7`, release `el_classify` SHA-256 `69ff52941e13041363a17ef68a26e12475ad450323ebd085700f47e56d750cdc` | [Coverage analysis](../../specs/F24-owl-classification/SPEC.md#outcome) |
 | [Horn bounds on ORE 2015 DL](#horn-bounds-on-the-ore-2015-dl-held-out-and-final-set) | Sparkles on `forge` and Konclude on `atlas` (Intel Core i5-13500, heavy lock) | Release `el_classify`, `crates` tree `92d82d78e30d65a47a6f291ee909ca1934b3b090`, Rust 1.99.1, Boxington 2.0.1, Konclude 0.7.0-1138 | 384 files of `ore2015_sample.zip`, sweep binary SHA-256 `2cee007ab94267695d64b99c8f98d2483dc0a60f5911d9e93024d823772ac624`, input digests in the record | [record.json](runs/2026-12-09-horn-bounds-konclude-atlas/record.json), [compare.jsonl](runs/2026-12-09-horn-bounds-konclude-atlas/compare.jsonl) |
 | [Assigned picks on ORE 2015 DL](#horn-bounds-on-the-ore-2015-dl-held-out-and-final-set) | Sparkles on `forge` and Konclude on `atlas` (Intel Core i5-13500, heavy lock) | Release `el_classify`, `crates` tree `721ba6879d9559d9baf96a8cf0453e4a1e0c3e17`, Rust 1.99.1, Boxington 2.0.1, Konclude 0.7.0-1138 | 384 files of `ore2015_sample.zip`, sweep binary SHA-256 `ca192c4dd6e68480d0f0d7efb24459d4a5af9261f6ad2b691a293c0f4deb1216`, input digests in the record | [record.json](runs/2026-12-09-assigned-bounds-konclude-atlas/record.json), [compare.jsonl](runs/2026-12-09-assigned-bounds-konclude-atlas/compare.jsonl) |

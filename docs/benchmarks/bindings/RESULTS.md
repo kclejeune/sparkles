@@ -8,38 +8,41 @@ description: Published benchmark results for the Sparkles JVM, Python and Node.j
 
 ## Comparison summary
 
-Language binding benchmarks measure in-process query, load and point-lookup latency including host-language boundary overhead across JVM (Jena), Python and Node.js clients on the same 28 synthetic queries. The checks
-compare returned values except for `export-500k`, which checks row counts only.
+Language binding benchmarks measure in-process query, load and point-lookup latency including host-language boundary overhead across ten JVM (Jena 5.6.0), Python (CPython 3.14.10) and Node.js (v22.24.0) engines on 1,052,807 triples (100,000 people) on quiet `forge` (build `27b2cd3`). All 36 of 36 cases agree by value across all ten timed engines (with `export-500k` checking row counts only).
 
 ## Bindings
 
-Medians of process medians in ms including full result consumption (see
-[Run environment](#run-environment)). Losses cluster on small point lookups where
-native-boundary overhead outweighs query work.
+Medians of process medians in ms across 2 processes, 1 warm-up and 5 measured samples per
+case, including full result consumption (see [Run environment](#run-environment)).
+Equal values serialized as different RDF terms are marked ‡. Losses cluster on tiny
+point lookups where native-boundary overhead outweighs query work.
 
 ### JVM
 
-Jena `QueryExec` on `DatasetGraphSparkles` vs TDB2 and in-memory TIM:
+Jena `QueryExec` on `DatasetGraphSparkles` vs TDB2 and in-memory TIM on 1,052,807 triples:
 
 | Case, ms | Sparkles on disk | Sparkles in memory | TDB2 | TIM |
 |---|---:|---:|---:|---:|
-| Load the N-Triples file (s) | **0.51** | 0.53 | 1.30 | 0.87 |
-| `count-all` | 0.988 | **0.979** | 23.7 | 46.3 |
-| `star-join` | 1.728 | **1.694** | 5.740 | 4.014 |
-| `two-hop-count` | 1.239 | **1.122** | 56.3 | 32.6 |
-| `group-avg` | 1.478 | **1.456** | 25.5 | 15.3 |
-| `order-by-full` | **6.991** | 8.091 | 41.4 | 22.8 |
-| `export-500k` | 28.0 | **25.2** | 54.0 | 44.5 |
-| `knows-reach` | 0.570 | 0.591 | 0.565 | **0.449** |
-| `star-lookup` | 0.739 | 0.800 | 0.739 | **0.426** |
-| `values-star` | 0.775 | 0.952 | 0.662 | **0.463** |
-| `employee-docs` | 0.626 | 0.707 | 0.509 | **0.391** |
-| Peak RSS, load process (MiB) | **149** | 151 | 457 | 416 |
-| Peak RSS, read process (MiB) | **345** | 346 | 472 | 590 |
+| Load the N-Triples file (s) | 0.80 | **0.63** | 4.49 | 4.74 |
+| `count-all` | **0.957** | 0.974 | 140.1 | 327.8 |
+| `star-join` | 8.074 | **7.682** | 29.2 | 21.1 |
+| `two-hop-count` | 1.804 | **1.757** | 362.5 | 281.5 |
+| `group-avg` | **2.346** | 2.440 | 207.3 | 111.8 |
+| `order-by-full` | 128.1 | **120.9** | 582.8 | 313.6 |
+| `export-500k` | 228.7 | **209.0** | 279.4 | 216.8 |
+| `knows-reach` | 10.7 | **10.4** | 422.0 | 161.5 |
+| `star-lookup` | 0.832 | 0.822 | 0.829 ‡ | **0.452** |
+| `values-star` | 0.712 | 0.700 | 0.643 | **0.490** |
+| `employee-docs` | 0.668 | 0.654 | 0.509 | **0.316** |
+| Peak RSS, load process (MiB) | 484 | **477** | 2,843 | 1,776 |
+| Peak RSS, read process (MiB) | **488** | 645 | 1,010 | 2,840 |
 
-Single-thread JNI point-operation medians (µs, in-memory dataset). On four threads,
-Sparkles reaches 1.68M `contains`/s (TDB2 678k), 1.13M `getProperty`/s (657k), 704k
-`find`/s (446k) and 43.2k `ASK`/s (45.5k).
+On 4 threads on quiet `forge` (1.05M triples, each operation in its own read transaction),
+Sparkles reaches 2.37M `contains`/s (2.49M at 6T vs TDB2 614k and TIM 393k), 1.08M
+`getProperty`/s (1.45M at 6T vs TDB2 586k and TIM 370k), 590k `find`/s (853k at 6T vs
+TDB2 584k and TIM 355k), and 45.0k `ASK`/s (51.3k at 6T vs TDB2 50.8k and TIM 50.0k).
+Single-thread JNI point-operation medians (µs, retained from the prior in-memory dataset
+micro-benchmark):
 
 | Operation, µs | Sparkles | TDB2 | TIM |
 |---|---:|---:|---:|
@@ -53,47 +56,50 @@ Sparkles reaches 1.68M `contains`/s (TDB2 678k), 1.13M `getProperty`/s (657k), 7
 
 ### Python
 
-Native API vs pyoxigraph 0.5.11 and rdflib plugin vs rdflib Memory (`export-500k` and the
-four small lookups use the six-process Forge assessment):
+Native API vs `pyoxigraph` 0.5.11 and `rdflib` 7.6.0 on Sparkles on quiet `forge`
+(1,052,807 triples). `rdflib` Memory was excluded from multi-round timing at 1.05M triples
+because a single round exceeds 30 minutes (`minus` timed out and `knows-reach` raised
+`RecursionError` in the 11-engine answer check):
 
 | Case, ms | sparkles | pyoxigraph | rdflib on Sparkles | rdflib Memory |
 |---|---:|---:|---:|---:|
-| Load the N-Triples file (s) | 0.15 | **0.14** | 1.46 | 1.52 |
-| `count-all` | **0.236** | 14.8 | 2.413 | 641.5 |
-| `star-join` | **1.224** | 8.567 | 7.682 | 400.3 |
-| `two-hop-count` | **0.368** | 27.9 | 4.295 | 600.5 |
-| `group-avg` | **0.711** | 6.921 | 3.580 | 237.7 |
-| `order-by-full` | **20.5** | 41.6 | 76.5 | 511.1 |
-| `export-500k` | **140.3** | 300.3 | 881.9 | 2,234 |
-| `knows-reach` | 0.063 | **0.042** | 1.819 | 2.060 |
-| `star-lookup` | **0.209** | 0.303 | 3.928 | 4.625 |
-| `values-star` | 0.131 | **0.120** | 3.887 | 3.671 |
-| `employee-docs` | **0.122** | 0.134 | 2.337 | 3.234 |
-| Peak RSS, load process (MiB) | **65** | **65** | 127 | 160 |
-| Peak RSS, read process (MiB) | 135 | **97** | 197 | 291 |
+| Load the N-Triples file (s) | **0.34** | 1.55 | 16.36 | timeout |
+| `count-all` | **0.068** | 150.0 | 0.357 | timeout |
+| `star-join` | **10.3** | 99.6 | 36.8 | timeout |
+| `two-hop-count` | **0.749** | 342.0 | 15.0 | timeout |
+| `group-avg` | **2.603** | 80.7 ‡ | 7.991 | timeout |
+| `order-by-full` | **245.9** | 591.7 | 911.0 | timeout |
+| `export-500k` | **777.4** | 1,496 | 4,372 | timeout |
+| `knows-reach` | **9.891** | 104.8 | 97.5 | error |
+| `star-lookup` | 0.359 | **0.295 ‡** | 1.121 | timeout |
+| `values-star` | 0.198 | **0.137** | 0.725 | timeout |
+| `employee-docs` | 0.216 | **0.141** | 0.861 | timeout |
+| Peak RSS, load process (MiB) | **374** | 417 | 726 | — |
+| Peak RSS, read process (MiB) | **392** | 438 | 880 | — |
 
 ### Node.js
 
-`@sparkles-rdf/engine` vs Oxigraph JS and N3.js with Comunica:
+`@sparkles-rdf/engine` vs Oxigraph JS 0.5.11 and N3.js 2.13.11 with Comunica 5.4.1 on
+quiet `forge` (1,052,807 triples):
 
 | Case, ms | @sparkles-rdf/engine | oxigraph (JS) | N3.js and Comunica |
 |---|---:|---:|---:|
-| Load the N-Triples file (s) | **0.17** | 0.22 | 0.39 |
-| `count-all` | **0.462** | 25.6 | 397.8 |
-| `star-join` | **3.301** | 102.0 | 212.1 |
-| `two-hop-count` | **0.606** | 37.5 | 278.1 |
-| `group-avg` | **1.161** | 10.8 | 210.8 |
-| `order-by-full` | **91.6** | 599.5 | 192.6 |
-| `export-500k` | 586.8 | 3,900 | **406.8** |
-| `knows-reach` | 0.340 | **0.308** | 2.932 |
-| `star-lookup` | 1.033 | **0.757** | 28.0 |
-| `values-star` | 0.564 | **0.488** | 8.004 |
-| `employee-docs` | 0.613 | **0.516** | 27.1 |
-| Peak RSS, load process (MiB) | **94** | 143 | 341 |
-| Peak RSS, read process (MiB) | **238** | 739 | 459 |
+| Load the N-Triples file (s) | **0.35** | 2.83 | 4.15 |
+| `count-all` | **0.424** | 289.9 | 4,586 |
+| `star-join` | **9.223** | 17,919 | 1,539 |
+| `two-hop-count` | **1.147** | 495.3 | 3,005 |
+| `group-avg` | **2.004** | 123.5 ‡ | 1,961 ‡ |
+| `order-by-full` | **189.2** | 846.8 | 2,056 |
+| `export-500k` | **374.3** | timeout | 2,264 |
+| `knows-reach` | **10.7** | 115.8 | 4,890 |
+| `star-lookup` | **0.768** | 0.768 ‡ | 47.0 |
+| `values-star` | 0.504 | **0.475** | 29.2 |
+| `employee-docs` | 0.542 | **0.474** | 103.3 |
+| Peak RSS, load process (MiB) | **460** | 686 | 1,665 |
+| Peak RSS, read process (MiB) | **488** | 810 | 2,119 |
 
-`export-500k` stops at 500,000 rows. This dataset has 105,300 distinct triples, so the case
-returns that many rows here.
+`export-500k` returns 500,000 rows on this 1.05M-triple dataset; Oxigraph JS exceeded the
+120 s per-sample timeout on `export-500k`.
 
 ### Per-call costs
 
@@ -130,6 +136,7 @@ binding 10 vs 12 µs, `DESCRIBE` 52 vs 36 µs, `DELETE/INSERT WHERE` 4.2 vs 3.9 
 
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
-| Full 28-query binding comparison (JVM, Python, Node.js) | `atlas` (CPUs 0–11 pinned) | `mise run bench:bindings` | Summary tables above |
+| Full 10-engine 1.05M binding comparison (JVM, Python, Node.js; 36/36 value agreement) | `forge` (Intel Core i5-13500, 6 P-cores pinned `0,2,4,6,8,10`, quiet) | Sparkles `27b2cd3`, Jena 5.6.0, CPython 3.14.10, Node v22.24.0, pyoxigraph/oxigraph 0.5.11, rdflib 7.6.0, N3 2.13.11, Comunica 5.4.1, 2026-12-28 | [record.json](runs/2026-12-28-forge-27b2cd3/record.json), [answers.json](runs/2026-12-28-forge-27b2cd3/answers.json) |
+| Single-thread JNI point operations (prior baseline) | `atlas` (CPUs 0–11 pinned, 105k triples) | `mise run bench:bindings` | Summary table above |
 | Python native small-query and per-call assessment | `forge` (6 distinct P-cores pinned) | CPython 3.14.7, pyoxigraph 0.5.11, 2026-10-25 | [2026-10-25-python33-current-source-forge.json](../2026-10-25-python33-current-source-forge.json) |
 | rdflib, Node.js and Jena per-call figures | 8-vCPU AMD EPYC cloud instances | Matched binding builds | [JVM bindings outcome](../../specs/P04-jvm-bindings/OUTCOME.md) |

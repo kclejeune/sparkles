@@ -8,7 +8,7 @@ description: Published Sparkles results for the BSBM Explore and Business Intell
 
 ## Comparison summary
 
-BSBM (Berlin SPARQL Benchmark) simulates e-commerce product search (Explore) and analytical aggregation (Business Intelligence) under single and concurrent clients. At 10M triples, Sparkles holds the lowest median on nine of ten ranked Explore templates (tying Oxigraph on `q7` within 1%) and reaches 814,819 standard QMpH and 918,784 SELECT-only QMpH at 16 clients. On BI templates, Sparkles leads `q1`, `q2`, `q5`, `q7` and `q8`, while QLever leads `q3`, Fluree leads `q4` and Jena leads `q6`. Fluree's Explore and BI driver throughput stays unranked because its fixed-instance answers disagree (`q8`, `q11`, `q12` in Explore and `q2`, `q3`, `q8` in BI). No engine completed a qualified BI driver run.
+BSBM (Berlin SPARQL Benchmark) simulates e-commerce product search (Explore) and analytical aggregation (Business Intelligence) under single and concurrent clients. At 10M triples, Sparkles holds the lowest median on nine of ten ranked Explore templates (tying Oxigraph on `q7` within 1%) and reaches 814,819 standard QMpH and 918,784 SELECT-only QMpH at 16 clients. On BI templates (build `eeff6c3`), Sparkles leads seven of eight templates (`q1`, `q2`, `q4`, `q5`, `q6`, `q7` and `q8`), while QLever leads `q3` (27.62 vs 34.18 ms). Fluree's Explore and BI driver throughput stays unranked because its fixed-instance answers disagree (`q8`, `q11`, `q12` in Explore and `q2`, `q3`, `q8` in BI). No engine completed a qualified BI driver run.
 
 ## BSBM
 
@@ -59,29 +59,31 @@ Driver throughput (50 warm-up and 500 measured mixes):
 
 ### BSBM BI at 10M triples
 
-Sparkles medians come from the quiet-`forge` `27b2cd3` refresh (30 samples across three
+Sparkles medians come from the quiet-`forge` `eeff6c3` refresh (30 samples across three
 fixed instances per template, all 12 `q4` to `q7` instances verified by the independent
 data oracle), while peer columns retain the prior `forge` baselines. Oxigraph timed out
 on two `q7` instances.
 
 | Template, median ms | Sparkles | Jena | QLever | Fluree | Oxigraph |
 |---|---:|---:|---:|---:|---:|
-| q1 | **17.90** | 3,241.71 | 52.51 | 155.26 | 2,077.28 |
-| q2 | **26.31** | 3,562.21 | 162.30 | 22.50 † | 32,569.39 |
-| q3 | 55.64 | 1,733.90 | **27.62** | 287.78 † | 3,287.87 |
-| q4 | 814.83 | 8,452.57 | 1,848.57 | **162.22** | 6,868.73 |
-| q5 | **72.97** | 198.17 | 98.63 | 693.70 | 138.93 |
-| q6 | 47.31 | **23.72** | 67.88 | 338.27 | 28.77 |
-| q7 | **21.50** | 74.60 | 59.38 | 210.01 | timeout |
-| q8 | **55.52** | 121.75 | 68.09 † | 202.66 † | 184.04 |
+| q1 | **14.63** | 3,241.71 | 52.51 | 155.26 | 2,077.28 |
+| q2 | **15.84** | 3,562.21 | 162.30 | 22.50 † | 32,569.39 |
+| q3 | 34.18 | 1,733.90 | **27.62** | 287.78 † | 3,287.87 |
+| q4 | **81.82** | 8,452.57 | 1,848.57 | 162.22 | 6,868.73 |
+| q5 | **91.14** | 198.17 | 98.63 | 693.70 | 138.93 |
+| q6 | **6.78** | 23.72 | 67.88 | 338.27 | 28.77 |
+| q7 | **21.75** | 74.60 | 59.38 | 210.01 | timeout |
+| q8 | **64.97** | 121.75 | 68.09 † | 202.66 † | 184.04 |
 
 - Source oracles (`bi-float-oracle.py`, `bi-answer-oracle.py`) verify all five engines on
   `q4` to `q7` within binary32 float rounding (allowing tie-breaking variation on `q7`'s
   inner LIMIT) and confirm Sparkles on `q2`, where Fluree differs and stays unranked.
   Fluree `q3`/`q8` and QLever `q8` remain unresolved fingerprint disagreements.
-- Under default streaming execution on `27b2cd3`, `q7` drops from 52.62 ms to 21.50 ms,
-  while `q3`, `q4` and `q6` run slower than QLever, Fluree and Jena respectively. Earlier
-  paired `q3` placement runs remain archived under
+- On `eeff6c3` compared with `27b2cd3` on the same quiet `forge` host, BI planner and hash-join
+  improvements cut pooled medians on `q4` from 814.83 to 81.82 ms (9.96×; mean 709.5 to
+  74.8 ms, 9.48×), `q6` from 47.31 to 6.78 ms (6.97×; mean 47.2 to 7.1 ms, 6.61×), `q2` from
+  26.31 to 15.84 ms (1.66×), and `q3` from 55.64 to 34.18 ms (1.63×). Only `q3` trails a peer
+  (QLever 27.62 ms); earlier paired `q3` placement runs remain archived under
   [placement study](runs/2026-11-02-hybrid-placement-forge/README.md).
 
 BI driver throughput (generated parameters, 1,800 s wall budget):
@@ -106,7 +108,8 @@ BI driver throughput (generated parameters, 1,800 s wall budget):
 
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
-| BSBM Explore and BI 10M Sparkles refresh | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [explore-record.json](runs/2026-12-28-forge-27b2cd3/explore-record.json), [bi-record.json](runs/2026-12-28-forge-27b2cd3/bi-record.json) |
+| BSBM BI 10M Sparkles refresh (post-planner and hash-join build) | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `eeff6c3c50d1eb31d43e346b0e168a48d8754e15` (binary SHA-256 `9dbbeaf02ff573f7585cc7a7dcc6041d8cce3b25c7bb738e75705fa7c12dca21`) | [bi-record.json](runs/2026-12-29-forge-eeff6c3/bi-record.json) |
+| BSBM Explore and BI 10M Sparkles `27b2cd3` refresh | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [explore-record.json](runs/2026-12-28-forge-27b2cd3/explore-record.json), [bi-record.json](runs/2026-12-28-forge-27b2cd3/bi-record.json) |
 | BSBM Explore 10M peer baselines | `forge` (12 GiB cap) | Sparkles `6699f27d`, 2026-10-23 | [2026-10-23-bsbm-10m-explore-forge.json](../2026-10-23-bsbm-10m-explore-forge.json) |
 | BSBM Explore paired `q5` and BI paired `q2` | `forge` (12 GiB cap) | Sparkles `2ec8a266`, 2026-10-25 | [2026-10-25-competitive-query-pairs-forge.json](../2026-10-25-competitive-query-pairs-forge.json) |
 | BSBM Explore paired `q7` and `q8` (Wave A) | `forge` (12 GiB cap) | Sparkles `47bec6f2`, 2026-10-31 | [2026-10-31-wave-a-forge](runs/2026-10-31-wave-a-forge/README.md) |

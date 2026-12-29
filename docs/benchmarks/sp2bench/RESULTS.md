@@ -10,44 +10,47 @@ description: Published Sparkles results on SP²Bench queries over generated bibl
 
 ### SP2Bench at 10M triples
 
-SP²Bench evaluates DBLP-style bibliographic queries designed to stress OPTIONAL blocks, filters, unions, duplicates and multi-gigabyte join outputs. Sparkles completes all 17 SP²Bench queries at 10M triples under a 600 s request budget and
+SP²Bench evaluates DBLP-style bibliographic queries designed to stress OPTIONAL blocks, filters, unions, duplicates and multi-gigabyte join outputs. Sparkles completes all 17 SP²Bench queries at 10M triples with verified answers under a 600 s request budget and
 12 GiB server cap, using a benchmark-only 4 GiB response cap (`--max-result-mb 4096`)
 for `q4`'s 1.82 GiB TSV answer rather than the 1 GiB default. Sparkles is the only engine
-completing `q5a` within 600 s and finishes `q4` in 12.2 s (2.5× faster than the prior `forge` baseline). On `q12b`, Oxigraph leads Sparkles (3.7 vs 4.3 ms).
+completing `q5a` within 600 s and finishes `q4` in 10.8 s (2.8× faster than the prior `forge` baseline). On `q12b`, Oxigraph leads Sparkles (3.7 vs 4.1 ms).
 
 ## SP²Bench on Forge
 
 Times are mean ± σ in ms under the [reference setup](../reference/README.md#setup), where
 Fluree's plain TSV SELECT responses are not format-matched against standard SPARQL TSV and
-ASK requests use JSON. Sparkles cells come from the quiet-`forge` `27b2cd3` refresh
-([record.json](runs/2026-12-28-forge-27b2cd3/record.json) and
-[q2.json](runs/2026-12-28-forge-27b2cd3/q2.json)). Peer columns retain the prior `forge`
-baselines, where paired reruns supplied QLever `q11`, Jena `q12a`/`q12b` and Oxigraph
-`q12b` and isolated recovery runs supplied peer cells affected by the earlier concurrent
-answer check. See [Run environment](#run-environment) for exact sample counts and records.
+ASK requests use JSON. Sparkles cells come from the quiet-`forge` `27b2cd3` refresh with
+all 17 answers verified ([record.json](runs/2026-12-28-forge-27b2cd3-q2-verified/record.json)
+and [q2.json](runs/2026-12-28-forge-27b2cd3-q2-verified/q2.json)). `q2` matches the
+five-engine Forge baseline value hash (`830855707685b6a8`, 618,685 rows) and `q4`, `q5a`,
+`q6`, `q8` and `q12b` pass the independent source oracle
+([answer-validation.json](runs/2026-12-28-forge-27b2cd3-q2-verified/answer-validation.json)).
+Peer columns retain the prior `forge` baselines, where paired reruns supplied QLever `q11`,
+Jena `q12a`/`q12b` and Oxigraph `q12b` and isolated recovery runs supplied peer cells
+affected by the earlier concurrent answer check. See [Run environment](#run-environment)
+for exact sample counts and records.
 
 | query | sparkles (ms) | jena-fuseki (ms) | qlever (ms) | fluree (ms) | oxigraph (ms) |
 |---|---:|---:|---:|---:|---:|
 | q1 | **3.4 ± 0.1** | 8.3 ± 0.8 | 9.9 ± 1.6 | 3.7 ± 0.2 | 29.6 ± 5.7 |
-| q2 | 339.7 ± 21.8 § | 35233.4 ± 1583.9 | 3232.6 ± 20.3 ‡ | 3235.6 ± 38.1 | 40256.7 ± 93.7 |
-| q3a | **28.8 ± 1.2** | 1281.1 ± 497.7 | 236.8 ± 8.2 | 2519.7 ± 26.2 | 2868.4 ± 35.4 |
-| q3b | **4.8 ± 0.5** | 515.3 ± 40.1 | 9.9 ± 0.9 | 2088.3 ± 41.3 | 2035.7 ± 15.5 |
-| q3c | **3.9 ± 0.1** | 472.2 ± 10.5 | 7.3 ± 0.7 | 2161.0 ± 46.9 | 2030.6 ± 15.0 |
-| q4 | **12225.7 ± 402.2** | timeout | error | error | timeout |
-| q5a | **4173.0 ± 77.2** | timeout | timeout | timeout | timeout |
-| q5b | **120.5 ± 4.7** | 7036.6 ± 80.5 | 611.1 ± 21.3 | 2708.5 ± 20.3 | 21273.6 ± 22.8 |
-| q6 | **646.6 ± 22.0** | 108648.1 ± 454.0 | wrong answer | timeout | timeout |
-| q7 | **133.8 ± 9.2** | timeout | 304.8 ± 14.2 | 5460.1 ± 77.1 | timeout |
-| q8 | **5.8 ± 0.4** | 35.2 ± 2.9 | error | 187.5 ± 5.4 | 1911.6 ± 52.6 |
-| q9 | **64.7 ± 0.2** | 4227.3 ± 15.1 | 284.0 ± 6.8 | 6436.7 ± 23.0 | 5202.0 ± 22.1 |
-| q10 | **3.9 ± 0.4** | 7.3 ± 0.5 | 7.1 ± 0.7 | 4.2 ± 0.2 | 7.6 ± 0.9 |
-| q11 | **4.1 ± 0.2** | 375.8 ± 21.4 | 43.6 ± 4.6 | 52.2 ± 1.6 | 31619.1 ± 97.9 |
-| q12a | **4.2 ± 0.3** | 9.0 ± 1.1 | 248.7 ± 7.4 | 1694.3 ± 22.0 | 6794.7 ± 61.5 |
-| q12b | 4.3 ± 0.1 | 9.7 ± 1.3 | error | 186.7 ± 5.8 | **3.7 ± 0.1** |
-| q12c | **3.5 ± 0.1** | 6.7 ± 0.2 | 5.2 ± 1.5 | 3.8 ± 0.1 | 3.7 ± 0.1 |
+| q2 | **329.9 ± 30.3** | 35233.4 ± 1583.9 | 3232.6 ± 20.3 ‡ | 3235.6 ± 38.1 | 40256.7 ± 93.7 |
+| q3a | **27.0 ± 1.4** | 1281.1 ± 497.7 | 236.8 ± 8.2 | 2519.7 ± 26.2 | 2868.4 ± 35.4 |
+| q3b | **4.9 ± 0.1** | 515.3 ± 40.1 | 9.9 ± 0.9 | 2088.3 ± 41.3 | 2035.7 ± 15.5 |
+| q3c | **4.0 ± 0.1** | 472.2 ± 10.5 | 7.3 ± 0.7 | 2161.0 ± 46.9 | 2030.6 ± 15.0 |
+| q4 | **10808.0 ± 211.1** | timeout | error | error | timeout |
+| q5a | **4445.3 ± 103.6** | timeout | timeout | timeout | timeout |
+| q5b | **118.4 ± 3.1** | 7036.6 ± 80.5 | 611.1 ± 21.3 | 2708.5 ± 20.3 | 21273.6 ± 22.8 |
+| q6 | **587.0 ± 4.0** | 108648.1 ± 454.0 | wrong answer | timeout | timeout |
+| q7 | **128.7 ± 1.7** | timeout | 304.8 ± 14.2 | 5460.1 ± 77.1 | timeout |
+| q8 | **5.8 ± 0.1** | 35.2 ± 2.9 | error | 187.5 ± 5.4 | 1911.6 ± 52.6 |
+| q9 | **64.3 ± 0.4** | 4227.3 ± 15.1 | 284.0 ± 6.8 | 6436.7 ± 23.0 | 5202.0 ± 22.1 |
+| q10 | **3.8 ± 0.2** | 7.3 ± 0.5 | 7.1 ± 0.7 | 4.2 ± 0.2 | 7.6 ± 0.9 |
+| q11 | **3.7 ± 0.1** | 375.8 ± 21.4 | 43.6 ± 4.6 | 52.2 ± 1.6 | 31619.1 ± 97.9 |
+| q12a | **3.9 ± 0.1** | 9.0 ± 1.1 | 248.7 ± 7.4 | 1694.3 ± 22.0 | 6794.7 ± 61.5 |
+| q12b | 4.1 ± 0.2 | 9.7 ± 1.3 | error | 186.7 ± 5.8 | **3.7 ± 0.1** |
+| q12c | **3.4 ± 0.1** | 6.7 ± 0.2 | 5.2 ± 1.5 | 3.8 ± 0.1 | 3.7 ± 0.1 |
 
 ‡ Equal values returned as different RDF terms.
-§ Unranked: timed across 10 clean HTTP runs in [q2.json](runs/2026-12-28-forge-27b2cd3/q2.json), but the harness's streamed TSV fingerprint check declined blank nodes (`unsupported-stream-tsv`, leaving `answer: null` in `record.json`). Meanwhile `q4`, `q5a`, `q6`, `q8` and `q12b` passed the independent data oracle.
 
 ### Complete answers and remaining limits
 
@@ -89,14 +92,15 @@ speedup claims.
 ## Loading
 
 Bulk loading times, peak memory and index sizes for SP²Bench 10M appear in
-[Bulk loading](../loading/RESULTS.md#bulk-loading) (Sparkles 3.37 s, 279 MiB index,
-2,419 MiB peak RSS vs Fluree 1,835 MiB and QLever 1,879 MiB / 294 MiB index).
+[Bulk loading](../loading/RESULTS.md#bulk-loading) (Sparkles 3.26 s, 279 MiB index,
+2,516 MiB peak RSS vs Fluree 1,835 MiB and QLever 1,879 MiB / 294 MiB index).
 
 ## Run environment
 
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
-| SP²Bench 10M Sparkles refresh | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job, 4 GiB response cap) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [record.json](runs/2026-12-28-forge-27b2cd3/record.json), [q2.json](runs/2026-12-28-forge-27b2cd3/q2.json) |
+| SP²Bench 10M Sparkles refresh (17/17 verified, `q2` ranked) | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job, 4 GiB response cap) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [record.json](runs/2026-12-28-forge-27b2cd3-q2-verified/record.json), [q2.json](runs/2026-12-28-forge-27b2cd3-q2-verified/q2.json), [answer-validation.json](runs/2026-12-28-forge-27b2cd3-q2-verified/answer-validation.json) |
+| SP²Bench 10M Sparkles prior refresh (`q2` unranked) | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job, 4 GiB response cap) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [record.json](runs/2026-12-28-forge-27b2cd3/record.json), [q2.json](runs/2026-12-28-forge-27b2cd3/q2.json) |
 | Full SP²Bench 10M peer baselines and loading | `forge` (12 GiB server cap) | Sparkles `6699f27d`, 2026-10-23 | [2026-10-23-sp2b-10m-forge.json](../2026-10-23-sp2b-10m-forge.json) |
 | Error recovery (`q4`, `q6` Sparkles) | `forge` (12 GiB server cap, 4 GiB response allowance) | Sparkles `6b7f32ce`, SHA-256 `cf6f4cf5fd754c8344fd0f0c02b81dce5016c8b8ccfcbe034f5fe7927cfd46c8`, 2026-10-25 | [sparkles-record.json](runs/2026-10-25-error-recovery-forge/sparkles-record.json), [sparkles-qualified-record.json](runs/2026-10-25-error-recovery-forge/sparkles-qualified-record.json), [validation.json](runs/2026-10-25-error-recovery-forge/validation.json) |
 | Error recovery (QLever and Fluree peers) | `forge` (12 GiB server cap) | Isolated peer checks, 2026-10-25 | [qlever-record.json](runs/2026-10-25-error-recovery-forge/peers/qlever-record.json), [fluree-record.json](runs/2026-10-25-error-recovery-forge/peers/fluree-record.json), [validation.json](runs/2026-10-25-error-recovery-forge/peers/validation.json) |

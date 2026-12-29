@@ -27,21 +27,21 @@ The immutable `forge` run records are [lubm-10.rl-reference.json](reasoning/runs
 
 ## OWL 2 QL query answering against Ontop 5.5.0
 
-Quiet `forge` cold-process wall timings (4 Rayon threads, 12 GiB memory limit, 60 s query timeout, `ontop.existentialReasoning=true`) compare Sparkles' OWL 2 QL rewriter against Ontop 5.5.0 over H2 (LUBM, NPD and OWL2Bench(1) Sparkles cells refreshed on `27b2cd3`; OWL2Bench(5) and Ontop baseline columns retained from the prior `forge` run). Headline speedups cover only the queries with exact bag agreement in each suite.
+Quiet `forge` cold-process wall timings (4 Rayon threads, 12 GiB memory limit, 60 s query timeout, `ontop.existentialReasoning=true`) compare Sparkles' OWL 2 QL rewriter against Ontop 5.5.0 over H2 on `27b2cd3` across all four suites (LUBM, NPD, OWL2Bench(1) and paired OWL2Bench(5); Ontop baselines for LUBM, NPD and OWL2Bench(1) are retained from the prior `forge` run). Headline speedups cover only the queries with exact bag agreement in each suite.
 
 | Suite | Exact bag agreement | Queries timed | Sparkles total (s) | Ontop total (s) | Sparkles median (ms) | Ontop median (ms) | Geomean speedup |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | LUBM | 14 / 14 | 14 | **0.90** | 30.17 | **64.4** | 2,119.0 | 33.44× |
 | NPD (exact bag match) | 26 / 31 | 26 | **1.72** | 119.43 | **64.2** | 4,598.6 | **69.91×** |
 | OWL2Bench(1) (excl. `q20`) | 9 / 10 | 9 | **0.58** | 22.73 | **64.4** | 2,519.9 | 39.21× |
-| OWL2Bench(5) (excl. `q20`) | 9 / 10 | 9 | **1.03** | 20.98 | **114.6** | 2,268.8 | 20.16× |
+| OWL2Bench(5) (excl. `q20`) | 9 / 10 | 9 | **1.03** | 21.33 | **114.6** | 2,118.7 | 20.46× |
 
 Five NPD queries and one OWL2Bench query fall outside the exact bag-agreement sets above.
 
 - On NPD, `npd.ql-record.json` establishes exact bag agreement on 26 of 31 queries with a 69.91× geomean speedup against the retained Ontop 5.5.0 baseline. Four additional queries (`q15`, `q17`, `q18` and `q19`) return identical row counts (892, 36, 76 and 7) with different result bags in the record, and `q12` returns 70 rows in Sparkles (64.9 ms) versus 69,664 rows in Ontop 5.5.0 (47.46 s).
 - On OWL2Bench `q20`, Sparkles QL rewriting returns extra reflexive self-pairs under `hasSameHomeTownWith` (6,490 vs 2,825 rows at 1 university and 41,079 vs 17,904 rows at 5 universities). Because this is a known extra-row difference in Sparkles QL rewriting, `q20` is excluded from both OWL2Bench geomeans.
 
-The immutable `forge` run records are [lubm.ql-record.json](reasoning/runs/2026-12-28-forge-27b2cd3/lubm.ql-record.json), [npd.ql-record.json](reasoning/runs/2026-12-28-forge-27b2cd3/npd.ql-record.json), [owl2bench-1.ql-record.json](reasoning/runs/2026-12-28-forge-27b2cd3/owl2bench-1.ql-record.json) and [owl2bench-5.record.json](reasoning/runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-5.record.json).
+The immutable `forge` run records are [lubm.ql-record.json](reasoning/runs/2026-12-28-forge-27b2cd3/lubm.ql-record.json), [npd.ql-record.json](reasoning/runs/2026-12-28-forge-27b2cd3/npd.ql-record.json), [owl2bench-1.ql-record.json](reasoning/runs/2026-12-28-forge-27b2cd3/owl2bench-1.ql-record.json) and [owl2bench-5.ql-record.json](reasoning/runs/2026-12-28-forge-27b2cd3/owl2bench-5.ql-record.json).
 
 ## Materialized LUBM queries, RDFS and incremental updates
 

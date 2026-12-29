@@ -24,7 +24,7 @@ only the queries with exact bag agreement in each suite.
 | LUBM | 14 / 14 | 14 | **0.90** | 30.17 | **64.4** | 2,119.0 | 33.44× |
 | NPD (exact bag match) | 26 / 31 | 26 | **1.72** | 119.43 | **64.2** | 4,598.6 | **69.91×** |
 | OWL2Bench(1) (excl. `q20`) | 9 / 10 | 9 | **0.58** | 22.73 | **64.4** | 2,519.9 | 39.21× |
-| OWL2Bench(5) (excl. `q20`) | 9 / 10 | 9 | **1.03** | 20.98 | **114.6** | 2,268.8 | 20.16× |
+| OWL2Bench(5) (excl. `q20`) | 9 / 10 | 9 | **1.03** | 21.33 | **114.6** | 2,118.7 | 20.46× |
 
 On NPD, `npd.ql-record.json` establishes exact bag agreement on 26 of 31 queries with a 69.91×
 geomean speedup against the retained Ontop 5.5.0 baseline. Four additional queries (`q15`,
@@ -39,7 +39,7 @@ the four applicable [W3C entailment tests](../../specs/F17-query-time-reasoning.
 The immutable `forge` records are [lubm.ql-record.json](runs/2026-12-28-forge-27b2cd3/lubm.ql-record.json),
 [npd.ql-record.json](runs/2026-12-28-forge-27b2cd3/npd.ql-record.json),
 [owl2bench-1.ql-record.json](runs/2026-12-28-forge-27b2cd3/owl2bench-1.ql-record.json) and
-[owl2bench-5.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-5.record.json).
+[owl2bench-5.ql-record.json](runs/2026-12-28-forge-27b2cd3/owl2bench-5.ql-record.json).
 
 ## LUBM and reasoning
 
@@ -430,7 +430,7 @@ reads every fact.
 
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
-| LUBM(100), RL (`lubm-10`, `owl2bench-1`) and QL (`lubm`, `npd`, `owl2bench-1`) Sparkles refresh | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [lubm-100-record.json](runs/2026-12-28-forge-27b2cd3/lubm-100-record.json), [lubm-10.rl-reference.json](runs/2026-12-28-forge-27b2cd3/lubm-10.rl-reference.json), [owl2bench-1.rl-reference.json](runs/2026-12-28-forge-27b2cd3/owl2bench-1.rl-reference.json), [lubm.ql-record.json](runs/2026-12-28-forge-27b2cd3/lubm.ql-record.json), [npd.ql-record.json](runs/2026-12-28-forge-27b2cd3/npd.ql-record.json), [owl2bench-1.ql-record.json](runs/2026-12-28-forge-27b2cd3/owl2bench-1.ql-record.json) |
+| LUBM(100), RL (`lubm-10`, `owl2bench-1`) and QL (`lubm`, `npd`, `owl2bench-1`, `owl2bench-5`) Sparkles refresh | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`), Ontop 5.5.0 | [lubm-100-record.json](runs/2026-12-28-forge-27b2cd3/lubm-100-record.json), [lubm-10.rl-reference.json](runs/2026-12-28-forge-27b2cd3/lubm-10.rl-reference.json), [owl2bench-1.rl-reference.json](runs/2026-12-28-forge-27b2cd3/owl2bench-1.rl-reference.json), [lubm.ql-record.json](runs/2026-12-28-forge-27b2cd3/lubm.ql-record.json), [npd.ql-record.json](runs/2026-12-28-forge-27b2cd3/npd.ql-record.json), [owl2bench-1.ql-record.json](runs/2026-12-28-forge-27b2cd3/owl2bench-1.ql-record.json), [owl2bench-5.ql-record.json](runs/2026-12-28-forge-27b2cd3/owl2bench-5.ql-record.json) |
 | OWL 2 RL against Nemo 0.10.1 (quiet `forge` baseline) | `forge` (Intel Core i5-13500, 20 CPUs, 15.6 GiB RAM) | Sparkles `c02d0ffd8fcfe3a9fdb00f532ad1609dec09f12b`, Nemo 0.10.1 | [lubm-10.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-10.rl-reference.json), [owl2bench-1.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-1.rl-reference.json), [lubm-100.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-100.rl-reference.json) |
 | OWL 2 QL against Ontop 5.5.0 (quiet `forge`) | `forge` (Intel Core i5-13500, 4 Rayon threads, 12 GiB cap) | Sparkles `c131e42c3b8716e710c15d5b43ccfd9067136005`, Ontop 5.5.0 (H2 2.3.232) | [lubm.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm.record.json), [npd.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/npd.record.json), [owl2bench-1.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-1.record.json), [owl2bench-5.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-5.record.json) |
 | LUBM(100) full suite and materialization | `forge` | Sparkles `6699f27d`, 2026-10-23 | [2026-10-23-lubm-100-forge.json](../2026-10-23-lubm-100-forge.json) |

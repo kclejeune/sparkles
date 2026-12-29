@@ -1073,7 +1073,7 @@ function readForgeDlSummary(docsDir: string): ForgeDlSummary {
 function readForgeUnifiedSummary(docsDir: string): ForgeUnifiedSummary {
   const fullPath = path.join(
     docsDir,
-    "benchmarks/el-classification/runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json",
+    "benchmarks/el-classification/runs/2026-12-28-ore-el-dl-forge-27b2cd3/summary.json",
   );
   return JSON.parse(readChartText(fullPath)) as ForgeUnifiedSummary;
 }
@@ -1605,7 +1605,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
             maxValue: 100,
             headline: `${nlGrOverviewMin.toFixed(1)}–${nlGrOverviewMax.toFixed(1)}%`,
             bars: nlGrOverviewBars,
-            caption: "Multi-model GraphRAG sweep on the demo organisation graph; each row uses a different judge model, so win rates are not ranked across rows.",
+            caption: "Unified-judge (GPT-6.1 Terra) multi-model GraphRAG sweep on the demo organisation graph across Claude Sonnet 5.6, Gemini 4 Helium, and GPT-6.2 Sol.",
             href: "/benchmarks/natural-language/",
             hrefLabel: "Natural language report",
             methodHref: "/benchmarks/natural-language/#workload-method",
@@ -2143,7 +2143,7 @@ function buildSp2benchCharts(docsDir: string): BenchmarkChartSection {
       {
         label: "Hard & Large Queries (8)",
         charts: [
-          makeQ(forgeTable, "sp2b-q2", "q2", "q2 · large OPTIONAL join (unranked)", "full TSV response · answer check skipped", false, true),
+          makeQ(forgeTable, "sp2b-q2", "q2", "q2 · large OPTIONAL join", "full TSV response · 618,685 verified rows"),
           makeQ(forgeTable, "sp2b-q4", "q4", "q4 · 41M-row self-join (1.82 GiB TSV)", "4 GiB response cap · peers timeout/error"),
           makeQ(forgeTable, "sp2b-q5a", "q5a", "q5a · co-author string filter", "385k rows · all 4 peers timeout"),
           makeQ(forgeTable, "sp2b-q5b", "q5b", "q5b · co-author join", "full TSV response"),
@@ -2163,7 +2163,7 @@ function buildSp2benchCharts(docsDir: string): BenchmarkChartSection {
           makeQ(forgeTable, "sp2b-q8", "q8", "q8 · Erdos-style co-author UNION", "QLever exceeds 8 GiB budget"),
           makeQ(forgeTable, "sp2b-q10", "q10", "q10 · Paul Erdos mentions", "reverse subject/object lookup"),
           makeQ(forgeTable, "sp2b-q12a", "q12a", "q12a · ASK article & proceedings author names", "JSON ASK response"),
-          makeQ(forgeTable, "sp2b-q12b", "q12b", "q12b · ASK Erdős coauthor graph", "Oxigraph leads (3.7 vs 4.3 ms)", true),
+          makeQ(forgeTable, "sp2b-q12b", "q12b", "q12b · ASK Erdős coauthor graph", "Oxigraph leads (3.7 vs 4.1 ms)", true),
           makeQ(forgeTable, "sp2b-q12c", "q12c", "q12c · ASK specific person", "JSON ASK response"),
         ],
       },
@@ -2934,7 +2934,7 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
           makeQl("reas-ql-lubm", /^LUBM$/i, "LUBM · 14/14 agreeing queries", "33.44× geomean · 14/14 exact bag match"),
           makeQl("reas-ql-npd", /^NPD/i, "NPD · 26 exact bag-match queries", "69.91× geomean · 26/31 exact bag agreement in npd.ql-record.json"),
           makeQl("reas-ql-o2b1", /^OWL2Bench\(1\)/i, "OWL2Bench(1) · 9 agreeing queries (excl. q20)", "39.21× geomean · q20 excluded (known extra reflexive rows)"),
-          makeQl("reas-ql-o2b5", /^OWL2Bench\(5\)/i, "OWL2Bench(5) · 9 agreeing queries (excl. q20)", "20.16× geomean · q20 excluded (known extra reflexive rows)"),
+          makeQl("reas-ql-o2b5", /^OWL2Bench\(5\)/i, "OWL2Bench(5) · 9 agreeing queries (excl. q20)", "20.46× geomean · q20 excluded (known extra reflexive rows)"),
           makeQlMedian("reas-ql-lubm-med", /^LUBM$/i, "LUBM · median query latency", "14/14 exact bag match"),
           makeQlMedian("reas-ql-npd-med", /^NPD/i, "NPD · median query latency", "26 exact bag-match queries"),
           makeQlMedian("reas-ql-o2b1-med", /^OWL2Bench\(1\)/i, "OWL2Bench(1) · median query latency", "9 agreeing queries (excl. q20)"),
@@ -4130,10 +4130,10 @@ function buildEntitySearchCharts(docsDir: string): BenchmarkChartSection {
           {
             id: "es-typos-p99",
             title: "p99 tail latency across typo budgets (GO & ChEBI lite)",
-            subtitle: "Lower is better · quiet Atlas (1,560 queries × 5 rounds)",
+            subtitle: "Lower is better · quiet Forge (1,560 queries × 5 rounds)",
             direction: "lower",
             headline: typoP99Bars[0]!.display,
-            badge: "all p99 < 9 ms",
+            badge: "all p99 < 6 ms",
             bars: typoP99Bars,
           },
         ],
@@ -5524,7 +5524,7 @@ function buildBindingsCharts(docsDir: string): BenchmarkChartSection {
   const jvmStarChart: BenchmarkChart = {
     id: "bind-jvm-star",
     title: "star-lookup (tradeoff)",
-    subtitle: "Lower is better · 105k triples · median ms",
+    subtitle: "Lower is better · 1.05M triples · median ms",
     direction: "lower",
     headline: spDisk.display,
     badge: peerBadge(jvmStarBars, "lower", { featuredValue: spDisk.value }),
@@ -5594,7 +5594,7 @@ function buildBindingsCharts(docsDir: string): BenchmarkChartSection {
           makeBindingChart(jvm, jvmCols, "bind-jvm-group-avg", /^group-avg$/i, "group-avg"),
           makeBindingChart(jvm, jvmCols, "bind-jvm-order", /^order-by-full$/i, "order-by-full"),
           makeBindingChart(jvm, jvmCols, "bind-jvm-export", /^export-500k$/i, "export-500k"),
-          makeBindingChart(jvm, jvmCols, "bind-jvm-knows", /^knows-reach$/i, "knows-reach (tradeoff)"),
+          makeBindingChart(jvm, jvmCols, "bind-jvm-knows", /^knows-reach$/i, "knows-reach"),
           makeBindingChart(jvm, jvmCols, "bind-jvm-values", /^values-star$/i, "values-star (tradeoff)"),
           makeBindingChart(jvm, jvmCols, "bind-jvm-emp", /^employee-docs$/i, "employee-docs (tradeoff)"),
           makeBindingChart(jvm, jvmCols, "bind-jvm-rss", /Peak RSS, load process/i, "Load process peak RSS", "mib"),
@@ -5606,7 +5606,7 @@ function buildBindingsCharts(docsDir: string): BenchmarkChartSection {
             direction: "lower",
             scale: "log",
             headline: jvmOpsBars[0]!.display,
-            badge: "1.68M contains/s at 4T",
+            badge: "2.37M contains/s at 4T",
             badgeTone: "neutral",
             bars: jvmOpsBars,
           },
@@ -5622,12 +5622,12 @@ function buildBindingsCharts(docsDir: string): BenchmarkChartSection {
           makeBindingChart(py, pyCols, "bind-py-count", /^count-all$/i, "count-all"),
           makeBindingChart(py, pyCols, "bind-py-group-avg", /^group-avg$/i, "group-avg"),
           makeBindingChart(py, pyCols, "bind-py-order", /^order-by-full$/i, "order-by-full"),
-          makeBindingChart(py, pyCols, "bind-py-star-lookup", /^star-lookup$/i, "star-lookup"),
-          makeBindingChart(py, pyCols, "bind-py-emp", /^employee-docs$/i, "employee-docs"),
-          makeBindingChart(py, pyCols, "bind-py-knows", /^knows-reach$/i, "knows-reach (tradeoff)"),
+          makeBindingChart(py, pyCols, "bind-py-star-lookup", /^star-lookup$/i, "star-lookup (tradeoff)"),
+          makeBindingChart(py, pyCols, "bind-py-emp", /^employee-docs$/i, "employee-docs (tradeoff)"),
+          makeBindingChart(py, pyCols, "bind-py-knows", /^knows-reach$/i, "knows-reach"),
           makeBindingChart(py, pyCols, "bind-py-values", /^values-star$/i, "values-star (tradeoff)"),
           makeBindingChart(py, pyCols, "bind-py-load-rss", /Peak RSS, load process/i, "Load process peak RSS", "mib"),
-          makeBindingChart(py, pyCols, "bind-py-read-rss", /Peak RSS, read process/i, "Read process peak RSS (tradeoff)", "mib"),
+          makeBindingChart(py, pyCols, "bind-py-read-rss", /Peak RSS, read process/i, "Read process peak RSS", "mib"),
           {
             id: "bind-py-percall",
             title: "Python per-call operations · 6 micro-benchmarks (Forge)",
@@ -5651,9 +5651,9 @@ function buildBindingsCharts(docsDir: string): BenchmarkChartSection {
           makeBindingChart(node, nodeCols, "bind-node-count", /^count-all$/i, "count-all"),
           makeBindingChart(node, nodeCols, "bind-node-group-avg", /^group-avg$/i, "group-avg"),
           makeBindingChart(node, nodeCols, "bind-node-order", /^order-by-full$/i, "order-by-full"),
-          makeBindingChart(node, nodeCols, "bind-node-export", /^export-500k$/i, "export-500k (N3.js tradeoff)"),
-          makeBindingChart(node, nodeCols, "bind-node-knows", /^knows-reach$/i, "knows-reach (tradeoff)"),
-          makeBindingChart(node, nodeCols, "bind-node-star-lookup", /^star-lookup$/i, "star-lookup (tradeoff)"),
+          makeBindingChart(node, nodeCols, "bind-node-export", /^export-500k$/i, "export-500k"),
+          makeBindingChart(node, nodeCols, "bind-node-knows", /^knows-reach$/i, "knows-reach"),
+          makeBindingChart(node, nodeCols, "bind-node-star-lookup", /^star-lookup$/i, "star-lookup"),
           makeBindingChart(node, nodeCols, "bind-node-values", /^values-star$/i, "values-star (tradeoff)"),
           makeBindingChart(node, nodeCols, "bind-node-emp", /^employee-docs$/i, "employee-docs (tradeoff)"),
           makeBindingChart(node, nodeCols, "bind-node-load-rss", /Peak RSS, load process/i, "Load process peak RSS", "mib"),
@@ -5940,26 +5940,12 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
     };
   });
 
-  const heliumFineLatMatch =
-    /Gemini 4 Helium \(`org`\):[^\n]*?median latencies[^\n]*?([^\s,()]+)\s*s fine/i.exec(rawMd);
-  if (!heliumFineLatMatch) {
-    throw new Error("benchmark-charts: missing Gemini 4 Helium GraphRAG fine latency in natural-language/RESULTS.md");
-  }
-  const heliumFineSec = parsePositivePlainDecimal(heliumFineLatMatch[1]!, "Gemini 4 Helium GraphRAG latency");
   const grLatencyBars: BenchmarkBar[] = sortBars(
-    [
-      ...grTable.rows.map((r) => {
-        const model = cell(r, 0);
-        const sec = parseTimeMs(cell(r, grLatCol)) / 1000;
-        return { label: model, value: sec, display: fmtSec(sec) };
-      }),
-      {
-        label: "Gemini 4 Helium",
-        value: heliumFineSec,
-        display: fmtSec(heliumFineSec),
-        note: "answers only · judge failed",
-      },
-    ],
+    grTable.rows.map((r) => {
+      const model = cell(r, 0);
+      const sec = parseTimeMs(cell(r, grLatCol)) / 1000;
+      return { label: model, value: sec, display: fmtSec(sec) };
+    }),
     "lower",
   ).map((b, i) => ({ ...b, highlight: i === 0 }));
 
@@ -5971,9 +5957,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
       const isComplete = /^Complete\b/i.test(statusCell);
       const note = isComplete
         ? "all phases complete"
-        : /Opus/i.test(model)
-          ? "partial · verdicts done ($15 cap)"
-          : "partial · verdicts done";
+        : "partial · verdicts done";
       return {
         label: model,
         value: usd,
@@ -6253,7 +6237,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
             maxValue: 100,
             headline: rangePct(grBm25Bars),
             bars: grBm25Bars,
-            caption: "Each row uses a different judge model, so win rates are not ranked across models; bars show the mean across Comprehensiveness, Diversity, Empowerment and Directness.",
+            caption: "Unified GPT-6.1 Terra judge across all three providers on build 27b2cd3; bars show the mean across Comprehensiveness, Diversity, Empowerment and Directness.",
           },
           {
             id: "nl-graphrag-vs-local",
@@ -6263,7 +6247,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
             maxValue: 100,
             headline: rangePct(grLocalBars),
             bars: grLocalBars,
-            caption: "Each row uses a different judge model and is not ranked across models. Local Ask answered 12/30 global questions for Terra and 15/30 for Opus 5.6; remaining replies were clarifications or refusals.",
+            caption: "Unified GPT-6.1 Terra judge across all three providers on build 27b2cd3. Local Ask answered 15/30 global questions for Sonnet 5.6, 23/30 for Gemini 4 Helium and 11/30 for GPT-6.2 Sol.",
           },
           {
             id: "nl-graphrag-vs-coarse",
@@ -6273,7 +6257,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
             maxValue: 100,
             headline: rangePct(grCoarseBars),
             bars: grCoarseBars,
-            caption: "Each row uses a different judge model and is not ranked across models. GPT-6.2 Sol's 95% bootstrap interval for coarse-vs-fine diversity (0.308–0.575) spans 0.5.",
+            caption: "Unified GPT-6.1 Terra judge across all three providers on build 27b2cd3.",
           },
           {
             id: "nl-graphrag-latency",
@@ -6283,7 +6267,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
             headline: grLatencyBars[0]!.display,
             badge: grLatencyBars[0]!.label,
             bars: grLatencyBars,
-            caption: "Median fine latency is comparable across models on wally. Gemini 4 Helium completed all 120 answers (23.4 s fine median) before judge Gemini 4 Neon returned empty completions.",
+            caption: "Median fine-level answer wall time across 30 global org questions on wally (build 27b2cd3).",
           },
           {
             id: "nl-graphrag-order",
@@ -6293,18 +6277,18 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
             maxValue: 100,
             headline: rangePct(grOrderBars),
             bars: grOrderBars,
-            caption: "Order agreement depends on each row's judge model and is not ranked across models.",
+            caption: "Order agreement across 360 bidirectional pairwise verdicts (720 criterion pairs) under the shared GPT-6.1 Terra judge.",
           },
           {
             id: "nl-graphrag-spend",
             title: "GraphRAG evaluation spend (USD · mixed completion)",
-            subtitle: "Lower is better · partial runs stopped during auto-routing",
+            subtitle: "Lower is better · settled spend across providers and judge",
             direction: "lower",
             headline: grSpendBars.find((b) => b.highlight)!.display,
             badge: "GPT-6.2 Sol complete",
             badgeTone: "neutral",
             bars: grSpendBars,
-            caption: "Spend is not apples-to-apples: GPT-6.2 Sol completed all phases; Terra hit a provider timeout and Opus 5.6 hit the $15 cap after verdicts.",
+            caption: "GPT-6.2 Sol completed all phases ($4.81); Claude Sonnet 5.6 ($7.09) and Gemini 4 Helium ($7.80) completed all 360 verdicts including OpenAI judge spend.",
           },
           {
             id: "nl-graphrag-grounding",
@@ -6313,9 +6297,9 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
             direction: "higher",
             maxValue: 100,
             headline: "100% cited",
-            badge: "4,995 / 4,995 facts exist",
+            badge: `${citedNum.toLocaleString("en-US")} / ${citedDen.toLocaleString("en-US")} facts exist`,
             bars: grGroundingBars,
-            caption: "29/30 global answers spanned multiple communities; 2/159 fine claims (1.3%) were judged unsupported.",
+            caption: `29/30 global answers spanned multiple communities; ${fullClaimsDen - fullClaimsNum - partClaimsNum}/${fullClaimsDen} fine claims (${(((fullClaimsDen - fullClaimsNum - partClaimsNum) / fullClaimsDen) * 100).toFixed(1)}%) were judged unsupported.`,
           },
         ],
       },
@@ -6375,7 +6359,7 @@ function buildNaturalLanguageCharts(docsDir: string): BenchmarkChartSection {
         ],
       },
     ],
-    footnote: "Multi-model sweeps ran on wally (binary e50d361d, harness 2f590616) through a cost-capped proxy; DBpedia baselines ran on local/stanley stores.",
+    footnote: "Multi-model sweeps ran on wally (builds 27b2cd3 and e50d361d) through a cost-capped proxy; DBpedia baselines ran on local/stanley stores.",
   };
 }
 
@@ -7289,7 +7273,7 @@ export const CHART_DATA_SOURCES: readonly string[] = [
   "benchmarks/el-classification/runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json",
   "benchmarks/el-classification/runs/2026-12-07-horn-hermit-atlas/record.json",
   "benchmarks/el-classification/runs/2026-12-16-ore-dl-forge-daed58f82/summary.json",
-  "benchmarks/el-classification/runs/2026-12-15-ore-dl-el-forge-fae32d79b/summary.json",
+  "benchmarks/el-classification/runs/2026-12-28-ore-el-dl-forge-27b2cd3/summary.json",
   "benchmarks/natural-language/RESULTS.md",
 ];
 

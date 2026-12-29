@@ -22,7 +22,9 @@ Under 120 s and 10 GiB caps at 4T, Sparkles completes all 591/591 ORE 2015 DL on
 
 Konclude 0.7.0-1138 completes 583 of 591 ontologies at 4 threads (4 OOMs, 3 timeouts, 1 error) and 582 of 591 at 1 thread (6 OOMs, 2 timeouts, 1 error). HermiT 1.4.5.519 completes 459 of 591 ontologies under the 30-second limit with 128 timeouts and 4 errors. Paired rows compare strict-mode completions common to both engines; including the 3 lenient IRI ontologies yields 583 common completions against Konclude at 4 threads (184.86 s vs 906.28 s, 4.90× total and 2.80× geomean).
 
-The immutable summary record is [2026-12-16-ore-dl-forge-daed58f82/summary.json](el-classification/runs/2026-12-16-ore-dl-forge-daed58f82/summary.json).
+The immutable summary record for the full 591-ontology paired comparison is [2026-12-16-ore-dl-forge-daed58f82/summary.json](el-classification/runs/2026-12-16-ore-dl-forge-daed58f82/summary.json).
+
+On the same quiet `forge` host, build `27b2cd3` ran the 315-file ORE 2015 DL competition classification subset in strict mode under the same 120 s and 10 GiB caps ([2026-12-28-ore-el-dl-forge-27b2cd3/summary.json](el-classification/runs/2026-12-28-ore-el-dl-forge-27b2cd3/summary.json)). It completed 314 of 315 ontologies at both 4 threads (122.77 s total, 63.1 ms median, 1,935.7 ms p95) and 1 thread (233.00 s total, 80.1 ms median, 3,340.1 ms p95), with 314 of 314 byte-identical 1T/4T SHA-256 outputs and one strict invalid-IRI reject (`ore_ont_9881.owl`). On `ore_ont_1194.owl`, wall time dropped from 53.93 s to 20.97 s at 4 threads and from a 120 s timeout to 62.63 s at 1 thread.
 
 ## Correctness evidence
 

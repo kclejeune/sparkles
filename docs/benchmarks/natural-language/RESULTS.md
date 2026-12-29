@@ -232,6 +232,22 @@ Inspection of all 2,874 per-case JSON outputs and all six proxy ledgers confirms
 
 Only `multi-domain-combined` for Gemini 4 Neon provides a before-and-after cap comparison (`21/36` at 4,096 output tokens to `26/36` at 16,384); `bio-kg`, `ecommerce-stress` and the other single-domain packs had no 4,096-token baseline, and Gemini 4 Helium did not rerun `multi-domain-combined` at 16,384 tokens. At 4,096 output tokens on `multi-domain-combined`, Gemini 4 Neon scored 21/36 (58.3%) with 16 provider errors: 14 schema failures from reasoning exhaustion (`finish_reason: "length"` with empty content on 30 of 82 replies) and 2 client 60 s response timeouts. Gemini 4 Helium at 4,096 tokens had 3 empty `finish_reason: "length"` replies and 1 failed case (26/36). In `ask-gemini-16k-packs` at 16,384 output tokens, Gemini 4 Helium recorded zero `finish_reason: "length"` replies and zero provider errors across 374 replies on six packs; Gemini 4 Neon scored 26/36 on `multi-domain-combined` and 24/24 on `bio-kg` and `ecommerce-stress`, with 8 client 60 s response timeouts, 3 empty `finish_reason: "length"` replies across 372 replies and 1 Ask deadline timeout.
 
+#### Build `27b2cd3` domain-pack refresh
+
+A follow-up sweep on `wally` (build `27b2cd3`, binary SHA-256 `891de77f9dbc...`, medium effort, answered clarifications, 100,000-token Ask budget, 4,096 output tokens for Anthropic and OpenAI and 16,384 for Gemini 4 Helium across all completed packs) re-evaluated seven models across the eight domain packs under a $50.00 combined Ask and GraphRAG cap ($22.14 settled for Ask: $9.92 Anthropic, $6.30 Gemini, $5.92 OpenAI; [record.json](runs/2026-12-28-ask-multi-model-packs-27b2cd3/record.json)).
+
+| Model | Completed packs | Strict accuracy | End-to-end | Settled cost | Cost per correct |
+|---|---:|---:|---:|---:|---:|
+| Claude Opus 5.6 | 7 / 8 (excl. `demo`) | **165/186 (88.7%)** | **193/232 (83.2%)** | $5.89 | $0.0357 |
+| Claude Sonnet 5.6 | 8 / 8 | 202/245 (82.4%) | 240/300 (80.0%) | $4.02 | $0.0199 |
+| GPT-6.2 Sol | 7 / 8 (excl. `demo`) | 153/186 (82.3%) | 183/232 (78.9%) | $1.86 | $0.0122 |
+| Gemini 4 Helium (16k) | 7 / 8 (excl. `demo`) | 153/186 (82.3%) | 184/232 (79.3%) | $6.30 | $0.0412 |
+| GPT-6.1 Sol | 8 / 8 | 197/245 (80.4%) | 235/300 (78.3%) | $2.42 | $0.0123 |
+| GPT-6.1 Terra | 7 / 8 (excl. `multi-domain`) | 165/209 (78.9%) | 193/256 (75.4%) | $1.09 | $0.0066 |
+| GPT-6 Luna | 7 / 8 (excl. `multi-domain`) | 133/209 (63.6%) | 160/256 (62.5%) | **$0.19** | **$0.0014** |
+
+Across the seven non-`demo` packs (`186` answerable questions), Claude Opus 5.6 leads at 88.7% (including 24/24 on `bio-kg` and `ecommerce-stress` and 31/36 on `multi-domain-combined`), while GPT-6.2 Sol and Gemini 4 Helium tie at 82.3% (153/186). On all eight packs (`245` answerable questions), Claude Sonnet 5.6 reaches 82.4% (202/245, 240/300 end-to-end) and GPT-6.1 Sol holds 80.4% (197/245).
+
 ### Global answering
 
 Sonnet 5.5 answered 30 generated whole-graph questions on the demo organisation graph across four modes, and Opus 5.5 judged each pair in both orders on the criteria of Edge et al. (tie = 0.5). The table shows win rates for global answering from the finest community level (27 reports).
@@ -246,31 +262,25 @@ Global answers took a median of 10.4 s against 4.7 s for local Ask. Every cited 
 
 #### Multi-model GraphRAG comparison
 
-A multi-provider GraphRAG sweep on `wally` (Sparkles binary SHA-256 `e50d361d3d1c...`, harness commit `2f590616`, medium effort, 128,000-token context, $15.00 hard cap per provider) evaluated the demo organisation graph using 30 shared global questions generated once by Claude Sonnet 5.6 (each evaluation config's `generatorModel` field was unused during the evaluate phase) and 20 local questions for `auto` routing. Each row's three comparisons cover 180 of the 360 bidirectional pairwise verdicts (30 questions across two orders for three pairs involving `global-fine`), where fine-level answers read level-2 communities from the 3-level, 46-community build against local Ask, BM25 text retrieval and coarse-level answers (7 communities at level 0); order agreement spans all 360 verdicts (720 criterion pairs).
+A unified-judge multi-provider GraphRAG sweep on `wally` (build `27b2cd3`, binary SHA-256 `891de77f9dbc...`, medium effort, 128,000-token context, $41.85 combined settled spend across Ask and GraphRAG under a $50.00 hard cap) evaluated Claude Sonnet 5.6, Gemini 4 Helium and GPT-6.2 Sol on the demo organisation graph using 30 global questions and 20 local questions for `auto` routing, with **GPT-6.1 Terra** judging every pair across all three rows ([record.json](runs/2026-12-28-graphrag-multi-model-27b2cd3/record.json)). Each row's three comparisons cover 180 of the 360 bidirectional pairwise verdicts (30 questions across two orders for three pairs involving `global-fine`), where fine-level answers read level-2 communities against local Ask, BM25 text retrieval and coarse-level answers; order agreement spans all 360 verdicts (720 criterion pairs).
 
 | Build and answer model | Judge model | vs Local (C / D / E / Dir) | vs BM25 (C / D / E / Dir) | vs Coarse (C / D / E / Dir) | Order agreement | Median fine latency | Status and spend |
 |---|---|---|---|---|---|---|---|
-| GPT-6.2 Sol | GPT-6.1 Terra | 0.85 / 0.86 / 0.83 / 0.68 | 0.93 / 0.92 / 0.90 / 0.83 | 0.78 / 0.57 / 0.66 / 0.67 | 655/720 (91.0%) | 17.5 s | Complete ($4.79) |
-| GPT-6.1 Terra | GPT-6.2 Sol | 0.78 / 0.93 / 0.80 / 0.63 | 0.92 / 0.90 / 0.88 / 0.81 | 0.67 / 0.63 / 0.65 / 0.63 | 670/720 (93.1%) | **13.7 s** | Verdicts complete ($2.67) |
-| Claude Opus 5.6 | Claude Sonnet 5.6 | 0.93 / 0.97 / 0.92 / 0.66 | 0.95 / 0.97 / 0.97 / 0.92 | 0.74 / 0.59 / 0.75 / 0.67 | 654/720 (90.8%) | 25.0 s | Verdicts complete ($14.42) |
+| Claude Sonnet 5.6 | GPT-6.1 Terra | 0.85 / 1.00 / 0.83 / 0.50 | 0.97 / 0.95 / 0.88 / 0.86 | 0.75 / 0.57 / 0.70 / 0.74 | 659/720 (91.5%) | 20.9 s | Verdicts complete ($7.09) |
+| Gemini 4 Helium | GPT-6.1 Terra | 0.88 / 0.98 / 0.67 / 0.52 | 0.97 / 0.97 / 0.82 / 0.93 | 0.64 / 0.61 / 0.62 / 0.58 | 651/720 (90.4%) | 22.0 s | Verdicts complete ($7.80) |
+| GPT-6.2 Sol | GPT-6.1 Terra | 0.82 / 0.88 / 0.85 / 0.73 | 0.92 / 0.93 / 0.85 / 0.79 | 0.68 / 0.54 / 0.65 / 0.71 | 656/720 (91.1%) | **17.3 s** | Complete ($4.81) |
 
-Columns abbreviate comprehensiveness (C), diversity (D), empowerment (E) and directness (Dir). Win rates and order agreement depend on each row's judge model, and spend covers different completed phases, so only median fine latency is bolded as comparable across rows. Point estimates favour fine-level global answers over local Ask, BM25 and coarse-level summaries on every criterion. GPT-6.2 Sol's 95% bootstrap interval for coarse-vs-fine diversity (`0.308` to `0.575`) includes `0.5`, and the partial GPT-6.1 Terra and Claude Opus 5.6 records carry no bootstrap intervals. Local Ask win rates reflect a confounder: local Ask answered only 12/30 global questions for GPT-6.1 Terra and 15/30 for Claude Opus 5.6, with the remaining responses sent to the judge as clarification prompts or unanswerable replies, and the archived GPT-6.2 Sol record retains no local outcome breakdown.
+Columns abbreviate comprehensiveness (C), diversity (D), empowerment (E) and directness (Dir). Using one shared judge (GPT-6.1 Terra) puts all three providers on the same verdict rubric; spend still reflects different completed phases ($7.09 for Claude Sonnet 5.6 includes $6.37 Anthropic plus $0.72 OpenAI judge, and $7.80 for Gemini 4 Helium includes $7.00 Gemini plus $0.80 OpenAI judge), so only median fine latency is bolded as directly comparable across rows. Point estimates favour fine-level global answers over local Ask, BM25 and coarse-level summaries on every criterion across all three providers, with order agreement staying between 90.4% and 91.5%. Local Ask win rates reflect a confounder: local Ask answered 15/30 global questions for Claude Sonnet 5.6 (13 clarify, 2 unanswerable), 23/30 for Gemini 4 Helium (3 clarify, 4 unanswerable) and 11/30 for GPT-6.2 Sol (14 clarify, 4 unanswerable, 1 empty).
 
-GPT-6.2 Sol completed every evaluation phase (`complete: true`):
+GPT-6.2 Sol completed every evaluation phase including citation verification and full `auto` routing:
 
 - **Scope routing:** `auto` mode classified 29/30 global questions as global (96.7% recall, 100% precision) and 20/20 local questions as local (100% recall, 95.2% precision), with zero unclassified queries.
-- **Citation grounding:** every cited fact existed (`global-fine` 4,995/4,995; `global-coarse` 4,359/4,359). On `global-fine`, 108/159 claims (67.9%) were judged fully supported, 49 (30.8%) partly supported and 2 (1.3%) unsupported, with 29/30 answers spanning multiple communities (`global-coarse`: 95/151 fully supported, 53 partly, 3 unsupported, 28/30 cross-community).
-- **Build and answer times:** community builds finished in 316.9 s (46 fine communities) and 65.0 s (7 coarse communities); median wall times were 2.6 s for BM25 text, 9.7 s for local Ask, 13.5 s for coarse global and 17.5 s for fine global.
+- **Citation grounding:** every cited fact existed (`global-fine` 4,780/4,780; `global-coarse` 4,825/4,825). On `global-fine`, 105/163 claims (64.4%) were judged fully supported, 54 (33.1%) partly supported and 4 (2.5%) unsupported, with 29/30 answers spanning multiple communities (`global-coarse`: 93/157 fully supported, 60 partly, 4 unsupported, 29/30 cross-community).
+- **Answer times:** median wall times were 3.2 s for BM25 text, 9.7 s for local Ask, 14.2 s for coarse global and 17.3 s for fine global (Claude Sonnet 5.6: 13.6 s local, 16.0 s coarse, 20.9 s fine; Gemini 4 Helium: 14.0 s local, 18.6 s coarse, 22.0 s fine).
 
-#### Partial and deferred GraphRAG runs
+#### Prior mixed-judge GraphRAG sweep (`e50d361d`)
 
-Four runs stopped before completing all phases, and seven runs did not start under the $15.00 per-provider caps (full logs and digests live in [the GraphRAG sweep record](runs/2026-12-25-graphrag-multi-model/record.json)):
-
-- **Claude Opus 5.6 (`org`):** finished both community builds (340.4 s fine, 94.6 s coarse), all 120 answers and all 360 pairwise verdicts, then stopped during `auto` scope classification at `auto-g322` when the $15.00 Anthropic cap refused a request ($14.48 settled across the Anthropic ledger).
-- **GPT-6.1 Terra (`org`):** finished both community builds (320.8 s fine, 68.1 s coarse), all 120 answers and all 360 pairwise verdicts, then stopped during `auto` classification on `classify:g511` after a 120 s provider timeout (whose outstanding request later settled at $0 with DNS error `gaierror`).
-- **Gemini 4 Helium (`org`):** finished both community builds (517.6 s fine, 112.3 s coarse) and all 120 answers (median latencies 4.1 s text, 13.5 s local, 18.9 s coarse, 23.4 s fine), then stopped on the first pairwise judge call (`judge:g111`) when judge model Gemini 4 Neon returned HTTP 200 with `completion_tokens: 0` on all three attempts.
-- **Gemini 4 Neon (`org`):** terminated with `SIGTERM` at the 600 s child timeout before finishing the 46-community fine build.
-- **Deferred for budget:** `anthropic-sonnet-org` and all six `multi-domain-combined` GraphRAG evaluations were refused before execution because projected evaluation spend ($6.95 to $8.61) exceeded remaining per-provider cap headroom.
+An earlier GraphRAG sweep on `wally` (binary `e50d361d`, harness `2f590616`, $15.00 hard cap per provider, [record.json](runs/2026-12-25-graphrag-multi-model/record.json)) judged each provider with its own family: GPT-6.2 Sol (GPT-6.1 Terra judge, 17.5 s median fine, $4.79 complete, 4,995/4,995 cited facts verified, 108/159 fully supported), GPT-6.1 Terra (GPT-6.2 Sol judge, 13.7 s median fine, $2.67 verdicts complete), and Claude Opus 5.6 (Claude Sonnet 5.6 judge, 25.0 s median fine, $14.42 verdicts complete before hitting the $15.00 cap during `auto` routing). Gemini 4 Helium completed answers (23.4 s median fine) before Gemini 4 Neon returned empty judge completions, and Gemini 4 Neon timed out at 600 s during the fine build.
 
 ## Run environment
 
@@ -283,6 +293,8 @@ Four runs stopped before completing all phases, and seven runs did not start und
 | Ask across providers (Gemini 4 Hydrogen and Neon) | `stanley` (format-2 DBpedia 2022.12.01 store) | Sparkles `d51f1c0d`, 2026-11-30 | [record.json](runs/2026-11-30-ask-gemini-paid/record.json) |
 | Ask on the cheapest models | Development laptop (binaries built on `atlas`) | Finals `ace00e4b`, 2026-11-02 | [2026-11-02-ask-cheap-tier-paid.json](../2026-11-02-ask-cheap-tier-paid.json) |
 | Effort comparison (medium vs. high) | Development laptop (binaries built on `atlas`) | Sparkles `ace00e4b`, 2026-11-03 | [2026-11-03-ask-effort-paid.json](../2026-11-03-ask-effort-paid.json) |
-| Ask on domain RDF packs (Anthropic, OpenAI and Gemini) | `wally` (shared workstation, 8 RDF packs) | Binary `e50d361d`, harness `2f590616`, 2026-12-24 | [record.json](runs/2026-12-24-ask-multi-model-packs/record.json) |
+| Ask on domain RDF packs (10-model matrix) | `wally` (shared workstation, 8 RDF packs) | Binary `e50d361d`, harness `2f590616`, 2026-12-24 | [record.json](runs/2026-12-24-ask-multi-model-packs/record.json) |
+| Ask on domain RDF packs (7-model refresh) | `wally` (shared workstation, 8 RDF packs, $41.85 combined Ask and GraphRAG spend) | Sparkles `27b2cd3` (SHA-256 `891de77f9dbc...`), 2026-12-28 | [record.json](runs/2026-12-28-ask-multi-model-packs-27b2cd3/record.json) |
 | Global answering (GraphRAG baseline, Sonnet 5.5) | Development laptop | Sparkles `847d8d0b`, 2026-10-24 | [Global answering evaluation](../../specs/C22-graph-rag-community-summaries.md#paid-acceptance-and-evaluation-2026-10-24) |
-| Global answering (multi-model GraphRAG sweep) | `wally` (shared workstation, demo `org` graph) | Binary `e50d361d`, harness `2f590616`, 2026-12-25 | [record.json](runs/2026-12-25-graphrag-multi-model/record.json) |
+| Global answering (unified-judge multi-model GraphRAG sweep) | `wally` (shared workstation, demo `org` graph, GPT-6.1 Terra judge) | Sparkles `27b2cd3` (SHA-256 `891de77f9dbc...`), 2026-12-28 | [record.json](runs/2026-12-28-graphrag-multi-model-27b2cd3/record.json) |
+| Global answering (prior mixed-judge GraphRAG sweep) | `wally` (shared workstation, demo `org` graph) | Binary `e50d361d`, harness `2f590616`, 2026-12-25 | [record.json](runs/2026-12-25-graphrag-multi-model/record.json) |

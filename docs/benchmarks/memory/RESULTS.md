@@ -70,18 +70,18 @@ is better). Fluree has no post-query reading at 10.5M because it was OOM-killed 
 
 | 1.05M triples | sparkles | jena-fuseki | qlever | fluree | oxigraph |
 |---|---:|---:|---:|---:|---:|
-| RSS 2 s after start (MiB) | 143 | 251 | 38 | 48 | **23** |
-| RSS after every query ran once (MiB) | 247 | 1092 | 172 | 2291 | **75** |
-| RSS after the run (MiB) | 331 | 1882 | **310** | 3077 | 1231 |
-| Peak RSS during throughput (MiB) | 409 | 1889 | **339** | 3077 | 1241 |
+| RSS 2 s after start (MiB) | 205 | 251 | 38 | 48 | **23** |
+| RSS after every query ran once (MiB) | 341 | 1092 | 172 | 2291 | **75** |
+| RSS after the run (MiB) | 448 | 1882 | **310** | 3077 | 1231 |
+| Peak RSS during throughput (MiB) | 522 | 1889 | **339** | 3077 | 1241 |
 | Index size on disk | **25 MiB** | 132 MiB | 26 MiB | 37 MiB | 147 MiB |
 
 | 10.5M triples | sparkles | jena-fuseki | qlever | fluree | oxigraph |
 |---|---:|---:|---:|---:|---:|
-| RSS 2 s after start (MiB) | 170 | 256 | 47 | 257 | **27** |
-| RSS after every query ran once (MiB) | 549 | 3510 | 528 | — | **408** |
-| RSS after the run (MiB) | **624** | 4923 | 795 | 2357 | 2074 |
-| Peak RSS during throughput (MiB) | 967 | 4930 | **939** | 2445 | 2074 |
+| RSS 2 s after start (MiB) | 221 | 256 | 47 | 257 | **27** |
+| RSS after every query ran once (MiB) | 598 | 3510 | 528 | — | **408** |
+| RSS after the run (MiB) | **697** | 4923 | 795 | 2357 | 2074 |
+| Peak RSS during throughput (MiB) | 1007 | 4930 | **939** | 2445 | 2074 |
 | Index size on disk | **254 MiB** | 1.3 GiB | 276 MiB | 398 MiB | 1.4 GiB |
 
 At 1.05M and 10.5M, 59 MiB and 288 MiB of Sparkles' post-run RSS belong to the block cache.
@@ -359,7 +359,8 @@ CLI `sparkles dump` on the same 10.5M store (`27b2cd3` on quiet `forge`, GNU tim
 
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
-| Server memory, index size and dump/export Sparkles refresh (1.05M, 10.5M, DBpedia 1.24B) | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [1.05m-record.json](../synthetic/runs/2026-12-28-forge-27b2cd3/1.05m-record.json), [10.5m-record.json](../synthetic/runs/2026-12-28-forge-27b2cd3/10.5m-record.json), [full-record.json](../dbpedia/runs/2026-12-28-forge-27b2cd3/full-record.json), [dump-export-10.5m-record.json](runs/2026-12-28-forge-27b2cd3/dump-export-10.5m-record.json) |
+| Server memory and index size Sparkles refresh (1.05M and 10.5M, post-perf build) | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `eeff6c3c50d1eb31d43e346b0e168a48d8754e15` (binary SHA-256 `9dbbeaf02ff573f7585cc7a7dcc6041d8cce3b25c7bb738e75705fa7c12dca21`) | [1.05m-record.json](../synthetic/runs/2026-12-29-forge-eeff6c3/1.05m-record.json), [10.5m-record.json](../synthetic/runs/2026-12-29-forge-eeff6c3/10.5m-record.json) |
+| Server memory, index size and dump/export Sparkles `27b2cd3` refresh (1.05M, 10.5M, DBpedia 1.24B) | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`) | [1.05m-record.json](../synthetic/runs/2026-12-28-forge-27b2cd3/1.05m-record.json), [10.5m-record.json](../synthetic/runs/2026-12-28-forge-27b2cd3/10.5m-record.json), [full-record.json](../dbpedia/runs/2026-12-28-forge-27b2cd3/full-record.json), [dump-export-10.5m-record.json](runs/2026-12-28-forge-27b2cd3/dump-export-10.5m-record.json) |
 | Server memory and index size peer baselines (1.05M and 10.5M) | `forge` | Sparkles `6699f27d` (2026-10-23); peers 2026-10-18 to 2026-10-19 | [Synthetic results](../synthetic/RESULTS.md) |
 | Streaming vs. eager probe (10.5M) | `forge` | 2026-10-17 | [Streaming parity](../../specs/X05-streaming-query-execution.md#streaming-parity-2026-10-17) |
 | Batch kernels and 64 MiB spill (1.05M and 10.5M) | 8-vCPU AMD EPYC Namespace instance | 2026-10-17 | Inline probe output |
