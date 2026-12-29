@@ -324,27 +324,53 @@ jobs:
         working-directory: homebrew-tap
         run: |
           set -euo pipefail
-          mkdir -p Formula
-          cp ../tap-staging/Formula/sparkles.rb Formula/sparkles.rb
-          git rm -f --ignore-unmatch .gitkeep Formula/.gitkeep
-          git add Formula/sparkles.rb
-          if [[ -f ../tap-staging/Casks/sparkles.rb ]]; then
-            mkdir -p Casks
-            cp ../tap-staging/Casks/sparkles.rb Casks/sparkles.rb
-            git rm -f --ignore-unmatch Casks/.gitkeep
-            git add Casks/sparkles.rb
-          fi
-          if git diff --cached --quiet; then
-            echo "Homebrew tap is already up to date for $TAG."
-            exit 0
-          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "release: sparkles $TAG"
           for attempt in 1 2 3; do
+            if (( attempt > 1 )); then
+              git fetch --depth=1 origin main
+              git reset --hard FETCH_HEAD
+            fi
+            updated=false
+            rc=0
+            python3 ../scripts/homebrew_tap.py should-update --existing Formula/sparkles.rb --version "$VERSION" || rc=$?
+            if [[ "$rc" -eq 0 ]]; then
+              mkdir -p Formula
+              cp ../tap-staging/Formula/sparkles.rb Formula/sparkles.rb
+              git rm -f --ignore-unmatch .gitkeep Formula/.gitkeep
+              git add Formula/sparkles.rb
+              updated=true
+            elif [[ "$rc" -eq 3 ]]; then
+              echo "Skipping Formula/sparkles.rb: existing tap version is newer than $VERSION."
+            else
+              exit "$rc"
+            fi
+            if [[ -f ../tap-staging/Casks/sparkles.rb ]]; then
+              rc=0
+              python3 ../scripts/homebrew_tap.py should-update --existing Casks/sparkles.rb --version "$VERSION" || rc=$?
+              if [[ "$rc" -eq 0 ]]; then
+                mkdir -p Casks
+                cp ../tap-staging/Casks/sparkles.rb Casks/sparkles.rb
+                git rm -f --ignore-unmatch .gitkeep Casks/.gitkeep
+                git add Casks/sparkles.rb
+                updated=true
+              elif [[ "$rc" -eq 3 ]]; then
+                echo "Skipping Casks/sparkles.rb: existing tap version is newer than $VERSION."
+              else
+                exit "$rc"
+              fi
+            fi
+            if [[ "$updated" != true ]]; then
+              echo "Homebrew tap already has a newer version than $TAG; skipping update."
+              exit 0
+            fi
+            if git diff --cached --quiet; then
+              echo "Homebrew tap is already up to date for $TAG."
+              exit 0
+            fi
+            git commit -m "release: sparkles $TAG"
             if git push origin main; then
               exit 0
             fi
-            git pull --rebase origin main
           done
           exit 1

@@ -15,11 +15,82 @@ permissions:
   contents: read
 
 jobs:
+  # Build the macOS desktop bundle in its own job so Homebrew Cask publication
+  # is decoupled from Linux and Windows packaging. On release events, override
+  # Tauri's version from the validated release tag so release candidates (such
+  # as v0.1.0-rc.1) produce Sparkles_0.1.0-rc.1_aarch64.dmg while Windows keeps
+  # its MSI-compatible numeric version from tauri.conf.json.
+  bundle-macos:
+    runs-on: macos-latest
+    timeout-minutes: 150
+    env:
+      CARGO_BUILD_JOBS: '2'
+      MBX_TARGET_VIEWS: '0'
+      MBX_BUILD_SCRIPT_EXECUTION: '0'
+      MISE_DISABLE_TOOLS: mr-boxington
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          target: wasm32-unknown-unknown
+          cache: false
+          rustflags: ''
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          install_args: node pnpm github:wasm-bindgen/wasm-bindgen@0.2.130
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          backend: local
+          version: 2.5.1
+          cache-links: false
+      - run: pnpm -C ui install --frozen-lockfile
+      - run: pnpm -C desktop install --frozen-lockfile
+      - run: node --test desktop/tests/initialize.test.mjs
+      - name: Build the visual query builder and formatter
+        shell: bash
+        run: bash scripts/build-fmt-wasm.sh
+      - name: Build native packages
+        shell: bash
+        env:
+          TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$TAG" ]]; then
+            [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]] || {
+              echo "Expected a vX.Y.Z or vX.Y.Z-rc.N release tag, got: $TAG" >&2
+              exit 1
+            }
+            version="${TAG#v}"
+            pnpm -C desktop build --runner mbx --ci --config "{\"version\":\"$version\"}" -- --locked
+            [[ -s "desktop/src-tauri/target/release/bundle/dmg/Sparkles_${version}_aarch64.dmg" ]] || {
+              echo "Expected macOS release DMG not found: Sparkles_${version}_aarch64.dmg" >&2
+              exit 1
+            }
+          else
+            pnpm -C desktop build --runner mbx --ci -- --locked
+          fi
+      - name: Test the embedded runtime
+        working-directory: desktop/src-tauri
+        run: mbx test --locked --release --features tauri/custom-protocol
+      - name: Archive the macOS application with its executable and symlinks
+        working-directory: desktop/src-tauri/target/release/bundle/macos
+        run: ditto -c -k --keepParent Sparkles.app Sparkles.app.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sparkles-desktop-macos-latest
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            desktop/src-tauri/target/release/bundle/macos/*.app.zip
+            desktop/src-tauri/target/release/bundle/dmg/*.dmg
+
   bundle:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-24.04, windows-latest]
+        os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env:
@@ -65,18 +136,12 @@ jobs:
       - name: Test the embedded runtime
         working-directory: desktop/src-tauri
         run: mbx test --locked --release --features tauri/custom-protocol
-      - name: Archive the macOS application with its executable and symlinks
-        if: runner.os == 'macOS'
-        working-directory: desktop/src-tauri/target/release/bundle/macos
-        run: ditto -c -k --keepParent Sparkles.app Sparkles.app.zip
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sparkles-desktop-${{ matrix.os }}
           if-no-files-found: error
           compression-level: 0
           path: |
-            desktop/src-tauri/target/release/bundle/macos/*.app.zip
-            desktop/src-tauri/target/release/bundle/dmg/*.dmg
             desktop/src-tauri/target/release/bundle/appimage/*.AppImage
             desktop/src-tauri/target/release/bundle/deb/*.deb
             desktop/src-tauri/target/release/bundle/msi/*.msi
@@ -87,7 +152,7 @@ jobs:
   # before checking out the tap so HOMEBREW_TAP_TOKEN is only exposed during
   # the final copy/commit/push step.
   publish-cask:
-    needs: bundle
+    needs: bundle-macos
     if: github.event_name == 'release'
     runs-on: ubuntu-24.04
     environment: server-release
@@ -168,21 +233,33 @@ jobs:
         working-directory: homebrew-tap
         run: |
           set -euo pipefail
-          mkdir -p Casks
-          cp ../tap-staging/Casks/sparkles.rb Casks/sparkles.rb
-          git rm -f --ignore-unmatch .gitkeep Casks/.gitkeep
-          git add Casks/sparkles.rb
-          if git diff --cached --quiet; then
-            echo "Homebrew cask is already up to date for $TAG."
-            exit 0
-          fi
+          version="${TAG#v}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "release: sparkles cask $TAG"
           for attempt in 1 2 3; do
+            if (( attempt > 1 )); then
+              git fetch --depth=1 origin main
+              git reset --hard FETCH_HEAD
+            fi
+            rc=0
+            python3 ../scripts/homebrew_tap.py should-update --existing Casks/sparkles.rb --version "$version" || rc=$?
+            if [[ "$rc" -eq 3 ]]; then
+              echo "Skipping Homebrew cask update: existing Casks/sparkles.rb is newer than $version."
+              exit 0
+            elif [[ "$rc" -ne 0 ]]; then
+              exit "$rc"
+            fi
+            mkdir -p Casks
+            cp ../tap-staging/Casks/sparkles.rb Casks/sparkles.rb
+            git rm -f --ignore-unmatch .gitkeep Casks/.gitkeep
+            git add Casks/sparkles.rb
+            if git diff --cached --quiet; then
+              echo "Homebrew cask is already up to date for $TAG."
+              exit 0
+            fi
+            git commit -m "release: sparkles cask $TAG"
             if git push origin main; then
               exit 0
             fi
-            git pull --rebase origin main
           done
           exit 1

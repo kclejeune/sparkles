@@ -12,13 +12,21 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REPO = "kclejeune/sparkles"
 DEFAULT_TAURI_CONFIG = ROOT / "desktop/src-tauri/tauri.conf.json"
 
-VERSION_RE = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[A-Za-z0-9.-]+)?")
+SEMVER_RE = re.compile(
+    r"(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)"
+    r"(?:-(?P<pre>(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?"
+)
+VERSION_RE = SEMVER_RE
 TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
 REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 CHECKSUM_LINE_RE = re.compile(r"([a-f0-9]{64})  ([A-Za-z0-9][A-Za-z0-9._-]*)")
 BUNDLE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 PRODUCT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]*")
 HOMEPAGE_RE = re.compile(r"https://[^\s\"\\]+")
+RUBY_VERSION_LINE_RE = re.compile(r'^\s+version\s+(?:"([^"]+)"|\'([^\']+)\')\s*$')
+
+DOWNGRADE_EXIT_CODE = 3
 
 FORMULA_DESC = "Fuseki-compatible RDF store, SPARQL engine, and offline CLI tools"
 FORMULA_LICENSE = "Apache-2.0"
@@ -27,6 +35,52 @@ FORMULA_LICENSE = "Apache-2.0"
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise ValueError(message)
+
+
+def parse_semver(version: str) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]]:
+    """Parse a SemVer version into a tuple ordered by SemVer 2.0.0 precedence."""
+    match = SEMVER_RE.fullmatch(version)
+    require(match is not None, f"invalid version: {version!r}")
+    major = int(match.group("major"))
+    minor = int(match.group("minor"))
+    patch = int(match.group("patch"))
+    pre = match.group("pre")
+    if pre is None:
+        return (major, minor, patch, 1, ())
+    identifiers: list[tuple[int, int | str]] = []
+    for ident in pre.split("."):
+        if ident.isascii() and ident.isdigit():
+            identifiers.append((0, int(ident)))
+        else:
+            identifiers.append((1, ident))
+    return (major, minor, patch, 0, tuple(identifiers))
+
+
+def parse_existing_version(path: Path) -> str | None:
+    """Read the declared version from an existing Formula or Cask file, or None if absent."""
+    if not path.exists() and not path.is_symlink():
+        return None
+    require(not path.is_symlink() and path.is_file(), f"invalid existing tap file: {path}")
+    matches: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        match = RUBY_VERSION_LINE_RE.match(line)
+        if match is not None:
+            matches.append(match.group(1) if match.group(1) is not None else match.group(2))
+    require(
+        len(matches) == 1,
+        f"expected exactly one version declaration in {path}, found {len(matches)}",
+    )
+    parse_semver(matches[0])
+    return matches[0]
+
+
+def should_update(existing_path: Path, version: str) -> tuple[bool, str | None]:
+    """Return whether version may replace existing_path without downgrading SemVer."""
+    target = parse_semver(version)
+    existing_version = parse_existing_version(existing_path)
+    if existing_version is None:
+        return True, None
+    return target >= parse_semver(existing_version), existing_version
 
 
 def ruby_string(value: str) -> str:
@@ -278,8 +332,47 @@ def generate_tap(
     return formula_path, cask_path
 
 
+def _main_should_update(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="homebrew_tap.py should-update",
+        description="Check whether a target version may update an existing Homebrew formula or cask.",
+    )
+    parser.add_argument(
+        "--existing",
+        type=Path,
+        required=True,
+        help="Path to an existing Formula/sparkles.rb or Casks/sparkles.rb file",
+    )
+    parser.add_argument(
+        "--version",
+        required=True,
+        help="Candidate release version without leading v (for example 0.1.0 or 0.1.0-rc.1)",
+    )
+    args = parser.parse_args(argv)
+    try:
+        allowed, existing_version = should_update(args.existing, args.version)
+    except (OSError, ValueError) as error:
+        print(f"homebrew-tap: {error}", file=sys.stderr)
+        return 1
+    if not allowed:
+        print(
+            f"homebrew-tap: refusing downgrade of {args.existing} "
+            f"from {existing_version} to {args.version}",
+            file=sys.stderr,
+        )
+        return DOWNGRADE_EXIT_CODE
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "should-update":
+        return _main_should_update(raw_argv[1:])
+
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Subcommands: use 'should-update --existing <file> --version <ver>' to guard against downgrades.",
+    )
     parser.add_argument("--version", required=True, help="Release version without leading v (for example 0.1.0)")
     parser.add_argument("--tag", required=True, help="Release tag (for example v0.1.0 or v0.1.0-rc.1)")
     parser.add_argument("--repo", default=DEFAULT_REPO, help="GitHub owner/repository")
@@ -302,7 +395,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Generate only Casks/sparkles.rb from a checksums file containing the macOS desktop .dmg",
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     try:
         generate_tap(
             version=args.version,

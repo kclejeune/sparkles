@@ -296,6 +296,141 @@ class HomebrewTapTests(unittest.TestCase):
         notes = server_preflight.release_notes(rc_root, "v0.1.0-rc.1")
         self.assertIn("Initial RC.", notes)
 
+    def test_rc_macos_dmg_naming_and_cask_generation(self) -> None:
+        metadata = homebrew_tap.load_tauri_metadata(ROOT / "desktop/src-tauri/tauri.conf.json")
+        self.assertEqual(metadata["product_name"], "Sparkles")
+        self.assertEqual(
+            homebrew_tap.cask_asset_name("0.1.0-rc.1", metadata["product_name"]),
+            "Sparkles_0.1.0-rc.1_aarch64.dmg",
+        )
+        checksums, digest = self.write_dmg_checksum("0.1.0-rc.1")
+        out = self.work / "rc-cask-only"
+        rc = homebrew_tap.main([
+            "--version", "0.1.0-rc.1",
+            "--tag", "v0.1.0-rc.1",
+            "--repo", "kclejeune/sparkles",
+            "--checksums", str(checksums),
+            "--cask-only",
+            "--out", str(out),
+        ])
+        self.assertEqual(rc, 0)
+        cask_path = out / "Casks" / "sparkles.rb"
+        self.assertTrue(cask_path.is_file())
+        cask = cask_path.read_text(encoding="utf-8")
+        self.assertIn('version "0.1.0-rc.1"', cask)
+        self.assertIn(f'sha256 "{digest}"', cask)
+        self.assertIn(
+            'url "https://github.com/kclejeune/sparkles/releases/download/v0.1.0-rc.1/Sparkles_0.1.0-rc.1_aarch64.dmg"',
+            cask,
+        )
+        self.assert_valid_ruby_syntax(cask_path)
+
+    def test_semver_ordering_and_should_update_protection(self) -> None:
+        ordered = [
+            "0.1.0-alpha.1",
+            "0.1.0-alpha.beta",
+            "0.1.0-beta",
+            "0.1.0-beta.2",
+            "0.1.0-beta.11",
+            "0.1.0-rc.1",
+            "0.1.0-rc.2",
+            "0.1.0-rc.10",
+            "0.1.0",
+            "0.1.1-rc.1",
+            "0.1.1",
+            "0.2.0",
+            "1.0.0",
+        ]
+        parsed = [homebrew_tap.parse_semver(v) for v in ordered]
+        self.assertEqual(parsed, sorted(parsed))
+        for earlier, later in zip(parsed, parsed[1:]):
+            self.assertLess(earlier, later)
+
+        for bad in ("v0.1.0", "01.0.0", "0.1.0-", "0.1.0-rc.01", "0.1.0-rc..1", "0.1.0+build"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                homebrew_tap.parse_semver(bad)
+
+        tap_dir = self.work / "existing-tap"
+        formula_path = tap_dir / "Formula" / "sparkles.rb"
+        cask_path = tap_dir / "Casks" / "sparkles.rb"
+
+        # Absent tap files always permit initial creation.
+        for target_path in (formula_path, cask_path):
+            self.assertEqual(
+                homebrew_tap.main(["should-update", "--existing", str(target_path), "--version", "0.1.0-rc.1"]),
+                0,
+            )
+
+        # Upgrade chain: 0.1.0-rc.1 -> 0.1.0-rc.2 -> 0.1.0 -> 0.1.1, plus same-version refresh.
+        progression = ("0.1.0-rc.1", "0.1.0-rc.2", "0.1.0", "0.1.1")
+        for version in progression:
+            checksums, _ = self.write_server_preflight_manifest(version, include_dmg=True)
+            for target_path in (formula_path, cask_path):
+                with self.subTest(upgrade=version, path=target_path.name):
+                    self.assertEqual(
+                        homebrew_tap.main(["should-update", "--existing", str(target_path), "--version", version]),
+                        0,
+                    )
+            homebrew_tap.generate_tap(
+                version=version,
+                tag=f"v{version}",
+                repo="kclejeune/sparkles",
+                checksums_path=checksums,
+                out_dir=tap_dir,
+            )
+            for target_path in (formula_path, cask_path):
+                with self.subTest(refresh=version, path=target_path.name):
+                    self.assertEqual(
+                        homebrew_tap.main(["should-update", "--existing", str(target_path), "--version", version]),
+                        0,
+                    )
+
+        # Downgrade refusals: 0.1.1 -> 0.1.0, 0.1.0 -> 0.1.0-rc.1, and RC downgrades.
+        downgrades = (
+            ("0.1.1", "0.1.0"),
+            ("0.1.0", "0.1.0-rc.1"),
+            ("0.1.0-rc.2", "0.1.0-rc.1"),
+            ("0.1.0-rc.10", "0.1.0-rc.2"),
+        )
+        for existing_ver, candidate_ver in downgrades:
+            checksums, _ = self.write_server_preflight_manifest(existing_ver, include_dmg=True)
+            case_dir = self.work / f"downgrade-{existing_ver}-to-{candidate_ver}"
+            f_path, c_path = homebrew_tap.generate_tap(
+                version=existing_ver,
+                tag=f"v{existing_ver}",
+                repo="kclejeune/sparkles",
+                checksums_path=checksums,
+                out_dir=case_dir,
+            )
+            for target_path in (f_path, c_path):
+                with self.subTest(existing=existing_ver, candidate=candidate_ver, path=target_path.name):
+                    self.assertEqual(
+                        homebrew_tap.main([
+                            "should-update",
+                            "--existing", str(target_path),
+                            "--version", candidate_ver,
+                        ]),
+                        homebrew_tap.DOWNGRADE_EXIT_CODE,
+                    )
+
+        # Malformed existing files or bad version inputs return error exit code 1 (not downgrade exit code 3).
+        no_version = self.work / "no-version.rb"
+        no_version.write_text('cask "sparkles" do\nend\n', encoding="utf-8")
+        self.assertEqual(
+            homebrew_tap.main(["should-update", "--existing", str(no_version), "--version", "0.1.0"]),
+            1,
+        )
+        dup_version = self.work / "dup-version.rb"
+        dup_version.write_text('cask "sparkles" do\n  version "0.1.0"\n  version "0.2.0"\nend\n', encoding="utf-8")
+        self.assertEqual(
+            homebrew_tap.main(["should-update", "--existing", str(dup_version), "--version", "0.3.0"]),
+            1,
+        )
+        self.assertEqual(
+            homebrew_tap.main(["should-update", "--existing", str(formula_path), "--version", "v0.2.0"]),
+            1,
+        )
+
     def test_workflow_gating_and_credential_isolation(self) -> None:
         release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         smoke = (ROOT / ".github/workflows/release-smoke.yml").read_text(encoding="utf-8")
@@ -319,14 +454,54 @@ class HomebrewTapTests(unittest.TestCase):
             tap_block.index("--out tap-staging"),
             tap_block.index("repository: kclejeune/homebrew-tap"),
         )
+        self.assertIn("for attempt in 1 2 3; do", tap_block)
+        self.assertIn("git fetch --depth=1 origin main", tap_block)
+        self.assertIn("git reset --hard FETCH_HEAD", tap_block)
+        self.assertIn("homebrew_tap.py should-update --existing Formula/sparkles.rb", tap_block)
+        self.assertIn("homebrew_tap.py should-update --existing Casks/sparkles.rb", tap_block)
+        self.assertLess(
+            tap_block.index("for attempt in 1 2 3; do"),
+            tap_block.index("homebrew_tap.py should-update --existing Formula/sparkles.rb"),
+        )
+        self.assertLess(
+            tap_block.index("homebrew_tap.py should-update --existing Formula/sparkles.rb"),
+            tap_block.index("cp ../tap-staging/Formula/sparkles.rb Formula/sparkles.rb"),
+        )
+        self.assertLess(
+            tap_block.index("homebrew_tap.py should-update --existing Casks/sparkles.rb"),
+            tap_block.index("cp ../tap-staging/Casks/sparkles.rb Casks/sparkles.rb"),
+        )
 
         self.assertIn("release:\n    types: [published]", desktop)
+        macos_block = desktop.split("\n  bundle-macos:\n", 1)[1].split("\n  bundle:\n", 1)[0]
+        other_bundle_block = desktop.split("\n  bundle:\n", 1)[1].split("\n  publish-cask:\n", 1)[0]
         cask_block = desktop.split("\n  publish-cask:\n", 1)[1]
-        self.assertIn("needs: bundle", cask_block)
+
+        self.assertIn("runs-on: macos-latest", macos_block)
+        self.assertIn('--config "{\\"version\\":\\"$version\\"}"', macos_block)
+        self.assertIn("Sparkles_${version}_aarch64.dmg", macos_block)
+        self.assertIn("os: [ubuntu-24.04, windows-latest]", other_bundle_block)
+        self.assertNotIn("macos-latest", other_bundle_block)
+        self.assertNotIn("--config", other_bundle_block)
+
+        self.assertIn("needs: bundle-macos", cask_block)
+        self.assertNotIn("needs: bundle\n", cask_block)
         self.assertIn("--cask-only", cask_block)
         self.assertLess(
             cask_block.index("--out tap-staging"),
             cask_block.index("repository: kclejeune/homebrew-tap"),
+        )
+        self.assertIn("for attempt in 1 2 3; do", cask_block)
+        self.assertIn("git fetch --depth=1 origin main", cask_block)
+        self.assertIn("git reset --hard FETCH_HEAD", cask_block)
+        self.assertIn("homebrew_tap.py should-update --existing Casks/sparkles.rb", cask_block)
+        self.assertLess(
+            cask_block.index("for attempt in 1 2 3; do"),
+            cask_block.index("homebrew_tap.py should-update --existing Casks/sparkles.rb"),
+        )
+        self.assertLess(
+            cask_block.index("homebrew_tap.py should-update --existing Casks/sparkles.rb"),
+            cask_block.index("cp ../tap-staging/Casks/sparkles.rb Casks/sparkles.rb"),
         )
 
 
