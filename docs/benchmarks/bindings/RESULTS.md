@@ -41,8 +41,8 @@ On 4 threads on quiet `forge` (1.05M triples, each operation in its own read tra
 Sparkles reaches 2.37M `contains`/s (2.49M at 6T vs TDB2 614k and TIM 393k), 1.08M
 `getProperty`/s (1.45M at 6T vs TDB2 586k and TIM 370k), 590k `find`/s (853k at 6T vs
 TDB2 584k and TIM 355k), and 45.0k `ASK`/s (51.3k at 6T vs TDB2 50.8k and TIM 50.0k).
-Single-thread JNI point-operation medians (µs, retained from the prior in-memory dataset
-micro-benchmark):
+Single-thread JNI point-operation medians (µs, retained from the prior `atlas` 105k-triple
+in-memory dataset micro-benchmark):
 
 | Operation, µs | Sparkles | TDB2 | TIM |
 |---|---:|---:|---:|
@@ -58,24 +58,28 @@ micro-benchmark):
 
 Native API vs `pyoxigraph` 0.5.11 and `rdflib` 7.6.0 on Sparkles on quiet `forge`
 (1,052,807 triples). `rdflib` Memory was excluded from multi-round timing at 1.05M triples
-because a single round exceeds 30 minutes (`minus` timed out and `knows-reach` raised
-`RecursionError` in the 11-engine answer check):
+because a single round exceeds 30 minutes, so untimed cells appear as unavailable (`—`):
 
 | Case, ms | sparkles | pyoxigraph | rdflib on Sparkles | rdflib Memory |
 |---|---:|---:|---:|---:|
-| Load the N-Triples file (s) | **0.34** | 1.55 | 16.36 | timeout |
-| `count-all` | **0.068** | 150.0 | 0.357 | timeout |
-| `star-join` | **10.3** | 99.6 | 36.8 | timeout |
-| `two-hop-count` | **0.749** | 342.0 | 15.0 | timeout |
-| `group-avg` | **2.603** | 80.7 ‡ | 7.991 | timeout |
-| `order-by-full` | **245.9** | 591.7 | 911.0 | timeout |
-| `export-500k` | **777.4** | 1,496 | 4,372 | timeout |
-| `knows-reach` | **9.891** | 104.8 | 97.5 | error |
-| `star-lookup` | 0.359 | **0.295 ‡** | 1.121 | timeout |
-| `values-star` | 0.198 | **0.137** | 0.725 | timeout |
-| `employee-docs` | 0.216 | **0.141** | 0.861 | timeout |
+| Load the N-Triples file (s) | **0.34** | 1.55 | 16.36 | — * |
+| `count-all` | **0.068** | 150.0 | 0.357 | — * |
+| `star-join` | **10.3** | 99.6 | 36.8 | — * |
+| `two-hop-count` | **0.749** | 342.0 | 15.0 | — * |
+| `group-avg` | **2.603** | 80.7 ‡ | 7.991 | — * |
+| `order-by-full` | **245.9** | 591.7 | 911.0 | — * |
+| `export-500k` | **777.4** | 1,496 | 4,372 | — * |
+| `knows-reach` | **9.891** | 104.8 | 97.5 | error * |
+| `star-lookup` | 0.359 | **0.295 ‡** | 1.121 | — * |
+| `values-star` | 0.198 | **0.137** | 0.725 | — * |
+| `employee-docs` | 0.216 | **0.141** | 0.861 | — * |
 | Peak RSS, load process (MiB) | **374** | 417 | 726 | — |
 | Peak RSS, read process (MiB) | **392** | 438 | 880 | — |
+
+`*` `rdflib` Memory was excluded from multi-round timing at 1.05M triples because one round
+exceeds 30 minutes; during the 11-engine answer verification, only `minus` (outside the
+timed subset above) timed out and `knows-reach` raised `RecursionError`
+([record.json](runs/2026-12-28-forge-27b2cd3/record.json)).
 
 ### Node.js
 

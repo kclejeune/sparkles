@@ -18,7 +18,7 @@ cover queries each engine completes.
 | Lowest native endpoint mean | 27 of 28 queries (Fluree leads `star-lookup` 3.7 vs 3.9 ms, within 6%) | 28 of 28 queries |
 | Clear losses | none | none |
 | Ties within 10% | Fluree on `count-all`, `distinct-obj`, `star-lookup` and `employee-docs`, Oxigraph on `path-plus` | Fluree on `count-all` and `distinct-obj`, Oxigraph on `path-plus` and `values-star` |
-| Against QLever | Faster on 28 of 28, median 3.0× | Faster on 28 of 28, median 5.5× |
+| Against QLever | Faster on 28 of 28, median 2.9× | Faster on 28 of 28, median 5.8× |
 | Against Fluree | Lower or tied native endpoint mean on 28 of 28; encoding differs | 13 of 27 timings have checked answers. `count-all` and `distinct-obj` are within 10%. |
 | Against Fuseki | Faster on all 28 completed | Faster on all 28 completed |
 | Against Oxigraph | Faster on all 28, median 32× | Faster on all 28, median 152× |

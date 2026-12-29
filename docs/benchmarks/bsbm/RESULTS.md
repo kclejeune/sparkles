@@ -8,7 +8,7 @@ description: Published Sparkles results for the BSBM Explore and Business Intell
 
 ## Comparison summary
 
-BSBM (Berlin SPARQL Benchmark) simulates e-commerce product search (Explore) and analytical aggregation (Business Intelligence) under single and concurrent clients. At 10M triples, Sparkles holds the lowest median on nine of ten ranked Explore templates (tying Oxigraph on `q7` within 1%) and reaches 814,819 standard QMpH and 918,784 SELECT-only QMpH at 16 clients. On BI templates (build `eeff6c3`), Sparkles leads seven of eight templates (`q1`, `q2`, `q4`, `q5`, `q6`, `q7` and `q8`), while QLever leads `q3` (27.62 vs 34.18 ms). Fluree's Explore and BI driver throughput stays unranked because its fixed-instance answers disagree (`q8`, `q11`, `q12` in Explore and `q2`, `q3`, `q8` in BI). No engine completed a qualified BI driver run.
+BSBM (Berlin SPARQL Benchmark) simulates e-commerce product search (Explore) and analytical aggregation (Business Intelligence) under single and concurrent clients. At 10M triples, Sparkles holds the lowest median on nine of ten ranked Explore templates (tying Oxigraph on `q7` within 1%) and reaches 814,819 standard QMpH and 918,784 SELECT-only QMpH at 16 clients. On BI templates (build `eeff6c3`), Sparkles leads seven of eight templates (`q1`, `q2`, `q4`, `q5`, `q6`, `q7` and `q8`), while QLever leads `q3` (27.62 vs 34.18 ms). Fluree's Explore and BI driver throughput stays unranked because its fixed-instance answers disagree (`q8`, `q11`, `q12` in Explore and `q2`, `q3`, `q8` in BI). On the 500-mix BI driver on build `eeff6c3` without a cgroup cap, Sparkles reaches 4,779.96 QMpH at 4 clients and 6,496.83 QMpH at 16 clients while the 1-client run completes 443 measured mixes before the 1,800 s wall budget, and no qualified peer completed the BI driver for result-count cross-comparison.
 
 ## BSBM
 
@@ -86,23 +86,30 @@ on two `q7` instances.
   (QLever 27.62 ms); earlier paired `q3` placement runs remain archived under
   [placement study](runs/2026-11-02-hybrid-placement-forge/README.md).
 
-BI driver throughput (generated parameters, 1,800 s wall budget):
+BI driver throughput (generated parameters, 50 warm-up and 500 measured mixes, 1,800 s wall budget):
 
 | BI QMpH | Clients | Sparkles | Jena | QLever | Fluree | Oxigraph |
 |---|---:|---:|---:|---:|---:|---:|
 | Standard mix | 1 | timeout * | timeout | error | timeout | timeout |
-| Standard mix | 4 | error | timeout | error | 2,174 † | timeout |
-| Standard mix | 16 | error | timeout | error | 3,143 † | timeout |
+| Standard mix | 4 | 4,779.96 * | timeout | error | 2,174 † | timeout |
+| Standard mix | 16 | 6,496.83 * | timeout | error | 3,143 † | timeout |
 
-- In the baseline run, Sparkles hit the 5.2 GiB query pool cap on `q4` (1 and 4 clients)
-  and admission wait at 16 clients. The current engine streams that `q4` instance in
-  15.1 s at 282 MB peak RSS.
-- A 1-client retry (`*`) hit Sparkles' 200M intermediate row cap on a generated `q6`
-  (200,003,584 rows). Raising the cap to `--max-rows 1000000000` completed that query, but
-  the 500-mix driver still timed out at 1,800 s after 218 mixes ([receipt](runs/2026-10-25-error-recovery-forge/validation.json)).
+- On `eeff6c3` (`*`, quiet `forge` with default server flags and no cgroup memory cap),
+  Sparkles completed all 500 measured BI mixes with zero query timeouts at 4 clients
+  (4,779.96 QMpH in 376.6 s) and 16 clients (6,496.83 QMpH in 277.1 s). The 1-client run
+  completed 50 warm-up mixes and 443 measured mixes before hitting the 1,800 s wall budget.
+  These Sparkles driver cells stay unranked against peers because no qualified peer
+  completed the BI driver for generated-parameter result-count cross-comparison and the
+  `eeff6c3` run did not enforce the 12 GiB cgroup cap
+  ([bi-record.json](runs/2026-12-29-forge-eeff6c3/bi-record.json)).
+- In the earlier 12 GiB baseline (`6699f27d`), Sparkles hit the 5.2 GiB query pool cap on
+  `q4` at 1 and 4 clients and admission wait at 16 clients. A 1-client retry (`6b7f32ce`)
+  with `--max-rows 1000000000` still timed out at 1,800 s after 218 mixes
+  ([receipt](runs/2026-10-25-error-recovery-forge/validation.json)).
 - Fluree's 4- and 16-client QMpH values stay unranked because no peer completed for
   result-count comparison and its fixed `q2`, `q3` and `q8` answers disagree. See the
-  [recovery inventory](../2026-10-25-query-error-recovery-inventory.json) for full cell status.
+  [recovery inventory](../2026-10-25-query-error-recovery-inventory.json) for full baseline
+  cell status.
 
 ## Run environment
 

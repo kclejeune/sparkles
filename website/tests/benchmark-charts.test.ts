@@ -196,6 +196,14 @@ describe("benchmark-charts extraction", () => {
     const elOre298 = allElCharts.find((c) => c.id === "el-ore298-total")!;
     assert.equal(elOre298.bars.find((b) => b.label === "Sparkles (4T)")!.value, 70);
     assert.equal(elOre298.bars.find((b) => b.label === "Sparkles (1T)")!.value, 92.8);
+    assert.match(elOre298.subtitle, /build 27b2cd3/);
+    assert.doesNotMatch(elOre298.subtitle, /c02d0ffd8/);
+
+    const elOre298Med = allElCharts.find((c) => c.id === "el-ore298-median")!;
+    assert.equal(elOre298Med.headline, "36.12 ms");
+    assert.equal(elOre298Med.badge, "36.12 ms (1T) · 45.53 ms (4T)");
+    assert.equal(elOre298Med.bars.find((b) => b.label === "Sparkles (1T)")!.value, 36.12);
+    assert.equal(elOre298Med.bars.find((b) => b.label === "Sparkles (4T)")!.value, 45.53);
 
     const elGo = allElCharts.find((c) => c.id === "el-elk-go")!;
     assert.equal(elGo.scale, "log");
@@ -386,6 +394,18 @@ describe("benchmark-charts extraction", () => {
     assert.equal(jvmStar.bars.find((b) => b.label === "Jena TIM")!.value, 0.452);
     assert.equal(jvmStar.bars.find((b) => b.label === "Sparkles (disk)")!.value, 0.832);
     assert.match(jvmStar.badge!, /above Jena TIM/);
+
+    const jvmPerCall = bindCharts.find((c) => c.id === "bind-jvm-percall")!;
+    assert.match(jvmPerCall.subtitle, /Atlas \(105k triples, 1T\)/);
+    assert.equal(jvmPerCall.badge, "Atlas · 105k triples · 1T");
+    assert.match(jvmPerCall.caption!, /Atlas \(105k triples\).*Forge \(1\.05M triples, 4T\)/);
+
+    const pyStar = bindCharts.find((c) => c.id === "bind-py-star")!;
+    const rdflibMem = pyStar.bars.find((b) => b.label === "rdflib Memory")!;
+    assert.equal(rdflibMem.missing, true);
+    assert.equal(rdflibMem.display, "—");
+    const pyKnows = bindCharts.find((c) => c.id === "bind-py-knows")!;
+    assert.equal(pyKnows.bars.find((b) => b.label === "rdflib Memory")!.display, "error");
   });
 
   test("restores graph weighted pair searches and reasoning incremental panels", () => {
