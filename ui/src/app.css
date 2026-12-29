@@ -645,6 +645,12 @@
     background-size: 4px 4px;
     background-repeat: no-repeat;
   }
+  /* a list box shows its options, so it has no arrow and grows with them */
+  .select[multiple] {
+    height: auto;
+    padding-right: var(--sp-2);
+    background-image: none;
+  }
   /* the small controls sit in a row of .btn.sm at the same height */
   .input.sm,
   .select.sm {
@@ -1595,13 +1601,13 @@
     scrollbar-width: none;
   }
   /* off-screen tabs fade out at the strip's edge (lib/tabstrip.ts sets the attributes) */
-  .tabs[data-more-end] {
+  :is(.tabs, [data-slot='tabs-list'])[data-more-end] {
     mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent);
   }
-  .tabs[data-more-start] {
+  :is(.tabs, [data-slot='tabs-list'])[data-more-start] {
     mask-image: linear-gradient(to left, #000 calc(100% - 32px), transparent);
   }
-  .tabs[data-more-start][data-more-end] {
+  :is(.tabs, [data-slot='tabs-list'])[data-more-start][data-more-end] {
     mask-image: linear-gradient(
       to right,
       transparent,

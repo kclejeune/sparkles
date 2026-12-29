@@ -14,6 +14,7 @@ import {
   buildDerivationFlow,
   buildJustificationFlow,
   computeActivePath,
+  fitFlowGraph,
   flowToMermaid,
   layoutFlowGraph,
   wrapLabel,
@@ -580,6 +581,31 @@ it('bounds every wrapped SVG text line and long badge while keeping full text in
   expect(renderedBadge.endsWith('…')).toBe(true);
   expect(assertedNode.querySelector('title')?.textContent).toContain(longGraph);
   expect(assertedNode.getAttribute('aria-label')).toContain('long-subject');
+});
+
+it('lays a short proof out for a narrow box without cutting its labels', () => {
+  // Explore's side panel is 380 px wide and leaves about 330 for the picture
+  const graph = buildDerivationFlow(chain(), 'plain', prefixes);
+  const wide = layoutFlowGraph(graph);
+  expect(wide.width).toBeGreaterThan(330);
+  const narrow = fitFlowGraph(graph, 330);
+  // at most a few percent of scaling, so the 11 px labels stay readable
+  expect(330 / narrow.width).toBeGreaterThan(0.9);
+  for (const node of narrow.nodes) {
+    expect(node.x).toBeGreaterThanOrEqual(0);
+    expect(node.x + node.width).toBeLessThanOrEqual(narrow.width);
+    expect(node.lines.join(' ')).toBe(node.label);
+    expect(node.badgeText).toBe(node.badge);
+  }
+  // a box with room, or one that is not measured yet, has the wide layout
+  expect(fitFlowGraph(graph, wide.width)).toEqual(wide);
+  expect(fitFlowGraph(graph, 0)).toEqual(wide);
+});
+
+it('breaks a long IRI over lines in the narrow layout', () => {
+  const lines = wrapLabel('<http://example.org/people/alice>', 20, 5, true);
+  expect(lines.join('')).toBe('<http://example.org/people/alice>');
+  for (const line of lines) expect(line.length).toBeLessThanOrEqual(20);
 });
 
 it('handles unavailable and rejected clipboard cleanly and cleans up timers on unmount', async () => {

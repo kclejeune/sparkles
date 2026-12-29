@@ -1191,14 +1191,16 @@ ex:PersonShape a sh:NodeShape ;
     }}
     class="tw:gap-sp-4"
   >
-    <Tabs.List variant="underline" aria-label="Dataset" class="tw:w-full">
-      {#each TABS as t (t.id)}
-        <Tabs.Trigger id="ds-tab-{t.id}" value={t.id}>
-          <Icon name={t.icon} size={14} />
-          {t.label}
-        </Tabs.Trigger>
-      {/each}
-    </Tabs.List>
+    <div class="ds-tabs">
+      <Tabs.List variant="underline" aria-label="Dataset" class="tw:w-full">
+        {#each TABS as t (t.id)}
+          <Tabs.Trigger id="ds-tab-{t.id}" value={t.id}>
+            <span class="tab-icon"><Icon name={t.icon} size={14} /></span>
+            {t.label}
+          </Tabs.Trigger>
+        {/each}
+      </Tabs.List>
+    </div>
 
     <Tabs.Content value="settings" id="ds-panel-settings">
       {#if tab === 'settings'}
@@ -1572,7 +1574,7 @@ ex:PersonShape a sh:NodeShape ;
                               >{/if}
                           </td>
                           <td class="num">{fmtInt(g.quads)}</td>
-                          {#if !revision}<td
+                          {#if !revision}<td class="tw:whitespace-nowrap"
                               ><a
                                 download
                                 href={headUrl(target, g.name)}
@@ -2836,6 +2838,25 @@ ex:PersonShape a sh:NodeShape ;
     height: 100%;
     background: var(--spark);
     transition: width 0.2s;
+  }
+  /* a row too narrow for every tab drops the icons before it scrolls */
+  .ds-tabs {
+    container: dataset-tabs / inline-size;
+    min-width: 0;
+  }
+  @container dataset-tabs (max-width: 1099px) {
+    .tab-icon {
+      display: none;
+    }
+    .ds-tabs :global([data-slot='tabs-trigger']) {
+      padding-inline: var(--sp-2);
+    }
+  }
+  /* a stacked row (lib/tables.ts) gives the name a line of its own */
+  :global(table[data-stack]) .gname {
+    max-width: none;
+    width: auto;
+    white-space: normal;
   }
   .gname {
     max-width: 0;

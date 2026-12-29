@@ -64,6 +64,7 @@
     outline: 2px solid var(--focus-ring);
   }
   .chip {
+    white-space: nowrap;
     display: inline-block;
     margin-right: 4px;
     padding: 0 6px;

@@ -140,8 +140,7 @@
   <section class="panel" aria-labelledby="backups-h">
     <div class="panel-head">
       <h2 id="backups-h">
-        Backups{#if branch}
-          of main{/if}
+        Backups{#if branch}{' '}of main{/if}
       </h2>
       {#if list.length}<span class="faint">{list.length}</span>{/if}
       <span class="spacer"></span>

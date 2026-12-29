@@ -665,9 +665,9 @@
             </ul>
             {#if f.other || f.missing}
               <p class="faint small">
-                {#if f.other}{fmtInt(f.other)} with other values{/if}{#if f.other && f.missing}
-                  ·
-                {/if}{#if f.missing}{fmtInt(f.missing)} without{/if}
+                {#if f.other}{fmtInt(f.other)} with other values{/if}{#if f.other && f.missing}{' · '}{/if}{#if f.missing}{fmtInt(
+                    f.missing,
+                  )} without{/if}
               </p>
             {/if}
           {/if}

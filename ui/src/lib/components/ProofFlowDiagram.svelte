@@ -11,8 +11,8 @@
     buildDerivationFlow,
     buildJustificationFlow,
     computeActivePath,
+    fitFlowGraph,
     flowToMermaid,
-    layoutFlowGraph,
     type DerivationFlowOptions,
     type JustificationFlowInput,
     type PositionedNode,
@@ -37,6 +37,9 @@
     onopen?: (iri: string) => void;
   } = $props();
 
+  /** A wide proof shrinks to this scale to fit its box, and scrolls in it beyond that. */
+  const MIN_SCALE = 0.6;
+
   const uid = $props.id();
   const arrowId = `flow-arrow-${uid}`;
   const arrowActiveId = `flow-arrow-active-${uid}`;
@@ -50,7 +53,9 @@
         ? buildDerivationFlow(tree, syntax, prefixes, { missingLabel: missing, ...flowOptions })
         : { nodes: [], edges: [], summary: 'Empty proof flow.' },
   );
-  const layout = $derived(layoutFlowGraph(graph));
+  /** The width the picture has, inside the canvas's padding. 0 until it is measured. */
+  let room = $state(0);
+  const layout = $derived(fitFlowGraph(graph, room));
   const mermaid = $derived(flowToMermaid(graph));
 
   let hoveredId = $state<string | null>(null);
@@ -189,8 +194,10 @@
   </div>
 
   <div class="flow-canvas">
+    <div class="flow-room" bind:clientWidth={room}></div>
     <svg
       class="flow-svg"
+      style:min-width={`${Math.round(layout.width * MIN_SCALE)}px`}
       viewBox={`0 0 ${layout.width} ${layout.height}`}
       width={layout.width}
       height={layout.height}
@@ -331,7 +338,12 @@
     font-size: var(--fs-xs);
     color: var(--text-2);
   }
+  .flow-toolbar > .btn {
+    flex: none;
+  }
+  /* the hint wraps beside the button before the button goes to a line of its own */
   .flow-hint {
+    flex: 1 1 160px;
     display: inline-flex;
     flex-wrap: wrap;
     align-items: center;

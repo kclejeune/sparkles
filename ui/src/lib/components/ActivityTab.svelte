@@ -162,8 +162,8 @@
                           class="bad">{r.retention.error}</span
                         >{:else if r.retention.deleted.length}deleted <span class="mono"
                           >{r.retention.deleted.join(', ')}</span
-                        >{:else}nothing to delete{/if}{#if r.gc}
-                        · garbage collection in task {r.gc.task}{/if}
+                        >{:else}nothing to delete{/if}{#if r.gc}{' '}· garbage collection in task {r
+                          .gc.task}{/if}
                     </p>
                   </td>
                 </tr>

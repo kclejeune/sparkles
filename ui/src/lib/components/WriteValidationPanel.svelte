@@ -176,8 +176,8 @@
       <p class="faint">This server does not support write-time validation.</p>
     {:else if loaded.kind === 'off'}
       <p class="faint">
-        Writes are not validated.{#if canEdit}
-          Configure validation to warn about or reject invalid writes.{/if}
+        Writes are not validated.{#if canEdit}{' '}Configure validation to warn about or reject
+          invalid writes.{/if}
       </p>
     {:else if combined}
       <dl class="facts">

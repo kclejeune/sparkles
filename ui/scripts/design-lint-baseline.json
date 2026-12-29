@@ -3,7 +3,7 @@
   "totals": {
     "known-breakpoint": 32,
     "no-literal-style": 1899,
-    "no-raw-control": 44,
+    "no-raw-control": 43,
     "primary-is-action": 5,
     "shortcut-registry": 4
   },
@@ -160,8 +160,7 @@
     },
     "src/lib/components/CommunitiesPanel.svelte": {
       "known-breakpoint": 1,
-      "no-literal-style": 13,
-      "no-raw-control": 1
+      "no-literal-style": 13
     },
     "src/lib/components/CommunityControls.svelte": {
       "no-literal-style": 3

@@ -566,11 +566,22 @@ export function truncateText(text: string, maxChars: number): string {
 }
 
 /** Wrap text into at most `maxLines` lines, each strictly bounded to `maxChars` characters. */
-export function wrapLabel(text: string, maxChars: number, maxLines: number): string[] {
+export function wrapLabel(
+  text: string,
+  maxChars: number,
+  maxLines: number,
+  breakWords = false,
+): string[] {
   const clean = text.replace(/\s+/g, ' ').trim();
   if (maxChars <= 0 || maxLines <= 0) return [''];
   if (clean.length <= maxChars) return [clean];
-  const words = clean.split(' ');
+  const words = clean
+    .split(' ')
+    .flatMap((w) =>
+      breakWords && w.length > maxChars
+        ? (w.match(new RegExp(`.{1,${maxChars}}`, 'gu')) ?? [w])
+        : [w],
+    );
   const lines: string[] = [];
   let cur = '';
   let overflowed = false;
@@ -617,10 +628,42 @@ export function wrapLabel(text: string, maxChars: number, maxLines: number): str
   return lines.length ? lines : [''];
 }
 
+/**
+ * The sizes of a diagram. A narrow one, such as Explore's side panel holds, puts the same
+ * labels on more and shorter lines, so that two premises side by side need no scaling.
+ */
+const FLOW_SIZES = {
+  wide: {
+    minTotal: 320,
+    padX: 24,
+    gapX: 20,
+    rule: { chars: 28, badge: 28, lines: 2, min: 144, max: 240 },
+    fact: { chars: 34, badge: 34, lines: 3, min: 176, max: 280 },
+  },
+  narrow: {
+    minTotal: 240,
+    padX: 8,
+    gapX: 12,
+    rule: { chars: 20, badge: 20, lines: 3, min: 104, max: 160 },
+    fact: { chars: 20, badge: 24, lines: 5, min: 104, max: 160 },
+  },
+};
+
+/** The layout of `graph` for a box `available` px wide: the wide one unless only the narrow fits. */
+export function fitFlowGraph(graph: FlowGraph, available: number): FlowLayout {
+  const wide = layoutFlowGraph(graph);
+  if (available <= 0 || wide.width <= available) return wide;
+  return layoutFlowGraph(graph, 'narrow');
+}
+
 /** Deterministic layered DAG layout flowing top-to-bottom from premises to conclusion. */
-export function layoutFlowGraph(graph: FlowGraph): FlowLayout {
+export function layoutFlowGraph(
+  graph: FlowGraph,
+  size: keyof typeof FLOW_SIZES = 'wide',
+): FlowLayout {
+  const sizes = FLOW_SIZES[size];
   if (graph.nodes.length === 0) {
-    return { width: 320, height: 120, nodes: [], edges: [] };
+    return { width: sizes.minTotal, height: 120, nodes: [], edges: [] };
   }
 
   const byId = new Map(graph.nodes.map((n) => [n.id, n]));
@@ -664,6 +707,16 @@ export function layoutFlowGraph(graph: FlowGraph): FlowLayout {
     if (!visited.has(n.id)) layer.set(n.id, 0);
   }
 
+  // A narrow diagram draws each given fact just above the step that uses it, so that a chain
+  // of steps is as wide as one step. The wide one keeps all the given facts in one row.
+  if (size === 'narrow') {
+    for (const n of graph.nodes) {
+      const next = outgoing.get(n.id)!;
+      if (visited.has(n.id) && !incoming.get(n.id)!.length && next.length)
+        layer.set(n.id, Math.max(0, Math.min(...next.map((id) => layer.get(id) ?? 0)) - 1));
+    }
+  }
+
   const maxLayer = Math.max(0, ...layer.values());
   const layers: FlowNode[][] = Array.from({ length: maxLayer + 1 }, () => []);
   for (const n of graph.nodes) {
@@ -686,9 +739,9 @@ export function layoutFlowGraph(graph: FlowGraph): FlowLayout {
     row.forEach((n, i) => orderIndex.set(n.id, i));
   }
 
-  const PAD_X = 24;
+  const PAD_X = sizes.padX;
   const PAD_Y = 20;
-  const GAP_X = 20;
+  const GAP_X = sizes.gapX;
   const GAP_Y = 38;
   const LINE_H = 15;
 
@@ -698,14 +751,12 @@ export function layoutFlowGraph(graph: FlowGraph): FlowLayout {
   >();
   for (const n of graph.nodes) {
     const pill = n.kind === 'rule' || n.kind === 'builtin';
-    const maxChars = pill ? 28 : 34;
-    const maxLines = pill ? 2 : 3;
-    const badgeText = truncateText(n.badge, maxChars);
-    const lines = wrapLabel(n.label, maxChars, maxLines);
+    const box = pill ? sizes.rule : sizes.fact;
+    const badgeText = truncateText(n.badge, box.badge);
+    const lines = wrapLabel(n.label, box.chars, box.lines, size === 'narrow');
     const longest = Math.max(badgeText.length, ...lines.map((l) => l.length));
-    const width = pill
-      ? Math.max(144, Math.min(240, longest * 7 + 28))
-      : Math.max(176, Math.min(280, longest * 6.8 + 28));
+    const inset = size === 'narrow' ? 16 : 28;
+    const width = Math.max(box.min, Math.min(box.max, longest * (pill ? 7 : 6.8) + inset));
     const height = (pill ? 28 : 32) + lines.length * LINE_H;
     sized.set(n.id, { width, height, badgeText, lines, pill });
   }
@@ -715,7 +766,7 @@ export function layoutFlowGraph(graph: FlowGraph): FlowLayout {
       ? 0
       : row.reduce((sum, n) => sum + sized.get(n.id)!.width, 0) + (row.length - 1) * GAP_X,
   );
-  const totalWidth = Math.max(320, Math.max(...rowWidths) + PAD_X * 2);
+  const totalWidth = Math.max(sizes.minTotal, Math.max(...rowWidths) + PAD_X * 2);
 
   const positioned: PositionedNode[] = [];
   const posById = new Map<string, PositionedNode>();

@@ -59,8 +59,8 @@
   <div class="notice stale" role="status" data-phase={phase}>
     <span class="badge warn">Stale</span>
     <span
-      >Last read {fmtTime(new Date(at).toISOString())}.{#if error !== null}
-        The newest read failed: {errorMessage(error)}{/if}</span
+      >Last read {fmtTime(new Date(at).toISOString())}.{#if error !== null}{' '}The newest read
+        failed: {errorMessage(error)}{/if}</span
     >
     {@render retry()}
   </div>

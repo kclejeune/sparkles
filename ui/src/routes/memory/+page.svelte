@@ -321,8 +321,8 @@
       <p class="muted">
         Facts, sources and activity that agents recorded in {#if ds}<span class="mono"
             >{target}</span
-          >{#if graph || at}
-            · {graph ?? 'visible graphs'} · {at ?? 'head'}{/if}{:else}this dataset{/if}.
+          >{#if graph || at}{' '}· {graph ?? 'visible graphs'} · {at ?? 'head'}{/if}{:else}this
+          dataset{/if}.
       </p>
     </div>
   </header>
@@ -463,7 +463,9 @@
                 <tbody>
                   {#each agents.rows as r (v(r.agent))}
                     <tr>
-                      <td title={v(r.agent)}>{principalName(v(r.agent))}</td>
+                      <td class="tw:whitespace-nowrap" title={v(r.agent)}
+                        >{principalName(v(r.agent))}</td
+                      >
                       <td class="mono small">
                         {#each graphPrefixes(v(r.graphs).split(' ').filter(Boolean)) as g (g)}
                           <div>{g}</div>
@@ -649,6 +651,7 @@
   }
   .card-body {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--sp-2);
     align-content: start;
     min-width: 0;

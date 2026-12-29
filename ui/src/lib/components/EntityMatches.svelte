@@ -99,7 +99,7 @@
       const status = e instanceof api.ApiError ? e.status : 0;
       error =
         status === 404
-          ? 'Entity matching is not available on this server.'
+          ? UNAVAILABLE
           : status === 401 || status === 403
             ? NEEDS_ADMIN
             : api.errorMessage(e);
@@ -107,6 +107,7 @@
       if (owns()) loading = false;
     }
   }
+  const UNAVAILABLE = 'Entity matching is not available on this server.';
   const NEEDS_ADMIN = 'Reading the matching policies needs admin access to this dataset.';
 
   async function more() {
@@ -183,6 +184,8 @@
 <section class="matches" aria-label="Entity matches">
   {#if reader === null && (auth.error !== null || !auth.can(name, 'admin'))}
     <div class="error-box">{auth.error ?? NEEDS_ADMIN}</div>
+  {:else if error === UNAVAILABLE}
+    <p class="faint">{error}</p>
   {:else if error}
     <div class="error-box">{error}</div>
   {:else if loading && !page}

@@ -621,6 +621,18 @@ test('catalog search shows empty and error states with working Retry', async () 
   }
 });
 
+test('one configured registry is counted in the singular', async () => {
+  const close = await mountSources('http://localhost/ui/sources?view=registries', (s) => {
+    s.configuredRegistries = ['obo-foundry'];
+  });
+  try {
+    expect(document.body.textContent).toContain('1 configured registry');
+    expect(document.body.textContent).not.toContain('configured registries');
+  } finally {
+    await close();
+  }
+});
+
 test('external registry browser loads configured registries, previews candidates, paginates and handles errors', async () => {
   const close = await mountSources('http://localhost/ui/sources?view=registries');
   try {
@@ -632,6 +644,7 @@ test('external registry browser loads configured registries, previews candidates
     expect(optionValues).toEqual(['obo-foundry', 's3-mirror']);
     // First configured registry (sorted) is selected
     expect(select.value).toBe('obo-foundry');
+    expect(document.body.textContent).toContain('2 configured registries');
 
     // Search returns page 1 of 25 candidates (limit=21, displays 20)
     submitForm(form);

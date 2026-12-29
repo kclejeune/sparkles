@@ -1167,6 +1167,16 @@
     padding-top: 6px;
     padding-bottom: 6px;
   }
+  /* the toolbar's right side is as wide as its controls, which wrap on a narrow phone */
+  .ov-bar > .toolbar-end {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    min-width: 0;
+  }
+  .by .lbl {
+    white-space: nowrap;
+  }
   .crumbs {
     display: flex;
     align-items: center;

@@ -318,8 +318,9 @@
           {:else if matched.length === 0}
             No datasets match yet. Matching datasets created later are included.
           {:else}
-            Matches now: <span class="mono">{matched.join(', ')}</span>.{#if inMemory.length}
-              In-memory datasets are copied to a temporary file on disk before each backup:
+            Matches now: <span class="mono">{matched.join(', ')}</span
+            >.{#if inMemory.length}{' '}In-memory datasets are copied to a temporary file on disk
+              before each backup:
               <span class="mono">{inMemory.join(', ')}</span>.{/if}
           {/if}
         </p>

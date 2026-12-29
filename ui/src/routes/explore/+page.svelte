@@ -4011,7 +4011,7 @@
           </button>
         </div>
         <div class="schema-tools">
-          <div class="tabs" role="tablist">
+          <div class="tabs schema-tabs" role="tablist">
             <button
               class="tab"
               role="tab"
@@ -4357,8 +4357,7 @@
                     {valuesRange(p)} per instance · {objectKinds(
                       p,
                       short,
-                    )}{#if p.objectClasses.length}
-                      · → {p.objectClasses
+                    )}{#if p.objectClasses.length}{' '}· → {p.objectClasses
                         .slice(0, 3)
                         .map((k) => classLabel(k.class))
                         .join(', ')}{/if}
@@ -4919,12 +4918,28 @@
     min-width: 0;
     max-width: 100%;
   }
+  .schema-tabs {
+    flex: none;
+  }
   .schema-tools {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     padding: 0 12px;
     border-bottom: 1px solid var(--border);
+  }
+  /* on a phone the filter has a row of its own under the tabs */
+  @media (max-width: 760px) {
+    .schema-tools {
+      padding-bottom: var(--sp-2);
+    }
+    .schema-tools > .spacer {
+      display: none;
+    }
+    .schema-tools > .input.sm {
+      flex: 1 1 160px;
+    }
   }
   .input.sm {
     height: 26px;

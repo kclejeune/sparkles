@@ -6,7 +6,8 @@
     base: 'tw:inline-flex tw:min-w-0 tw:max-w-full tw:items-stretch tw:overflow-x-auto',
     variants: {
       variant: {
-        underline: 'tw:gap-sp-half tw:border-b tw:border-border',
+        // a fade marks the tabs off screen (lib/tabstrip.ts), as in `.tabs`
+        underline: 'tw:[scrollbar-width:none] tw:gap-sp-half tw:border-b tw:border-border',
         segmented:
           'tw:w-fit tw:gap-0.5 tw:rounded-md tw:border tw:border-border tw:bg-surface-2 tw:p-0.5',
       },

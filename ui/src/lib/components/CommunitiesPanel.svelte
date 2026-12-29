@@ -462,15 +462,15 @@
 
     {#if list && list.communities.length === 0 && !running}
       <p class="pad faint">
-        No communities yet.{#if canAdmin}
-          Build the reports to group the dataset's resources and summarize each group.{/if}
+        No communities yet.{#if canAdmin}{' '}Build the reports to group the dataset's resources and
+          summarize each group.{/if}
       </p>
     {:else if list}
       <div class="split" class:map={view === 'map'}>
         <nav class="tree" aria-label="Community hierarchy">
           <label class="filter">
             <span class="faint">Show</span>
-            <select class="input sm" bind:value={filter}>
+            <select class="select sm" bind:value={filter}>
               <option value="">every report</option>
               {#each gr.STATUSES as s (s)}<option value={s}>{s}</option>{/each}
             </select>

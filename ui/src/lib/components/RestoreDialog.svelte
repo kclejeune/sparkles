@@ -396,8 +396,7 @@
                     >{autoKeeps ? 'keeps the id' : 'a new id'}</strong
                   >.{:else if identity === 'new'}Starts a new lineage that records the backup as its
                   fork point. Commit numbers continue after {cur.commit.seq}.{:else}For disaster
-                  recovery. The restored dataset continues the same lineage.{/if}{#if keepWhy}
-                  {keepWhy}{/if}</span
+                  recovery. The restored dataset continues the same lineage.{/if}{#if keepWhy}{' '}{keepWhy}{/if}</span
               >
             </fieldset>
             <fieldset>

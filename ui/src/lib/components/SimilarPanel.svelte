@@ -161,8 +161,7 @@
     {:else if current}
       <span class="faint ctl" title={current.iri}
         >by <span class="mono">{displayIri(current.iri, prefixes)}</span
-        >{#if current.dimensions.length}
-          · {current.dimensions.join(', ')} dims{/if}</span
+        >{#if current.dimensions.length}{' '}· {current.dimensions.join(', ')} dims{/if}</span
       >
     {/if}
     {#if current && current.vectors.length > 1}

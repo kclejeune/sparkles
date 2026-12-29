@@ -223,7 +223,7 @@
                 {#if f.confidence}<span class="faint small">confidence {f.confidence}</span>{/if}
               </span>
               {#if f.candidates?.length}
-                <div class="small faint">
+                <div class="also small faint">
                   Also matches {f.candidates.map((c) => c.label ?? c.shown).join(', ')}
                 </div>
               {/if}
@@ -240,8 +240,7 @@
           <span class="badge spark">{KIND_LABELS[b.kind]}</span>
           <span class="mono">{b.name}</span>
           {#if b.facts != null}<span class="small"
-              >{b.facts} fact{b.facts === 1 ? '' : 's'}{#if b.retracts}
-                · retracts {b.retracts}{/if}</span
+              >{b.facts} fact{b.facts === 1 ? '' : 's'}{#if b.retracts}{' '}· retracts {b.retracts}{/if}</span
             >{/if}
           {#if b.note}<span class="faint small">{b.note}</span>{/if}
           <a class="btn sm" href={reviewHref(base, ds, b.name)}
@@ -302,6 +301,7 @@
 <style>
   .inbox {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 12px;
     min-width: 0;
   }
@@ -364,6 +364,10 @@
     align-items: center;
     padding-left: 24px;
   }
+  .also {
+    padding-left: var(--sp-6);
+    overflow-wrap: anywhere;
+  }
   blockquote {
     margin: 0 0 0 24px;
     padding-left: 8px;
@@ -384,12 +388,21 @@
     background: var(--surface-2, var(--surface));
   }
   .target {
-    flex: 1 1 260px;
+    flex: 1 1 min(260px, 100%);
     min-width: 0;
   }
   .target .input {
     flex: 1;
     min-width: 0;
+  }
+  /* the bar would cover a third of a phone's screen, so it ends the list there */
+  @media (max-width: 760px) {
+    .actions {
+      position: static;
+    }
+    .reason {
+      flex-grow: 1;
+    }
   }
   .reason {
     flex: 0 1 180px;

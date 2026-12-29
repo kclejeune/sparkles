@@ -1185,11 +1185,11 @@
       <div class="panes split-view">
         <section class="panel side" aria-label="Thesaurus">
           <div
-            class="thesaurus-toolbar tw:flex tw:items-center tw:gap-sp-1-5 tw:border-b tw:border-border tw:p-sp-2"
+            class="thesaurus-toolbar tw:flex tw:flex-wrap tw:items-center tw:gap-sp-1-5 tw:border-b tw:border-border tw:p-sp-2"
             data-testid="thesaurus-toolbar"
           >
             <input
-              class="input tw:h-ctl-sm tw:min-w-0 tw:flex-1 tw:text-sm"
+              class="input tw:h-ctl-sm tw:min-w-0 tw:grow tw:basis-32 tw:text-sm"
               type="search"
               placeholder="Search labels in any language"
               aria-label="Search labels"

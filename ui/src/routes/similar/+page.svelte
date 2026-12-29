@@ -838,7 +838,7 @@
             {/if}
           {/if}
         </div>
-        <div class="row">
+        <div class="row run">
           {#if needsVector && problem && (mode === 'vector' ? vectorText.trim() : entityText.trim())}
             <span class="faint small">{problem}</span>
           {/if}
@@ -1072,6 +1072,9 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .run {
+    flex-wrap: wrap;
+  }
   .chips {
     display: flex;
     flex-wrap: wrap;
@@ -1082,6 +1085,7 @@
     padding: 1px 7px;
     border-radius: 10px;
     font-size: 11px;
+    white-space: nowrap;
     background: color-mix(in srgb, var(--iri) 10%, transparent);
   }
   .chip.model {

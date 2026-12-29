@@ -4863,11 +4863,9 @@
             <span class="row faint"
               ><span class="spinner"></span> Running {fmtMs(
                 now - (outcome.runningSince ?? outcome.startedAt),
-              )}{#if outcome.queryId}
-                · {outcome.queryId}{/if}{#if outcome.progress}
-                · {fmtInt(outcome.progress.rows)} rows · {fmtBytes(
-                  outcome.progress.bytes,
-                )}{/if}</span
+              )}{#if outcome.queryId}{' '}· {outcome.queryId}{/if}{#if outcome.progress}{' '}· {fmtInt(
+                  outcome.progress.rows,
+                )} rows · {fmtBytes(outcome.progress.bytes)}{/if}</span
             >
             {#if serverProgress}<span class="faint"
                 ><RunningQueryProgress query={serverProgress} /></span
@@ -5170,10 +5168,8 @@
           <div class="empty">
             <Icon name="check" size={22} />
             <p>
-              Update applied to <strong>{outcome.ds}</strong>{#if outcome.branch}
-                on the branch <strong class="mono">{outcome.branch}</strong>{/if} in {fmtMs(
-                outcome.updated.ms,
-              )}.
+              Update applied to <strong>{outcome.ds}</strong>{#if outcome.branch}{' '}on the branch
+                <strong class="mono">{outcome.branch}</strong>{/if} in {fmtMs(outcome.updated.ms)}.
             </p>
             {#if outcome.updated.result?.receipt}
               {@const r = outcome.updated.result.receipt}

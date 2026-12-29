@@ -773,6 +773,9 @@
   .commits {
     font-size: var(--fs-sm);
   }
+  :global(table[data-stack]) .abs {
+    white-space: normal;
+  }
   .commits td {
     white-space: nowrap;
   }

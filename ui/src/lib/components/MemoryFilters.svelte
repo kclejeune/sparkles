@@ -78,7 +78,9 @@
   select {
     max-width: min(220px, 100%);
   }
+  /* wide enough for the graph IRIs it lists */
   select[multiple] {
     height: auto;
+    max-width: min(320px, 100%);
   }
 </style>

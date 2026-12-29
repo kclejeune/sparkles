@@ -1,9 +1,11 @@
 import { observeElements } from './observe-elements';
-// Every tab strip (`.tabs`) is one row that scrolls sideways inside itself (ROADMAP item
+// Every tab strip is one row that scrolls sideways inside itself (ROADMAP item
 // 633). This watches the document for strips: each gets `data-more-start` and
 // `data-more-end` while tabs are off screen on that side, which app.css draws as a fade,
 // and keeps its selected tab scrolled into view.
 
+/** The strips: the `.tabs` class, and the underline variant of the Tabs component. */
+const STRIP = '.tabs, [data-slot="tabs-list"][data-variant="underline"]';
 const SEEN = new WeakSet<Element>();
 
 function edges(el: HTMLElement) {
@@ -29,6 +31,8 @@ function attach(el: HTMLElement, resize: ResizeObserver, sel: MutationObserver) 
   resize.observe(el);
   sel.observe(el, {
     subtree: true,
+    // a tab that appears later can push the selected one off screen
+    childList: true,
     attributes: true,
     attributeFilter: ['aria-selected', 'aria-current'],
   });
@@ -64,11 +68,11 @@ export function watchTabStrips(root: HTMLElement = document.body): () => void {
   });
   const sel = new MutationObserver((ms) => {
     for (const m of ms) {
-      const strip = (m.target as HTMLElement).closest<HTMLElement>('.tabs');
+      const strip = (m.target as HTMLElement).closest<HTMLElement>(STRIP);
       if (strip) (reveal(strip), edges(strip));
     }
   });
-  const stop = observeElements(root, '.tabs', (el) => attach(el, resize, sel));
+  const stop = observeElements(root, STRIP, (el) => attach(el, resize, sel));
   // Let components with their own navigation handle the event first.
   function move(event: KeyboardEvent) {
     if (event.defaultPrevented || event.metaKey || event.altKey || event.ctrlKey) return;

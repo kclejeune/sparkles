@@ -533,6 +533,73 @@ test.describe('Phase 0 & 1 visual and interaction contracts', () => {
     await expectNoSidewaysScroll(page, 'Query with 12 tabs at 1024px');
   });
 
+  test('the Display menu shows every item without scrolling', async ({ page }) => {
+    for (const viewport of [VIEWPORTS.LARGE, { width: 1024, height: 768 }, VIEWPORTS.PHONE]) {
+      await page.setViewportSize(viewport);
+      await visit(page, '/ui/datasets/org');
+      if (viewport === VIEWPORTS.PHONE)
+        await page.getByRole('button', { name: 'Menu', exact: true }).click();
+      await page.getByTestId('display-menu-trigger').filter({ visible: true }).click();
+      const menu = page.getByTestId('display-menu-content');
+      await expect(menu).toBeVisible();
+      const where = `Display menu at ${viewport.width}px`;
+      expect(
+        await menu.evaluate((el) => el.scrollHeight - el.clientHeight),
+        where,
+      ).toBeLessThanOrEqual(0);
+      for (const item of await menu.getByRole('menuitem').all())
+        await expect(item, where).toBeInViewport({ ratio: 1 });
+      await expect(menu.getByTestId('display-density-compact')).toBeInViewport({ ratio: 1 });
+    }
+  });
+
+  test('the dataset tabs fit at 1024px, and a phone shows the open one', async ({ page }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await visit(page, '/ui/datasets/org');
+    const tabs = '[role="tablist"][aria-label="Dataset"]';
+    await expect(page.locator(tabs)).toBeVisible();
+    expect(await clippedOrCoveredTabs(page, tabs)).toEqual([]);
+
+    await page.setViewportSize(VIEWPORTS.PHONE);
+    await visit(page, '/ui/datasets/org?tab=settings');
+    await expect(page.getByRole('tab', { name: 'Settings' })).toBeInViewport({ ratio: 1 });
+    await expect(page.locator(tabs)).toHaveAttribute('data-more-start', '');
+  });
+
+  test('the primary pages never scroll sideways', async ({ page }) => {
+    test.setTimeout(180_000);
+    const urls = [
+      '/ui/',
+      ...['overview', 'data', 'schema', 'views', 'ops', 'communities', 'settings'].map(
+        (tab) => `/ui/datasets/org?tab=${tab}`,
+      ),
+      '/ui/explore?ds=org&tab=schema',
+      '/ui/workbench/ontology?ds=uni',
+      '/ui/workbench/shapes?ds=org',
+      '/ui/workbench/thesaurus?ds=thes',
+      '/ui/memory?ds=org&tab=inbox',
+      `/ui/similar?ds=foaf&index=embedding&iri=${encodeURIComponent('http://example.org/resource/Ada_Lovelace')}`,
+    ];
+    for (const viewport of [
+      { width: 1024, height: 768 },
+      VIEWPORTS.PHONE,
+      { width: 320, height: 568 },
+    ]) {
+      await page.setViewportSize(viewport);
+      for (const url of urls) {
+        await visit(page, url);
+        await expect(page.locator('main .spinner')).toHaveCount(0, { timeout: 15_000 });
+        await expectNoSidewaysScroll(page, url);
+      }
+    }
+    // the inbox is a scroll container of its own
+    await visit(page, '/ui/memory?ds=org&tab=inbox');
+    await expect(page.getByRole('group', { name: 'Inbox actions' })).toBeVisible();
+    expect(
+      await page.locator('main .page-container').evaluate((el) => el.scrollWidth - el.clientWidth),
+    ).toBeLessThanOrEqual(0);
+  });
+
   test('cross-route contracts hold across light/dark themes and desktop/phone viewports', async ({
     page,
   }) => {

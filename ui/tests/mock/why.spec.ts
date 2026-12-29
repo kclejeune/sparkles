@@ -132,6 +132,34 @@ test('stale inferences say so above the tree', async ({ page, request }) => {
   );
 });
 
+test('the Flow view fits the side panel, and its toolbar is not cut', async ({ page }) => {
+  for (const width of [1440, 1024, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await open(page, 'why1');
+    await page
+      .getByRole('button', { name: /Why is rdf:type inferred\?/ })
+      .first()
+      .click();
+    await panel(page).getByRole('button', { name: 'Flow', exact: true }).click();
+    const flow = panel(page).getByTestId('proof-flow');
+    await expect(flow.locator('svg.flow-svg')).toBeVisible();
+    const fit = () =>
+      flow.evaluate((el) => {
+        const canvas = el.querySelector('.flow-canvas')!;
+        const svg = el.querySelector<SVGSVGElement>('.flow-svg')!;
+        const box = el.getBoundingClientRect();
+        const copy = el.querySelector('[data-testid="copy-mermaid"]')!.getBoundingClientRect();
+        return {
+          scrolls: canvas.scrollWidth > canvas.clientWidth,
+          readable: svg.getBoundingClientRect().width / svg.viewBox.baseVal.width > 0.85,
+          copyInside: copy.left >= box.left && copy.right <= box.right + 0.5,
+        };
+      });
+    await expect.poll(fit).toEqual({ scrolls: false, readable: true, copyInside: true });
+    await expectNoSidewaysScroll(page, `the Flow view at ${width}px`);
+  }
+});
+
 test('at a past state Why? says that it explains the latest commit', async ({ page, request }) => {
   // why2 has a commit after its run (the stale test above), so the run's commit is past
   const asked0 = await request.post('/api/v1/datasets/why2/reasoning/explain', {

@@ -725,8 +725,7 @@
             <Sheet.Header>
               <Sheet.Title>Author &amp; validate</Sheet.Title>
               <Sheet.Description>
-                {target} · {graph ?? 'Stored default graph'}{#if source}
-                  · Commit {source.head}{/if}
+                {target} · {graph ?? 'Stored default graph'}{#if source}{' '}· Commit {source.head}{/if}
               </Sheet.Description>
             </Sheet.Header>
             <div class="tw:flex tw:flex-col tw:gap-sp-3 tw:overflow-y-auto tw:px-sp-4 tw:py-sp-3">
@@ -877,7 +876,7 @@
                   {#if sampleMode === 'nodes'}
                     <label
                       >Sample nodes<textarea
-                        class="input"
+                        class="textarea"
                         rows="2"
                         bind:value={samples}
                         placeholder="One IRI or blank-node label per line, up to 100"
@@ -892,7 +891,7 @@
                         placeholder="default, union or graph IRI"
                       /></label
                     >
-                    <label class="check"
+                    <label class="check inline"
                       ><input type="checkbox" bind:checked={reasoning} />Include inferences</label
                     >
                     <button
@@ -953,8 +952,7 @@
         >{/if}
     </div>
     <p class="identity tw:truncate">
-      {target} · {graph ?? 'Stored default graph'}{#if source}
-        · Commit {source.head}{/if}
+      {target} · {graph ?? 'Stored default graph'}{#if source}{' '}· Commit {source.head}{/if}
     </p>
     {#if readonly && !loading}<p class="notice">
         {currentBranch?.protected
@@ -1131,7 +1129,7 @@
           >
           {#if sampleMode === 'nodes'}<label
               >Sample nodes<textarea
-                class="input"
+                class="textarea"
                 rows="3"
                 bind:value={samples}
                 placeholder="One IRI or blank-node label per line, up to 100"></textarea></label
@@ -1143,7 +1141,7 @@
                 bind:value={dataGraph}
                 placeholder="default, union or graph IRI"
               /></label
-            ><label class="check"
+            ><label class="check inline"
               ><input type="checkbox" bind:checked={reasoning} />Include inferences</label
             ><button
               class="btn"
@@ -1205,8 +1203,8 @@
       </footer>
       {#if problems.length}<ul class="problems" aria-label="Shape definition problems">
           {#each problems as problem (problem)}<li>
-              {problem}{#if !blockingProblems.includes(problem)}
-                Preserved from the stored graph; edit this field to replace it.{/if}
+              {problem}{#if !blockingProblems.includes(problem)}{' '}Preserved from the stored
+                graph; edit this field to replace it.{/if}
             </li>{/each}
         </ul>{/if}
     {/if}
@@ -1367,6 +1365,10 @@
     display: flex;
     align-items: center;
     gap: 6px;
+  }
+  /* beside a field and a button, the choice is centred on them */
+  .check.inline {
+    min-height: var(--ctl-h);
   }
   .results {
     margin: 0;

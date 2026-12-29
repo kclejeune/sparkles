@@ -265,8 +265,8 @@
       {#if mail?.address}
         Matches show under <a href={routes.watches()}>Watches</a> and are also mailed to {mail.address}.
       {:else}
-        Matches show under <a href={routes.watches()}>Watches</a>.{#if mail?.channels && mail.why}
-          They are not mailed: {mail.why}.{/if}
+        Matches show under <a href={routes.watches()}>Watches</a
+        >.{#if mail?.channels && mail.why}{' '}They are not mailed: {mail.why}.{/if}
       {/if}
     </p>
     {#if error}<p class="error" role="alert">{error}</p>{/if}

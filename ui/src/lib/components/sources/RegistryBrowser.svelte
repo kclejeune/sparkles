@@ -351,7 +351,7 @@
         </span>
       {:else if configuredRegistries.length}
         <span class="faint small">
-          {fmtCount(configuredRegistries.length, 'configured registry')}
+          {fmtCount(configuredRegistries.length, 'configured registry', 'configured registries')}
         </span>
       {:else if registriesLoaded}
         <span class="faint small">Using built-in OBO Foundry registry</span>

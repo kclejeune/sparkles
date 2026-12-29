@@ -344,8 +344,7 @@
     <p class="faint small">
       base {fmtInt(status.rows.base)} · overlay {fmtInt(status.rows.overlay)} · tail {fmtInt(
         status.rows.tail,
-      )}{#if status.rows.wgs84}
-        · {fmtInt(status.rows.wgs84)} Basic Geo points{/if}
+      )}{#if status.rows.wgs84}{' '}· {fmtInt(status.rows.wgs84)} Basic Geo points{/if}
     </p>
     {#if status.message}<p class="faint small">{status.message}</p>{/if}
     <div class="mem" title="Tree, geometries and overlay against the index's memory budget">
@@ -354,8 +353,10 @@
         ></span>
       </div>
       <span class="faint small"
-        >{fmtBytes(used)} of {fmtBytes(status.memory.budgetBytes)}{#if status.memory.mappedBytes}
-          · {fmtBytes(status.memory.mappedBytes)} read in place from the index files{/if}</span
+        >{fmtBytes(used)} of {fmtBytes(
+          status.memory.budgetBytes,
+        )}{#if status.memory.mappedBytes}{' '}· {fmtBytes(status.memory.mappedBytes)} read in place from
+          the index files{/if}</span
       >
     </div>
     <div class="kv">

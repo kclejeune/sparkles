@@ -625,9 +625,9 @@
         {result.paths.length}
         {result.paths.length === 1 ? 'path' : 'paths'} · {result.ms < 1000
           ? `${Math.max(1, Math.round(result.ms))} ms`
-          : `${(result.ms / 1000).toFixed(1)} s`}{#if result.visited != null}
-          · {fmtInt(result.visited)} nodes visited{/if}{#if result.skippedHubs}
-          · {fmtInt(result.skippedHubs)} hubs skipped{/if}
+          : `${(result.ms / 1000).toFixed(1)} s`}{#if result.visited != null}{' '}· {fmtInt(
+            result.visited,
+          )} nodes visited{/if}{#if result.skippedHubs}{' '}· {fmtInt(result.skippedHubs)} hubs skipped{/if}
       </p>
       {#if result.paths.length === 0}
         <p class="empty">

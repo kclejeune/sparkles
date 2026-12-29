@@ -199,6 +199,10 @@
   .mfield :global(.cm-content) {
     min-height: calc(var(--target-size) - 2px);
   }
+  /* the editor's own square background would cover the corners of the field */
+  .mfield :global(.cm-editor) {
+    border-radius: inherit;
+  }
   .mfield.multi {
     min-height: 64px;
   }

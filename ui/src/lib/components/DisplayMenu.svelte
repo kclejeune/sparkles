@@ -55,7 +55,14 @@
     <Icon name="chevronDown" size={12} class="tw:text-faint" />
   </DropdownMenu.Trigger>
 
-  <DropdownMenu.Content {align} data-testid="display-menu-content" class="tw:w-56">
+  <!-- Every setting shows at once: the menu is as tall as the window allows, and scrolls only
+       when the window is shorter than its items. -->
+  <DropdownMenu.Content
+    {align}
+    collisionPadding={8}
+    data-testid="display-menu-content"
+    class="tw:max-h-(--bits-dropdown-menu-content-available-height) tw:w-56 tw:pb-sp-2"
+  >
     <DropdownMenu.Group>
       <DropdownMenu.GroupHeading>Entity names</DropdownMenu.GroupHeading>
       <DropdownMenu.RadioGroup value={iriForm.mode} onValueChange={setEntityDisplay}>

@@ -83,7 +83,7 @@
     <table>
       <thead>
         <tr>
-          <th scope="col">Attribute</th>
+          <th scope="col" class="tw:whitespace-nowrap">Attribute</th>
           {#each view.entities as e, i (e)}
             <th scope="col">
               <TermView term={{ type: 'uri', value: e }} {prefixes} labels={view.labels} {onopen} />

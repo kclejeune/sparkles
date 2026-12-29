@@ -221,8 +221,8 @@
   <h3>Import map</h3>
   <p class="faint small">
     The map sends an import to a graph of this dataset before the graph its IRI names. Every branch
-    shares it.{#if map && !admin}
-      You see the entries whose graph you can read, and only administrators change the map.{/if}
+    shares it.{#if map && !admin}{' '}You see the entries whose graph you can read, and only
+      administrators change the map.{/if}
   </p>
   {#if map}
     {#if map.entries.length}

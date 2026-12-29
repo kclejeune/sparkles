@@ -491,9 +491,9 @@
               </li>{/each}
           </ul>
           <p class="note">
-            Read {page.items.length} of {page.total} rows.{#if model.isolated && page.total > page.items.length}
-              Further isolated pages are unavailable.{:else if page.items.length >= CLASSIFICATION_DISPLAY_CAP && page.total > page.items.length}
-              Display limit reached.{/if}
+            Read {page.items.length} of {page.total} rows.{#if model.isolated && page.total > page.items.length}{' '}Further
+              isolated pages are unavailable.{:else if page.items.length >= CLASSIFICATION_DISPLAY_CAP && page.total > page.items.length}{' '}Display
+              limit reached.{/if}
           </p>
         {/if}
         {#if page.error}<p class="note error" role="alert">

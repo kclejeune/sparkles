@@ -544,7 +544,7 @@
                           >{/if}
                       </td>
                       <td
-                        >{r.license ?? 'Unknown'}
+                        ><span class="tw:whitespace-nowrap">{r.license ?? 'Unknown'}</span>
                         {#if r.licenseClass === 'restricted' && !r.acceptance}<span
                             class="badge warn">terms not accepted</span
                           >{/if}</td
@@ -552,7 +552,7 @@
                       <td class="num">{read.data ? fmtInt(read.data.bindings.length) : blank}</td>
                       <td class="num">{read.data ? fmtBytes(read.data.logicalBytes) : blank}</td>
                       <td class="num">{read.data ? fmtBytes(read.data.storedBytes) : blank}</td>
-                      <td class="muted">{r.access.tier}</td>
+                      <td class="muted tw:whitespace-nowrap">{r.access.tier}</td>
                     </tr>
                   {/each}
                 </tbody>
