@@ -273,7 +273,7 @@ pub struct InferRunArgs {
     /// `subclass` (type tests follow rdfs:subClassOf*) or `none`
     #[arg(long, default_value = "subclass", requires = "check")]
     pub closure: String,
-    /// text or json (with --check also turtle)
+    /// text, json or mermaid (with --check also turtle)
     #[arg(long, default_value = "text")]
     pub format: String,
     /// Timeout in seconds for diagnostics or explanations
@@ -480,7 +480,14 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
                 |ds| format!("/api/v1/datasets/{ds}/reasoning{suffix}?{q}"),
                 None,
             )?;
-            crate::cli::report::line(&mut std::io::stdout().lock(), &value)?;
+            if check && format == "mermaid" {
+                print!(
+                    "{}",
+                    crate::cli::proof_tree::ProofTree::new([]).justifications_mermaid(&value)
+                );
+            } else {
+                crate::cli::report::line(&mut std::io::stdout().lock(), &value)?;
+            }
             if check {
                 std::process::exit(match value["status"].as_str() {
                     _ if value["justificationsComplete"] == false => 2,
@@ -905,6 +912,16 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
     }
     if format == "json" {
         println!("{}", serde_json::to_string_pretty(&j)?);
+    } else if format == "mermaid" {
+        let tree = crate::cli::proof_tree::ProofTree::new(dopts.prefixes.iter().cloned());
+        if let Some(supports) = &supports {
+            print!(
+                "{}",
+                tree.justifications_mermaid(&supports.supports.to_json())
+            );
+        } else {
+            print!("{}", tree.justifications_mermaid(&j));
+        }
     } else if format == "turtle" {
         let inf = &j["scope"]["inferences"];
         print!(
@@ -925,8 +942,11 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         if let Some(supports) = &supports {
             print!(
                 "{}",
-                crate::cli::proof_tree::ProofTree::new(dopts.prefixes.iter().cloned())
-                    .justifications(&supports.supports.to_json())
+                crate::cli::proof_tree::ProofTree::render_with_style(
+                    dopts.prefixes.iter().cloned(),
+                    crate::cli::style::Style::stdout(),
+                )
+                .justifications(&supports.supports.to_json())
             );
         }
     }
@@ -1064,9 +1084,17 @@ fn explain_cli(
 ) -> Result<()> {
     use crate::cli::common::remote_refusal;
     use crate::cli::proof_tree::{ProofTree, check_answer, triple_json};
+    use crate::cli::style::Style;
     use sparkles::reasoning::explain as ex;
-    if raw && format == "json" {
-        crate::cli::report::invalid("error: --raw and --format json cannot be used together")
+    if !matches!(format, "text" | "json" | "mermaid") {
+        crate::cli::report::invalid(format_args!(
+            "error: unknown format '{format}' (expected text, json or mermaid)"
+        ))
+    }
+    if raw && format != "text" {
+        crate::cli::report::invalid(format_args!(
+            "error: --raw and --format {format} cannot be used together"
+        ))
     }
     if !(1..=ex::MAX_TREES).contains(&max_trees) {
         crate::cli::report::invalid(format_args!(
@@ -1142,8 +1170,16 @@ fn explain_cli(
         };
         if raw || format == "json" {
             crate::cli::report::line(&mut std::io::stdout().lock(), &value)?;
+        } else if format == "mermaid" {
+            print!(
+                "{}",
+                ProofTree::new(prefixes).explanation_mermaid(&asked, &value)
+            );
         } else {
-            print!("{}", ProofTree::new(prefixes).explanation(&asked, &value));
+            print!(
+                "{}",
+                ProofTree::render_with_style(prefixes, Style::stdout()).explanation(&asked, &value)
+            );
         }
         if mode == "why" && value["entailed"] == false {
             std::process::exit(1)
@@ -1161,8 +1197,16 @@ fn explain_cli(
     let found = answer["entailed"] == true || mode == "whyNot";
     if format == "json" {
         println!("{}", serde_json::to_string_pretty(&answer)?);
+    } else if format == "mermaid" {
+        print!(
+            "{}",
+            ProofTree::new(prefixes).explanation_mermaid(&asked, &answer)
+        );
     } else if !raw {
-        print!("{}", ProofTree::new(prefixes).explanation(&asked, &answer));
+        print!(
+            "{}",
+            ProofTree::render_with_style(prefixes, Style::stdout()).explanation(&asked, &answer)
+        );
     } else {
         let proof = ex::explanation_text(&e, &prefixes);
         crate::cli::diagnostic::Diagnostic::new(prefixes).show(

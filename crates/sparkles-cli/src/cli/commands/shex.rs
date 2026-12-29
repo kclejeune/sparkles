@@ -410,6 +410,9 @@ mod enabled {
                         ),
                     ],
                 )?;
+                if matches!(r.status, sparkles_shex::Status::Nonconformant) {
+                    write_shex_trace(out, &mut diagnostic, style, r)?;
+                }
             }
             return Ok(());
         }
@@ -452,8 +455,144 @@ mod enabled {
                     ),
                 ],
             )?;
+            if matches!(r.status, sparkles_shex::Status::Nonconformant) {
+                write_shex_trace(out, &mut diagnostic, style, r)?;
+            }
         }
         Ok(())
+    }
+
+    fn write_shex_trace(
+        out: &mut impl Write,
+        diagnostic: &mut crate::cli::diagnostic::Diagnostic,
+        style: crate::cli::style::Style,
+        r: &sparkles_shex::ShapeResult,
+    ) -> std::io::Result<()> {
+        use crate::cli::style::sanitize_inline;
+        use sparkles_shex::ShexFailure;
+
+        let focus = sanitize_inline(&diagnostic.compact(&r.node.as_term().to_string()));
+        let (path, value, constraint): (Option<String>, Option<String>, String) = match r
+            .failures
+            .first()
+        {
+            Some(ShexFailure::Cardinality {
+                predicate,
+                inverse,
+                min,
+                max,
+                count,
+            }) => {
+                let p = sanitize_inline(&diagnostic.compact(predicate));
+                let p = if *inverse { format!("^{p}") } else { p };
+                let expected = match max {
+                    Some(m) => format!("{min}..{m}"),
+                    None => format!("{min}..*"),
+                };
+                (
+                    Some(p),
+                    Some(format!("({count} found)")),
+                    format!("cardinality {expected}"),
+                )
+            }
+            Some(ShexFailure::Closed { predicate, value }) => (
+                Some(sanitize_inline(&diagnostic.compact(predicate))),
+                Some(sanitize_inline(
+                    &diagnostic.compact(&value.as_term().to_string()),
+                )),
+                "CLOSED".into(),
+            ),
+            Some(ShexFailure::Extra { predicate, value }) => (
+                Some(sanitize_inline(&diagnostic.compact(predicate))),
+                Some(sanitize_inline(
+                    &diagnostic.compact(&value.as_term().to_string()),
+                )),
+                "EXTRA".into(),
+            ),
+            Some(
+                ShexFailure::Datatype { value, constraint }
+                | ShexFailure::NodeKind { value, constraint }
+                | ShexFailure::Facet { value, constraint }
+                | ShexFailure::ValueSet { value, constraint },
+            ) => (
+                None,
+                Some(sanitize_inline(
+                    &diagnostic.compact(&value.as_term().to_string()),
+                )),
+                sanitize_inline(&diagnostic.compact(constraint)),
+            ),
+            Some(ShexFailure::Reference { shape, value }) => (
+                None,
+                Some(sanitize_inline(
+                    &diagnostic.compact(&value.as_term().to_string()),
+                )),
+                format!("@{}", sanitize_inline(&diagnostic.compact(shape))),
+            ),
+            Some(ShexFailure::Not { shape }) => (
+                None,
+                None,
+                format!("NOT @{}", sanitize_inline(&diagnostic.compact(shape))),
+            ),
+            Some(ShexFailure::External { shape }) => (
+                None,
+                None,
+                format!("EXTERNAL @{}", sanitize_inline(&diagnostic.compact(shape))),
+            ),
+            Some(ShexFailure::NoMatch { detail }) => (None, None, sanitize_inline(detail)),
+            Some(ShexFailure::SemAct { extension, .. }) => (
+                None,
+                None,
+                format!("semact {}", sanitize_inline(&diagnostic.compact(extension))),
+            ),
+            None => (
+                None,
+                None,
+                sanitize_inline(&diagnostic.compact(&sparkles_shex::report::label_str(&r.shape))),
+            ),
+        };
+
+        if !style.is_enabled() {
+            let arrow = match (&path, &value) {
+                (Some(p), Some(v)) => format!("{focus} ──{p}──▶ {v}"),
+                (Some(p), None) => format!("{focus} ──{p}──▶ (missing)"),
+                (None, Some(v)) => format!("{focus} ──▶ {v}"),
+                (None, None) => focus,
+            };
+            return writeln!(out, "   |      trace  {arrow}  ✗ {constraint}");
+        }
+
+        let arrow = match (&path, &value) {
+            (Some(p), Some(v)) => format!(
+                "{} {}{}{} {}",
+                style.bold(&focus),
+                style.dim("──"),
+                style.accent(p),
+                style.dim("──▶"),
+                style.code(v)
+            ),
+            (Some(p), None) => format!(
+                "{} {}{}{} {}",
+                style.bold(&focus),
+                style.dim("──"),
+                style.accent(p),
+                style.dim("──▶"),
+                style.dim("(missing)")
+            ),
+            (None, Some(v)) => format!(
+                "{} {} {}",
+                style.bold(&focus),
+                style.dim("──▶"),
+                style.code(v)
+            ),
+            (None, None) => style.bold(&focus),
+        };
+        writeln!(
+            out,
+            "  {} {}  {arrow}  {}",
+            style.dim("└─"),
+            style.dim("trace"),
+            style.bold_err(format!("✗ {constraint}"))
+        )
     }
 
     pub(super) fn parse(a: ParseArgs) -> Result<()> {
@@ -750,6 +889,14 @@ mod tests {
         assert!(styled_bad.contains("\x1b[1;31m✗ 1 violation\x1b[0m"));
         assert!(styled_bad.contains("\x1b[1;31mnonconformant[ShEx]\x1b[0m"));
         assert!(strip_ansi(&styled_bad).contains("ex:bob"));
+        assert!(
+            plain_bad.contains("trace  ex:bob ──ex:name──▶"),
+            "{plain_bad}"
+        );
+        assert!(
+            strip_ansi(&styled_bad).contains("└─ trace  ex:bob ──ex:name──▶"),
+            "{styled_bad}"
+        );
     }
 
     #[cfg(feature = "shex")]

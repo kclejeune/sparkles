@@ -966,18 +966,131 @@ fn write_remote_explain(
         let plan_pretty = escape_json_terminal_controls(&plan_json);
         writeln!(out, "{}", style.dim("SPARQL Algebra"))?;
         writeln!(out, "{}\n", style.dim(&algebra))?;
+        write_json_ql_rewrite_summary(&j["plan"], style, out)?;
         writeln!(out, "{}", style.bold_accent("SPARQL Plan"))?;
         writeln!(out, "{plan_pretty}")?;
     } else if is_text {
         let algebra = sanitize_terminal_text(raw_algebra);
         let plan_pretty = escape_json_terminal_controls(&plan_json);
         writeln!(out, "{algebra}")?;
+        write_json_ql_rewrite_summary(&j["plan"], style, out)?;
         writeln!(out, "{plan_pretty}")?;
     } else {
         writeln!(out, "{}", sanitize_terminal_text(raw_algebra))?;
         writeln!(out, "{plan_json}")?;
     }
     Ok(())
+}
+
+#[cfg(any(feature = "auth", test))]
+fn write_json_ql_rewrite_summary(
+    plan: &serde_json::Value,
+    style: crate::cli::style::Style,
+    out: &mut (impl Write + ?Sized),
+) -> io::Result<()> {
+    let mut entries = Vec::new();
+    let mut stack = vec![plan];
+    while let Some(node) = stack.pop() {
+        if node["operator"].as_str() == Some("Rewrite") {
+            let desc = node["description"].as_str().unwrap_or_default().to_owned();
+            let patterns = node["counters"]["patterns"].as_u64().unwrap_or(0);
+            let branches = node["counters"]["branches"].as_u64().unwrap_or(0);
+            entries.push((desc, patterns, branches));
+        }
+        if let Some(children) = node["children"].as_array() {
+            for child in children.iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+    write_ql_rewrite_block(&entries, style, out)
+}
+
+fn write_ql_rewrite_summary(
+    plan: &sparkles::sparql::PlanInfo,
+    style: crate::cli::style::Style,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let mut entries = Vec::new();
+    plan_walk(plan, |node, _| {
+        if node.operator == "Rewrite" {
+            let patterns = node
+                .counters
+                .as_ref()
+                .and_then(|c| c.get("patterns"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let branches = node
+                .counters
+                .as_ref()
+                .and_then(|c| c.get("branches"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            entries.push((node.description.clone(), patterns, branches));
+        }
+    });
+    write_ql_rewrite_block(&entries, style, out)
+}
+
+fn write_ql_rewrite_block(
+    entries: &[(String, u64, u64)],
+    style: crate::cli::style::Style,
+    out: &mut (impl Write + ?Sized),
+) -> io::Result<()> {
+    use crate::cli::style::sanitize_inline;
+
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let total_patterns: u64 = entries.iter().map(|(_, p, _)| *p).sum();
+    let total_branches: u64 = entries.iter().map(|(_, _, b)| *b).sum();
+    let counts = if total_patterns > 0 || total_branches > 0 {
+        let p_noun = if total_patterns == 1 {
+            "pattern"
+        } else {
+            "patterns"
+        };
+        let b_noun = if total_branches == 1 {
+            "branch"
+        } else {
+            "branches"
+        };
+        Some(format!(
+            "{total_patterns} {p_noun} {} {total_branches} {b_noun}",
+            if style.is_enabled() { "→" } else { "->" }
+        ))
+    } else {
+        None
+    };
+
+    if style.is_enabled() {
+        match counts {
+            Some(c) => writeln!(
+                out,
+                "{}  {}",
+                style.bold_rule("OWL 2 QL Rewriting"),
+                style.dim(format!("({c})"))
+            )?,
+            None => writeln!(out, "{}", style.bold_rule("OWL 2 QL Rewriting"))?,
+        }
+    } else {
+        match counts {
+            Some(c) => writeln!(out, "OWL 2 QL Rewriting ({c})")?,
+            None => writeln!(out, "OWL 2 QL Rewriting")?,
+        }
+    }
+
+    let last = entries.len() - 1;
+    for (i, (desc, _, _)) in entries.iter().enumerate() {
+        let tee = if i == last { "└─" } else { "├─" };
+        let clean = sanitize_inline(desc);
+        if style.is_enabled() {
+            writeln!(out, "  {} {clean}", style.dim(tee))?;
+        } else {
+            writeln!(out, "  {tee} {clean}")?;
+        }
+    }
+    writeln!(out)
 }
 
 fn print_explain(
@@ -989,10 +1102,12 @@ fn print_explain(
     let sse = crate::cli::style::sanitize_terminal_text(sse);
     if !style.is_enabled() {
         writeln!(out, "{sse}\n")?;
+        write_ql_rewrite_summary(plan, style, out)?;
         return print_plan(plan, out);
     }
     writeln!(out, "{}", style.dim("SPARQL Algebra"))?;
     writeln!(out, "{}\n", style.dim(&sse))?;
+    write_ql_rewrite_summary(plan, style, out)?;
     writeln!(out, "{}", style.bold_accent("SPARQL Plan"))?;
     print_plan_styled(plan, style, out)
 }
@@ -1474,5 +1589,48 @@ mod tests {
             assert_eq!(parsed, remote_doc["plan"]);
             assert_eq!(parsed["operator"], "Scan\u{009b}1m");
         }
+    }
+
+    #[test]
+    fn explain_renders_ql_rewriting_summary_when_rewrite_nodes_are_present() {
+        use crate::cli::style::{Style, strip_ansi};
+        use sparkles::sparql::PlanInfo;
+
+        let mut counters = serde_json::Map::new();
+        counters.insert("patterns".into(), 2.into());
+        counters.insert("branches".into(), 5.into());
+        let plan = PlanInfo {
+            operator: "Union".into(),
+            description: "rewritten query".into(),
+            children: vec![PlanInfo {
+                operator: "Rewrite".into(),
+                description: "OWL 2 QL rewriting of 2 patterns into 5 branches".into(),
+                counters: Some(counters),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mut plain_buf = Vec::new();
+        print_explain("(union ...)", &plan, Style::plain(), &mut plain_buf).unwrap();
+        let plain = String::from_utf8(plain_buf).unwrap();
+        assert!(!plain.contains('\x1b'));
+        assert!(
+            plain.contains("OWL 2 QL Rewriting (2 patterns -> 5 branches)\n"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("  └─ OWL 2 QL rewriting of 2 patterns into 5 branches\n"),
+            "{plain}"
+        );
+
+        let mut styled_buf = Vec::new();
+        print_explain("(union ...)", &plan, Style::styled(), &mut styled_buf).unwrap();
+        let styled = String::from_utf8(styled_buf).unwrap();
+        assert!(styled.contains("\x1b[1;35mOWL 2 QL Rewriting\x1b[0m"));
+        assert!(
+            strip_ansi(&styled).contains("OWL 2 QL Rewriting  (2 patterns → 5 branches)\n"),
+            "{styled}"
+        );
     }
 }

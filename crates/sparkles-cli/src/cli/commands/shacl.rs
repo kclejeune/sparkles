@@ -262,29 +262,27 @@ fn write_text_report(
                 .next()
                 .unwrap_or("Violation"),
         );
+        let focus_raw = r.focus_node.to_string();
+        let path_raw = r.result_path.as_ref().map(|p| p.to_string());
+        let value_raw = r.value.as_ref().map(|v| v.to_string());
+        let constraint_raw = r.source_constraint_component.to_string();
         diagnostic.show_with_style(
             out,
             style,
             &format!("{severity}[SHACL]"),
-            &sanitize_inline(&r.focus_node.to_string()),
+            &sanitize_inline(&focus_raw),
             &[
-                (
-                    "constraint",
-                    sanitize_inline(&r.source_constraint_component.to_string()),
-                ),
+                ("constraint", sanitize_inline(&constraint_raw)),
                 ("shape", sanitize_inline(&r.source_shape.to_string())),
                 (
                     "path",
-                    r.result_path
-                        .as_ref()
-                        .map(|p| sanitize_inline(&p.to_string()))
-                        .unwrap_or_default(),
+                    path_raw.as_deref().map(sanitize_inline).unwrap_or_default(),
                 ),
                 (
                     "value",
-                    r.value
-                        .as_ref()
-                        .map(|v| sanitize_inline(&v.to_string()))
+                    value_raw
+                        .as_deref()
+                        .map(sanitize_inline)
                         .unwrap_or_default(),
                 ),
                 (
@@ -293,8 +291,90 @@ fn write_text_report(
                 ),
             ],
         )?;
+        write_shacl_trace(
+            out,
+            &mut diagnostic,
+            style,
+            &severity,
+            &focus_raw,
+            path_raw.as_deref(),
+            value_raw.as_deref(),
+            &constraint_raw,
+        )?;
     }
     Ok(())
+}
+
+#[cfg(feature = "shacl")]
+#[allow(clippy::too_many_arguments)]
+fn write_shacl_trace(
+    out: &mut impl Write,
+    diagnostic: &mut crate::cli::diagnostic::Diagnostic,
+    style: crate::cli::style::Style,
+    severity: &str,
+    focus_raw: &str,
+    path_raw: Option<&str>,
+    value_raw: Option<&str>,
+    constraint_raw: &str,
+) -> std::io::Result<()> {
+    use crate::cli::style::sanitize_inline;
+
+    let focus = sanitize_inline(&diagnostic.compact(focus_raw));
+    let path = path_raw.map(|p| sanitize_inline(&diagnostic.compact(p)));
+    let value = value_raw.map(|v| sanitize_inline(&diagnostic.compact(v)));
+    let constraint = sanitize_inline(&diagnostic.compact(constraint_raw));
+    let mark = match severity {
+        "Warning" => "⚠",
+        "Info" => "•",
+        _ => "✗",
+    };
+
+    if !style.is_enabled() {
+        let arrow = match (&path, &value) {
+            (Some(p), Some(v)) => format!("{focus} ──{p}──▶ {v}"),
+            (Some(p), None) => format!("{focus} ──{p}──▶ (missing)"),
+            (None, Some(v)) => format!("{focus} ──▶ {v}"),
+            (None, None) => focus,
+        };
+        return writeln!(out, "   |      trace  {arrow}  {mark} {constraint}");
+    }
+
+    let arrow = match (&path, &value) {
+        (Some(p), Some(v)) => format!(
+            "{} {}{}{} {}",
+            style.bold(&focus),
+            style.dim("──"),
+            style.accent(p),
+            style.dim("──▶"),
+            style.code(v)
+        ),
+        (Some(p), None) => format!(
+            "{} {}{}{} {}",
+            style.bold(&focus),
+            style.dim("──"),
+            style.accent(p),
+            style.dim("──▶"),
+            style.dim("(missing)")
+        ),
+        (None, Some(v)) => format!(
+            "{} {} {}",
+            style.bold(&focus),
+            style.dim("──▶"),
+            style.code(v)
+        ),
+        (None, None) => style.bold(&focus),
+    };
+    let badge = match severity {
+        "Warning" => style.bold_warn(format!("{mark} {constraint}")),
+        "Info" => style.bold_accent(format!("{mark} {constraint}")),
+        _ => style.bold_err(format!("{mark} {constraint}")),
+    };
+    writeln!(
+        out,
+        "  {} {}  {arrow}  {badge}",
+        style.dim("└─"),
+        style.dim("trace")
+    )
 }
 
 /// The text of a shapes file (`-` for stdin), decompressed, with its syntax and the
@@ -718,5 +798,56 @@ mod shacl_cli_tests {
         assert!(!stripped.contains('\x1b'));
         assert!(stripped.contains("\\u{1b}"));
         assert!(stripped.contains("\\u{9b}"));
+    }
+
+    #[cfg(feature = "shacl")]
+    #[test]
+    fn shacl_text_report_includes_trace_strip_in_plain_and_styled_modes() {
+        use crate::cli::style::{Style, strip_ansi};
+        use oxrdf::{Literal, NamedNode, Term};
+
+        let report = sparkles_shacl::ValidationReport {
+            conforms: false,
+            results: vec![sparkles_shacl::ValidationResult {
+                focus_node: Term::NamedNode(NamedNode::new_unchecked("http://example.org/alice")),
+                result_path: Some(sparkles_shacl::PropertyPath::Predicate(
+                    NamedNode::new_unchecked("http://example.org/age"),
+                )),
+                value: Some(Term::Literal(Literal::new_simple_literal("not-a-number"))),
+                source_shape: Term::NamedNode(NamedNode::new_unchecked(
+                    "http://example.org/PersonShape",
+                )),
+                source_constraint_component: NamedNode::new_unchecked(
+                    "http://www.w3.org/ns/shacl#DatatypeConstraintComponent",
+                ),
+                source_constraint: None,
+                severity: NamedNode::new_unchecked("http://www.w3.org/ns/shacl#Violation"),
+                messages: vec![],
+                details: vec![],
+            }],
+        };
+        let prefixes = [("ex".to_string(), "http://example.org/".to_string())];
+
+        let mut plain_buf = Vec::new();
+        write_text_report(&mut plain_buf, &report, prefixes.clone(), Style::plain()).unwrap();
+        let plain = String::from_utf8(plain_buf).unwrap();
+        assert!(!plain.contains('\x1b'));
+        assert!(
+            plain.contains(
+                "trace  ex:alice ──ex:age──▶ \"not-a-number\"  ✗ sh:DatatypeConstraintComponent"
+            ),
+            "{plain}"
+        );
+
+        let mut styled_buf = Vec::new();
+        write_text_report(&mut styled_buf, &report, prefixes, Style::styled()).unwrap();
+        let styled = String::from_utf8(styled_buf).unwrap();
+        assert!(styled.contains("\x1b[1;31m✗ sh:DatatypeConstraintComponent\x1b[0m"));
+        assert!(
+            strip_ansi(&styled).contains(
+                "└─ trace  ex:alice ──ex:age──▶ \"not-a-number\"  ✗ sh:DatatypeConstraintComponent"
+            ),
+            "{styled}"
+        );
     }
 }
