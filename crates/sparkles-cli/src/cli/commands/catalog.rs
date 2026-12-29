@@ -2,6 +2,7 @@
 use crate::cli::{
     progress::{self, Bar, QuietArg},
     report,
+    style::{Column, Style, Table},
 };
 use crate::resources::{self, Resources, grants::View, manager, recipe};
 use crate::state::AppState;
@@ -513,16 +514,38 @@ pub(crate) fn run(args: CatalogArgs, opts: StoreOptions) -> Result<()> {
         report::envelope(&mut doc, name, "ok");
         report::line(&mut std::io::stdout().lock(), &doc)
     } else {
-        use std::io::Write;
-        let mut out = std::io::stdout().lock();
-        for registry in doc["registries"].as_array().into_iter().flatten() {
-            writeln!(out, "registry\t{}", registry.as_str().unwrap_or_default())?;
+        write_catalog_text(&mut std::io::stdout().lock(), &doc, Style::stdout())
+    }
+}
+
+fn write_catalog_text(out: &mut impl std::io::Write, doc: &Value, style: Style) -> Result<()> {
+    let mut printed_registries = false;
+    if let Some(registries) = doc["registries"].as_array().filter(|a| !a.is_empty()) {
+        let mut table = Table::new(style, vec![Column::left("registry")]);
+        for registry in registries {
+            table.row([style.accent(registry.as_str().unwrap_or_default())]);
         }
-        if let Some(rows) = doc["resources"]
-            .as_array()
-            .or_else(|| doc["candidates"].as_array())
-        {
+        table.write_to(out)?;
+        printed_registries = true;
+    }
+    if let Some(rows) = doc["resources"]
+        .as_array()
+        .or_else(|| doc["candidates"].as_array())
+    {
+        if !rows.is_empty() {
+            if printed_registries {
+                writeln!(out)?;
+            }
+            let mut table = Table::new(
+                style,
+                vec![
+                    Column::left("id"),
+                    Column::left("version"),
+                    Column::left("title"),
+                ],
+            );
             for r in rows {
+                let id = r["id"].as_str().unwrap_or_default();
                 let version = r["version"]
                     .as_str()
                     .or_else(|| {
@@ -534,19 +557,20 @@ pub(crate) fn run(args: CatalogArgs, opts: StoreOptions) -> Result<()> {
                             .as_str()
                     })
                     .unwrap_or("-");
-                writeln!(
-                    out,
-                    "{}\t{}\t{}",
-                    r["id"].as_str().unwrap_or_default(),
-                    version,
-                    r["title"].as_str().unwrap_or_default()
-                )?;
+                let title = r["title"].as_str().unwrap_or_default();
+                let version_cell = if version == "-" {
+                    style.dim("-")
+                } else {
+                    style.code(version)
+                };
+                table.row([style.bold_accent(id), version_cell, title.to_string()]);
             }
-        } else {
-            writeln!(out, "{}", serde_json::to_string_pretty(&doc)?)?;
+            table.write_to(out)?;
         }
-        Ok(())
+    } else if !printed_registries {
+        writeln!(out, "{}", serde_json::to_string_pretty(doc)?)?;
     }
+    Ok(())
 }
 
 #[test]
@@ -560,4 +584,30 @@ fn transfer_rate_excludes_resumed_bytes() {
         transfer_message(&p, Duration::from_secs(2)),
         "transferring · 600/1000 B · 100 B/s · eta 4s"
     );
+}
+
+#[test]
+fn catalog_text_table_aligns_plain_and_styled() {
+    use crate::cli::style::strip_ansi;
+
+    let doc = json!({
+        "registries": ["obo-foundry"],
+        "resources": [
+            {"id": "obo-go", "version": "2026-01", "title": "Gene Ontology"},
+            {"id": "foaf", "title": "FOAF"}
+        ]
+    });
+    let mut plain_buf = Vec::new();
+    write_catalog_text(&mut plain_buf, &doc, Style::plain()).unwrap();
+    let plain = String::from_utf8(plain_buf).unwrap();
+    assert!(!plain.contains('\x1b'));
+    assert!(plain.contains("registry\n"));
+    assert!(plain.contains("obo-foundry\n"));
+    assert!(plain.contains("id      version  title\n"));
+
+    let mut styled_buf = Vec::new();
+    write_catalog_text(&mut styled_buf, &doc, Style::styled()).unwrap();
+    let styled = String::from_utf8(styled_buf).unwrap();
+    assert!(styled.contains('\x1b'));
+    assert_eq!(strip_ansi(&styled), plain);
 }

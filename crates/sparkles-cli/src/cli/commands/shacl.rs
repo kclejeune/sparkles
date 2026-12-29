@@ -141,45 +141,12 @@ pub fn run(cmd_args: ShaclCommandArgs, opts: StoreOptions) -> Result<()> {
     let report = sparkles_shacl::validate(&snap, &shapes, &vopts)?;
     let mut out = std::io::stdout().lock();
     if fmt == shacl::ReportFormat::Text {
-        let mut diagnostic = crate::cli::diagnostic::Diagnostic::new(store.prefixes());
-        writeln!(
-            out,
-            "conforms: {} ({} results)",
-            report.conforms,
-            report.results.len()
+        write_text_report(
+            &mut out,
+            &report,
+            store.prefixes(),
+            crate::cli::style::Style::stdout(),
         )?;
-        for r in &report.results {
-            let severity = r
-                .severity
-                .as_str()
-                .rsplit('#')
-                .next()
-                .unwrap_or("Violation");
-            diagnostic.show(
-                &mut out,
-                &format!("{severity}[SHACL]"),
-                &r.focus_node.to_string(),
-                &[
-                    ("constraint", r.source_constraint_component.to_string()),
-                    ("shape", r.source_shape.to_string()),
-                    (
-                        "path",
-                        r.result_path
-                            .as_ref()
-                            .map(ToString::to_string)
-                            .unwrap_or_default(),
-                    ),
-                    (
-                        "value",
-                        r.value
-                            .as_ref()
-                            .map(ToString::to_string)
-                            .unwrap_or_default(),
-                    ),
-                    ("message", r.message().unwrap_or_default().into()),
-                ],
-            )?;
-        }
     } else {
         out.write_all(&shacl::write_report(&report, fmt)?)?;
     }
@@ -189,6 +156,77 @@ pub fn run(cmd_args: ShaclCommandArgs, opts: StoreOptions) -> Result<()> {
     out.flush()?;
     if !report.conforms {
         std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "shacl")]
+fn write_text_report(
+    out: &mut impl Write,
+    report: &sparkles_shacl::ValidationReport,
+    prefixes: impl IntoIterator<Item = (String, String)>,
+    style: crate::cli::style::Style,
+) -> std::io::Result<()> {
+    let mut diagnostic = crate::cli::diagnostic::Diagnostic::new(prefixes);
+    if style.is_enabled() {
+        if report.conforms {
+            if report.results.is_empty() {
+                writeln!(out, "{}", style.badge_ok("Conforms"))?;
+            } else {
+                let n = report.results.len();
+                let noun = if n == 1 { "finding" } else { "findings" };
+                writeln!(
+                    out,
+                    "{} {}",
+                    style.badge_ok("Conforms"),
+                    style.dim(format!("({n} {noun})"))
+                )?;
+            }
+        } else {
+            let n = report.results.len();
+            let noun = if n == 1 { "violation" } else { "violations" };
+            writeln!(out, "{}", style.badge_err(&format!("{n} {noun}")))?;
+        }
+    } else {
+        writeln!(
+            out,
+            "conforms: {} ({} results)",
+            report.conforms,
+            report.results.len()
+        )?;
+    }
+    for r in &report.results {
+        let severity = r
+            .severity
+            .as_str()
+            .rsplit('#')
+            .next()
+            .unwrap_or("Violation");
+        diagnostic.show_with_style(
+            out,
+            style,
+            &format!("{severity}[SHACL]"),
+            &r.focus_node.to_string(),
+            &[
+                ("constraint", r.source_constraint_component.to_string()),
+                ("shape", r.source_shape.to_string()),
+                (
+                    "path",
+                    r.result_path
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_default(),
+                ),
+                (
+                    "value",
+                    r.value
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_default(),
+                ),
+                ("message", r.message().unwrap_or_default().into()),
+            ],
+        )?;
     }
     Ok(())
 }
@@ -405,5 +443,98 @@ mod shacl_cli_tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[cfg(feature = "shacl")]
+    #[test]
+    fn shacl_text_report_renders_plain_and_styled_banners_and_severities() {
+        use crate::cli::style::{Style, strip_ansi};
+        use sparkles::store::Store;
+
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[Source::from_bytes(
+                r#"
+                @prefix ex: <http://example.org/> .
+                ex:alice a ex:Person ; ex:name "Alice" .
+                ex:bob a ex:Person .
+                "#
+                .as_bytes()
+                .to_vec(),
+                sparkles::io::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let shapes = sparkles_shacl::Shapes::parse(
+            r#"
+            @prefix sh: <http://www.w3.org/ns/shacl#> .
+            @prefix ex: <http://example.org/> .
+            ex:PersonShape a sh:NodeShape ;
+                sh:targetClass ex:Person ;
+                sh:property [
+                    sh:path ex:name ;
+                    sh:minCount 1 ;
+                    sh:severity sh:Violation ;
+                ] ;
+                sh:property [
+                    sh:path ex:email ;
+                    sh:minCount 1 ;
+                    sh:severity sh:Warning ;
+                ] ;
+                sh:property [
+                    sh:path ex:bio ;
+                    sh:minCount 1 ;
+                    sh:severity sh:Info ;
+                ] .
+            "#,
+            sparkles_shacl::ShapesSyntax::default(),
+            None,
+        )
+        .unwrap();
+        let snap = store.snapshot();
+        let report = sparkles_shacl::validate(&snap, &shapes, &Default::default()).unwrap();
+        assert!(!report.conforms);
+
+        let mut plain_buf = Vec::new();
+        write_text_report(&mut plain_buf, &report, store.prefixes(), Style::plain()).unwrap();
+        let plain = String::from_utf8(plain_buf).unwrap();
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.starts_with("conforms: false ("));
+
+        let mut styled_buf = Vec::new();
+        write_text_report(&mut styled_buf, &report, store.prefixes(), Style::styled()).unwrap();
+        let styled = String::from_utf8(styled_buf).unwrap();
+        assert!(styled.contains("\x1b[1;31m✗ "));
+        assert!(styled.contains("\x1b[1;31mViolation[SHACL]\x1b[0m"));
+        assert!(styled.contains("\x1b[1;33mWarning[SHACL]\x1b[0m"));
+        assert!(styled.contains("\x1b[1;36mInfo[SHACL]\x1b[0m"));
+        let stripped = strip_ansi(&styled);
+        assert!(stripped.starts_with("✗ "));
+        assert!(stripped.contains("violations\n"));
+
+        // Conformant case
+        let ok_shapes = sparkles_shacl::Shapes::parse(
+            r#"
+            @prefix sh: <http://www.w3.org/ns/shacl#> .
+            @prefix ex: <http://example.org/> .
+            ex:OkShape a sh:NodeShape ; sh:targetNode ex:alice ;
+                sh:property [ sh:path ex:name ; sh:minCount 1 ] .
+            "#,
+            sparkles_shacl::ShapesSyntax::default(),
+            None,
+        )
+        .unwrap();
+        let ok_report = sparkles_shacl::validate(&snap, &ok_shapes, &Default::default()).unwrap();
+        assert!(ok_report.conforms);
+        let mut ok_styled = Vec::new();
+        write_text_report(
+            &mut ok_styled,
+            &ok_report,
+            store.prefixes(),
+            Style::styled(),
+        )
+        .unwrap();
+        let ok_styled = String::from_utf8(ok_styled).unwrap();
+        assert!(ok_styled.contains("\x1b[1;32m✓ Conforms\x1b[0m"));
     }
 }

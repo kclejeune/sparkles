@@ -1,5 +1,6 @@
 //! Dataset management over a stopped server's catalog or the HTTP API.
 use crate::cli::progress::{Bar, QuietArg};
+use crate::cli::style::{Column, Style, Table};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use serde_json::{Value as J, json};
@@ -233,25 +234,56 @@ fn run_inner(cmd: DatasetCmd, opts: StoreOptions, actor: &crate::audit::Actor) -
         }
         println!("{}", serde_json::to_string(&value)?);
     } else if let Some(datasets) = value["datasets"].as_array() {
-        println!("name  type  id");
-        for d in datasets {
-            println!(
-                "{}  {}  {}",
-                d["name"].as_str().unwrap_or(""),
-                d["type"].as_str().unwrap_or(""),
-                d["id"].as_str().unwrap_or("")
-            );
-        }
+        write_dataset_table(&mut std::io::stdout().lock(), datasets, Style::stdout())?;
     } else if let Some(name) = value["deleted"].as_str() {
-        println!("deleted /{name}");
+        let style = Style::stdout();
+        if style.is_enabled() {
+            println!("{}", style.badge_ok(&format!("deleted /{name}")));
+        } else {
+            println!("deleted /{name}");
+        }
     } else {
-        println!(
-            "/{} {}",
-            value["name"].as_str().unwrap_or(""),
-            value["id"].as_str().unwrap_or("")
-        );
+        let style = Style::stdout();
+        let name = value["name"].as_str().unwrap_or("");
+        let id = value["id"].as_str().unwrap_or("");
+        if style.is_enabled() {
+            println!(
+                "{} {}",
+                style.bold_accent(format_args!("/{name}")),
+                style.dim(id)
+            );
+        } else {
+            println!("/{name} {id}");
+        }
     }
     Ok(())
+}
+
+fn write_dataset_table(
+    out: &mut impl std::io::Write,
+    datasets: &[J],
+    style: Style,
+) -> std::io::Result<()> {
+    let mut table = Table::new(
+        style,
+        vec![
+            Column::left("name"),
+            Column::left("type"),
+            Column::left("id"),
+        ],
+    );
+    for d in datasets {
+        let name = d["name"].as_str().unwrap_or("");
+        let kind = d["type"].as_str().unwrap_or("");
+        let id = d["id"].as_str().unwrap_or("");
+        let kind_cell = match kind {
+            "persistent" => style.ok(kind),
+            "mem" | "memory" => style.warn(kind),
+            _ => kind.to_string(),
+        };
+        table.row([style.bold(name), kind_cell, style.dim(id)]);
+    }
+    table.write_to(out)
 }
 
 #[cfg(feature = "auth")]
@@ -365,4 +397,29 @@ fn remote(cmd: &DatasetCmd) -> Result<J> {
 #[cfg(not(feature = "auth"))]
 fn remote(_: &DatasetCmd) -> Result<J> {
     crate::cli::common::remote_unavailable()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::style::strip_ansi;
+
+    #[test]
+    fn dataset_table_aligns_plain_and_styled() {
+        let rows = vec![
+            json!({"name": "wiki", "type": "persistent", "id": "id-1"}),
+            json!({"name": "scratch", "type": "mem", "id": "id-2"}),
+        ];
+        let mut plain_buf = Vec::new();
+        write_dataset_table(&mut plain_buf, &rows, Style::plain()).unwrap();
+        let plain = String::from_utf8(plain_buf).unwrap();
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.starts_with("name     type        id\n"));
+
+        let mut styled_buf = Vec::new();
+        write_dataset_table(&mut styled_buf, &rows, Style::styled()).unwrap();
+        let styled = String::from_utf8(styled_buf).unwrap();
+        assert!(styled.contains('\x1b'));
+        assert_eq!(strip_ansi(&styled), plain);
+    }
 }

@@ -1,6 +1,7 @@
 //! `sparkles history`: recorded changes of a range of commits from the change log.
 
 use crate::cli::report;
+use crate::cli::style::{Column, Style, Table};
 use anyhow::{Context, Result, bail};
 use sparkles::store::{DiffOp, HistoryBound, HistoryQuery, Store, StoreOptions};
 use std::io::Write;
@@ -153,8 +154,8 @@ pub fn run(a: HistoryArgs, opts: StoreOptions) -> Result<()> {
     print_unrecorded(&r.unrecorded)?;
     report::read_stdout(|out| {
         let mut out = std::io::BufWriter::new(out);
-        for c in &r.changes {
-            if a.format != "text" {
+        if a.format != "text" {
+            for c in &r.changes {
                 let j = serde_json::json!({
                     "version": report::VERSION, "type": "change",
                     "commit": c.commit.seq,
@@ -166,22 +167,46 @@ pub fn run(a: HistoryArgs, opts: StoreOptions) -> Result<()> {
                     "quad": sparkles::annotations::nquads_line(&c.quad),
                 });
                 writeln!(out, "{j}")?;
-            } else {
-                let who = match (&c.commit.author, &c.commit.message) {
-                    (Some(a), Some(m)) => format!("  # {a}: {m}"),
-                    (Some(a), None) => format!("  # {a}"),
-                    (None, Some(m)) => format!("  # {m}"),
-                    (None, None) => String::new(),
-                };
-                writeln!(
-                    out,
-                    "{:>8}  {}  {} {}{who}",
-                    c.commit.seq,
-                    c.commit.timestamp(),
-                    c.op.sign(),
-                    sparkles::annotations::nquads_line(&c.quad)
-                )?;
             }
+        } else if !r.changes.is_empty() {
+            let style = Style::stdout();
+            let has_notes = r
+                .changes
+                .iter()
+                .any(|c| c.commit.author.is_some() || c.commit.message.is_some());
+            let mut columns = vec![
+                Column::right("commit"),
+                Column::left("timestamp"),
+                Column::left("op"),
+                Column::left("quad"),
+            ];
+            if has_notes {
+                columns.push(Column::left("note"));
+            }
+            let mut table = Table::new(style, columns);
+            for c in &r.changes {
+                let op = match c.op {
+                    DiffOp::Add => style.bold_ok("+"),
+                    DiffOp::Remove => style.bold_err("-"),
+                };
+                let mut row = vec![
+                    style.code(c.commit.seq),
+                    style.dim(c.commit.timestamp()),
+                    op,
+                    sparkles::annotations::nquads_line(&c.quad),
+                ];
+                if has_notes {
+                    let who = match (&c.commit.author, &c.commit.message) {
+                        (Some(a), Some(m)) => format!("{a}: {m}"),
+                        (Some(a), None) => a.to_string(),
+                        (None, Some(m)) => m.to_string(),
+                        (None, None) => String::new(),
+                    };
+                    row.push(style.dim(&who));
+                }
+                table.row(row);
+            }
+            table.write_to(&mut out)?;
         }
         if a.format == "jsonl" {
             let partial = r.truncated || !r.unrecorded.is_empty();
@@ -243,9 +268,9 @@ fn periods(store: &Store, q: &HistoryQuery, format: &str) -> Result<()> {
     print_unrecorded(&r.unrecorded)?;
     report::read_stdout(|out| {
         let mut out = std::io::BufWriter::new(out);
-        for p in &r.periods {
-            let quad = sparkles::annotations::nquads_line(&p.quad);
-            if format != "text" {
+        if format != "text" {
+            for p in &r.periods {
+                let quad = sparkles::annotations::nquads_line(&p.quad);
                 let j = serde_json::json!({
                     "version": report::VERSION, "type": "period",
                     "from": p.from, "fromUnknown": p.from_unknown,
@@ -253,15 +278,43 @@ fn periods(store: &Store, q: &HistoryQuery, format: &str) -> Result<()> {
                     "quad": quad,
                 });
                 writeln!(out, "{j}")?;
-            } else {
+            }
+        } else if !r.periods.is_empty() {
+            let style = Style::stdout();
+            let mut table = Table::new(
+                style,
+                vec![
+                    Column::right("from"),
+                    Column::left("to"),
+                    Column::left("quad"),
+                ],
+            );
+            for p in &r.periods {
                 let from = p.from.map_or("?".to_string(), |n| n.to_string());
                 let to = match p.to {
                     Some(n) => n.to_string(),
                     None if p.to_unknown => "?".to_string(),
                     None => "now".to_string(),
                 };
-                writeln!(out, "{from:>8}..{to:<8}  {quad}")?;
+                let from_cell = if from == "?" {
+                    style.dim("?")
+                } else {
+                    style.code(&from)
+                };
+                let to_cell = if to == "now" {
+                    style.ok("now")
+                } else if to == "?" {
+                    style.dim("?")
+                } else {
+                    style.code(&to)
+                };
+                table.row([
+                    from_cell,
+                    to_cell,
+                    sparkles::annotations::nquads_line(&p.quad),
+                ]);
             }
+            table.write_to(&mut out)?;
         }
         if format == "jsonl" {
             summary(

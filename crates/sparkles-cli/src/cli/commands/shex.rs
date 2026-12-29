@@ -341,24 +341,14 @@ mod enabled {
             Err(e) => return Err(e),
         };
         let mut out = std::io::stdout().lock();
-        if format == ShexFormat::Text && !results.conforms {
-            let mut diagnostic =
-                crate::cli::diagnostic::Diagnostic::new(schema.prefixes().iter().cloned());
-            for r in &results.results {
-                let title = match r.status {
-                    sparkles_shex::Status::Conformant => "conformant[ShEx]",
-                    sparkles_shex::Status::Nonconformant => "nonconformant[ShEx]",
-                };
-                diagnostic.show(
-                    &mut out,
-                    title,
-                    &r.node.as_term().to_string(),
-                    &[
-                        ("shape", sparkles_shex::report::label_str(&r.shape)),
-                        ("reason", r.reason.clone().unwrap_or_default()),
-                    ],
-                )?;
-            }
+        if format == ShexFormat::Text {
+            write_text_report(
+                &mut out,
+                &results,
+                schema.prefixes(),
+                a.stats,
+                crate::cli::style::Style::stdout(),
+            )?;
         } else {
             out.write_all(write_report(&results, format, a.stats).as_bytes())?;
         }
@@ -377,6 +367,70 @@ mod enabled {
         }
         if !results.conforms {
             std::process::exit(1);
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_text_report(
+        out: &mut impl Write,
+        results: &sparkles_shex::ResultMap,
+        prefixes: &[(String, String)],
+        stats: bool,
+        style: crate::cli::style::Style,
+    ) -> std::io::Result<()> {
+        if !style.is_enabled() {
+            if results.conforms {
+                return out.write_all(write_report(results, ShexFormat::Text, stats).as_bytes());
+            }
+            let mut diagnostic = crate::cli::diagnostic::Diagnostic::new(prefixes.iter().cloned());
+            for r in &results.results {
+                let title = match r.status {
+                    sparkles_shex::Status::Conformant => "conformant[ShEx]",
+                    sparkles_shex::Status::Nonconformant => "nonconformant[ShEx]",
+                };
+                diagnostic.show_with_style(
+                    out,
+                    style,
+                    title,
+                    &r.node.as_term().to_string(),
+                    &[
+                        ("shape", sparkles_shex::report::label_str(&r.shape)),
+                        ("reason", r.reason.clone().unwrap_or_default()),
+                    ],
+                )?;
+            }
+            return Ok(());
+        }
+        if results.conforms {
+            return writeln!(out, "{}", style.badge_ok("Conforms"));
+        }
+        let violations = results
+            .results
+            .iter()
+            .filter(|r| matches!(r.status, sparkles_shex::Status::Nonconformant))
+            .count();
+        let noun = if violations == 1 {
+            "violation"
+        } else {
+            "violations"
+        };
+        writeln!(out, "{}", style.badge_err(&format!("{violations} {noun}")))?;
+        let mut diagnostic = crate::cli::diagnostic::Diagnostic::new(prefixes.iter().cloned());
+        for r in &results.results {
+            let title = match r.status {
+                sparkles_shex::Status::Conformant => "conformant[ShEx]",
+                sparkles_shex::Status::Nonconformant => "nonconformant[ShEx]",
+            };
+            diagnostic.show_with_style(
+                out,
+                style,
+                title,
+                &r.node.as_term().to_string(),
+                &[
+                    ("shape", sparkles_shex::report::label_str(&r.shape)),
+                    ("reason", r.reason.clone().unwrap_or_default()),
+                ],
+            )?;
         }
         Ok(())
     }
@@ -590,5 +644,90 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[cfg(feature = "shex")]
+    #[test]
+    fn shex_text_report_renders_plain_and_styled_banners() {
+        use crate::cli::style::{Style, strip_ansi};
+        use sparkles::store::Store;
+
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[sparkles::io::Source::from_bytes(
+                r#"
+                @prefix ex: <http://ex.org/> .
+                ex:alice ex:name "Alice" .
+                ex:bob a ex:Person .
+                "#
+                .as_bytes()
+                .to_vec(),
+                sparkles::io::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let schema_src = "PREFIX ex: <http://ex.org/>\nPREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\nstart = @ex:Person\nex:Person { ex:name xsd:string }";
+        let parsed = sparkles_shex::parse_schema(schema_src, None, None).unwrap();
+        let compiled =
+            sparkles_shex::compile(&parsed, &sparkles_shex::FileResolver::default()).unwrap();
+        let snap = store.snapshot();
+
+        let ok_map =
+            sparkles_shex::ShapeMap::parse("ex:alice@START", compiled.prefixes(), None).unwrap();
+        let ok_res =
+            sparkles_shex::validate(&snap, &compiled, &ok_map, &Default::default()).unwrap();
+        let mut buf = Vec::new();
+        enabled::write_text_report(
+            &mut buf,
+            &ok_res,
+            compiled.prefixes(),
+            false,
+            Style::plain(),
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(buf).unwrap(), "OK\n");
+
+        let mut buf = Vec::new();
+        enabled::write_text_report(
+            &mut buf,
+            &ok_res,
+            compiled.prefixes(),
+            false,
+            Style::styled(),
+        )
+        .unwrap();
+        let styled_ok = String::from_utf8(buf).unwrap();
+        assert!(styled_ok.contains("\x1b[1;32m✓ Conforms\x1b[0m"));
+
+        let bad_map =
+            sparkles_shex::ShapeMap::parse("ex:bob@START", compiled.prefixes(), None).unwrap();
+        let bad_res =
+            sparkles_shex::validate(&snap, &compiled, &bad_map, &Default::default()).unwrap();
+        let mut buf = Vec::new();
+        enabled::write_text_report(
+            &mut buf,
+            &bad_res,
+            compiled.prefixes(),
+            false,
+            Style::plain(),
+        )
+        .unwrap();
+        let plain_bad = String::from_utf8(buf).unwrap();
+        assert!(!plain_bad.contains('\x1b'));
+        assert!(plain_bad.starts_with("nonconformant[ShEx]\n  --> ex:bob\n"));
+
+        let mut buf = Vec::new();
+        enabled::write_text_report(
+            &mut buf,
+            &bad_res,
+            compiled.prefixes(),
+            false,
+            Style::styled(),
+        )
+        .unwrap();
+        let styled_bad = String::from_utf8(buf).unwrap();
+        assert!(styled_bad.contains("\x1b[1;31m✗ 1 violation\x1b[0m"));
+        assert!(styled_bad.contains("\x1b[1;31mnonconformant[ShEx]\x1b[0m"));
+        assert!(strip_ansi(&styled_bad).contains("ex:bob"));
     }
 }

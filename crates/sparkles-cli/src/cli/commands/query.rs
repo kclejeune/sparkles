@@ -191,8 +191,18 @@ fn query_to(
     let mut resp = r.check(req.send(), Some(&dataset))?;
     if explain {
         let j = resp.json_value()?;
-        writeln!(out, "{}", j["algebra"].as_str().unwrap_or_default())?;
-        writeln!(out, "{}", serde_json::to_string_pretty(&j["plan"])?)?;
+        let style = crate::cli::style::Style::stdout();
+        let algebra = j["algebra"].as_str().unwrap_or_default();
+        let plan_pretty = serde_json::to_string_pretty(&j["plan"])?;
+        if style.is_enabled() {
+            writeln!(out, "{}", style.dim("SPARQL Algebra"))?;
+            writeln!(out, "{}\n", style.dim(algebra))?;
+            writeln!(out, "{}", style.bold_accent("SPARQL Plan"))?;
+            writeln!(out, "{plan_pretty}")?;
+        } else {
+            writeln!(out, "{algebra}")?;
+            writeln!(out, "{plan_pretty}")?;
+        }
     } else {
         let media = resp
             .headers()
@@ -480,8 +490,7 @@ pub fn run(
                 serde_json::to_writer(&mut *out, &plan)?;
                 writeln!(out, "}}")?;
             } else {
-                writeln!(out, "{sse}\n")?;
-                print_plan(&plan, out)?;
+                print_explain(&sse, &plan, crate::cli::style::Style::stdout(), out)?;
             }
             Ok(())
         });
@@ -889,6 +898,61 @@ fn plan_walk(
     }
 }
 
+fn print_explain(
+    sse: &str,
+    plan: &sparkles::sparql::PlanInfo,
+    style: crate::cli::style::Style,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    if !style.is_enabled() {
+        writeln!(out, "{sse}\n")?;
+        return print_plan(plan, out);
+    }
+    writeln!(out, "{}", style.dim("SPARQL Algebra"))?;
+    writeln!(out, "{}\n", style.dim(sse))?;
+    writeln!(out, "{}", style.bold_accent("SPARQL Plan"))?;
+    print_plan_styled(plan, style, out)
+}
+
+fn print_plan_styled(
+    root: &sparkles::sparql::PlanInfo,
+    style: crate::cli::style::Style,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    // Non-recursive traversal preserves stack safety up to `MAX_PLAN_DEPTH`.
+    let mut stack: Vec<(&sparkles::sparql::PlanInfo, Vec<bool>, bool)> = vec![(root, vec![], true)];
+    while let Some((node, ancestors, is_last)) = stack.pop() {
+        let prefix = if ancestors.is_empty() {
+            String::new()
+        } else {
+            style.tree_prefix(&ancestors[..ancestors.len() - 1], is_last)
+        };
+        let desc = if node.description.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", node.description)
+        };
+        writeln!(
+            out,
+            "{prefix}{}{desc}  {}{}{}{}{}",
+            style.bold_accent(&node.operator),
+            style.dim("[est "),
+            style.code(node.estimated_rows),
+            style.dim(" rows, cost "),
+            style.code(node.estimated_cost),
+            style.dim("]"),
+        )?;
+        let count = node.children.len();
+        for (idx, child) in node.children.iter().enumerate().rev() {
+            let child_last = idx + 1 == count;
+            let mut next_ancestors = ancestors.clone();
+            next_ancestors.push(!child_last);
+            stack.push((child, next_ancestors, child_last));
+        }
+    }
+    Ok(())
+}
+
 fn print_plan(p: &sparkles::sparql::PlanInfo, out: &mut impl Write) -> io::Result<()> {
     let mut result = Ok(());
     plan_walk(p, |p, depth| {
@@ -909,16 +973,33 @@ fn print_plan(p: &sparkles::sparql::PlanInfo, out: &mut impl Write) -> io::Resul
 }
 
 fn print_plan_stderr(p: &sparkles::sparql::PlanInfo) {
+    let style = crate::cli::style::Style::stderr();
     plan_walk(p, |p, depth| {
-        eprintln!(
-            "{}{} {}  [{} rows (est {}), {:.2} ms]",
-            "  ".repeat(depth),
-            p.operator,
-            p.description,
-            p.actual_rows,
-            p.estimated_rows,
-            p.time_ms
-        )
+        if style.is_enabled() {
+            eprintln!(
+                "{}{} {}  {}{}{}{}{}{}{}",
+                "  ".repeat(depth),
+                style.bold_accent(&p.operator),
+                p.description,
+                style.dim("["),
+                style.code(p.actual_rows),
+                style.dim(" rows (est "),
+                style.dim(p.estimated_rows),
+                style.dim("), "),
+                style.warn(format_args!("{:.2} ms", p.time_ms)),
+                style.dim("]"),
+            );
+        } else {
+            eprintln!(
+                "{}{} {}  [{} rows (est {}), {:.2} ms]",
+                "  ".repeat(depth),
+                p.operator,
+                p.description,
+                p.actual_rows,
+                p.estimated_rows,
+                p.time_ms
+            );
+        }
     });
 }
 
@@ -1099,5 +1180,34 @@ mod tests {
         assert!(preview.write_all(b"x").is_err());
         assert!(preview.truncated);
         assert_eq!(preview.out.len(), PREVIEW_LINES * 2);
+    }
+
+    #[test]
+    fn explain_renders_plain_without_ansi_and_styled_with_plan_header() {
+        use crate::cli::style::{Style, strip_ansi};
+
+        let snap = Store::in_memory(StoreOptions::default()).snapshot();
+        let (sse, plan) = sparkles::sparql::explain(
+            snap,
+            "SELECT ?s ?o WHERE { ?s <urn:p> ?o }",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+
+        let mut plain_buf = Vec::new();
+        print_explain(&sse, &plan, Style::plain(), &mut plain_buf).unwrap();
+        let plain = String::from_utf8(plain_buf).unwrap();
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.contains("[est "));
+        assert!(plain.contains(&sse));
+
+        let mut styled_buf = Vec::new();
+        print_explain(&sse, &plan, Style::styled(), &mut styled_buf).unwrap();
+        let styled = String::from_utf8(styled_buf).unwrap();
+        assert!(styled.contains("\x1b[1;36mSPARQL Plan\x1b[0m"));
+        assert!(styled.contains('\x1b'));
+        let stripped = strip_ansi(&styled);
+        assert!(stripped.contains("SPARQL Plan\n"));
+        assert!(stripped.contains("[est "));
     }
 }

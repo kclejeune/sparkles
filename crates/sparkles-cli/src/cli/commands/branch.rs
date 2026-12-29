@@ -798,80 +798,90 @@ fn print_list(list: &[J], format: &str) -> Result<()> {
     if format != "text" {
         bail!("--format: text or json, not {format}");
     }
-    let rows: Vec<[String; 7]> = list
-        .iter()
-        .map(|b| {
-            let num = |v: &J| v.as_u64().map_or("-".to_string(), |n| n.to_string());
-            let from = match b["from"]["branch"].as_str() {
-                Some(f) => format!("{f}@{}", b["from"]["seq"]),
-                None if b["from"].is_object() => format!("(deleted)@{}", b["from"]["seq"]),
-                None => "-".into(),
-            };
-            let storage = if b["storage"]["linked"] == true {
-                format!("linked ({})", human(&b["storage"]["ownBytes"]))
-            } else {
-                b["storage"]["generation"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string()
-            };
-            let main = b["name"] == MAIN;
-            let mut note = b["note"].as_str().unwrap_or_default().to_string();
-            if b["protected"] == true {
-                note = format!("[protected] {note}").trim_end().to_string();
-            }
-            [
-                b["name"].as_str().unwrap_or_default().to_string(),
-                num(&b["head"]),
-                from,
-                if main { "-".into() } else { num(&b["ahead"]) },
-                if main { "-".into() } else { num(&b["behind"]) },
-                storage,
-                note,
-            ]
-        })
-        .collect();
-    let head = [
-        "branch", "head", "from", "ahead", "behind", "storage", "note",
-    ];
-    let mut w = [0usize; 7];
-    for r in rows
-        .iter()
-        .map(|r| r.each_ref().map(|c| c.chars().count()))
-        .chain([head.map(str::len)])
-    {
-        for (i, n) in r.iter().enumerate() {
-            w[i] = w[i].max(*n);
-        }
-    }
-    let line = |c: [&str; 7]| {
-        format!(
-            "{:<w0$}  {:>w1$}  {:<w2$}  {:>w3$}  {:>w4$}  {:<w5$}  {}",
-            c[0],
-            c[1],
-            c[2],
-            c[3],
-            c[4],
-            c[5],
-            c[6],
-            w0 = w[0],
-            w1 = w[1],
-            w2 = w[2],
-            w3 = w[3],
-            w4 = w[4],
-            w5 = w[5],
-        )
-        .trim_end()
-        .to_string()
-    };
-    println!("{}", line(head));
-    for r in &rows {
-        println!(
-            "{}",
-            line([&r[0], &r[1], &r[2], &r[3], &r[4], &r[5], &r[6]])
-        );
-    }
+    write_branch_table(
+        &mut std::io::stdout().lock(),
+        list,
+        crate::cli::style::Style::stdout(),
+    )?;
     Ok(())
+}
+
+fn write_branch_table(
+    out: &mut impl std::io::Write,
+    list: &[J],
+    style: crate::cli::style::Style,
+) -> std::io::Result<()> {
+    use crate::cli::style::{Column, Table};
+
+    let mut table = Table::new(
+        style,
+        vec![
+            Column::left("branch"),
+            Column::right("head"),
+            Column::left("from"),
+            Column::right("ahead"),
+            Column::right("behind"),
+            Column::left("storage"),
+            Column::left("note"),
+        ],
+    );
+    let num = |v: &J| v.as_u64().map_or("-".to_string(), |n| n.to_string());
+    for b in list {
+        let name = b["name"].as_str().unwrap_or_default();
+        let main = name == MAIN;
+        let head = num(&b["head"]);
+        let from = match b["from"]["branch"].as_str() {
+            Some(f) => format!("{f}@{}", b["from"]["seq"]),
+            None if b["from"].is_object() => format!("(deleted)@{}", b["from"]["seq"]),
+            None => "-".into(),
+        };
+        let ahead = if main { "-".into() } else { num(&b["ahead"]) };
+        let behind = if main { "-".into() } else { num(&b["behind"]) };
+        let storage = if b["storage"]["linked"] == true {
+            format!("linked ({})", human(&b["storage"]["ownBytes"]))
+        } else {
+            b["storage"]["generation"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        let raw_note = b["note"].as_str().unwrap_or_default();
+        let note_cell = if b["protected"] == true {
+            if raw_note.is_empty() {
+                style.warn("[protected]")
+            } else {
+                format!("{} {raw_note}", style.warn("[protected]"))
+            }
+        } else {
+            raw_note.to_string()
+        };
+        table.row([
+            if main {
+                style.bold_accent(name)
+            } else {
+                style.bold(name)
+            },
+            if head == "-" {
+                style.dim("-")
+            } else {
+                style.code(&head)
+            },
+            if from == "-" { style.dim("-") } else { from },
+            if ahead == "-" || ahead == "0" {
+                style.dim(&ahead)
+            } else {
+                style.ok(&ahead)
+            },
+            if behind == "-" || behind == "0" {
+                style.dim(&behind)
+            } else {
+                style.warn(&behind)
+            },
+            style.dim(&storage),
+            note_cell,
+        ]);
+    }
+    table.write_to(out)
 }
 
 fn remote_get(t: &Target, rest: &str) -> Result<J> {
@@ -2040,5 +2050,43 @@ mod relink_tests {
             assert!(status.success(), "{held}: {log}");
             assert!(log.contains("cancelling (Ctrl-C again to quit)"), "{log}");
         }
+    }
+
+    #[test]
+    fn branch_table_aligns_plain_and_styled() {
+        use crate::cli::style::{Style, strip_ansi};
+
+        let rows = vec![
+            json!({
+                "name": "main",
+                "head": 12,
+                "protected": true,
+                "storage": { "linked": false, "generation": "gen-0001" },
+                "note": "default"
+            }),
+            json!({
+                "name": "dev",
+                "head": 3,
+                "from": { "branch": "main", "seq": 10 },
+                "ahead": 2,
+                "behind": 1,
+                "protected": false,
+                "storage": { "linked": true, "ownBytes": 1024 },
+                "note": ""
+            }),
+        ];
+        let mut plain_buf = Vec::new();
+        write_branch_table(&mut plain_buf, &rows, Style::plain()).unwrap();
+        let plain = String::from_utf8(plain_buf).unwrap();
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.starts_with("branch"));
+        assert!(plain.contains("[protected] default"));
+        assert!(plain.contains("main@10"));
+
+        let mut styled_buf = Vec::new();
+        write_branch_table(&mut styled_buf, &rows, Style::styled()).unwrap();
+        let styled = String::from_utf8(styled_buf).unwrap();
+        assert!(styled.contains('\x1b'));
+        assert_eq!(strip_ansi(&styled), plain);
     }
 }
