@@ -197,9 +197,12 @@ jobs:
           fi
 
   # A maintainer publishes the draft after the tag run. Verify the public
-  # assets and both native image variants before moving any rolling tag.
+  # assets and both native image variants before moving any rolling tag or
+  # updating the Homebrew tap. Both stable vX.Y.Z releases and vX.Y.Z-rc.N
+  # release candidates run installed verification; rolling container tags only
+  # advance on non-prerelease releases.
   installed:
-    if: github.event_name == 'release' && !github.event.release.prerelease
+    if: github.event_name == 'release'
     permissions:
       contents: read
       packages: read
@@ -208,7 +211,10 @@ jobs:
 
   promote:
     needs: installed
-    if: needs.installed.outputs.version != '' && vars.SERVER_PUBLISH == 'true'
+    if: >-
+      !github.event.release.prerelease &&
+      needs.installed.outputs.version != '' &&
+      vars.SERVER_PUBLISH == 'true'
     runs-on: ubuntu-24.04
     environment: server-release
     timeout-minutes: 15
@@ -247,16 +253,29 @@ jobs:
             python3 scripts/server_publish.py "$IMAGE" "$VERSION" --promote tested/tested-indexes-rocky8/indexes.txt ${suffix:+--ocr}
           done
 
+  # Update the Homebrew tap only after installed verification succeeds for the
+  # published release (including vX.Y.Z-rc.N release candidates). draft runs
+  # only on tag pushes and is skipped on release publication, so the condition
+  # explicitly requires installed to succeed with a non-empty verified version.
+  # Formula generation and attestation verification run before the tap checkout
+  # so HOMEBREW_TAP_TOKEN is only exposed during the final copy/commit/push.
   homebrew-tap:
-    if: github.event_name == 'release'
+    needs: [draft, installed]
+    if: >-
+      !cancelled() &&
+      github.event_name == 'release' &&
+      needs.installed.result == 'success' &&
+      needs.installed.outputs.version != ''
     runs-on: ubuntu-24.04
     environment: server-release
     timeout-minutes: 10
     permissions:
       contents: read
+      attestations: read
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.event.release.tag_name }}
+      VERSION: ${{ needs.installed.outputs.version }}
+      TAG: v${{ needs.installed.outputs.version }}
     steps:
       - name: Check Homebrew tap token
         id: tap
@@ -271,7 +290,27 @@ jobs:
           fi
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         if: steps.tap.outputs.enabled == 'true'
-        with: {persist-credentials: false}
+        with:
+          ref: refs/tags/v${{ needs.installed.outputs.version }}
+          persist-credentials: false
+      - name: Verify release checksums and stage Homebrew tap files
+        if: steps.tap.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p dist tap-staging
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -p SHA256SUMS.sigstore.json -D dist
+          gh attestation verify dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --bundle dist/SHA256SUMS.sigstore.json \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-digest "$(git rev-parse HEAD)"
+          python3 scripts/homebrew_tap.py \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --checksums dist/SHA256SUMS \
+            --allow-missing-cask \
+            --out tap-staging
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         if: steps.tap.outputs.enabled == 'true'
         with:
@@ -280,27 +319,21 @@ jobs:
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: homebrew-tap
           persist-credentials: true
-      - name: Download release checksums and generate tap files
-        if: steps.tap.outputs.enabled == 'true'
-        run: |
-          set -euo pipefail
-          [[ "$TAG" == v* ]] || { echo "Expected release tag to start with v, got: $TAG" >&2; exit 1; }
-          version="${TAG#v}"
-          mkdir -p dist
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -D dist
-          python3 scripts/homebrew_tap.py \
-            --version "$version" \
-            --tag "$TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --checksums dist/SHA256SUMS \
-            --out homebrew-tap
       - name: Commit and push Homebrew tap update
         if: steps.tap.outputs.enabled == 'true'
         working-directory: homebrew-tap
         run: |
           set -euo pipefail
-          git rm -f --ignore-unmatch .gitkeep Formula/.gitkeep Casks/.gitkeep
-          git add Formula/sparkles.rb Casks/sparkles.rb
+          mkdir -p Formula
+          cp ../tap-staging/Formula/sparkles.rb Formula/sparkles.rb
+          git rm -f --ignore-unmatch .gitkeep Formula/.gitkeep
+          git add Formula/sparkles.rb
+          if [[ -f ../tap-staging/Casks/sparkles.rb ]]; then
+            mkdir -p Casks
+            cp ../tap-staging/Casks/sparkles.rb Casks/sparkles.rb
+            git rm -f --ignore-unmatch Casks/.gitkeep
+            git add Casks/sparkles.rb
+          fi
           if git diff --cached --quiet; then
             echo "Homebrew tap is already up to date for $TAG."
             exit 0
@@ -308,4 +341,10 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "release: sparkles $TAG"
-          git push origin main
+          for attempt in 1 2 3; do
+            if git push origin main; then
+              exit 0
+            fi
+            git pull --rebase origin main
+          done
+          exit 1

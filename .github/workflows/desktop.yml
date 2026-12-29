@@ -1,6 +1,8 @@
 name: Desktop
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
   push:
     tags: ['v*']
@@ -79,3 +81,108 @@ jobs:
             desktop/src-tauri/target/release/bundle/deb/*.deb
             desktop/src-tauri/target/release/bundle/msi/*.msi
             desktop/src-tauri/target/release/bundle/nsis/*.exe
+
+  # On published releases, upload the macOS desktop DMG and its SHA-256 to the
+  # release and update Casks/sparkles.rb in the Homebrew tap. Stage the cask
+  # before checking out the tap so HOMEBREW_TAP_TOKEN is only exposed during
+  # the final copy/commit/push step.
+  publish-cask:
+    needs: bundle
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    environment: server-release
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sparkles-desktop-macos-latest
+          path: desktop-dist
+      - name: Upload macOS DMG to release and stage Homebrew cask
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]] || {
+            echo "Expected a vX.Y.Z or vX.Y.Z-rc.N release tag, got: $TAG" >&2
+            exit 1
+          }
+          version="${TAG#v}"
+          dmg_name="Sparkles_${version}_aarch64.dmg"
+          if [[ -f "desktop-dist/dmg/$dmg_name" ]]; then
+            dmg_dir="desktop-dist/dmg"
+          elif [[ -f "desktop-dist/$dmg_name" ]]; then
+            dmg_dir="desktop-dist"
+          else
+            echo "Missing macOS desktop DMG: $dmg_name" >&2
+            exit 1
+          fi
+          [[ -s "$dmg_dir/$dmg_name" ]] || { echo "Empty macOS desktop DMG: $dmg_dir/$dmg_name" >&2; exit 1; }
+          (cd "$dmg_dir" && sha256sum "$dmg_name" > "$dmg_name.sha256" && sha256sum --check --strict "$dmg_name.sha256")
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets > release.json
+          mkdir -p existing-assets
+          for file in "$dmg_dir/$dmg_name" "$dmg_dir/$dmg_name.sha256"; do
+            name=$(basename "$file")
+            if jq -e --arg name "$name" '.assets | any(.name == $name)' release.json >/dev/null; then
+              gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$name" -D existing-assets
+              cmp "$file" "existing-assets/$name"
+            else
+              gh release upload "$TAG" -R "$GITHUB_REPOSITORY" "$file"
+            fi
+          done
+          mkdir -p tap-staging
+          python3 scripts/homebrew_tap.py \
+            --version "$version" \
+            --tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --checksums "$dmg_dir/$dmg_name.sha256" \
+            --cask-only \
+            --out tap-staging
+      - name: Check Homebrew tap token
+        id: tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "${HOMEBREW_TAP_TOKEN:-}" ]]; then
+            echo "HOMEBREW_TAP_TOKEN is not set; skipping Homebrew cask update."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        if: steps.tap.outputs.enabled == 'true'
+        with:
+          repository: kclejeune/homebrew-tap
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+          persist-credentials: true
+      - name: Commit and push Homebrew cask update
+        if: steps.tap.outputs.enabled == 'true'
+        working-directory: homebrew-tap
+        run: |
+          set -euo pipefail
+          mkdir -p Casks
+          cp ../tap-staging/Casks/sparkles.rb Casks/sparkles.rb
+          git rm -f --ignore-unmatch .gitkeep Casks/.gitkeep
+          git add Casks/sparkles.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew cask is already up to date for $TAG."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "release: sparkles cask $TAG"
+          for attempt in 1 2 3; do
+            if git push origin main; then
+              exit 0
+            fi
+            git pull --rebase origin main
+          done
+          exit 1

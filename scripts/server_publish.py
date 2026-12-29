@@ -16,6 +16,8 @@ def tags(version, suffix, git_tags):
     """Keep rolling tags on their newest release when shipping an older patch."""
     if re.fullmatch(r"sha-[0-9a-f]{12}", version):
         return [version + suffix]
+    if re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-rc\.[1-9]\d*", version):
+        return [version + suffix]
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("invalid release version")
     current = tuple(map(int, version.split(".")))

@@ -75,13 +75,25 @@ def load_tauri_metadata(path: Path) -> dict[str, str]:
     }
 
 
-def asset_names(version: str, product_name: str) -> dict[str, str]:
-    """Return the exact release asset names consumed by the tap."""
+def formula_asset_names(version: str) -> dict[str, str]:
+    """Return the server release archive names consumed by the formula."""
     return {
         "macos_arm64": f"sparkles-{version}-aarch64-apple-darwin.tar.gz",
         "linux_arm64": f"sparkles-{version}-aarch64-unknown-linux-gnu.tar.gz",
         "linux_x86_64": f"sparkles-{version}-x86_64-unknown-linux-gnu.tar.gz",
-        "macos_dmg": f"{product_name}_{version}_aarch64.dmg",
+    }
+
+
+def cask_asset_name(version: str, product_name: str) -> str:
+    """Return the macOS desktop DMG asset name consumed by the cask."""
+    return f"{product_name}_{version}_aarch64.dmg"
+
+
+def asset_names(version: str, product_name: str) -> dict[str, str]:
+    """Return the exact release asset names consumed by the tap."""
+    return {
+        **formula_asset_names(version),
+        "macos_dmg": cask_asset_name(version, product_name),
     }
 
 
@@ -159,10 +171,11 @@ def render_cask(
     url = f"https://github.com/{repo}/releases/download/{tag}/{dmg_name}"
     bundle_id = metadata["identifier"]
     app_bundle = f"{metadata['product_name']}.app"
+    # Keep ~/Library/Application Support/<bundle_id> out of zap because
+    # desktop/src-tauri/src/main.rs stores the user's persistent workspace RDF
+    # database and recent-workspace history there.
     zap_paths = [
-        f"~/Library/Application Support/{bundle_id}",
         f"~/Library/Caches/{bundle_id}",
-        f"~/Library/Logs/{bundle_id}",
         f"~/Library/Preferences/{bundle_id}.plist",
         f"~/Library/Saved Application State/{bundle_id}.savedState",
         f"~/Library/WebKit/{bundle_id}",
@@ -170,8 +183,6 @@ def render_cask(
     zap_lines = [f"    {ruby_string(path)}," for path in zap_paths]
     return "\n".join([
         'cask "sparkles" do',
-        '  arch arm: "aarch64"',
-        "",
         f"  version {ruby_string(version)}",
         f"  sha256 {ruby_string(dmg_sha256)}",
         "",
@@ -201,39 +212,69 @@ def generate_tap(
     checksums_path: Path,
     out_dir: Path,
     tauri_config: Path = DEFAULT_TAURI_CONFIG,
-) -> tuple[Path, Path]:
+    allow_missing_cask: bool = False,
+    cask_only: bool = False,
+) -> tuple[Path | None, Path | None]:
     require(VERSION_RE.fullmatch(version) is not None, f"invalid version: {version!r}")
     require(TAG_RE.fullmatch(tag) is not None, f"invalid tag: {tag!r}")
     require(REPO_RE.fullmatch(repo) is not None, f"invalid repository: {repo!r}")
+    require(not (allow_missing_cask and cask_only), "allow_missing_cask and cask_only cannot be combined")
 
     metadata = load_tauri_metadata(tauri_config)
     checksums = parse_checksums(checksums_path)
-    assets = asset_names(version, metadata["product_name"])
-    digests = resolve_checksums(checksums, assets)
+    dmg_name = cask_asset_name(version, metadata["product_name"])
 
-    formula = render_formula(
-        version=version,
-        tag=tag,
-        repo=repo,
-        homepage=metadata["homepage"],
-        assets=assets,
-        digests=digests,
-    )
-    cask = render_cask(
-        version=version,
-        tag=tag,
-        repo=repo,
-        metadata=metadata,
-        dmg_name=assets["macos_dmg"],
-        dmg_sha256=digests["macos_dmg"],
-    )
+    formula: str | None = None
+    cask: str | None = None
 
-    formula_path = out_dir / "Formula" / "sparkles.rb"
-    cask_path = out_dir / "Casks" / "sparkles.rb"
-    formula_path.parent.mkdir(parents=True, exist_ok=True)
-    cask_path.parent.mkdir(parents=True, exist_ok=True)
-    formula_path.write_text(formula, encoding="utf-8")
-    cask_path.write_text(cask, encoding="utf-8")
+    if cask_only:
+        digests = resolve_checksums(checksums, {"macos_dmg": dmg_name})
+        cask = render_cask(
+            version=version,
+            tag=tag,
+            repo=repo,
+            metadata=metadata,
+            dmg_name=dmg_name,
+            dmg_sha256=digests["macos_dmg"],
+        )
+    else:
+        formula_assets = formula_asset_names(version)
+        if allow_missing_cask:
+            digests = resolve_checksums(checksums, formula_assets)
+            dmg_sha256 = checksums.get(dmg_name)
+        else:
+            all_assets = {**formula_assets, "macos_dmg": dmg_name}
+            digests = resolve_checksums(checksums, all_assets)
+            dmg_sha256 = digests["macos_dmg"]
+
+        formula = render_formula(
+            version=version,
+            tag=tag,
+            repo=repo,
+            homepage=metadata["homepage"],
+            assets=formula_assets,
+            digests=digests,
+        )
+        if dmg_sha256 is not None:
+            cask = render_cask(
+                version=version,
+                tag=tag,
+                repo=repo,
+                metadata=metadata,
+                dmg_name=dmg_name,
+                dmg_sha256=dmg_sha256,
+            )
+
+    formula_path: Path | None = None
+    cask_path: Path | None = None
+    if formula is not None:
+        formula_path = out_dir / "Formula" / "sparkles.rb"
+        formula_path.parent.mkdir(parents=True, exist_ok=True)
+        formula_path.write_text(formula, encoding="utf-8")
+    if cask is not None:
+        cask_path = out_dir / "Casks" / "sparkles.rb"
+        cask_path.parent.mkdir(parents=True, exist_ok=True)
+        cask_path.write_text(cask, encoding="utf-8")
     return formula_path, cask_path
 
 
@@ -250,6 +291,17 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_TAURI_CONFIG,
         help="Path to desktop/src-tauri/tauri.conf.json",
     )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--allow-missing-cask",
+        action="store_true",
+        help="Generate Formula/sparkles.rb even when the macOS desktop .dmg checksum is absent",
+    )
+    mode.add_argument(
+        "--cask-only",
+        action="store_true",
+        help="Generate only Casks/sparkles.rb from a checksums file containing the macOS desktop .dmg",
+    )
     args = parser.parse_args(argv)
     try:
         generate_tap(
@@ -259,6 +311,8 @@ def main(argv: list[str] | None = None) -> int:
             checksums_path=args.checksums,
             out_dir=args.out,
             tauri_config=args.tauri_config,
+            allow_missing_cask=args.allow_missing_cask,
+            cask_only=args.cask_only,
         )
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"homebrew-tap: {error}", file=sys.stderr)

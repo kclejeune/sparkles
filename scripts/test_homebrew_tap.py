@@ -1,4 +1,4 @@
-"""Unit tests for scripts/homebrew_tap.py."""
+"""Unit tests for scripts/homebrew_tap.py and release tap workflow contracts."""
 from __future__ import annotations
 
 import importlib.util
@@ -9,9 +9,19 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("homebrew_tap", ROOT / "scripts/homebrew_tap.py")
-homebrew_tap = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(homebrew_tap)
+
+
+def load_script(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+homebrew_tap = load_script("homebrew_tap", "homebrew_tap.py")
+server_artifact = load_script("server_artifact_hb", "server-artifact.py")
+server_preflight = load_script("server_preflight_hb", "server_preflight.py")
+server_publish = load_script("server_publish_hb", "server_publish.py")
 
 
 class HomebrewTapTests(unittest.TestCase):
@@ -20,21 +30,38 @@ class HomebrewTapTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.work = Path(self.temp.name)
 
-    def write_checksums(self, version: str, *, omit: tuple[str, ...] = (), extra: str = "") -> tuple[Path, dict[str, str]]:
-        digests = {
-            f"sparkles-{version}-aarch64-apple-darwin.tar.gz": "1" * 64,
-            f"sparkles-{version}-aarch64-unknown-linux-gnu.tar.gz": "2" * 64,
-            f"sparkles-{version}-x86_64-unknown-linux-gnu.tar.gz": "3" * 64,
-            f"Sparkles_{version}_aarch64.dmg": "4" * 64,
-        }
+    def write_server_preflight_manifest(
+        self,
+        version: str,
+        *,
+        include_dmg: bool = False,
+        omit: tuple[str, ...] = (),
+        extra: str = "",
+    ) -> tuple[Path, dict[str, str]]:
+        """Write a SHA256SUMS matching server_preflight.py collect output."""
+        digests: dict[str, str] = {}
+        for idx, target in enumerate(sorted(server_artifact.BUILDERS), start=1):
+            stem = f"sparkles-{version}-{target}"
+            digests[stem + server_artifact.extension(target)] = f"{idx:02x}" * 32
+            digests[f"{stem}.debug.tar.gz"] = f"{idx + 16:02x}" * 32
+        digests[f"sparkles-{version}.tgz"] = "aa" * 32
+        if include_dmg:
+            digests[f"Sparkles_{version}_aarch64.dmg"] = "bb" * 32
         for name in omit:
             digests.pop(name, None)
-        path = self.work / f"SHA256SUMS-{version}"
+        path = self.work / f"SHA256SUMS-{version}-{'full' if include_dmg else 'server'}"
         lines = [f"{digest}  {name}\n" for name, digest in sorted(digests.items())]
         if extra:
             lines.append(extra)
         path.write_text("".join(lines), encoding="utf-8")
         return path, digests
+
+    def write_dmg_checksum(self, version: str) -> tuple[Path, str]:
+        digest = "cc" * 32
+        dmg_name = f"Sparkles_{version}_aarch64.dmg"
+        path = self.work / f"{dmg_name}.sha256"
+        path.write_text(f"{digest}  {dmg_name}\n", encoding="utf-8")
+        return path, digest
 
     def assert_valid_ruby_syntax(self, path: Path) -> None:
         ruby = shutil.which("ruby")
@@ -56,7 +83,7 @@ class HomebrewTapTests(unittest.TestCase):
     def test_generates_formula_and_cask_for_stable_and_prerelease(self) -> None:
         for version, tag in (("0.1.0", "v0.1.0"), ("0.1.0-rc.1", "v0.1.0-rc.1")):
             with self.subTest(version=version):
-                checksums, digests = self.write_checksums(version)
+                checksums, digests = self.write_server_preflight_manifest(version, include_dmg=True)
                 out = self.work / f"tap-{version}"
                 formula_path, cask_path = homebrew_tap.generate_tap(
                     version=version,
@@ -90,7 +117,7 @@ class HomebrewTapTests(unittest.TestCase):
                 cask = cask_path.read_text(encoding="utf-8")
                 dmg_name = f"Sparkles_{version}_aarch64.dmg"
                 self.assertIn('cask "sparkles" do', cask)
-                self.assertIn('arch arm: "aarch64"', cask)
+                self.assertNotIn("arch arm:", cask)
                 self.assertIn(f'version "{version}"', cask)
                 self.assertIn(f'url "https://github.com/kclejeune/sparkles/releases/download/{tag}/{dmg_name}"', cask)
                 self.assertIn(f'sha256 "{digests[dmg_name]}"', cask)
@@ -98,11 +125,59 @@ class HomebrewTapTests(unittest.TestCase):
                 self.assertIn('depends_on macos: ">= :big_sur"', cask)
                 self.assertIn("depends_on arch: :arm64", cask)
                 self.assertIn("zap trash: [", cask)
-                self.assertIn('"~/Library/Application Support/io.github.kclejeune.sparkles"', cask)
+                self.assertNotIn("Application Support", cask)
+                self.assertIn('"~/Library/Caches/io.github.kclejeune.sparkles"', cask)
                 self.assertIn('"~/Library/Preferences/io.github.kclejeune.sparkles.plist"', cask)
+                self.assertIn('"~/Library/Saved Application State/io.github.kclejeune.sparkles.savedState"', cask)
                 self.assertIn('"~/Library/WebKit/io.github.kclejeune.sparkles"', cask)
 
                 self.assert_valid_ruby_syntax(formula_path)
+                self.assert_valid_ruby_syntax(cask_path)
+
+    def test_allow_missing_cask_matches_actual_server_preflight_manifest(self) -> None:
+        for version, tag in (("0.1.0", "v0.1.0"), ("0.1.0-rc.1", "v0.1.0-rc.1")):
+            with self.subTest(version=version):
+                checksums, digests = self.write_server_preflight_manifest(version, include_dmg=False)
+                out = self.work / f"server-only-{version}"
+                rc = homebrew_tap.main([
+                    "--version", version,
+                    "--tag", tag,
+                    "--repo", "kclejeune/sparkles",
+                    "--checksums", str(checksums),
+                    "--allow-missing-cask",
+                    "--out", str(out),
+                ])
+                self.assertEqual(rc, 0)
+                formula_path = out / "Formula" / "sparkles.rb"
+                cask_path = out / "Casks" / "sparkles.rb"
+                self.assertTrue(formula_path.is_file())
+                self.assertFalse(cask_path.exists())
+                formula = formula_path.read_text(encoding="utf-8")
+                self.assertIn(f'sha256 "{digests[f"sparkles-{version}-aarch64-apple-darwin.tar.gz"]}"', formula)
+                self.assert_valid_ruby_syntax(formula_path)
+
+    def test_cask_only_generates_only_cask_from_dmg_checksum(self) -> None:
+        for version, tag in (("0.1.0", "v0.1.0"), ("0.1.0-rc.1", "v0.1.0-rc.1")):
+            with self.subTest(version=version):
+                checksums, digest = self.write_dmg_checksum(version)
+                out = self.work / f"cask-only-{version}"
+                rc = homebrew_tap.main([
+                    "--version", version,
+                    "--tag", tag,
+                    "--repo", "kclejeune/sparkles",
+                    "--checksums", str(checksums),
+                    "--cask-only",
+                    "--out", str(out),
+                ])
+                self.assertEqual(rc, 0)
+                formula_path = out / "Formula" / "sparkles.rb"
+                cask_path = out / "Casks" / "sparkles.rb"
+                self.assertFalse(formula_path.exists())
+                self.assertTrue(cask_path.is_file())
+                cask = cask_path.read_text(encoding="utf-8")
+                self.assertIn(f'sha256 "{digest}"', cask)
+                self.assertNotIn("Application Support", cask)
+                self.assertNotIn("arch arm:", cask)
                 self.assert_valid_ruby_syntax(cask_path)
 
     def test_refuses_missing_required_assets_without_writing_output(self) -> None:
@@ -114,7 +189,7 @@ class HomebrewTapTests(unittest.TestCase):
             f"Sparkles_{version}_aarch64.dmg",
         ):
             with self.subTest(missing=missing):
-                checksums, _ = self.write_checksums(version, omit=(missing,))
+                checksums, _ = self.write_server_preflight_manifest(version, include_dmg=True, omit=(missing,))
                 out = self.work / f"missing-{missing}"
                 with self.assertRaisesRegex(ValueError, missing.replace(".", r"\.")):
                     homebrew_tap.generate_tap(
@@ -126,6 +201,30 @@ class HomebrewTapTests(unittest.TestCase):
                     )
                 self.assertFalse(out.exists())
 
+        server_only, _ = self.write_server_preflight_manifest(version, include_dmg=False)
+        out = self.work / "cask-only-missing"
+        with self.assertRaisesRegex(ValueError, rf"Sparkles_{version}_aarch64\.dmg"):
+            homebrew_tap.generate_tap(
+                version=version,
+                tag=f"v{version}",
+                repo="kclejeune/sparkles",
+                checksums_path=server_only,
+                out_dir=out,
+                cask_only=True,
+            )
+        self.assertFalse(out.exists())
+
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            homebrew_tap.generate_tap(
+                version=version,
+                tag=f"v{version}",
+                repo="kclejeune/sparkles",
+                checksums_path=server_only,
+                out_dir=out,
+                allow_missing_cask=True,
+                cask_only=True,
+            )
+
     def test_refuses_malformed_or_non_hex_checksums(self) -> None:
         cases = (
             ("short", "abc123  Sparkles_0.1.0_aarch64.dmg\n"),
@@ -136,12 +235,12 @@ class HomebrewTapTests(unittest.TestCase):
         )
         for label, line in cases:
             with self.subTest(label=label):
-                checksums, _ = self.write_checksums("0.1.0", extra=line)
+                checksums, _ = self.write_server_preflight_manifest("0.1.0", include_dmg=True, extra=line)
                 with self.assertRaises(ValueError):
                     homebrew_tap.parse_checksums(checksums)
 
     def test_cli_returns_nonzero_on_invalid_input(self) -> None:
-        checksums, _ = self.write_checksums("0.1.0", omit=("Sparkles_0.1.0_aarch64.dmg",))
+        checksums, _ = self.write_server_preflight_manifest("0.1.0", include_dmg=False)
         out = self.work / "cli-out"
         rc = homebrew_tap.main([
             "--version", "0.1.0",
@@ -154,7 +253,7 @@ class HomebrewTapTests(unittest.TestCase):
         self.assertFalse(out.exists())
 
     def test_refuses_invalid_version_tag_and_repo(self) -> None:
-        checksums, _ = self.write_checksums("0.1.0")
+        checksums, _ = self.write_server_preflight_manifest("0.1.0", include_dmg=True)
         for kwargs in (
             {"version": "v0.1.0", "tag": "v0.1.0", "repo": "kclejeune/sparkles"},
             {"version": "0.1.0", "tag": 'v0.1.0"', "repo": "kclejeune/sparkles"},
@@ -167,6 +266,68 @@ class HomebrewTapTests(unittest.TestCase):
                         checksums_path=checksums,
                         out_dir=self.work / "bad",
                     )
+
+    def test_rc_version_support_in_preflight_and_publish(self) -> None:
+        self.assertEqual(server_publish.tags("0.1.0-rc.1", "", ["v0.1.0"]), ["0.1.0-rc.1"])
+        self.assertEqual(server_publish.tags("0.1.0-rc.1", "-ocr", []), ["0.1.0-rc.1-ocr"])
+        for bad in ("0.1.0-rc.0", "0.1.0-beta.1", "latest"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                server_publish.tags(bad, "", [])
+
+        rc_root = self.work / "rc-repo"
+        for relative in (
+            "Cargo.toml",
+            "deploy/helm/sparkles/Chart.yaml",
+            "jvm/gradle.properties",
+            "crates/sparkles-ffi/Cargo.toml",
+            "crates/sparkles-py/Cargo.toml",
+            "crates/sparkles-node/Cargo.toml",
+            "js/engine/package.json",
+        ):
+            path = rc_root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            content = (ROOT / relative).read_text(encoding="utf-8")
+            current = server_preflight.workspace_version(ROOT)
+            path.write_text(content.replace(current, "0.1.0-rc.1"), encoding="utf-8")
+        (rc_root / "CHANGELOG.md").write_text(
+            "## 0.1.0-rc.1\n### Format\nInitial RC.\n### Compatibility\nInitial RC.\n",
+            encoding="utf-8",
+        )
+        notes = server_preflight.release_notes(rc_root, "v0.1.0-rc.1")
+        self.assertIn("Initial RC.", notes)
+
+    def test_workflow_gating_and_credential_isolation(self) -> None:
+        release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        smoke = (ROOT / ".github/workflows/release-smoke.yml").read_text(encoding="utf-8")
+        desktop = (ROOT / ".github/workflows/desktop.yml").read_text(encoding="utf-8")
+
+        installed_block = release.split("\n  installed:\n", 1)[1].split("\n  promote:\n", 1)[0]
+        promote_block = release.split("\n  promote:\n", 1)[1].split("\n  homebrew-tap:\n", 1)[0]
+        tap_block = release.split("\n  homebrew-tap:\n", 1)[1]
+
+        self.assertIn("if: github.event_name == 'release'", installed_block)
+        self.assertNotIn("!github.event.release.prerelease", installed_block)
+        self.assertIn("!github.event.release.prerelease", promote_block)
+        self.assertIn("(-rc\\.[1-9][0-9]*)?", smoke)
+
+        self.assertIn("needs: [draft, installed]", tap_block)
+        self.assertIn("needs.installed.result == 'success'", tap_block)
+        self.assertIn("needs.installed.outputs.version != ''", tap_block)
+        self.assertIn("gh attestation verify dist/SHA256SUMS", tap_block)
+        self.assertIn("--allow-missing-cask", tap_block)
+        self.assertLess(
+            tap_block.index("--out tap-staging"),
+            tap_block.index("repository: kclejeune/homebrew-tap"),
+        )
+
+        self.assertIn("release:\n    types: [published]", desktop)
+        cask_block = desktop.split("\n  publish-cask:\n", 1)[1]
+        self.assertIn("needs: bundle", cask_block)
+        self.assertIn("--cask-only", cask_block)
+        self.assertLess(
+            cask_block.index("--out tap-staging"),
+            cask_block.index("repository: kclejeune/homebrew-tap"),
+        )
 
 
 if __name__ == "__main__":

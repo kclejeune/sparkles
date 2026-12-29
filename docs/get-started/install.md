@@ -1,10 +1,26 @@
 ---
-description: Install Sparkles with Nix, Docker Compose, or a Cargo source build, select compile-time features, or add a language library.
+description: Install Sparkles with Homebrew, Nix, Docker Compose, or a Cargo source build, select compile-time features, or add a language library.
 ---
 
 # Installation
 
 One `sparkles` binary ships the Fuseki-compatible HTTP server, the `/ui/` browser workbench, and standalone storage commands such as bulk loading, backups, dumps, and integrity checks. Sparkles is preparing its `0.1.0` release with a versioned on-disk format. Inspect any installed binary with `sparkles tools version` and take a backup before upgrading an existing data directory across minor `0.x` versions.
+
+## Homebrew (macOS and Linux)
+
+Published GitHub releases update the `kclejeune/homebrew-tap` repository with the `sparkles` server and CLI formula for Apple Silicon macOS and Linux on `x86_64` and `arm64`. The desktop release workflow publishes the macOS desktop application cask for Apple Silicon macOS 11 and later. Formula and cask packages become available as releases are published starting with the `0.1.0` release candidates.
+
+The formula installs the `sparkles` binary, man pages, and shell completions.
+
+```sh
+brew install kclejeune/tap/sparkles
+```
+
+The cask installs the `Sparkles.app` desktop workbench on Apple Silicon macOS.
+
+```sh
+brew install --cask kclejeune/tap/sparkles
+```
 
 ## Nix and containers
 
@@ -43,23 +59,9 @@ docker build --target ocr -t sparkles:ocr .
 
 Kubernetes Helm charts, NixOS modules, and container hardening live in [Choose a deployment](../deploy/choose-a-deployment.md) and [Access control and security](../deploy/access-control.md).
 
-### Homebrew (macOS and Linux)
-
-The Homebrew tap publishes the `sparkles` server and CLI formula for Apple Silicon macOS and Linux on `x86_64` and `arm64`, alongside the desktop application cask for Apple Silicon macOS.
-
-Install the server and CLI binary with Homebrew:
-
-```sh
-brew install kclejeune/tap/sparkles
-```
-
-Install the macOS desktop application as a cask:
-
-```sh
-brew install --cask kclejeune/tap/sparkles
-```
-
 ## Source build
+
+### Server build
 
 Compiling from source requires the Rust toolchain pinned in `rust-toolchain.toml` and system CA certificates on Linux. Building the embedded `/ui/` workbench also requires Node.js 24 and pnpm 10 before compiling the Rust server.
 
@@ -74,7 +76,7 @@ sparkles --help
 
 Skip the `pnpm` step if the host does not need the browser workbench; the server compiles without the UI and serves a placeholder page at `/ui/`. Contributors working inside this repository use `mbx` in place of raw `cargo` to share the host build cache.
 
-## Cargo features
+### Cargo features
 
 The default `sparkles-server` build enables every standard subsystem, including OWL 2 reasoning, SHACL and ShEx validation, full-text and GeoSPARQL indexes, GraphQL, read-only openCypher and Bolt, MCP, encrypted backups, TLS, `embed-local` for in-process Candle embeddings, and `pdf-ocr` for scanned PDF ingestion. Local embeddings and OCR stay idle until an operator supplies model files and runtime configuration.
 

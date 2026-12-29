@@ -63,8 +63,8 @@ def workspace_version(root=ROOT):
 
 def versions(root, version):
     """Refuse mixed server, chart and binding versions before a tag can publish."""
-    require(re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", version),
-            "expected a stable X.Y.Z version")
+    require(re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-rc\.[1-9]\d*)?", version),
+            "expected a X.Y.Z or X.Y.Z-rc.N version")
     require(workspace_version(root) == version, "tag differs from workspace version")
     chart = (root / "deploy/helm/sparkles/Chart.yaml").read_text()
     for key in ("version", "appVersion"):
@@ -81,7 +81,7 @@ def versions(root, version):
 
 def release_notes(root, tag):
     version = tag.removeprefix("v")
-    require(tag == f"v{version}", "expected a vX.Y.Z tag")
+    require(tag == f"v{version}", "expected a vX.Y.Z or vX.Y.Z-rc.N tag")
     versions(root, version)
     sections = re.split(r"^## ", (root / "CHANGELOG.md").read_text(), flags=re.M)
     matches = [s for s in sections[1:] if re.fullmatch(
