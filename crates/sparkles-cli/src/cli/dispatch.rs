@@ -598,7 +598,11 @@ fn root_index(cmd: &Command, args: &[OsString]) -> usize {
 }
 
 pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<sparkles::Catalog>)> {
-    let mut public = surface::command(false);
+    let color_choice =
+        super::style::prescan_color_choice(&args, std::env::var_os("SPARKLES_COLOR").as_deref());
+    super::style::init(color_choice);
+    let clap_color = super::style::clap_color_choice_from_env(color_choice);
+    let mut public = super::style::apply_clap_color(surface::command(false), clap_color);
     let mut positional = false;
     args = args
         .into_iter()
@@ -806,19 +810,24 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
         .position(|v| v == "--")
         .map(|i| tail.split_off(i))
         .unwrap_or_default();
-    // Resolve variants after removing the common confirmation flag so it
-    // cannot obscure a leading positional setting or operation.
+    // Resolve variants after removing common global flags that could obscure
+    // a leading positional setting or operation.
     let yes = switch(&mut tail, "--yes");
+    let color = take(&mut tail, "--color")?;
     let catalog_target = cmd.get_arguments().any(|a| a.get_id() == "catalog-dir");
     let catalog = resolve(cmd, &path, catalog_target, &mut handler, &mut tail)?;
     let mut typed = Cli::command();
     typed.build();
+    let mut typed = super::style::apply_clap_color(typed, clap_color);
     let leaf = handler
         .split_whitespace()
         .try_fold(&typed, |c, w| c.find_subcommand(w))
         .context("command unavailable in this build")?;
     if yes {
         tail.push("--yes".into());
+    }
+    if let Some(color) = color {
+        tail.extend(["--color".into(), color]);
     }
     if non_interactive && path == "config edit" {
         return Err(clap::Error::raw(
@@ -959,6 +968,90 @@ mod tests {
                 ] {
                     assert!(parse_line(line).is_err(), "{line}");
                 }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn color_before_positional_config_routes_to_handler() {
+        use super::super::style::ColorChoice;
+
+        std::thread::Builder::new()
+            .stack_size(crate::THREAD_STACK)
+            .spawn(|| {
+                for line in [
+                    "sparkles config show --color never quota --store db",
+                    "sparkles config show --color=never quota --store db",
+                    "sparkles config --color never show quota --store db",
+                ] {
+                    let cli = parse_line(line).unwrap_or_else(|e| panic!("{line}: {e:#}"));
+                    assert!(
+                        matches!(cli.cmd, crate::Cmd::Quota(_)),
+                        "{line} did not route to Quota"
+                    );
+                    assert_eq!(cli.color, ColorChoice::Never, "{line}");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn color_never_suppresses_clap_color_on_help_and_errors() {
+        std::thread::Builder::new()
+            .stack_size(crate::THREAD_STACK)
+            .spawn(|| {
+                let (typed_never, _, _) = parse(
+                    ["sparkles", "--color", "never", "tools", "version"]
+                        .into_iter()
+                        .map(OsString::from)
+                        .collect(),
+                )
+                .unwrap();
+                assert_eq!(typed_never.get_color(), clap::ColorChoice::Never);
+                let query_sub = typed_never.find_subcommand("query").unwrap();
+                assert_eq!(query_sub.get_color(), clap::ColorChoice::Never);
+
+                let (typed_always, _, _) = parse(
+                    ["sparkles", "tools", "version", "--color=always"]
+                        .into_iter()
+                        .map(OsString::from)
+                        .collect(),
+                )
+                .unwrap();
+                assert_eq!(typed_always.get_color(), clap::ColorChoice::Always);
+
+                // Verify public Clap help and error paths receive ColorChoice::Never
+                // on both root and nested subcommands and render zero ANSI escapes.
+                let mut public_never = super::super::style::apply_clap_color(
+                    surface::command(false),
+                    clap::ColorChoice::Never,
+                );
+                let help_err = public_never
+                    .try_get_matches_from_mut(["sparkles", "--color", "never", "query", "--help"])
+                    .unwrap_err();
+                assert_eq!(help_err.kind(), ErrorKind::DisplayHelp);
+                let help_ansi = help_err.render().ansi().to_string();
+                assert!(
+                    !help_ansi.contains('\x1b'),
+                    "Clap help with --color never leaked ANSI: {help_ansi:?}"
+                );
+                let query_public = public_never.find_subcommand("query").unwrap();
+                assert_eq!(query_public.get_color(), clap::ColorChoice::Never);
+
+                let missing_err = typed_never
+                    .clone()
+                    .try_get_matches_from_mut(["sparkles", "query", "--at"])
+                    .unwrap_err();
+                assert_eq!(missing_err.kind(), ErrorKind::InvalidValue);
+                let err_ansi = missing_err.render().ansi().to_string();
+                assert!(
+                    !err_ansi.contains('\x1b'),
+                    "Clap error with --color never leaked ANSI: {err_ansi:?}"
+                );
             })
             .unwrap()
             .join()

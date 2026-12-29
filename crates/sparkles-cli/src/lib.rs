@@ -271,7 +271,7 @@ unsafe fn run(app: Application) -> Result<ExitCode> {
         use tracing_subscriber::prelude::*;
         let fmt = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
         let fmt = match cli.log_format {
-            LogFormat::Text => fmt.boxed(),
+            LogFormat::Text => fmt.with_ansi(cli::style::stderr_enabled()).boxed(),
             LogFormat::Json => fmt
                 .json()
                 .with_current_span(true)

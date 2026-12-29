@@ -5,7 +5,7 @@
 //! module. When color is disabled, every helper emits plain text with zero ANSI
 //! escape sequences.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -35,6 +35,15 @@ impl ColorChoice {
             _ => Self::Auto,
         }
     }
+
+    fn parse_value(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(Self::Auto),
+            "always" => Some(Self::Always),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
 }
 
 static COLOR_CHOICE: AtomicU8 = AtomicU8::new(ColorChoice::Auto.to_u8());
@@ -47,6 +56,148 @@ pub(crate) fn init(choice: ColorChoice) {
 /// Read the active global `--color` choice.
 pub(crate) fn choice() -> ColorChoice {
     ColorChoice::from_u8(COLOR_CHOICE.load(Ordering::Relaxed))
+}
+
+/// Return whether ANSI styling is enabled for standard error.
+pub(crate) fn stderr_enabled() -> bool {
+    Style::stderr().is_enabled()
+}
+
+/// Pre-scan raw argv (skipping argv[0] and stopping at `--`) for `--color <val>`
+/// or `--color=<val>`, falling back to `SPARKLES_COLOR` and then `Auto`.
+pub(crate) fn prescan_color_choice(
+    args: &[OsString],
+    sparkles_color_env: Option<&OsStr>,
+) -> ColorChoice {
+    let mut cli_choice = None;
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        let Some(text) = arg.to_str() else {
+            continue;
+        };
+        if text == "--color" {
+            if let Some(next) = iter.next() {
+                if next == "--" {
+                    break;
+                }
+                if let Some(parsed) = next.to_str().and_then(ColorChoice::parse_value) {
+                    cli_choice = Some(parsed);
+                }
+            }
+        } else if let Some(val) = text.strip_prefix("--color=")
+            && let Some(parsed) = ColorChoice::parse_value(val)
+        {
+            cli_choice = Some(parsed);
+        }
+    }
+    cli_choice
+        .or_else(|| {
+            sparkles_color_env
+                .and_then(OsStr::to_str)
+                .and_then(ColorChoice::parse_value)
+        })
+        .unwrap_or(ColorChoice::Auto)
+}
+
+/// Map a resolved [`ColorChoice`] plus environment variables to [`clap::ColorChoice`].
+///
+/// Explicit `never` / `always` and `NO_COLOR` / `CLICOLOR_FORCE` / `TERM=dumb`
+/// resolve directly to `Never` or `Always`; otherwise `Auto` lets Clap inspect
+/// the target stream's TTY state (stdout for help, stderr for errors).
+pub(crate) fn clap_color_choice(
+    choice: ColorChoice,
+    no_color: Option<&OsStr>,
+    clicolor_force: Option<&OsStr>,
+    term: Option<&OsStr>,
+) -> clap::ColorChoice {
+    match choice {
+        ColorChoice::Never => clap::ColorChoice::Never,
+        ColorChoice::Always => clap::ColorChoice::Always,
+        ColorChoice::Auto => {
+            if no_color.is_some_and(|v| !v.is_empty()) {
+                clap::ColorChoice::Never
+            } else if clicolor_force.is_some_and(|v| !v.is_empty() && v != "0") {
+                clap::ColorChoice::Always
+            } else if term == Some(OsStr::new("dumb")) {
+                clap::ColorChoice::Never
+            } else {
+                clap::ColorChoice::Auto
+            }
+        }
+    }
+}
+
+/// Resolve [`clap::ColorChoice`] using the process environment.
+pub(crate) fn clap_color_choice_from_env(choice: ColorChoice) -> clap::ColorChoice {
+    let no_color = std::env::var_os("NO_COLOR");
+    let clicolor_force = std::env::var_os("CLICOLOR_FORCE");
+    let term = std::env::var_os("TERM");
+    clap_color_choice(
+        choice,
+        no_color.as_deref(),
+        clicolor_force.as_deref(),
+        term.as_deref(),
+    )
+}
+
+/// Apply `color` recursively to a Clap command and every subcommand.
+pub(crate) fn apply_clap_color(cmd: clap::Command, color: clap::ColorChoice) -> clap::Command {
+    let cmd = cmd.color(color);
+    let cmd = if color == clap::ColorChoice::Never {
+        cmd.styles(clap::builder::Styles::plain())
+    } else {
+        cmd
+    };
+    cmd.mut_subcommands(|sub| apply_clap_color(sub, color))
+}
+
+/// Escape untrusted terminal control characters while preserving `\n` and `\t`.
+///
+/// Neutralizes C0 controls (including `\x1b` ESC, `\r` CR, and BEL), DEL (`\x7f`),
+/// and C1 controls (`U+0080..=U+009F`) so untrusted RDF literals, IRIs, notes, or
+/// messages cannot inject ANSI, CSI, or OSC escape sequences into a terminal.
+pub(crate) fn sanitize_terminal_text(s: &str) -> String {
+    let needs_escape = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
+    if !s.chars().any(needs_escape) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if needs_escape(c) {
+            for escaped in c.escape_default() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Escape all terminal control characters and line separators for single-line output.
+///
+/// Neutralizes `\n`, `\r`, `\t`, C0 controls (including `\x1b` ESC), DEL (`\x7f`),
+/// C1 controls (`U+0080..=U+009F`), and Unicode line/paragraph separators
+/// (`U+2028`, `U+2029`) so untrusted values stay on a single table cell or line.
+pub(crate) fn sanitize_inline(s: &str) -> String {
+    let needs_escape = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if !s.chars().any(needs_escape) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if needs_escape(c) {
+            for escaped in c.escape_default() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Resolve whether ANSI styling should be enabled for a stream.
@@ -296,7 +447,126 @@ pub(crate) fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Compute the visible column width of `s`, ignoring ANSI CSI escape sequences.
+/// Return the terminal column display width of a single Unicode scalar value.
+///
+/// Returns 0 for control characters, combining marks, zero-width joiners/format
+/// controls, variation selectors, and Hangul medial/final jamo; 2 for East Asian
+/// wide/fullwidth, CJK, Hangul syllables, and wide emoji blocks; and 1 otherwise.
+pub(crate) fn char_display_width(c: char) -> usize {
+    if c.is_ascii() {
+        return usize::from(!c.is_control());
+    }
+    let cp = c as u32;
+    if c.is_control()
+        || matches!(
+            cp,
+            0x0300..=0x036F // Combining Diacritical Marks
+                | 0x0483..=0x0489 // Cyrillic combining
+                | 0x0591..=0x05BD
+                | 0x05BF
+                | 0x05C1..=0x05C2
+                | 0x05C4..=0x05C5
+                | 0x05C7
+                | 0x0610..=0x061A
+                | 0x064B..=0x065F
+                | 0x0670
+                | 0x06D6..=0x06DC
+                | 0x06DF..=0x06E4
+                | 0x06E7..=0x06E8
+                | 0x06EA..=0x06ED
+                | 0x0711
+                | 0x0730..=0x074A
+                | 0x0900..=0x0902
+                | 0x093A
+                | 0x093C
+                | 0x0941..=0x0948
+                | 0x094D
+                | 0x0951..=0x0957
+                | 0x0962..=0x0963
+                | 0x1160..=0x11FF // Hangul Jamo medial vowels & final consonants
+                | 0x1AB0..=0x1AFF // Combining Diacritical Marks Extended
+                | 0x1DC0..=0x1DFF // Combining Diacritical Marks Supplement
+                | 0x200B..=0x200F // ZWSP, ZWNJ, ZWJ, LRM, RLM
+                | 0x202A..=0x202E // Bidi embedding/override
+                | 0x2060..=0x206F // Word Joiner & invisible format controls
+                | 0x20D0..=0x20FF // Combining Diacritical Marks for Symbols
+                | 0x3099..=0x309A // Combining Katakana-Hiragana Voiced Sound Marks
+                | 0xD7B0..=0xD7FF // Hangul Jamo Extended-B
+                | 0xFE00..=0xFE0F // Variation Selectors
+                | 0xFE20..=0xFE2F // Combining Half Marks
+                | 0xFEFF // BOM / ZWNBSP
+                | 0xE0100..=0xE01EF // Variation Selectors Supplement
+        )
+    {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F // Hangul Jamo init consonants
+            | 0x231A..=0x231B
+            | 0x2329..=0x232A
+            | 0x23E9..=0x23EC
+            | 0x23F0
+            | 0x23F3
+            | 0x25FD..=0x25FE
+            | 0x2614..=0x2615
+            | 0x2648..=0x2653
+            | 0x267F
+            | 0x2693
+            | 0x26A1
+            | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE
+            | 0x26C4..=0x26C5
+            | 0x26CE
+            | 0x26D4
+            | 0x26EA
+            | 0x26F2..=0x26F3
+            | 0x26F5
+            | 0x26FA
+            | 0x26FD
+            | 0x2705
+            | 0x270A..=0x270B
+            | 0x2728
+            | 0x274C
+            | 0x274E
+            | 0x2753..=0x2755
+            | 0x2757
+            | 0x2795..=0x2797
+            | 0x27B0
+            | 0x27BF
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x2E80..=0x303E // CJK Radicals, Kangxi, Symbols & Punctuation
+            | 0x3041..=0x33FF // Hiragana, Katakana, Bopomofo, Enclosed/Compat CJK
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0xA4CF // CJK Unified Ideographs & Yi
+            | 0xA960..=0xA97F // Hangul Jamo Extended-A
+            | 0xAC00..=0xD7A3 // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFE10..=0xFE19 // Vertical Forms
+            | 0xFE30..=0xFE6F // CJK Compatibility Forms & Small Form Variants
+            | 0xFF00..=0xFF60 // Fullwidth ASCII & Punctuation
+            | 0xFFE0..=0xFFE6 // Fullwidth Signs
+            | 0x1F004
+            | 0x1F0CF
+            | 0x1F18E
+            | 0x1F191..=0x1F19A
+            | 0x1F1E6..=0x1F1FF // Regional Indicators
+            | 0x1F200..=0x1F2FF // Enclosed Ideographic Supplement
+            | 0x1F300..=0x1F64F // Misc Symbols & Pictographs, Emoticons
+            | 0x1F680..=0x1F6FF // Transport & Map Symbols
+            | 0x1F900..=0x1FAFF // Supplemental Symbols & Pictographs, Extended-A
+            | 0x20000..=0x2FFFD // CJK Extensions B-F
+            | 0x30000..=0x3FFFD // CJK Extensions G+
+    ) {
+        return 2;
+    }
+    1
+}
+
+/// Compute the visible column width of `s`, ignoring ANSI CSI escape sequences
+/// and accounting for Unicode character display widths.
 #[allow(dead_code)]
 pub(crate) fn visible_width(s: &str) -> usize {
     let mut width = 0;
@@ -314,7 +584,7 @@ pub(crate) fn visible_width(s: &str) -> usize {
                 let _ = chars.next();
             }
         } else {
-            width += 1;
+            width += char_display_width(c);
         }
     }
     width
@@ -354,6 +624,11 @@ impl Column {
 }
 
 /// Compact Unicode-underlined table renderer with ANSI-aware column alignment.
+///
+/// Callers should sanitize untrusted text with [`sanitize_inline`] before styling.
+/// Cells that still contain embedded `\n` (or `\r\n`) are split cleanly across
+/// aligned continuation lines while closing and reopening active ANSI SGR
+/// sequences so styles never bleed across columns; stray `\r` and `\t` are escaped.
 #[derive(Clone, Debug)]
 pub(crate) struct Table {
     style: Style,
@@ -387,15 +662,29 @@ impl Table {
             return Ok(());
         }
         let ncols = self.columns.len();
+        let split_rows: Vec<Vec<Vec<String>>> = self
+            .rows
+            .iter()
+            .map(|row| {
+                (0..ncols)
+                    .map(|i| {
+                        row.get(i)
+                            .map(|cell| split_cell_lines(cell))
+                            .unwrap_or_else(|| vec![String::new()])
+                    })
+                    .collect()
+            })
+            .collect();
+
         let mut widths: Vec<usize> = self
             .columns
             .iter()
             .map(|c| visible_width(&c.header))
             .collect();
-        for row in &self.rows {
+        for row in &split_rows {
             for (i, w) in widths.iter_mut().enumerate() {
-                if let Some(cell) = row.get(i) {
-                    *w = (*w).max(visible_width(cell));
+                for line in &row[i] {
+                    *w = (*w).max(visible_width(line));
                 }
             }
         }
@@ -423,17 +712,20 @@ impl Table {
         }
         writeln!(out, "{}", self.style.dim(rule))?;
 
-        // Data rows
-        for row in &self.rows {
-            for (i, col) in self.columns.iter().enumerate() {
-                if i > 0 {
-                    write!(out, "  ")?;
+        // Data rows (with aligned continuation lines for multiline cells)
+        for row in &split_rows {
+            let height = row.iter().map(Vec::len).max().unwrap_or(1).max(1);
+            for line_idx in 0..height {
+                for (i, col) in self.columns.iter().enumerate() {
+                    if i > 0 {
+                        write!(out, "  ")?;
+                    }
+                    let last = i + 1 == ncols;
+                    let cell = row[i].get(line_idx).map(String::as_str).unwrap_or("");
+                    write_cell(out, cell, widths[i], col.align, last)?;
                 }
-                let last = i + 1 == ncols;
-                let cell = row.get(i).map(String::as_str).unwrap_or("");
-                write_cell(out, cell, widths[i], col.align, last)?;
+                writeln!(out)?;
             }
-            writeln!(out)?;
         }
         Ok(())
     }
@@ -445,6 +737,67 @@ impl Table {
             .expect("writing to Vec<u8> cannot fail");
         String::from_utf8(buf).expect("UTF-8 input produces UTF-8 output")
     }
+}
+
+/// Split a table cell on `\n` (normalizing `\r\n` and escaping stray `\r` / `\t`),
+/// closing and reopening active ANSI SGR sequences across line breaks.
+fn split_cell_lines(cell: &str) -> Vec<String> {
+    if !cell.contains(['\n', '\r', '\t']) {
+        return vec![cell.to_owned()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::with_capacity(cell.len());
+    let mut active_sgr = String::new();
+    let mut chars = cell.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => {
+                if chars.peek() == Some(&'[') {
+                    let mut seq = String::from("\x1b[");
+                    chars.next();
+                    for next in chars.by_ref() {
+                        seq.push(next);
+                        if ('\x40'..='\x7e').contains(&next) {
+                            break;
+                        }
+                    }
+                    if seq.ends_with('m') {
+                        if seq == "\x1b[0m" || seq == "\x1b[m" {
+                            active_sgr.clear();
+                        } else {
+                            active_sgr.push_str(&seq);
+                        }
+                    }
+                    current.push_str(&seq);
+                } else {
+                    current.push(c);
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+            }
+            '\r' => {
+                if chars.peek() != Some(&'\n') {
+                    current.push_str("\\r");
+                }
+            }
+            '\t' => {
+                current.push_str("\\t");
+            }
+            '\n' => {
+                if !active_sgr.is_empty() {
+                    current.push_str("\x1b[0m");
+                }
+                lines.push(std::mem::take(&mut current));
+                if !active_sgr.is_empty() {
+                    current.push_str(&active_sgr);
+                }
+            }
+            _ => current.push(c),
+        }
+    }
+    lines.push(current);
+    lines
 }
 
 fn write_cell(
@@ -717,5 +1070,225 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn sanitize_terminal_text_and_inline_neutralize_control_sequences() {
+        let evil = "a\x1b[31mred\x1b]0;pwn\x07b\rc\nd\te\x7ff\u{9b}31mg\u{9d}0;x\u{9c}";
+        let text = sanitize_terminal_text(evil);
+        assert!(text.contains('\n'));
+        assert!(text.contains('\t'));
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\x07'));
+        assert!(!text.contains('\r'));
+        assert!(!text.contains('\x7f'));
+        assert!(
+            !text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\t')),
+            "control character leaked: {text:?}"
+        );
+
+        let inline = sanitize_inline(&format!("{evil}\u{2028}\u{2029}"));
+        assert!(!inline.contains('\n'));
+        assert!(!inline.contains('\r'));
+        assert!(!inline.contains('\t'));
+        assert!(!inline.contains('\x1b'));
+        assert!(!inline.contains('\u{2028}'));
+        assert!(!inline.contains('\u{2029}'));
+        assert!(
+            !inline.chars().any(char::is_control),
+            "control character leaked in inline text: {inline:?}"
+        );
+    }
+
+    #[test]
+    fn prescan_and_clap_color_policy_respect_args_double_dash_and_env() {
+        fn argv(items: &[&str]) -> Vec<OsString> {
+            items.iter().map(OsString::from).collect()
+        }
+        fn some(s: &str) -> Option<&OsStr> {
+            Some(OsStr::new(s))
+        }
+
+        assert_eq!(
+            prescan_color_choice(&argv(&["sparkles", "--color", "never", "query"]), None),
+            ColorChoice::Never
+        );
+        assert_eq!(
+            prescan_color_choice(&argv(&["sparkles", "query", "--color=always"]), None),
+            ColorChoice::Always
+        );
+        // Arguments after `--` must not affect color policy.
+        assert_eq!(
+            prescan_color_choice(
+                &argv(&["sparkles", "query", "--", "--color", "always"]),
+                None
+            ),
+            ColorChoice::Auto
+        );
+        assert_eq!(
+            prescan_color_choice(
+                &argv(&["sparkles", "query", "--", "--color=never"]),
+                some("always")
+            ),
+            ColorChoice::Always
+        );
+        // Explicit CLI flag overrides SPARKLES_COLOR.
+        assert_eq!(
+            prescan_color_choice(
+                &argv(&["sparkles", "--color", "never", "version"]),
+                some("always")
+            ),
+            ColorChoice::Never
+        );
+        // Environment fallback when flag is absent.
+        assert_eq!(
+            prescan_color_choice(&argv(&["sparkles", "version"]), some("never")),
+            ColorChoice::Never
+        );
+
+        assert_eq!(
+            clap_color_choice(ColorChoice::Never, None, some("1"), some("xterm-256color")),
+            clap::ColorChoice::Never
+        );
+        assert_eq!(
+            clap_color_choice(ColorChoice::Always, some("1"), None, some("dumb")),
+            clap::ColorChoice::Always
+        );
+        assert_eq!(
+            clap_color_choice(ColorChoice::Auto, some("1"), some("1"), some("xterm")),
+            clap::ColorChoice::Never
+        );
+        assert_eq!(
+            clap_color_choice(ColorChoice::Auto, some(""), some("1"), None),
+            clap::ColorChoice::Always
+        );
+        assert_eq!(
+            clap_color_choice(ColorChoice::Auto, None, None, some("dumb")),
+            clap::ColorChoice::Never
+        );
+        assert_eq!(
+            clap_color_choice(ColorChoice::Auto, None, some("0"), some("xterm-256color")),
+            clap::ColorChoice::Auto
+        );
+    }
+
+    #[test]
+    fn unicode_display_width_and_table_wide_combining_and_multiline_cells() {
+        assert_eq!(char_display_width('a'), 1);
+        assert_eq!(char_display_width('\u{0301}'), 0);
+        assert_eq!(char_display_width('\u{200d}'), 0);
+        assert_eq!(char_display_width('\u{fe0f}'), 0);
+        assert_eq!(char_display_width('✓'), 1);
+        assert_eq!(char_display_width('⚠'), 1);
+        assert_eq!(char_display_width('日'), 2);
+        assert_eq!(char_display_width('Ａ'), 2);
+        assert_eq!(char_display_width('🚀'), 2);
+
+        assert_eq!(visible_width("e\u{0301}"), 1);
+        assert_eq!(visible_width("日本語"), 6);
+        assert_eq!(visible_width("🚀 ok"), 5);
+        assert_eq!(visible_width("\x1b[1m日本語\x1b[0m"), 6);
+
+        let build = |st: Style| {
+            let mut t = Table::new(
+                st,
+                vec![
+                    Column::left("name"),
+                    Column::right("n"),
+                    Column::left("detail"),
+                ],
+            );
+            t.row([
+                st.bold("日本語"),
+                st.code("10"),
+                st.dim("first line\nsecond line"),
+            ]);
+            t.row([
+                st.bold("cafe\u{0301}"),
+                st.code("2"),
+                st.dim("🚀\r\nplain\tcell"),
+            ]);
+            t.render()
+        };
+
+        let plain = build(Style::plain());
+        let styled = build(Style::styled());
+        assert!(!plain.contains('\x1b'));
+        assert!(styled.contains('\x1b'));
+        assert_eq!(strip_ansi(&styled), plain);
+        assert_eq!(
+            plain,
+            concat!(
+                "name     n  detail\n",
+                "──────  ──  ───────────\n",
+                "日本語  10  first line\n",
+                "            second line\n",
+                "cafe\u{0301}     2  🚀\n",
+                "            plain\\tcell\n",
+            )
+        );
+        // Ensure styled multiline cells close SGR before newline so styling never bleeds.
+        for line in styled.lines() {
+            if line.contains("first line") {
+                assert!(
+                    line.ends_with("\x1b[0m"),
+                    "multiline SGR must close before newline: {line:?}"
+                );
+            }
+            if line.contains("second line") {
+                assert!(
+                    line.contains("\x1b[2msecond line\x1b[0m"),
+                    "multiline SGR must reopen on continuation line: {line:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tracing_text_layer_respects_ansi_flag() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::prelude::*;
+
+        #[derive(Clone)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let capture = |with_ansi: bool| -> String {
+            let bytes = Arc::new(Mutex::new(Vec::new()));
+            let writer = BufWriter(bytes.clone());
+            let subscriber = tracing_subscriber::registry().with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(with_ansi)
+                    .with_writer(move || writer.clone()),
+            );
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::warn!("color-policy-check");
+            });
+            String::from_utf8(bytes.lock().unwrap().clone()).unwrap()
+        };
+
+        let plain = capture(false);
+        assert!(plain.contains("color-policy-check"));
+        assert!(
+            !plain.contains('\x1b'),
+            "tracing stderr with ansi=false leaked ANSI: {plain:?}"
+        );
+
+        let styled = capture(true);
+        assert!(styled.contains("color-policy-check"));
+        assert!(
+            styled.contains('\x1b'),
+            "tracing stderr with ansi=true should emit ANSI: {styled:?}"
+        );
     }
 }

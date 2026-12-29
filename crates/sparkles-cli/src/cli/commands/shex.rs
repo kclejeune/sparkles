@@ -378,9 +378,12 @@ mod enabled {
         stats: bool,
         style: crate::cli::style::Style,
     ) -> std::io::Result<()> {
+        use crate::cli::style::{sanitize_inline, sanitize_terminal_text};
+
         if !style.is_enabled() {
             if results.conforms {
-                return out.write_all(write_report(results, ShexFormat::Text, stats).as_bytes());
+                let text = sanitize_terminal_text(&write_report(results, ShexFormat::Text, stats));
+                return out.write_all(text.as_bytes());
             }
             let mut diagnostic = crate::cli::diagnostic::Diagnostic::new(prefixes.iter().cloned());
             for r in &results.results {
@@ -392,10 +395,19 @@ mod enabled {
                     out,
                     style,
                     title,
-                    &r.node.as_term().to_string(),
+                    &sanitize_inline(&r.node.as_term().to_string()),
                     &[
-                        ("shape", sparkles_shex::report::label_str(&r.shape)),
-                        ("reason", r.reason.clone().unwrap_or_default()),
+                        (
+                            "shape",
+                            sanitize_inline(&sparkles_shex::report::label_str(&r.shape)),
+                        ),
+                        (
+                            "reason",
+                            r.reason
+                                .as_deref()
+                                .map(sanitize_terminal_text)
+                                .unwrap_or_default(),
+                        ),
                     ],
                 )?;
             }
@@ -425,10 +437,19 @@ mod enabled {
                 out,
                 style,
                 title,
-                &r.node.as_term().to_string(),
+                &sanitize_inline(&r.node.as_term().to_string()),
                 &[
-                    ("shape", sparkles_shex::report::label_str(&r.shape)),
-                    ("reason", r.reason.clone().unwrap_or_default()),
+                    (
+                        "shape",
+                        sanitize_inline(&sparkles_shex::report::label_str(&r.shape)),
+                    ),
+                    (
+                        "reason",
+                        r.reason
+                            .as_deref()
+                            .map(sanitize_terminal_text)
+                            .unwrap_or_default(),
+                    ),
                 ],
             )?;
         }
@@ -729,5 +750,65 @@ mod tests {
         assert!(styled_bad.contains("\x1b[1;31m✗ 1 violation\x1b[0m"));
         assert!(styled_bad.contains("\x1b[1;31mnonconformant[ShEx]\x1b[0m"));
         assert!(strip_ansi(&styled_bad).contains("ex:bob"));
+    }
+
+    #[cfg(feature = "shex")]
+    #[test]
+    fn shex_text_report_sanitizes_untrusted_control_sequences() {
+        use crate::cli::style::{Style, strip_ansi};
+        use sparkles::store::Store;
+
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[sparkles::io::Source::from_bytes(
+                "@prefix ex: <http://ex.org/> .\nex:bob ex:name \"bad\\u001B[31m\\u0007\\u009B1m\" .\n"
+                    .as_bytes()
+                    .to_vec(),
+                sparkles::io::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        let schema_src = "PREFIX ex: <http://ex.org/>\nPREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\nstart = @ex:Person\nex:Person { ex:name xsd:integer }";
+        let parsed = sparkles_shex::parse_schema(schema_src, None, None).unwrap();
+        let compiled =
+            sparkles_shex::compile(&parsed, &sparkles_shex::FileResolver::default()).unwrap();
+        let snap = store.snapshot();
+        let bad_map =
+            sparkles_shex::ShapeMap::parse("ex:bob@START", compiled.prefixes(), None).unwrap();
+        let mut bad_res =
+            sparkles_shex::validate(&snap, &compiled, &bad_map, &Default::default()).unwrap();
+        if let Some(first) = bad_res.results.first_mut() {
+            first.reason = Some("reason \x1b[31m\x1b]0;pwn\x07\r\u{9b}1m".into());
+        }
+
+        let mut plain_buf = Vec::new();
+        enabled::write_text_report(
+            &mut plain_buf,
+            &bad_res,
+            compiled.prefixes(),
+            false,
+            Style::plain(),
+        )
+        .unwrap();
+        let plain = String::from_utf8(plain_buf).unwrap();
+        assert!(!plain.contains('\x1b'));
+        assert!(!plain.contains('\x07'));
+        assert!(!plain.contains('\r'));
+        assert!(!plain.contains('\u{9b}'));
+
+        let mut styled_buf = Vec::new();
+        enabled::write_text_report(
+            &mut styled_buf,
+            &bad_res,
+            compiled.prefixes(),
+            false,
+            Style::styled(),
+        )
+        .unwrap();
+        let styled = String::from_utf8(styled_buf).unwrap();
+        assert!(!styled.contains('\x07'));
+        assert!(!styled.contains('\r'));
+        assert!(!styled.contains('\u{9b}'));
+        assert!(!strip_ansi(&styled).contains('\x1b'));
     }
 }

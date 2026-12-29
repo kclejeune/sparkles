@@ -140,6 +140,7 @@ fn query_to(
     target: remote::RemoteTarget,
     query: &str,
     accept: Option<&str>,
+    fmt: &str,
     timeout: Option<f64>,
     params: &[(&str, String)],
     out: &mut dyn Write,
@@ -191,18 +192,7 @@ fn query_to(
     let mut resp = r.check(req.send(), Some(&dataset))?;
     if explain {
         let j = resp.json_value()?;
-        let style = crate::cli::style::Style::stdout();
-        let algebra = j["algebra"].as_str().unwrap_or_default();
-        let plan_pretty = serde_json::to_string_pretty(&j["plan"])?;
-        if style.is_enabled() {
-            writeln!(out, "{}", style.dim("SPARQL Algebra"))?;
-            writeln!(out, "{}\n", style.dim(algebra))?;
-            writeln!(out, "{}", style.bold_accent("SPARQL Plan"))?;
-            writeln!(out, "{plan_pretty}")?;
-        } else {
-            writeln!(out, "{algebra}")?;
-            writeln!(out, "{plan_pretty}")?;
-        }
+        write_remote_explain(&j, fmt, crate::cli::style::Style::stdout(), out)?;
     } else {
         let media = resp
             .headers()
@@ -384,13 +374,14 @@ pub fn run(
                     target,
                     &q,
                     accept,
+                    &fmt,
                     timeout,
                     &params,
                     &mut io::stdout().lock(),
                 );
             };
             let mut body = Vec::new();
-            query_to(target, &q, accept, timeout, &params, &mut body)?;
+            query_to(target, &q, accept, &fmt, timeout, &params, &mut body)?;
             let result = Collector::read(plan, &body).context("reading the server's JSON-LD")?;
             return report::read_stdout(|out| result.finish(out));
         }
@@ -481,17 +472,14 @@ pub fn run(
     if explain {
         let (sse, plan) = sparkles::sparql::explain(snap, &q, &qopts)?;
         return report::read_stdout(|out| {
-            if plan_format.as_deref() == Some("json") || (plan_format.is_none() && fmt == "json") {
-                write!(
-                    out,
-                    r#"{{"version":{},"type":"plan","execution":"cursor","plan":"#,
-                    report::VERSION
-                )?;
-                serde_json::to_writer(&mut *out, &plan)?;
-                writeln!(out, "}}")?;
-            } else {
-                print_explain(&sse, &plan, crate::cli::style::Style::stdout(), out)?;
-            }
+            write_local_explain(
+                &sse,
+                &plan,
+                plan_format.as_deref(),
+                &fmt,
+                crate::cli::style::Style::stdout(),
+                out,
+            )?;
             Ok(())
         });
     }
@@ -898,6 +886,69 @@ fn plan_walk(
     }
 }
 
+/// Resolve styling for `--explain`: styled output is allowed only for explicit
+/// or default text explain output, never when a non-text machine format was requested.
+fn explain_style_for(
+    plan_format: Option<&str>,
+    fmt: &str,
+    style: crate::cli::style::Style,
+) -> crate::cli::style::Style {
+    let is_text = match plan_format {
+        Some(pf) => pf == "text",
+        None => fmt == "text",
+    };
+    if is_text {
+        style
+    } else {
+        crate::cli::style::Style::plain()
+    }
+}
+
+fn write_local_explain(
+    sse: &str,
+    plan: &sparkles::sparql::PlanInfo,
+    plan_format: Option<&str>,
+    fmt: &str,
+    style: crate::cli::style::Style,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    if plan_format == Some("json") || (plan_format.is_none() && fmt == "json") {
+        write!(
+            out,
+            r#"{{"version":{},"type":"plan","execution":"cursor","plan":"#,
+            report::VERSION
+        )?;
+        serde_json::to_writer(&mut *out, plan)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        writeln!(out, "}}")
+    } else {
+        let style = explain_style_for(plan_format, fmt, style);
+        print_explain(sse, plan, style, out)
+    }
+}
+
+#[cfg(any(feature = "auth", test))]
+fn write_remote_explain(
+    j: &serde_json::Value,
+    fmt: &str,
+    style: crate::cli::style::Style,
+    out: &mut (impl Write + ?Sized),
+) -> Result<()> {
+    let style = explain_style_for(None, fmt, style);
+    let algebra = j["algebra"].as_str().unwrap_or_default();
+    let plan_pretty = serde_json::to_string_pretty(&j["plan"])?;
+    if style.is_enabled() {
+        writeln!(out, "{}", style.dim("SPARQL Algebra"))?;
+        writeln!(out, "{}\n", style.dim(algebra))?;
+        writeln!(out, "{}", style.bold_accent("SPARQL Plan"))?;
+        writeln!(out, "{plan_pretty}")?;
+    } else {
+        writeln!(out, "{algebra}")?;
+        writeln!(out, "{plan_pretty}")?;
+    }
+    Ok(())
+}
+
 fn print_explain(
     sse: &str,
     plan: &sparkles::sparql::PlanInfo,
@@ -1209,5 +1260,58 @@ mod tests {
         let stripped = strip_ansi(&styled);
         assert!(stripped.contains("SPARQL Plan\n"));
         assert!(stripped.contains("[est "));
+    }
+
+    #[test]
+    fn explain_suppresses_styled_headers_for_machine_formats() {
+        use crate::cli::style::Style;
+
+        let snap = Store::in_memory(StoreOptions::default()).snapshot();
+        let (sse, plan) = sparkles::sparql::explain(
+            snap,
+            "SELECT ?s ?o WHERE { ?s <urn:p> ?o }",
+            &QueryOptions::default(),
+        )
+        .unwrap();
+
+        // Local explain with non-text machine formats must emit zero ANSI and no styled headers.
+        for fmt in ["tsv", "csv", "xml", "jsonl"] {
+            let mut buf = Vec::new();
+            write_local_explain(&sse, &plan, None, fmt, Style::styled(), &mut buf).unwrap();
+            let text = String::from_utf8(buf).unwrap();
+            assert!(!text.contains('\x1b'), "{fmt}: {text:?}");
+            assert!(!text.contains("SPARQL Algebra"), "{fmt}: {text:?}");
+            assert!(!text.contains("SPARQL Plan"), "{fmt}: {text:?}");
+            assert!(text.contains(&sse), "{fmt}: {text:?}");
+        }
+
+        // Local explain with JSON format emits valid JSON envelope without ANSI.
+        let mut json_buf = Vec::new();
+        write_local_explain(&sse, &plan, None, "json", Style::styled(), &mut json_buf).unwrap();
+        let json_text = String::from_utf8(json_buf).unwrap();
+        assert!(!json_text.contains('\x1b'));
+        let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(parsed["type"], "plan");
+
+        // Remote explain with non-text formats must suppress styled headers and ANSI.
+        let remote_doc = json!({
+            "algebra": "(bgp (triple ?s <urn:p> ?o))",
+            "plan": {"operator": "Scan", "estimatedRows": 1}
+        });
+        for fmt in ["json", "tsv", "csv", "xml"] {
+            let mut buf = Vec::new();
+            write_remote_explain(&remote_doc, fmt, Style::styled(), &mut buf).unwrap();
+            let text = String::from_utf8(buf).unwrap();
+            assert!(!text.contains('\x1b'), "remote {fmt}: {text:?}");
+            assert!(!text.contains("SPARQL Algebra"), "remote {fmt}: {text:?}");
+            assert!(!text.contains("SPARQL Plan"), "remote {fmt}: {text:?}");
+            assert!(text.starts_with("(bgp (triple ?s <urn:p> ?o))\n"));
+        }
+
+        // Remote explain with text format still renders styled headers when style is enabled.
+        let mut text_buf = Vec::new();
+        write_remote_explain(&remote_doc, "text", Style::styled(), &mut text_buf).unwrap();
+        let text = String::from_utf8(text_buf).unwrap();
+        assert!(text.contains("\x1b[1;36mSPARQL Plan\x1b[0m"));
     }
 }

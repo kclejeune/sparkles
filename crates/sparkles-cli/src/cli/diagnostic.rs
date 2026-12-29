@@ -1,5 +1,5 @@
 //! Human diagnostics only. Protocol and JSON renderers keep full RDF terms.
-use crate::cli::style::{Style, visible_width};
+use crate::cli::style::{Style, sanitize_inline, sanitize_terminal_text, visible_width};
 use std::io::{self, Write};
 
 const STANDARD: &[(&str, &str)] = &[
@@ -115,44 +115,48 @@ impl Diagnostic {
         focus: &str,
         fields: &[(&str, String)],
     ) -> io::Result<()> {
-        let focus = self.compact(focus);
+        let title = sanitize_inline(title);
+        let focus = sanitize_inline(&self.compact(focus));
         if !style.is_enabled() {
             writeln!(out, "{title}\n  --> {focus}\n   |")?;
             for (label, value) in fields {
+                let label = sanitize_inline(label);
                 for (i, line) in value.lines().enumerate() {
-                    let label = if i == 0 { *label } else { "" };
-                    writeln!(out, "   | {label:>10}  {}", self.compact(line))?;
+                    let label = if i == 0 { label.as_str() } else { "" };
+                    let compacted = sanitize_terminal_text(&self.compact(line));
+                    writeln!(out, "   | {label:>10}  {compacted}")?;
                 }
             }
             for ns in self.generated.drain(..) {
-                writeln!(out, "   = prefix {ns}")?;
+                writeln!(out, "   = prefix {}", sanitize_inline(&ns))?;
             }
             return Ok(());
         }
         writeln!(
             out,
             "{}  {} {}",
-            Self::style_title(style, title),
+            Self::style_title(style, &title),
             style.dim("-->"),
             style.bold(&focus),
         )?;
         let width = fields
             .iter()
             .filter(|(_, v)| !v.is_empty())
-            .map(|(k, _)| visible_width(k))
+            .map(|(k, _)| visible_width(&sanitize_inline(k)))
             .max()
             .unwrap_or(0);
         let bar = style.dim("│");
         for (label, value) in fields {
+            let label = sanitize_inline(label);
             for (i, line) in value.lines().enumerate() {
-                let compacted = self.compact(line);
+                let compacted = sanitize_terminal_text(&self.compact(line));
                 if i == 0 {
-                    let pad = width.saturating_sub(visible_width(label));
+                    let pad = width.saturating_sub(visible_width(&label));
                     writeln!(
                         out,
                         "  {bar} {}{}  {compacted}",
                         " ".repeat(pad),
-                        style.dim(label),
+                        style.dim(&label),
                     )?;
                 } else {
                     writeln!(out, "  {bar} {}  {compacted}", " ".repeat(width))?;
@@ -162,7 +166,7 @@ impl Diagnostic {
         if !self.generated.is_empty() {
             writeln!(out, "  {}", style.dim("Prefixes:"))?;
             for ns in self.generated.drain(..) {
-                writeln!(out, "    {}", style.dim(&ns))?;
+                writeln!(out, "    {}", style.dim(sanitize_inline(&ns)))?;
             }
         }
         Ok(())
@@ -249,6 +253,50 @@ mod tests {
                 .unwrap();
             let text = String::from_utf8(out).unwrap();
             assert!(text.contains(code), "{title}: {text:?}");
+        }
+    }
+
+    #[test]
+    fn diagnostic_sanitizes_control_sequences_in_plain_and_styled_modes() {
+        let evil_focus = "<https://example.org/\x1b[31mpwn\x1b]0;title\x07\u{9b}31m>";
+        let evil_msg = "bad \x1b[31mcolor\x1b]0;osc\x07\rcr\x7f\u{9b}1m\nnext line";
+
+        for style in [Style::plain(), Style::styled()] {
+            let mut out = vec![];
+            Diagnostic::default()
+                .show_with_style(
+                    &mut out,
+                    style,
+                    "Violation[SHACL]\x1b[31m",
+                    evil_focus,
+                    &[("message", evil_msg.into())],
+                )
+                .unwrap();
+            let text = String::from_utf8(out).unwrap();
+            let visible = if style.is_enabled() {
+                strip_ansi(&text)
+            } else {
+                assert!(
+                    !text.contains('\x1b'),
+                    "plain diagnostic leaked ESC: {text:?}"
+                );
+                text.clone()
+            };
+            assert!(
+                !visible.contains('\x1b'),
+                "escaped ESC leaked into visible text: {visible:?}"
+            );
+            assert!(
+                !visible
+                    .chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\t'),
+                "control char leaked into diagnostic: {visible:?}"
+            );
+            assert!(
+                !text.contains('\x07') && !text.contains('\u{9b}') && !text.contains('\r'),
+                "raw BEL/C1/CR leaked into diagnostic: {text:?}"
+            );
+            assert!(visible.contains("next line"));
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Dataset management over a stopped server's catalog or the HTTP API.
 use crate::cli::progress::{Bar, QuietArg};
-use crate::cli::style::{Column, Style, Table};
+use crate::cli::style::{Column, Style, Table, sanitize_inline};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use serde_json::{Value as J, json};
@@ -237,6 +237,7 @@ fn run_inner(cmd: DatasetCmd, opts: StoreOptions, actor: &crate::audit::Actor) -
         write_dataset_table(&mut std::io::stdout().lock(), datasets, Style::stdout())?;
     } else if let Some(name) = value["deleted"].as_str() {
         let style = Style::stdout();
+        let name = sanitize_inline(name);
         if style.is_enabled() {
             println!("{}", style.badge_ok(&format!("deleted /{name}")));
         } else {
@@ -244,13 +245,13 @@ fn run_inner(cmd: DatasetCmd, opts: StoreOptions, actor: &crate::audit::Actor) -
         }
     } else {
         let style = Style::stdout();
-        let name = value["name"].as_str().unwrap_or("");
-        let id = value["id"].as_str().unwrap_or("");
+        let name = sanitize_inline(value["name"].as_str().unwrap_or(""));
+        let id = sanitize_inline(value["id"].as_str().unwrap_or(""));
         if style.is_enabled() {
             println!(
                 "{} {}",
                 style.bold_accent(format_args!("/{name}")),
-                style.dim(id)
+                style.dim(&id)
             );
         } else {
             println!("/{name} {id}");
@@ -273,15 +274,16 @@ fn write_dataset_table(
         ],
     );
     for d in datasets {
-        let name = d["name"].as_str().unwrap_or("");
-        let kind = d["type"].as_str().unwrap_or("");
-        let id = d["id"].as_str().unwrap_or("");
-        let kind_cell = match kind {
-            "persistent" => style.ok(kind),
-            "mem" | "memory" => style.warn(kind),
-            _ => kind.to_string(),
+        let name = sanitize_inline(d["name"].as_str().unwrap_or(""));
+        let raw_kind = d["type"].as_str().unwrap_or("");
+        let kind = sanitize_inline(raw_kind);
+        let id = sanitize_inline(d["id"].as_str().unwrap_or(""));
+        let kind_cell = match raw_kind {
+            "persistent" => style.ok(&kind),
+            "mem" | "memory" => style.warn(&kind),
+            _ => kind,
         };
-        table.row([style.bold(name), kind_cell, style.dim(id)]);
+        table.row([style.bold(&name), kind_cell, style.dim(&id)]);
     }
     table.write_to(out)
 }
@@ -420,6 +422,31 @@ mod tests {
         write_dataset_table(&mut styled_buf, &rows, Style::styled()).unwrap();
         let styled = String::from_utf8(styled_buf).unwrap();
         assert!(styled.contains('\x1b'));
+        assert_eq!(strip_ansi(&styled), plain);
+    }
+
+    #[test]
+    fn dataset_table_sanitizes_untrusted_values() {
+        let rows = vec![json!({
+            "name": "ds\x1b[31m\nfake",
+            "type": "persistent",
+            "id": "id\x1b]0;pwn\x07\u{9b}1m\r"
+        })];
+        let mut plain_buf = Vec::new();
+        write_dataset_table(&mut plain_buf, &rows, Style::plain()).unwrap();
+        let plain = String::from_utf8(plain_buf).unwrap();
+        assert!(!plain.contains('\x1b'));
+        assert!(!plain.contains('\x07'));
+        assert!(!plain.contains('\r'));
+        assert!(!plain.contains('\u{9b}'));
+        assert_eq!(plain.lines().count(), 3);
+
+        let mut styled_buf = Vec::new();
+        write_dataset_table(&mut styled_buf, &rows, Style::styled()).unwrap();
+        let styled = String::from_utf8(styled_buf).unwrap();
+        assert!(!styled.contains('\x07'));
+        assert!(!styled.contains('\r'));
+        assert!(!styled.contains('\u{9b}'));
         assert_eq!(strip_ansi(&styled), plain);
     }
 }

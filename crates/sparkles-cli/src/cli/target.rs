@@ -229,8 +229,10 @@ fn remote_target<L>(server: &str, dataset: String, insecure_http: bool) -> Resul
 }
 
 pub(super) fn usage(command: &str, kind: ErrorKind, message: &str) -> anyhow::Error {
+    let clap_color = super::style::clap_color_choice_from_env(super::style::choice());
     let mut cli = crate::Cli::command().name("sparkles");
     cli.build();
+    let mut cli = super::style::apply_clap_color(cli, clap_color);
     cli.find_subcommand_mut(command)
         .expect("the mixed-target command is defined")
         .error(kind, message)

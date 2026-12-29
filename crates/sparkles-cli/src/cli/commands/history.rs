@@ -1,10 +1,12 @@
 //! `sparkles history`: recorded changes of a range of commits from the change log.
 
 use crate::cli::report;
-use crate::cli::style::{Column, Style, Table};
+use crate::cli::style::{Style, sanitize_inline};
 use anyhow::{Context, Result, bail};
-use sparkles::store::{DiffOp, HistoryBound, HistoryQuery, Store, StoreOptions};
-use std::io::Write;
+use sparkles::store::{
+    DiffOp, HistoryBound, HistoryChange, HistoryPeriod, HistoryQuery, Store, StoreOptions,
+};
+use std::io::{self, Write};
 
 use std::time::Instant;
 
@@ -168,45 +170,8 @@ pub fn run(a: HistoryArgs, opts: StoreOptions) -> Result<()> {
                 });
                 writeln!(out, "{j}")?;
             }
-        } else if !r.changes.is_empty() {
-            let style = Style::stdout();
-            let has_notes = r
-                .changes
-                .iter()
-                .any(|c| c.commit.author.is_some() || c.commit.message.is_some());
-            let mut columns = vec![
-                Column::right("commit"),
-                Column::left("timestamp"),
-                Column::left("op"),
-                Column::left("quad"),
-            ];
-            if has_notes {
-                columns.push(Column::left("note"));
-            }
-            let mut table = Table::new(style, columns);
-            for c in &r.changes {
-                let op = match c.op {
-                    DiffOp::Add => style.bold_ok("+"),
-                    DiffOp::Remove => style.bold_err("-"),
-                };
-                let mut row = vec![
-                    style.code(c.commit.seq),
-                    style.dim(c.commit.timestamp()),
-                    op,
-                    sparkles::annotations::nquads_line(&c.quad),
-                ];
-                if has_notes {
-                    let who = match (&c.commit.author, &c.commit.message) {
-                        (Some(a), Some(m)) => format!("{a}: {m}"),
-                        (Some(a), None) => a.to_string(),
-                        (None, Some(m)) => m.to_string(),
-                        (None, None) => String::new(),
-                    };
-                    row.push(style.dim(&who));
-                }
-                table.row(row);
-            }
-            table.write_to(&mut out)?;
+        } else {
+            write_changes_text(&mut out, &r.changes, Style::stdout())?;
         }
         if a.format == "jsonl" {
             let partial = r.truncated || !r.unrecorded.is_empty();
@@ -279,42 +244,8 @@ fn periods(store: &Store, q: &HistoryQuery, format: &str) -> Result<()> {
                 });
                 writeln!(out, "{j}")?;
             }
-        } else if !r.periods.is_empty() {
-            let style = Style::stdout();
-            let mut table = Table::new(
-                style,
-                vec![
-                    Column::right("from"),
-                    Column::left("to"),
-                    Column::left("quad"),
-                ],
-            );
-            for p in &r.periods {
-                let from = p.from.map_or("?".to_string(), |n| n.to_string());
-                let to = match p.to {
-                    Some(n) => n.to_string(),
-                    None if p.to_unknown => "?".to_string(),
-                    None => "now".to_string(),
-                };
-                let from_cell = if from == "?" {
-                    style.dim("?")
-                } else {
-                    style.code(&from)
-                };
-                let to_cell = if to == "now" {
-                    style.ok("now")
-                } else if to == "?" {
-                    style.dim("?")
-                } else {
-                    style.code(&to)
-                };
-                table.row([
-                    from_cell,
-                    to_cell,
-                    sparkles::annotations::nquads_line(&p.quad),
-                ]);
-            }
-            table.write_to(&mut out)?;
+        } else {
+            write_periods_text(&mut out, &r.periods, Style::stdout())?;
         }
         if format == "jsonl" {
             summary(
@@ -330,4 +261,189 @@ fn periods(store: &Store, q: &HistoryQuery, format: &str) -> Result<()> {
         out.flush()?;
         Ok(())
     })
+}
+
+/// Stream history changes incrementally without buffering formatted quads or
+/// padding lines by arbitrary-length literals.
+fn write_changes_text(
+    out: &mut impl Write,
+    changes: &[HistoryChange],
+    style: Style,
+) -> io::Result<()> {
+    for c in changes {
+        let seq = format!("{:>8}", c.commit.seq);
+        let ts = sanitize_inline(&c.commit.timestamp());
+        let op = match c.op {
+            DiffOp::Add => style.bold_ok("+"),
+            DiffOp::Remove => style.bold_err("-"),
+        };
+        let quad = sanitize_inline(&sparkles::annotations::nquads_line(&c.quad));
+        let who = match (&c.commit.author, &c.commit.message) {
+            (Some(a), Some(m)) => {
+                let note = format!("# {}: {}", sanitize_inline(a), sanitize_inline(m));
+                format!("  {}", style.dim(&note))
+            }
+            (Some(a), None) => {
+                let note = format!("# {}", sanitize_inline(a));
+                format!("  {}", style.dim(&note))
+            }
+            (None, Some(m)) => {
+                let note = format!("# {}", sanitize_inline(m));
+                format!("  {}", style.dim(&note))
+            }
+            (None, None) => String::new(),
+        };
+        writeln!(
+            out,
+            "{}  {}  {} {quad}{who}",
+            style.code(&seq),
+            style.dim(&ts),
+            op,
+        )?;
+    }
+    Ok(())
+}
+
+/// Stream history validity periods incrementally without buffering formatted quads.
+fn write_periods_text(
+    out: &mut impl Write,
+    periods: &[HistoryPeriod],
+    style: Style,
+) -> io::Result<()> {
+    for p in periods {
+        let from_raw = p.from.map_or_else(|| "?".to_string(), |n| n.to_string());
+        let to_raw = match p.to {
+            Some(n) => n.to_string(),
+            None if p.to_unknown => "?".to_string(),
+            None => "now".to_string(),
+        };
+        let from_padded = format!("{from_raw:>8}");
+        let to_padded = format!("{to_raw:<8}");
+        let from_styled = if from_raw == "?" {
+            style.dim(&from_padded)
+        } else {
+            style.code(&from_padded)
+        };
+        let to_styled = if to_raw == "now" {
+            style.ok(&to_padded)
+        } else if to_raw == "?" {
+            style.dim(&to_padded)
+        } else {
+            style.code(&to_padded)
+        };
+        let quad = sanitize_inline(&sparkles::annotations::nquads_line(&p.quad));
+        writeln!(out, "{from_styled}{}{to_styled}  {quad}", style.dim(".."))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::style::strip_ansi;
+    use oxrdf::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
+    use sparkles::commit::CommitKind;
+    use sparkles::store::ChangeCommit;
+    use std::sync::Arc;
+
+    fn sample_quad(obj: &str) -> Quad {
+        Quad::new(
+            NamedOrBlankNode::NamedNode(NamedNode::new_unchecked("http://example.org/s")),
+            NamedNode::new_unchecked("http://example.org/p"),
+            Term::Literal(Literal::new_simple_literal(obj)),
+            GraphName::DefaultGraph,
+        )
+    }
+
+    #[test]
+    fn history_streams_without_huge_quad_padding_and_sanitizes_controls() {
+        let huge = "x".repeat(500);
+        let commit1 = Arc::new(ChangeCommit {
+            seq: 1,
+            timestamp_ms: 1_700_000_000_000,
+            kind: CommitKind::Update,
+            bulk: false,
+            inserted: 1,
+            deleted: 0,
+            author: Some(Arc::from("alice\x1b[31m")),
+            message: Some(Arc::from("note\x1b]0;pwn\x07\u{9b}1m\nnext")),
+        });
+        let commit2 = Arc::new(ChangeCommit {
+            seq: 2,
+            timestamp_ms: 1_700_000_001_000,
+            kind: CommitKind::Update,
+            bulk: false,
+            inserted: 0,
+            deleted: 1,
+            author: None,
+            message: Some(Arc::from("ok")),
+        });
+        let changes = vec![
+            HistoryChange {
+                commit: commit1,
+                op: DiffOp::Add,
+                quad: sample_quad(&huge),
+            },
+            HistoryChange {
+                commit: commit2,
+                op: DiffOp::Remove,
+                quad: sample_quad("short\x1b[31m\x07\u{9b}1m"),
+            },
+        ];
+
+        let mut plain_buf = Vec::new();
+        write_changes_text(&mut plain_buf, &changes, Style::plain()).unwrap();
+        let plain = String::from_utf8(plain_buf).unwrap();
+        assert!(!plain.contains('\x1b'));
+        assert!(!plain.contains('\x07'));
+        assert!(!plain.contains('\u{9b}'));
+        let lines: Vec<&str> = plain.lines().collect();
+        assert_eq!(lines.len(), 2);
+        // The short second quad must NOT be padded to the 500-char literal on line 1.
+        assert!(
+            lines[1].len() < 160,
+            "short quad line was padded by huge literal: len={}",
+            lines[1].len()
+        );
+        assert!(lines[1].contains("# ok"));
+
+        let mut styled_buf = Vec::new();
+        write_changes_text(&mut styled_buf, &changes, Style::styled()).unwrap();
+        let styled = String::from_utf8(styled_buf).unwrap();
+        assert!(styled.contains("\x1b[1;32m+\x1b[0m"));
+        assert!(styled.contains("\x1b[1;31m-\x1b[0m"));
+        assert!(!styled.contains('\x07'));
+        assert!(!styled.contains('\u{9b}'));
+        assert_eq!(strip_ansi(&styled), plain);
+
+        let periods = vec![
+            HistoryPeriod {
+                quad: sample_quad(&huge),
+                from: Some(1),
+                from_unknown: false,
+                to: None,
+                to_unknown: false,
+            },
+            HistoryPeriod {
+                quad: sample_quad("tiny\x1b[31m\u{9b}1m"),
+                from: None,
+                from_unknown: true,
+                to: Some(2),
+                to_unknown: false,
+            },
+        ];
+        let mut p_plain = Vec::new();
+        write_periods_text(&mut p_plain, &periods, Style::plain()).unwrap();
+        let p_plain = String::from_utf8(p_plain).unwrap();
+        assert!(!p_plain.contains('\x1b'));
+        assert!(!p_plain.contains('\u{9b}'));
+        assert_eq!(p_plain.lines().count(), 2);
+
+        let mut p_styled = Vec::new();
+        write_periods_text(&mut p_styled, &periods, Style::styled()).unwrap();
+        let p_styled = String::from_utf8(p_styled).unwrap();
+        assert!(p_styled.contains("\x1b[32mnow     \x1b[0m"));
+        assert!(!p_styled.contains('\u{9b}'));
+        assert_eq!(strip_ansi(&p_styled), p_plain);
+    }
 }

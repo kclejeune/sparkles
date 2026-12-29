@@ -811,7 +811,7 @@ fn write_branch_table(
     list: &[J],
     style: crate::cli::style::Style,
 ) -> std::io::Result<()> {
-    use crate::cli::style::{Column, Table};
+    use crate::cli::style::{Column, Table, sanitize_inline};
 
     let mut table = Table::new(
         style,
@@ -827,11 +827,12 @@ fn write_branch_table(
     );
     let num = |v: &J| v.as_u64().map_or("-".to_string(), |n| n.to_string());
     for b in list {
-        let name = b["name"].as_str().unwrap_or_default();
-        let main = name == MAIN;
+        let raw_name = b["name"].as_str().unwrap_or_default();
+        let main = raw_name == MAIN;
+        let name = sanitize_inline(raw_name);
         let head = num(&b["head"]);
         let from = match b["from"]["branch"].as_str() {
-            Some(f) => format!("{f}@{}", b["from"]["seq"]),
+            Some(f) => format!("{}@{}", sanitize_inline(f), b["from"]["seq"]),
             None if b["from"].is_object() => format!("(deleted)@{}", b["from"]["seq"]),
             None => "-".into(),
         };
@@ -840,12 +841,9 @@ fn write_branch_table(
         let storage = if b["storage"]["linked"] == true {
             format!("linked ({})", human(&b["storage"]["ownBytes"]))
         } else {
-            b["storage"]["generation"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string()
+            sanitize_inline(b["storage"]["generation"].as_str().unwrap_or_default())
         };
-        let raw_note = b["note"].as_str().unwrap_or_default();
+        let raw_note = sanitize_inline(b["note"].as_str().unwrap_or_default());
         let note_cell = if b["protected"] == true {
             if raw_note.is_empty() {
                 style.warn("[protected]")
@@ -853,13 +851,13 @@ fn write_branch_table(
                 format!("{} {raw_note}", style.warn("[protected]"))
             }
         } else {
-            raw_note.to_string()
+            raw_note
         };
         table.row([
             if main {
-                style.bold_accent(name)
+                style.bold_accent(&name)
             } else {
-                style.bold(name)
+                style.bold(&name)
             },
             if head == "-" {
                 style.dim("-")
@@ -1570,20 +1568,22 @@ fn shell_quoted(s: &str) -> String {
 
 /// The cells of a conflict report, and how to resolve them.
 fn print_conflicts(j: &J, ours: &str, theirs: &str) {
-    let ours = j["target"]["branch"].as_str().unwrap_or(ours).to_string();
-    let theirs = j["source"]["branch"].as_str().unwrap_or(theirs).to_string();
+    use crate::cli::style::sanitize_inline;
+
+    let ours = sanitize_inline(j["target"]["branch"].as_str().unwrap_or(ours));
+    let theirs = sanitize_inline(j["source"]["branch"].as_str().unwrap_or(theirs));
     for c in j["cells"].as_array().into_iter().flatten() {
-        let graph = c["graph"].as_str().unwrap_or("(default graph)");
+        let graph = sanitize_inline(c["graph"].as_str().unwrap_or("(default graph)"));
         println!(
             "CONFLICT  {} {}  {graph}",
-            c["subject"].as_str().unwrap_or_default(),
-            c["predicate"].as_str().unwrap_or("")
+            sanitize_inline(c["subject"].as_str().unwrap_or_default()),
+            sanitize_inline(c["predicate"].as_str().unwrap_or(""))
         );
         let vals = |v: &J| {
             v.as_array()
                 .into_iter()
                 .flatten()
-                .map(short)
+                .map(|item| sanitize_inline(&short(item)))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -2087,6 +2087,39 @@ mod relink_tests {
         write_branch_table(&mut styled_buf, &rows, Style::styled()).unwrap();
         let styled = String::from_utf8(styled_buf).unwrap();
         assert!(styled.contains('\x1b'));
+        assert_eq!(strip_ansi(&styled), plain);
+    }
+
+    #[test]
+    fn branch_table_sanitizes_untrusted_notes_and_names() {
+        use crate::cli::style::{Style, strip_ansi};
+
+        let rows = vec![json!({
+            "name": "feat\x1b[31m",
+            "head": 5,
+            "from": { "branch": "main\x07", "seq": 1 },
+            "ahead": 1,
+            "behind": 0,
+            "protected": true,
+            "storage": { "linked": false, "generation": "gen\u{9b}1m" },
+            "note": "hello\x1b]0;pwn\x07\nsecond\rline\u{9b}31m"
+        })];
+        let mut plain_buf = Vec::new();
+        write_branch_table(&mut plain_buf, &rows, Style::plain()).unwrap();
+        let plain = String::from_utf8(plain_buf).unwrap();
+        assert!(!plain.contains('\x1b'));
+        assert!(!plain.contains('\x07'));
+        assert!(!plain.contains('\r'));
+        assert!(!plain.contains('\u{9b}'));
+        // Header + underline + 1 single-line data row.
+        assert_eq!(plain.lines().count(), 3);
+
+        let mut styled_buf = Vec::new();
+        write_branch_table(&mut styled_buf, &rows, Style::styled()).unwrap();
+        let styled = String::from_utf8(styled_buf).unwrap();
+        assert!(!styled.contains('\x07'));
+        assert!(!styled.contains('\r'));
+        assert!(!styled.contains('\u{9b}'));
         assert_eq!(strip_ansi(&styled), plain);
     }
 }

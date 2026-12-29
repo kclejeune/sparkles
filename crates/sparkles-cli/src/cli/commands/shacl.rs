@@ -167,25 +167,84 @@ fn write_text_report(
     prefixes: impl IntoIterator<Item = (String, String)>,
     style: crate::cli::style::Style,
 ) -> std::io::Result<()> {
+    use crate::cli::style::{sanitize_inline, sanitize_terminal_text};
+
+    const SH_WARNING: &str = "http://www.w3.org/ns/shacl#Warning";
+    const SH_INFO: &str = "http://www.w3.org/ns/shacl#Info";
+
+    let plural = |n: usize, singular: &'static str, plural: &'static str| {
+        if n == 1 { singular } else { plural }
+    };
+
     let mut diagnostic = crate::cli::diagnostic::Diagnostic::new(prefixes);
     if style.is_enabled() {
+        let total = report.results.len();
         if report.conforms {
-            if report.results.is_empty() {
+            if total == 0 {
                 writeln!(out, "{}", style.badge_ok("Conforms"))?;
             } else {
-                let n = report.results.len();
-                let noun = if n == 1 { "finding" } else { "findings" };
+                let noun = plural(total, "finding", "findings");
                 writeln!(
                     out,
                     "{} {}",
                     style.badge_ok("Conforms"),
-                    style.dim(format!("({n} {noun})"))
+                    style.dim(format!("({total} {noun})"))
                 )?;
             }
         } else {
-            let n = report.results.len();
-            let noun = if n == 1 { "violation" } else { "violations" };
-            writeln!(out, "{}", style.badge_err(&format!("{n} {noun}")))?;
+            let violations = report.violations();
+            let warnings = report
+                .results
+                .iter()
+                .filter(|r| r.severity.as_str() == SH_WARNING)
+                .count();
+            let infos = report
+                .results
+                .iter()
+                .filter(|r| r.severity.as_str() == SH_INFO)
+                .count();
+            if violations > 0 {
+                let badge = style.badge_err(&format!(
+                    "{violations} {}",
+                    plural(violations, "violation", "violations")
+                ));
+                if total > violations {
+                    let noun = plural(total, "finding", "findings");
+                    writeln!(out, "{badge} {}", style.dim(format!("({total} {noun})")))?;
+                } else {
+                    writeln!(out, "{badge}")?;
+                }
+            } else if warnings > 0 {
+                let badge = style.badge_warn(&format!(
+                    "{warnings} {}",
+                    plural(warnings, "warning", "warnings")
+                ));
+                if total > warnings {
+                    let noun = plural(total, "finding", "findings");
+                    writeln!(out, "{badge} {}", style.dim(format!("({total} {noun})")))?;
+                } else {
+                    writeln!(out, "{badge}")?;
+                }
+            } else if infos > 0 {
+                let badge = style.badge_info(&format!(
+                    "{infos} {}",
+                    plural(infos, "info finding", "info findings")
+                ));
+                if total > infos {
+                    let noun = plural(total, "finding", "findings");
+                    writeln!(out, "{badge} {}", style.dim(format!("({total} {noun})")))?;
+                } else {
+                    writeln!(out, "{badge}")?;
+                }
+            } else if total > 0 {
+                writeln!(
+                    out,
+                    "{}",
+                    style.badge_warn(&format!("{total} {}", plural(total, "finding", "findings")))
+                )?;
+            } else {
+                writeln!(out, "{}", style.badge_err("Does not conform"))?;
+            }
         }
     } else {
         writeln!(
@@ -196,35 +255,42 @@ fn write_text_report(
         )?;
     }
     for r in &report.results {
-        let severity = r
-            .severity
-            .as_str()
-            .rsplit('#')
-            .next()
-            .unwrap_or("Violation");
+        let severity = sanitize_inline(
+            r.severity
+                .as_str()
+                .rsplit('#')
+                .next()
+                .unwrap_or("Violation"),
+        );
         diagnostic.show_with_style(
             out,
             style,
             &format!("{severity}[SHACL]"),
-            &r.focus_node.to_string(),
+            &sanitize_inline(&r.focus_node.to_string()),
             &[
-                ("constraint", r.source_constraint_component.to_string()),
-                ("shape", r.source_shape.to_string()),
+                (
+                    "constraint",
+                    sanitize_inline(&r.source_constraint_component.to_string()),
+                ),
+                ("shape", sanitize_inline(&r.source_shape.to_string())),
                 (
                     "path",
                     r.result_path
                         .as_ref()
-                        .map(ToString::to_string)
+                        .map(|p| sanitize_inline(&p.to_string()))
                         .unwrap_or_default(),
                 ),
                 (
                     "value",
                     r.value
                         .as_ref()
-                        .map(ToString::to_string)
+                        .map(|v| sanitize_inline(&v.to_string()))
                         .unwrap_or_default(),
                 ),
-                ("message", r.message().unwrap_or_default().into()),
+                (
+                    "message",
+                    r.message().map(sanitize_terminal_text).unwrap_or_default(),
+                ),
             ],
         )?;
     }
@@ -509,8 +575,75 @@ mod shacl_cli_tests {
         assert!(styled.contains("\x1b[1;33mWarning[SHACL]\x1b[0m"));
         assert!(styled.contains("\x1b[1;36mInfo[SHACL]\x1b[0m"));
         let stripped = strip_ansi(&styled);
-        assert!(stripped.starts_with("✗ "));
-        assert!(stripped.contains("violations\n"));
+        assert!(
+            stripped.starts_with("✗ 1 violation (5 findings)\n"),
+            "unexpected banner: {stripped:?}"
+        );
+
+        // Warning-only report
+        let warn_shapes = sparkles_shacl::Shapes::parse(
+            r#"
+            @prefix sh: <http://www.w3.org/ns/shacl#> .
+            @prefix ex: <http://example.org/> .
+            ex:WarnShape a sh:NodeShape ;
+                sh:targetClass ex:Person ;
+                sh:property [
+                    sh:path ex:email ;
+                    sh:minCount 1 ;
+                    sh:severity sh:Warning ;
+                ] .
+            "#,
+            sparkles_shacl::ShapesSyntax::default(),
+            None,
+        )
+        .unwrap();
+        let warn_report =
+            sparkles_shacl::validate(&snap, &warn_shapes, &Default::default()).unwrap();
+        assert!(!warn_report.conforms);
+        assert_eq!(warn_report.violations(), 0);
+        assert_eq!(warn_report.results.len(), 2);
+        let mut warn_styled = Vec::new();
+        write_text_report(
+            &mut warn_styled,
+            &warn_report,
+            store.prefixes(),
+            Style::styled(),
+        )
+        .unwrap();
+        let warn_styled = String::from_utf8(warn_styled).unwrap();
+        assert!(warn_styled.contains("\x1b[1;33m⚠ 2 warnings\x1b[0m"));
+        assert!(strip_ansi(&warn_styled).starts_with("⚠ 2 warnings\n"));
+
+        // Violation-only report (no findings suffix when every finding is a violation)
+        let viol_shapes = sparkles_shacl::Shapes::parse(
+            r#"
+            @prefix sh: <http://www.w3.org/ns/shacl#> .
+            @prefix ex: <http://example.org/> .
+            ex:ViolShape a sh:NodeShape ;
+                sh:targetClass ex:Person ;
+                sh:property [
+                    sh:path ex:email ;
+                    sh:minCount 1 ;
+                    sh:severity sh:Violation ;
+                ] .
+            "#,
+            sparkles_shacl::ShapesSyntax::default(),
+            None,
+        )
+        .unwrap();
+        let viol_report =
+            sparkles_shacl::validate(&snap, &viol_shapes, &Default::default()).unwrap();
+        assert_eq!(viol_report.violations(), 2);
+        let mut viol_styled = Vec::new();
+        write_text_report(
+            &mut viol_styled,
+            &viol_report,
+            store.prefixes(),
+            Style::styled(),
+        )
+        .unwrap();
+        let viol_styled = String::from_utf8(viol_styled).unwrap();
+        assert!(strip_ansi(&viol_styled).starts_with("✗ 2 violations\n"));
 
         // Conformant case
         let ok_shapes = sparkles_shacl::Shapes::parse(
@@ -536,5 +669,54 @@ mod shacl_cli_tests {
         .unwrap();
         let ok_styled = String::from_utf8(ok_styled).unwrap();
         assert!(ok_styled.contains("\x1b[1;32m✓ Conforms\x1b[0m"));
+    }
+
+    #[cfg(feature = "shacl")]
+    #[test]
+    fn shacl_text_report_sanitizes_control_sequences_in_messages_and_values() {
+        use crate::cli::style::{Style, strip_ansi};
+        use oxrdf::{Literal, NamedNode, Term};
+
+        let report = sparkles_shacl::ValidationReport {
+            conforms: false,
+            results: vec![sparkles_shacl::ValidationResult {
+                focus_node: Term::NamedNode(NamedNode::new_unchecked("http://example.org/a")),
+                result_path: None,
+                value: Some(Term::Literal(Literal::new_simple_literal(
+                    "val\x1b[31m\x1b]0;pwn\x07\u{9b}1m",
+                ))),
+                source_shape: Term::NamedNode(NamedNode::new_unchecked("http://example.org/S")),
+                source_constraint_component: NamedNode::new_unchecked(
+                    "http://www.w3.org/ns/shacl#DatatypeConstraintComponent",
+                ),
+                source_constraint: None,
+                severity: NamedNode::new_unchecked("http://www.w3.org/ns/shacl#Violation"),
+                messages: vec![Literal::new_simple_literal(
+                    "bad \x1b[31mmsg\x1b]0;osc\x07\r\x7f\u{9b}31m",
+                )],
+                details: vec![],
+            }],
+        };
+
+        let mut plain_buf = Vec::new();
+        write_text_report(&mut plain_buf, &report, [], Style::plain()).unwrap();
+        let plain = String::from_utf8(plain_buf).unwrap();
+        assert!(!plain.contains('\x1b'));
+        assert!(!plain.contains('\x07'));
+        assert!(!plain.contains('\r'));
+        assert!(!plain.contains('\x7f'));
+        assert!(!plain.contains('\u{9b}'));
+
+        let mut styled_buf = Vec::new();
+        write_text_report(&mut styled_buf, &report, [], Style::styled()).unwrap();
+        let styled = String::from_utf8(styled_buf).unwrap();
+        assert!(!styled.contains('\x07'));
+        assert!(!styled.contains('\r'));
+        assert!(!styled.contains('\x7f'));
+        assert!(!styled.contains('\u{9b}'));
+        let stripped = strip_ansi(&styled);
+        assert!(!stripped.contains('\x1b'));
+        assert!(stripped.contains("\\u{1b}"));
+        assert!(stripped.contains("\\u{9b}"));
     }
 }

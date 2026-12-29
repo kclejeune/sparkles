@@ -2,7 +2,7 @@
 use crate::cli::{
     progress::{self, Bar, QuietArg},
     report,
-    style::{Column, Style, Table},
+    style::{Column, Style, Table, sanitize_inline},
 };
 use crate::resources::{self, Resources, grants::View, manager, recipe};
 use crate::state::AppState;
@@ -523,7 +523,8 @@ fn write_catalog_text(out: &mut impl std::io::Write, doc: &Value, style: Style) 
     if let Some(registries) = doc["registries"].as_array().filter(|a| !a.is_empty()) {
         let mut table = Table::new(style, vec![Column::left("registry")]);
         for registry in registries {
-            table.row([style.accent(registry.as_str().unwrap_or_default())]);
+            let name = sanitize_inline(registry.as_str().unwrap_or_default());
+            table.row([style.accent(&name)]);
         }
         table.write_to(out)?;
         printed_registries = true;
@@ -545,8 +546,8 @@ fn write_catalog_text(out: &mut impl std::io::Write, doc: &Value, style: Style) 
                 ],
             );
             for r in rows {
-                let id = r["id"].as_str().unwrap_or_default();
-                let version = r["version"]
+                let id = sanitize_inline(r["id"].as_str().unwrap_or_default());
+                let raw_version = r["version"]
                     .as_str()
                     .or_else(|| {
                         r["versions"]
@@ -557,13 +558,14 @@ fn write_catalog_text(out: &mut impl std::io::Write, doc: &Value, style: Style) 
                             .as_str()
                     })
                     .unwrap_or("-");
-                let title = r["title"].as_str().unwrap_or_default();
+                let version = sanitize_inline(raw_version);
+                let title = sanitize_inline(r["title"].as_str().unwrap_or_default());
                 let version_cell = if version == "-" {
                     style.dim("-")
                 } else {
-                    style.code(version)
+                    style.code(&version)
                 };
-                table.row([style.bold_accent(id), version_cell, title.to_string()]);
+                table.row([style.bold_accent(&id), version_cell, title]);
             }
             table.write_to(out)?;
         }
@@ -609,5 +611,36 @@ fn catalog_text_table_aligns_plain_and_styled() {
     write_catalog_text(&mut styled_buf, &doc, Style::styled()).unwrap();
     let styled = String::from_utf8(styled_buf).unwrap();
     assert!(styled.contains('\x1b'));
+    assert_eq!(strip_ansi(&styled), plain);
+}
+
+#[test]
+fn catalog_text_table_sanitizes_untrusted_titles_and_ids() {
+    use crate::cli::style::strip_ansi;
+
+    let doc = json!({
+        "registries": ["reg\x1b[31m\x07"],
+        "resources": [
+            {
+                "id": "id\u{9b}1m",
+                "version": "1.0\r\n2",
+                "title": "Title \x1b]0;pwn\x07\nfake row"
+            }
+        ]
+    });
+    let mut plain_buf = Vec::new();
+    write_catalog_text(&mut plain_buf, &doc, Style::plain()).unwrap();
+    let plain = String::from_utf8(plain_buf).unwrap();
+    assert!(!plain.contains('\x1b'));
+    assert!(!plain.contains('\x07'));
+    assert!(!plain.contains('\r'));
+    assert!(!plain.contains('\u{9b}'));
+
+    let mut styled_buf = Vec::new();
+    write_catalog_text(&mut styled_buf, &doc, Style::styled()).unwrap();
+    let styled = String::from_utf8(styled_buf).unwrap();
+    assert!(!styled.contains('\x07'));
+    assert!(!styled.contains('\r'));
+    assert!(!styled.contains('\u{9b}'));
     assert_eq!(strip_ansi(&styled), plain);
 }
