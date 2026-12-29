@@ -641,6 +641,7 @@ mod tests {
                 "infer run --loc db",
                 "infer export --loc db --count-only",
                 "reason run --loc db",
+                "reason export --loc db --count-only",
             ]);
         }
         if cfg!(feature = "ontology") {

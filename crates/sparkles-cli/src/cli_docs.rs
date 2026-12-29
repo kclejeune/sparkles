@@ -37,7 +37,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     (
         "Search, reasoning, and validation",
         &[
-            "index", "schema", "reason", "infer", "ontology", "shacl", "shex", "algo", "analysis",
+            "index", "schema", "reason", "ontology", "shacl", "shex", "algo", "analysis",
         ],
     ),
     (

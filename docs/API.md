@@ -13177,7 +13177,7 @@ subset checks, which can exhaust the allowance sooner than monotone contraction.
 finding, or `null` when no support was certified within the allowance, together with
 `justificationComplete`. `justificationsComplete` and `justificationChecks` cover the
 whole report. Diagnostics and supports share one retained snapshot and deadline.
-The CLI adds `--justify` to `infer --check`. Python exposes
+The CLI adds `--justify` to `graph reason diagnostics` and `graph reason run --check`. Python exposes
 `ds.reasoning.justify(target, options=options)`, Node exposes
 `ds.reasoning.justify(target, options)`, and the JVM exposes
 `ds.reasoning().justify(request)`.
@@ -13564,11 +13564,11 @@ fails. `DELETE` removes the setting. A persistent dataset keeps the setting in `
 version member `queryReasoningFormat`. `serve --query-reasoning NAME=PROFILE` sets a
 dataset's profile at startup, with `rules:FILE` for a Jena rules file, and
 `sparkles config set reason-query --store DB --query-default auto` sets the default mode of a database.
-With `--query-only`, `infer --query-default MODE` also records `--profile` or `--rules`
-and the input graph options, `--imports` and `--location-mapping` among them, as the
-setting's profile, rules and inputs, and materializes nothing, which suits a rule set
-whose queries all derive on demand. It refuses `--imports fetch` and `--refresh-imports`,
-since only a materialization fetches imports and records them.
+Passing `--profile` or `--rules` with input graph options such as `--imports` or
+`--location-mapping` to `config set reason-query` records the query-time profile, rules
+and inputs without materializing anything, which suits a rule set whose queries all derive
+on demand. It refuses `--imports fetch` and `--refresh-imports`, since only a
+materialization fetches imports and records them.
 
 The server accepts `"queryReasoning"` in the `locked` list of `serve --settings`.
 For example, `{"datasets":{"books":{"locked":["queryReasoning"]}}}` protects the

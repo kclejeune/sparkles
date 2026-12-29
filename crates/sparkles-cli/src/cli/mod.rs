@@ -347,7 +347,7 @@ pub(crate) struct StoreArgs {
     /// can override it. Standalone rebuilds without a codec setting keep the current codec
     #[arg(long, global = true)]
     pub(crate) vocab_codec: Option<sparkles::builder::VocabCodec>,
-    /// Write without write-time validation (load, update, infer)
+    /// Write without write-time validation (load, update, reason run)
     #[arg(long, global = true)]
     pub(crate) no_validate: bool,
     /// Record a change digest with every commit of the databases this command opens
@@ -583,7 +583,11 @@ pub(crate) enum Cmd {
     },
     /// Materialize inferences (rdfs, rdfs-simple, owl-rl or a Jena rules file), show
     /// their status, or check the data for OWL 2 RL inconsistencies
-    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+    #[command(
+        hide = true,
+        args_conflicts_with_subcommands = true,
+        subcommand_negates_reqs = true
+    )]
     Infer(commands::infer::InferCommandArgs),
     /// Print the schema of a database (or data files): classes and predicates with exact
     /// counts and their RDFS/OWL declarations; exits with status 2 when a budget is exceeded

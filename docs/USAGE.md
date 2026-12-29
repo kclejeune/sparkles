@@ -68,7 +68,7 @@ through the default `mimalloc` Cargo feature of `sparkles-server`. A build with
 once no request has been active for one second. While requests run, mimalloc returns pages
 about 250 ms after they are freed instead of its default of one second, which holds less
 memory resident and faults more pages back in. `sparkles graph reason run` and
-`sparkles graph reason run` return them at once. `MIMALLOC_PURGE_DELAY` sets another delay in
+`sparkles graph reason export` return them at once. `MIMALLOC_PURGE_DELAY` sets another delay in
 milliseconds.
 
 The `sparkles` library leaves the allocator to the application that embeds it. The Python
@@ -466,8 +466,8 @@ a candidate receipt. A false value accompanies the unchanged head receipt. Read
 `outcome` for the admission result. `--commit-digests` conflicts with `--dry-run`. Remote update previews require
 the server's preview-only update representation.
 
-`load --dry-run`, `patch --dry-run` and `infer --dry-run` print a JSON report for an
-existing local database, or for a dataset on a server. A patch preview takes one file.
+Write previews with `--dry-run` print a JSON report for `load`, `patch` and
+`graph reason run` against an existing local database or a dataset on a server. A patch preview takes one file.
 Inference previews use graph storage and cannot fetch or refresh imports.
 
 ```sh
@@ -483,8 +483,9 @@ status is 0 for `commit` and `no-change`, and 1 for a refusal, whose report is s
 printed. The preview of a patch that aborts itself has the outcome `no-change`. An
 inference preview on a server without `--profile` or `--rules` uses the endpoint's default
 rather than the inputs of the last run, and the server's own limit applies unless
-`--max-inferred` is given. `infer --server` only previews, and
-`POST /api/v1/datasets/{ds}/reasoning` starts a materialization there. A read-only server
+`--max-inferred` is given. With `--dry-run`, `graph reason run --server` previews the run
+without committing; without `--dry-run`, it starts materialization through
+`POST /api/v1/datasets/{ds}/reasoning`. A read-only server
 accepts write previews only with `--allow-dry-runs`. The
 [bulk estimate](API.md#write-previews) sizes an upload before it runs.
 
@@ -1647,18 +1648,25 @@ sparkles dataset clone   --store db --to part --graph default --graph 'http://ex
 
 ### Materialize and check inferences
 
-`sparkles graph reason run` writes derived facts. With no profile or rules file it uses
-RDFS. Add `--check` to materialize first and then check consistency. To check
-the current data alone, use `sparkles graph reason run --store db --check` without profile,
-rules or vocabulary options. For `infer run` and `shacl validate`, put global
-flags before the command family or after the subcommand.
+The `sparkles graph reason` family handles rule materialization, read-only export,
+consistency checks, entailment diffs, explanations, OWL 2 classification and DL queries.
+Running `graph reason run` writes derived facts, using `auto` profile selection when no
+profile or rules file is supplied. Adding `--check` runs consistency diagnostics after
+materialization, and `graph reason diagnostics` checks the current data without writing.
+Read-only saturation with `graph reason export` reports exact derived counts with
+`--count-only` or streams derived N-Triples to `--output` without modifying the database.
+The legacy `sparkles infer` spelling stays wired as a hidden compatibility alias in the
+internal parser, and `sparkles help --search infer` maps its old flags to
+`sparkles graph reason`.
 
 ```sh
 sparkles graph reason run --store db --profile owl-rl    # materialize inferences, updating the last run when it can
 sparkles graph reason run --store db --profile owl-rl --full   # materialize in full
 sparkles graph reason run --store db --profile owl-rl --check  # materialize, then check
+sparkles graph reason export --store db --profile owl-rl --count-only --format json   # exact derived counts without writing
+sparkles graph reason export --store db --profile owl-rl --output derived.nt          # stream derived N-Triples to a file or stdout (-)
 sparkles graph reason status   --store db             # are the inferences up to date?
-sparkles graph reason run   --store db --check             # check the current data (exit 1 on violations)
+sparkles graph reason diagnostics --store db          # check the current data (exit 1 on violations)
 sparkles graph reason explain   --store db --why 'ex:tom a ex:Animal'   # derivation trees of an inferred triple (exit 1 on none)
 sparkles graph reason run --store db --profile owl-rl --threads 8   # evaluate the rules on 8 threads
 sparkles graph reason run --store db --profile rdfs --max-inferred 200000000   # allow 200 million derived triples
@@ -2010,11 +2018,11 @@ of a nonzero status depends on the command.
 | --- | --- | --- |
 | Commands parsed by the CLI | `2` | The invocation has an unknown option or another usage error. |
 | `check` | `1`, `2` | Errors or a failed check use `1`. A check that found only warnings uses `2`. |
-| `shacl validate`, `shex validate`, `infer run --check` | `1` | The reported data do not conform or have a finding. Inference checks use `2` for an incomplete check. These statuses also apply to the legacy spellings. |
+| `graph validate shacl`, `graph validate shex`, `graph reason diagnostics` | `1` | The reported data do not conform or have a finding. Inference checks and `graph reason run --check` use `2` for an incomplete check. |
 | `compare` | `1`, `2` | Different RDF graphs use `1`. A comparison error uses `2`. |
 | `fmt --check`, `lint` | `1`, `2` | A formatting change or lint finding uses `1`. A tool error uses `2`. |
 | `merge`, `revert`, `cherry-pick` | `2` | Conflicts prevent the operation from completing. |
-| `update`, `load`, `patch` and `infer` with `--dry-run` | `0`, `1` | An admitted or no-change write uses `0`. A refusal uses `1` with the preview on standard output. An operational error uses `1` with diagnostics on standard error. |
+| `update`, `load`, `patch`, `graph reason run` with `--dry-run` | `0`, `1` | An admitted or no-change write uses `0`. A refusal uses `1` with the preview on standard output. An operational error uses `1` with diagnostics on standard error. |
 | Local `update` or `load` rejected by the validation guard | `3` | The guard refused the write. See the findings on standard error. |
 | Remote `update`, `load`, or `patch` rejected by the server | `1` | The HTTP refusal is a command error. See the returned status and message on standard error. |
 | `memory` | `3`, `75` | A partial operation uses `3`. An unreachable server uses `75`. |

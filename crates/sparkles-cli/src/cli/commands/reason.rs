@@ -3,7 +3,7 @@
 #[cfg(feature = "ontology")]
 use super::ontology::{self, OntologyCmd};
 use super::{
-    infer::{InferArgs, InferCommandArgs},
+    infer::{InferArgs, InferCommandArgs, InferExportArgs},
     query::QueryArgs,
 };
 use crate::cli::Cmd;
@@ -65,6 +65,8 @@ pub enum ReasonCmd {
     /// Remove materialized inferences
     #[command(defer(infer_options))]
     Clear(Box<InferArgs>),
+    /// Compute derived counts or stream derived N-Triples without writing to the database
+    Export(Box<InferExportArgs>),
 }
 
 #[cfg(feature = "ontology")]
@@ -361,6 +363,11 @@ impl ReasonCmd {
             Self::Diagnostics(mut args) => {
                 args.run.check = true;
                 args
+            }
+            Self::Export(args) => {
+                return Ok(Cmd::Reason {
+                    cmd: Self::Export(args),
+                });
             }
         };
         Ok(Cmd::Infer(InferCommandArgs {
@@ -682,5 +689,227 @@ mod tests {
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn reason_export_parses_routes_and_exports_triples() {
+        std::thread::Builder::new()
+            .stack_size(crate::THREAD_STACK)
+            .spawn(|| {
+                let Cmd::Reason {
+                    cmd: ReasonCmd::Export(exp),
+                } = parse(&[
+                    "export",
+                    "--loc",
+                    "db",
+                    "--profile",
+                    "owl-rl",
+                    "--count-only",
+                    "--format",
+                    "json",
+                    "--max-inferred",
+                    "0",
+                ])
+                .unwrap()
+                else {
+                    panic!("expected reason export");
+                };
+                assert_eq!(exp.loc, std::path::PathBuf::from("db"));
+                assert_eq!(exp.profile.as_deref(), Some("owl-rl"));
+                assert!(exp.count_only);
+                assert!(exp.output.is_none());
+                assert_eq!(exp.format, "json");
+                assert_eq!(exp.max_inferred, 0);
+
+                let Cmd::Reason {
+                    cmd: ReasonCmd::Export(stream),
+                } = parse(&["export", "--loc", "db", "--output", "-"]).unwrap()
+                else {
+                    panic!("expected reason export stream");
+                };
+                assert!(!stream.count_only);
+                assert_eq!(stream.output, Some(std::path::PathBuf::from("-")));
+
+                for (args, expected) in [
+                    (&["export", "--loc", "db"][..], ErrorKind::MissingRequiredArgument),
+                    (
+                        &["export", "--loc", "db", "--count-only", "--output", "out.nt"][..],
+                        ErrorKind::ArgumentConflict,
+                    ),
+                ] {
+                    assert_eq!(parse(args).err().unwrap().kind(), expected, "{args:?}");
+                }
+
+                // End-to-end export through the shared handler on a real database.
+                let dir = tempfile::tempdir().unwrap();
+                let db_path = dir.path().join("db");
+                let out_path = dir.path().join("derived.nt");
+                let store = sparkles::store::Store::open(
+                    &db_path,
+                    sparkles::store::StoreOptions::default(),
+                )
+                .unwrap();
+                let ttl = "@prefix ex: <http://ex.org/> .\n\
+                           @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+                           ex:Cat rdfs:subClassOf ex:Animal .\n\
+                           ex:tom a ex:Cat .\n";
+                store
+                    .load(&[sparkles::io::Source::from_bytes(
+                        ttl.as_bytes().to_vec(),
+                        sparkles::io::RdfFormat::Turtle,
+                        None,
+                    )])
+                    .unwrap();
+                drop(store);
+
+                let Cmd::Reason {
+                    cmd: ReasonCmd::Export(exp),
+                } = parse(&[
+                    "export",
+                    "--loc",
+                    db_path.to_str().unwrap(),
+                    "--profile",
+                    "rdfs-simple",
+                    "--output",
+                    out_path.to_str().unwrap(),
+                    "--quiet",
+                ])
+                .unwrap()
+                else {
+                    panic!("expected reason export");
+                };
+                crate::cli::commands::infer::export(*exp, sparkles::store::StoreOptions::default())
+                    .unwrap();
+                let exported = std::fs::read_to_string(&out_path).unwrap();
+                assert!(
+                    exported.contains(
+                        "<http://ex.org/tom> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://ex.org/Animal> ."
+                    ),
+                    "unexpected export output: {exported:?}"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn hidden_compatibility_aliases_excluded_from_help_but_still_parse() {
+        use clap::CommandFactory;
+
+        std::thread::Builder::new()
+            .stack_size(crate::THREAD_STACK)
+            .spawn(|| {
+                let mut cmd = Cli::command();
+                cmd.build();
+
+                // `infer` is hidden from top-level help while `reason` (with `export`) is visible.
+                assert!(cmd.find_subcommand("infer").unwrap().is_hide_set());
+                assert!(!cmd.find_subcommand("reason").unwrap().is_hide_set());
+                let root_help = cmd.render_help().to_string();
+                assert!(
+                    !root_help.contains("infer,"),
+                    "root help leaked hidden infer: {root_help}"
+                );
+                assert!(
+                    root_help.contains("reason"),
+                    "root help missing reason: {root_help}"
+                );
+
+                let reason_help = cmd
+                    .find_subcommand_mut("reason")
+                    .unwrap()
+                    .render_help()
+                    .to_string();
+                assert!(
+                    reason_help.contains("export"),
+                    "reason help missing export: {reason_help}"
+                );
+
+                // Hidden `infer` and `infer export` still parse identically.
+                assert!(matches!(
+                    Cli::try_parse_from(["sparkles", "infer", "--loc", "db", "--status"])
+                        .unwrap()
+                        .cmd,
+                    Cmd::Infer(_)
+                ));
+                assert!(matches!(
+                    Cli::try_parse_from([
+                        "sparkles",
+                        "infer",
+                        "export",
+                        "--loc",
+                        "db",
+                        "--count-only"
+                    ])
+                    .unwrap()
+                    .cmd,
+                    Cmd::Infer(_)
+                ));
+
+                #[cfg(feature = "ontology")]
+                {
+                    let ontology = cmd.find_subcommand_mut("ontology").unwrap();
+                    assert!(ontology.find_subcommand("classify").unwrap().is_hide_set());
+                    assert!(ontology.find_subcommand("dl-query").unwrap().is_hide_set());
+                    let onto_help = ontology.render_help().to_string();
+                    for hidden in ["classify", "dl-query"] {
+                        assert!(
+                            !onto_help
+                                .lines()
+                                .any(|line| line.trim_start().starts_with(hidden)),
+                            "ontology help leaked hidden {hidden}: {onto_help}"
+                        );
+                    }
+                    for visible in [
+                        "summary",
+                        "axioms",
+                        "entities",
+                        "entity",
+                        "check",
+                        "guards",
+                        "module",
+                        "parse",
+                        "edit",
+                        "reason",
+                        "reduce",
+                        "relax",
+                        "materialize",
+                    ] {
+                        assert!(
+                            onto_help
+                                .lines()
+                                .any(|line| line.trim_start().starts_with(visible)),
+                            "ontology help missing {visible}: {onto_help}"
+                        );
+                    }
+                    assert!(matches!(
+                        Cli::try_parse_from(["sparkles", "ontology", "classify", "--loc", "db"])
+                            .unwrap()
+                            .cmd,
+                        Cmd::Ontology {
+                            cmd: OntologyCmd::Classify(_)
+                        }
+                    ));
+                    assert!(matches!(
+                        Cli::try_parse_from([
+                            "sparkles",
+                            "ontology",
+                            "dl-query",
+                            "ex:Animal",
+                            "--loc",
+                            "db"
+                        ])
+                        .unwrap()
+                        .cmd,
+                        Cmd::Ontology {
+                            cmd: OntologyCmd::DlQuery(_)
+                        }
+                    ));
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

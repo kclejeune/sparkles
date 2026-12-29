@@ -342,7 +342,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         export,
     } = *args;
     if let Some(InferCmd::Export(export_args)) = cmd {
-        return export_cli(*export_args, opts);
+        return self::export(*export_args, opts);
     }
     let (explicit_run, run, remote) = match cmd {
         Some(InferCmd::Run { run, remote }) => (true, *run, remote),
@@ -544,7 +544,7 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
     let loc = loc.context("--loc is required")?;
     let max_inferred = max_inferred.unwrap_or(state::DEFAULT_REASON_MAX_INFERRED);
     if count_only || export.is_some() {
-        return export_cli(
+        return self::export(
             InferExportArgs {
                 loc,
                 profile,
@@ -1499,13 +1499,14 @@ fn term_display(t: &oxrdf::Term) -> String {
     }
 }
 
-/// Read-only `sparkles infer export` / `--count-only` / `--export FILE|-`: runs full
-/// saturation with compact symmetric+transitive components without writing to the store,
-/// reports exact derived counts in `O(N)` RAM, or streams N-Triples directly. Regular file
-/// outputs are written atomically via a sibling temporary file and renamed; non-regular
-/// paths such as FIFOs, `/dev/null`, and devices are streamed directly.
+/// Read-only `sparkles graph reason export` (and hidden `infer export` / `--count-only`
+/// / `--export FILE|-`): runs full saturation with compact symmetric+transitive
+/// components without writing to the store, reports exact derived counts in `O(N)` RAM,
+/// or streams N-Triples directly. Regular file outputs are written atomically via a
+/// sibling temporary file and renamed; non-regular paths such as FIFOs, `/dev/null`, and
+/// devices are streamed directly.
 #[cfg(feature = "reasoning")]
-fn export_cli(args: InferExportArgs, opts: StoreOptions) -> Result<()> {
+pub(crate) fn export(args: InferExportArgs, opts: StoreOptions) -> Result<()> {
     use std::io::Write;
     use std::time::Instant;
 
@@ -1739,6 +1740,8 @@ fn export_cli(args: InferExportArgs, opts: StoreOptions) -> Result<()> {
 
 #[cfg(test)]
 mod infer_cli_tests {
+    #[cfg(feature = "reasoning")]
+    use super::export as export_cli;
     use super::*;
     use crate::cli::common::LogFormat;
     use crate::{Cli, Cmd, THREAD_STACK};

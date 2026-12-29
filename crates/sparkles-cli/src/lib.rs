@@ -183,8 +183,17 @@ unsafe fn run(app: Application) -> Result<ExitCode> {
         }
         cli
     };
-    // `reason run` has become `infer` above.
-    if matches!(cli.cmd, Cmd::Infer(_)) {
+    // `reason run` has become `infer` above; `reason export` stays on `Cmd::Reason`.
+    #[cfg(feature = "reasoning")]
+    let is_reason_export = matches!(
+        cli.cmd,
+        Cmd::Reason {
+            cmd: commands::reason::ReasonCmd::Export(_)
+        }
+    );
+    #[cfg(not(feature = "reasoning"))]
+    let is_reason_export = false;
+    if matches!(cli.cmd, Cmd::Infer(_)) || is_reason_export {
         // SAFETY: as for `serve`, only the command line has been parsed and routed. The
         // pools of the reasoner and the bulk build start later.
         unsafe { alloc::release_promptly() };
@@ -462,6 +471,10 @@ fn run_command(
         Cmd::Revert(args) => commands::branch::run_revert(args, opts),
         Cmd::CherryPick(args) => commands::branch::run_cherry_pick(args, opts),
         Cmd::Stats(args) => commands::stats::run(args, opts),
+        #[cfg(feature = "reasoning")]
+        Cmd::Reason {
+            cmd: commands::reason::ReasonCmd::Export(args),
+        } => commands::infer::export(*args, opts),
         #[cfg(feature = "reasoning")]
         Cmd::Reason { .. } => unreachable!("reason was routed before dispatch"),
         Cmd::Infer(args) => commands::infer::run(args, opts, no_validate),

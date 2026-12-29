@@ -153,6 +153,7 @@ pub enum OntologyCmd {
     /// classes. Exits with status 1 when the ontology is inconsistent or has an
     /// unsatisfiable class, and with status 2 for a partial answer (--partial) that is
     /// otherwise clean
+    #[command(hide = true)]
     Classify(ClassifyArgs),
     /// Assert the inferred axioms in the ontology, as `robot reason` does, with its
     /// options; other commands can follow in one chain. Exits with status 1 when the
@@ -171,6 +172,7 @@ pub enum OntologyCmd {
     Materialize(ontology_chain::MaterializeArgs),
     /// Evaluate a DL query class expression (Manchester syntax by default, functional-style
     /// or JSON) for equivalent classes, superclasses, subclasses and instances
+    #[command(hide = true)]
     DlQuery(DlQueryArgs),
     /// Compile the axioms that data can break, such as domains, cardinalities and
     /// disjointness, into closed-world SHACL shapes for a write guard

@@ -1188,4 +1188,80 @@ mod tests {
             .join()
             .unwrap();
     }
+
+    #[cfg(feature = "reasoning")]
+    #[test]
+    fn graph_reason_export_routes_through_reason_and_help_hides_overlap() {
+        use super::super::commands::reason::ReasonCmd;
+
+        std::thread::Builder::new()
+            .stack_size(crate::THREAD_STACK)
+            .spawn(|| {
+                let count_cli = parse_line(
+                    "sparkles graph reason export --store db --profile owl-rl --count-only --format json",
+                )
+                .unwrap();
+                let crate::Cmd::Reason {
+                    cmd: ReasonCmd::Export(exp),
+                } = count_cli.cmd
+                else {
+                    panic!("expected ReasonCmd::Export");
+                };
+                assert_eq!(exp.loc, PathBuf::from("db"));
+                assert_eq!(exp.profile.as_deref(), Some("owl-rl"));
+                assert!(exp.count_only);
+                assert!(exp.output.is_none());
+                assert_eq!(exp.format, "json");
+
+                let out_cli = parse_line(
+                    "sparkles graph reason export --store db --output derived.nt --quiet",
+                )
+                .unwrap();
+                let crate::Cmd::Reason {
+                    cmd: ReasonCmd::Export(exp),
+                } = out_cli.cmd
+                else {
+                    panic!("expected ReasonCmd::Export");
+                };
+                assert_eq!(exp.loc, PathBuf::from("db"));
+                assert_eq!(exp.output, Some(PathBuf::from("derived.nt")));
+                assert!(exp.quiet.quiet);
+
+                for bad in [
+                    "sparkles graph reason export --server http://localhost --dataset ds --count-only",
+                    "sparkles graph reason export --store db --dry-run --count-only",
+                    "sparkles graph reason export --store db",
+                ] {
+                    assert!(parse_line(bad).is_err(), "{bad}");
+                }
+
+                let mut public = surface::command(false);
+                assert!(public.find_subcommand("infer").is_none());
+                let graph = public.find_subcommand_mut("graph").unwrap();
+                let reason_help = graph
+                    .find_subcommand_mut("reason")
+                    .unwrap()
+                    .render_help()
+                    .to_string();
+                assert!(
+                    reason_help
+                        .lines()
+                        .any(|line| line.trim_start().starts_with("export")),
+                    "graph reason help missing export: {reason_help}"
+                );
+                #[cfg(feature = "ontology")]
+                {
+                    let onto = graph.find_subcommand("ontology").unwrap();
+                    assert!(onto.find_subcommand("classify").is_none());
+                    assert!(onto.find_subcommand("dl-query").is_none());
+                }
+                assert!(
+                    surface::search("reason export")
+                        .any(|line| line == "reason export    Use sparkles graph reason export.")
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }
