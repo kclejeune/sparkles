@@ -35,8 +35,11 @@ details and [Limits and tradeoffs](reference/limits.md) for subsystem caps.
 
 Sparkles is preparing its `0.1.0` release with a versioned on-disk format and versioned
 HTTP, CLI, and language-binding interfaces. Readers verify format versions and refuse
-unknown versions cleanly. Inspect any installed binary and its supported format versions
-with `sparkles tools version` or `tools version --verbose`.
+unknown versions cleanly. Inspect any installed binary and its supported format versions with:
+
+```sh
+sparkles tools version --verbose
+```
 
 | Subsystem | Status | Scope and guide |
 |---|---|---|

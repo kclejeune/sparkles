@@ -10476,8 +10476,8 @@ docker compose up --build -d
 ```
 
 Compose rebuilds the image and replaces the container, and the volume keeps the data.
-Take a backup or snapshot and check format compatibility with `sparkles tools version`
-or `sparkles dataset migrate --check` before upgrading across minor `0.x` versions.
+Take a backup or snapshot and check format compatibility with `sparkles tools version --verbose`
+or `sparkles dataset migrate --data-dir <DIR> --check` before upgrading across minor `0.x` versions.
 
 Each build reads a range of dataset versions. The `minimumReader` field in `dataset.json`
 names the oldest reader that can open the database, and this build accepts 5 to 21. It
