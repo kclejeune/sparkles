@@ -43,6 +43,22 @@ docker build --target ocr -t sparkles:ocr .
 
 Kubernetes Helm charts, NixOS modules, and container hardening live in [Choose a deployment](../deploy/choose-a-deployment.md) and [Access control and security](../deploy/access-control.md).
 
+### Homebrew (macOS and Linux)
+
+The Homebrew tap publishes the `sparkles` server and CLI formula for Apple Silicon macOS and Linux on `x86_64` and `arm64`, alongside the desktop application cask for Apple Silicon macOS.
+
+Install the server and CLI binary with Homebrew:
+
+```sh
+brew install kclejeune/tap/sparkles
+```
+
+Install the macOS desktop application as a cask:
+
+```sh
+brew install --cask kclejeune/tap/sparkles
+```
+
 ## Source build
 
 Compiling from source requires the Rust toolchain pinned in `rust-toolchain.toml` and system CA certificates on Linux. Building the embedded `/ui/` workbench also requires Node.js 24 and pnpm 10 before compiling the Rust server.

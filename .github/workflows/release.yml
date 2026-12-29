@@ -246,3 +246,66 @@ jobs:
           for suffix in '' -ocr; do
             python3 scripts/server_publish.py "$IMAGE" "$VERSION" --promote tested/tested-indexes-rocky8/indexes.txt ${suffix:+--ocr}
           done
+
+  homebrew-tap:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    environment: server-release
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - name: Check Homebrew tap token
+        id: tap
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "${HOMEBREW_TAP_TOKEN:-}" ]]; then
+            echo "HOMEBREW_TAP_TOKEN is not set; skipping Homebrew tap update."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        if: steps.tap.outputs.enabled == 'true'
+        with: {persist-credentials: false}
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        if: steps.tap.outputs.enabled == 'true'
+        with:
+          repository: kclejeune/homebrew-tap
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+          persist-credentials: true
+      - name: Download release checksums and generate tap files
+        if: steps.tap.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          [[ "$TAG" == v* ]] || { echo "Expected release tag to start with v, got: $TAG" >&2; exit 1; }
+          version="${TAG#v}"
+          mkdir -p dist
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -D dist
+          python3 scripts/homebrew_tap.py \
+            --version "$version" \
+            --tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --checksums dist/SHA256SUMS \
+            --out homebrew-tap
+      - name: Commit and push Homebrew tap update
+        if: steps.tap.outputs.enabled == 'true'
+        working-directory: homebrew-tap
+        run: |
+          set -euo pipefail
+          git rm -f --ignore-unmatch .gitkeep Formula/.gitkeep Casks/.gitkeep
+          git add Formula/sparkles.rb Casks/sparkles.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew tap is already up to date for $TAG."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "release: sparkles $TAG"
+          git push origin main
