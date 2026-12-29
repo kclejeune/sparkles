@@ -423,8 +423,11 @@ public class JenaClients {
             JsonObject t = awaitTask(str(r.json(), "taskId"));
             expect(t.get("success").getAsBoolean().value(), "success: " + t);
         });
-        check("admin: POST /$/backups/jc with a JSON body is the repository API", () -> {
-            Resp r = send("POST", "/$/backups/jc", "application/json", utf8("{\"repository\":\"nowhere\"}"));
+        check("admin: POST /$/backups/jc rejects JSON and POST /api/v1/datasets/jc/backups is the repository API", () -> {
+            Resp dump = send("POST", "/$/backups/jc", "application/json", utf8("{\"repository\":\"nowhere\"}"));
+            expectStatus(400, dump, "a dump request with a JSON body");
+            expect(dump.body().contains("empty body"), "dump body error: " + dump.body());
+            Resp r = send("POST", "/api/v1/datasets/jc/backups", "application/json", utf8("{\"repository\":\"nowhere\"}"));
             expectStatus(404, r, "a backup into an unknown repository");
             expect(r.body().contains("no-such-repository"), "repository error: " + r.body());
         });
