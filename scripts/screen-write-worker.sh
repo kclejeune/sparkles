@@ -211,7 +211,7 @@ for round in $(seq "$ROUNDS"); do
       SPID=$!
       ready=0
       for _ in $(seq 300); do
-        curl --noproxy '*' --max-time 1 -sf -o /dev/null "127.0.0.1:$PORT/\$/ready" && {
+        curl --noproxy '*' --max-time 1 -sf -o /dev/null "127.0.0.1:$PORT/api/v1/server/ready" && {
           ready=1
           break
         }

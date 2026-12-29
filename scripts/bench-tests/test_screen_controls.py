@@ -62,8 +62,8 @@ if [ "$OCCUPIED" = 1 ]; then exec sleep 15; fi
 exec python3 -m http.server "$PORT" --bind 127.0.0.1
 """)
         (self.root / "data.nt.zst").touch()
-        (self.root / "$").mkdir()
-        (self.root / "$/ready").touch()
+        (self.root / "api/v1/server").mkdir(parents=True)
+        (self.root / "api/v1/server/ready").touch()
         (self.root / "write-bench").write_text("#!/usr/bin/env bash\ntouch client-ran\necho '{}'\n")
         with HTTPServer(("127.0.0.1", 0), Ready) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)

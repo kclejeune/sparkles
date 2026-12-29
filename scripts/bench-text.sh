@@ -239,7 +239,7 @@ if has sparkles; then
   PORT[sparkles]=$SPORT
   "${CAP[@]}" "$SPARKLES" --result-cache-mb 0 serve --loc bench="$WORK/sparkles.db" --port "$SPORT" --timeout 600 > sparkles.log 2>&1 &
   PIDS+=($!)
-  wait_for "localhost:$SPORT/\$/ready"
+  wait_for "localhost:$SPORT/api/v1/server/ready"
   NAME[sparkles]=sparkles
   URL[sparkles]=localhost:$SPORT/bench/sparql${EXECUTION:+?execution=$EXECUTION}
 fi
