@@ -742,7 +742,8 @@ fn run_step(
             extract_step(&mut w, &a)?;
         }
         Step::ValidateProfile(a) => {
-            let profiles = onto::parse_profiles(&a.profile)?;
+            let profiles = onto::parse_profiles(&a.profile)
+                .map_err(|e| anyhow!("{}", style::sanitize_inline(&e.to_string())))?;
             if profiles.is_empty() {
                 bail!("--profile names no profile: EL, QL, RL, DL or all");
             }
@@ -777,8 +778,12 @@ fn run_step(
                         }
                     });
                     let rendered = format_check(&j, fmt)?;
-                    std::fs::write(o, rendered).with_context(|| {
-                        format!("cannot write validation report {}", o.display())
+                    std::fs::write(o, rendered).map_err(|e| {
+                        anyhow!(
+                            "cannot write validation report {}: {}",
+                            style::sanitize_inline(&o.display().to_string()),
+                            style::sanitize_inline(&e.to_string())
+                        )
                     })?;
                 }
                 ok = j["conforms"].as_bool().unwrap_or(false);
@@ -1157,15 +1162,16 @@ fn reason_options(a: &ReasonArgs) -> Result<ReasonOptions> {
             "CREATE ONTOLOGY ERROR 'create-new-ontology' and 'create-new-ontology-with-annotations' cannot both be set to true."
         );
     }
-    let equivalent_classes =
-        EquivalentClasses::parse(&a.equivalent_classes_allowed).map_err(|e| anyhow!(e))?;
+    let equivalent_classes = EquivalentClasses::parse(&a.equivalent_classes_allowed)
+        .map_err(|e| anyhow!("{}", style::sanitize_inline(&e)))?;
     if is_true(&a.prevent_invalid_references) {
         bail!(
             "--prevent-invalid-references true is not supported: the invalid reference check is not implemented"
         );
     }
     Ok(ReasonOptions {
-        generators: Generator::parse_list(&a.axiom_generators).map_err(|e| anyhow!(e))?,
+        generators: Generator::parse_list(&a.axiom_generators)
+            .map_err(|e| anyhow!("{}", style::sanitize_inline(&e)))?,
         include_indirect: is_true(&a.include_indirect),
         equivalent_classes,
         tautologies: Tautologies::parse(&a.exclude_tautologies),
@@ -1276,8 +1282,9 @@ fn failed(e: TransformError, dump: Option<&Path>, w: &WorkingOntology) -> anyhow
             });
         if let Err(x) = written {
             progress_note!(
-                "WARN cannot write the unsatisfiable module to {}: {x}",
-                path.display()
+                "WARN cannot write the unsatisfiable module to {}: {}",
+                style::sanitize_inline(&path.display().to_string()),
+                style::sanitize_inline(&x.to_string())
             );
         }
     }

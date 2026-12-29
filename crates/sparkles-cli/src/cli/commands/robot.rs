@@ -714,6 +714,90 @@ Ontology(<http://example.org/non-el>
                     .unwrap_err()
                     .to_string();
                 assert_clean(&term_err);
+
+                // Untrusted --profile value on validate-profile
+                let (_, cmd) = parse_robot(&[
+                    "sparkles",
+                    "robot",
+                    "validate-profile",
+                    "-i",
+                    input.to_str().unwrap(),
+                    "--profile",
+                    "BAD\x1b[31m\u{009b}2J",
+                ])
+                .unwrap();
+                let profile_err = execute(cmd, StoreOptions::default()).unwrap_err();
+                assert_clean(&profile_err.to_string());
+                assert_clean(&format!("{profile_err:#}"));
+                assert!(
+                    profile_err.to_string().contains("unknown profile"),
+                    "{profile_err}"
+                );
+
+                // Untrusted output path on validate-profile report write failure
+                let bad_report = dir
+                    .path()
+                    .join("missing\x1b[31m\u{009b}2Jdir")
+                    .join("report\x1b[31m\u{009b}2J.txt");
+                let (_, cmd) = parse_robot(&[
+                    "sparkles",
+                    "robot",
+                    "validate-profile",
+                    "-i",
+                    input.to_str().unwrap(),
+                    "-o",
+                    bad_report.to_str().unwrap(),
+                ])
+                .unwrap();
+                let report_err = execute(cmd, StoreOptions::default()).unwrap_err();
+                assert_clean(&report_err.to_string());
+                assert_clean(&format!("{report_err:#}"));
+                assert!(
+                    report_err
+                        .to_string()
+                        .contains("cannot write validation report"),
+                    "{report_err}"
+                );
+
+                // Untrusted --equivalent-classes-allowed value on reason
+                let (_, cmd) = parse_robot(&[
+                    "sparkles",
+                    "robot",
+                    "reason",
+                    "-i",
+                    input.to_str().unwrap(),
+                    "--equivalent-classes-allowed",
+                    "BAD\x1b[31m\u{009b}2J",
+                ])
+                .unwrap();
+                let eq_err = execute(cmd, StoreOptions::default()).unwrap_err();
+                assert_clean(&eq_err.to_string());
+                assert_clean(&format!("{eq_err:#}"));
+                assert!(
+                    eq_err
+                        .to_string()
+                        .contains("EQUIVALENT CLASSES OPTION ERROR"),
+                    "{eq_err}"
+                );
+
+                // Untrusted --axiom-generators value on reason
+                let (_, cmd) = parse_robot(&[
+                    "sparkles",
+                    "robot",
+                    "reason",
+                    "-i",
+                    input.to_str().unwrap(),
+                    "--axiom-generators",
+                    "BAD\x1b[31m\u{009b}2J",
+                ])
+                .unwrap();
+                let gen_err = execute(cmd, StoreOptions::default()).unwrap_err();
+                assert_clean(&gen_err.to_string());
+                assert_clean(&format!("{gen_err:#}"));
+                assert!(
+                    gen_err.to_string().contains("UNKNOWN AXIOM GENERATOR"),
+                    "{gen_err}"
+                );
             })
             .unwrap()
             .join()
