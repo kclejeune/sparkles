@@ -1080,8 +1080,8 @@ describes publication to Maven Central.
 ### JavaScript bindings
 
 `crates/sparkles-node` is a separate Cargo workspace with its own lockfile. The
-`js/` pnpm workspace contains `@sparkles-rdf/common`, `@sparkles-rdf/engine` and
-`@sparkles-rdf/client`. Node 24 is pinned for these tasks.
+`js/` pnpm workspace contains `@sparkles-db/common`, `@sparkles-db/engine` and
+`@sparkles-db/client`. Node 24 is pinned for these tasks.
 
 ```sh
 pnpm --dir js install --frozen-lockfile
@@ -1930,12 +1930,12 @@ manifest and Sigstore bundle. It checks the
 whole registry version before writing. Matching files are skipped and a conflict
 stops the release. A rebuilt archive with different bytes needs investigation.
 
-For PyPI, configure a pending trusted publisher for `sparkles-rdf` with
+For PyPI, configure a pending trusted publisher for `sparkles-db` with
 `python-wheels.yml` and the `pypi` environment. Set `PYPI_PUBLISH=true`.
 The workflow uploads the missing abi3 wheels and source distribution with
 trusted publishing and PEP 740 attestations.
 
-For npm, reserve the `sparkles-rdf` organization and set `NPM_PUBLISH=true`.
+For npm, reserve the `sparkles-db` organization and set `NPM_PUBLISH=true`.
 Bootstrap new packages with a narrowly scoped `NPM_TOKEN` in the `npm`
 environment. Configure `node-packages.yml` and that environment as trusted
 publisher for all eleven packages, then remove the token. The eight native

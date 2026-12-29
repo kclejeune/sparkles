@@ -83,10 +83,10 @@ timed subset above) timed out and `knows-reach` raised `RecursionError`
 
 ### Node.js
 
-`@sparkles-rdf/engine` vs Oxigraph JS 0.5.11 and N3.js 2.13.11 with Comunica 5.4.1 on
+`@sparkles-db/engine` vs Oxigraph JS 0.5.11 and N3.js 2.13.11 with Comunica 5.4.1 on
 quiet `forge` (1,052,807 triples):
 
-| Case, ms | @sparkles-rdf/engine | oxigraph (JS) | N3.js and Comunica |
+| Case, ms | @sparkles-db/engine | oxigraph (JS) | N3.js and Comunica |
 |---|---:|---:|---:|
 | Load the N-Triples file (s) | **0.35** | 2.83 | 4.15 |
 | `count-all` | **0.424** | 289.9 | 4,586 |
@@ -126,7 +126,7 @@ instances ([JVM outcome](../../specs/P04-jvm-bindings/OUTCOME.md)). On rdflib vs
 6.7 vs 5.1 µs. On Jena vs TDB2: bound `ASK` 25 vs 27 µs, `SELECT ?o` 22 vs 23 µs, initial
 binding 10 vs 12 µs, `DESCRIBE` 52 vs 36 µs, `DELETE/INSERT WHERE` 4.2 vs 3.9 ms.
 
-| Node.js, per call | @sparkles-rdf/engine | N3.js `Store` |
+| Node.js, per call | @sparkles-db/engine | N3.js `Store` |
 |---|---:|---:|
 | Single add in a transaction | 7.6 µs | **5.1 µs** |
 | `addAll`, per quad | 7.0 µs | **5.8 µs** |

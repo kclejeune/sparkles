@@ -192,7 +192,7 @@ credentials, model API keys, and webhook secrets) also read the named variable.
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | `http/protobuf` or `grpc` | Default OTLP transport protocol (per-signal overrides supported). |
 | `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER`, `OTEL_LOGS_EXPORTER` | `otlp`, `otlp`, `--otel-logs` | `otlp` or `none` | Per-signal OpenTelemetry exporter activation. |
 | `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` | `sparkles`, unset | String, `k=v,...` | OpenTelemetry service name and resource attributes. |
-| `SPARKLES_NODE_NATIVE` | Bundled addon | Path to `.node` binary | Overrides the native N-API addon loaded by `@sparkles-rdf/engine`. |
+| `SPARKLES_NODE_NATIVE` | Bundled addon | Path to `.node` binary | Overrides the native N-API addon loaded by `@sparkles-db/engine`. |
 | `SPARKLES_API`, `VITE_FMT_WASM`, `VITE_PATTERN_WASM` | `http://localhost:3030`, enabled, enabled | URL, `off` | Vite dev proxy target and browser WASM module switches for the web UI. |
 | `SPARKLES_CLAUDE_MANAGED_DIR`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`, `COPILOT_HOME`, `AIDER_CHAT_HISTORY_FILE` | OS defaults | Directory or file path | Coding-assistant roots scanned by `sparkles ai memory import`. |
 | `CREDENTIALS_DIRECTORY`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME` | Systemd or XDG defaults | Directory paths | Credential files (`credential:NAME`), `credentials.toml`, `backup.toml`, caches, and sync state. |

@@ -36,10 +36,10 @@
   syntax error is rdflib's `ParseException`. An update that Sparkles cannot parse never
   runs. A request that is left to rdflib is refused when it would reach a remote endpoint
   or load a graph from the web.
-- In `@sparkles-rdf/common`, `equals` accepts a quad without `termType`, `fromTerm(null)` and
+- In `@sparkles-db/common`, `equals` accepts a quad without `termType`, `fromTerm(null)` and
   `fromQuad(null)` return null, and `literal()` is the empty string. The exported
   `DataFactory` type declares these calls.
-- The RDF/JS `store()` of `@sparkles-rdf/engine` emits an `error` event for a graph name that
+- The RDF/JS `store()` of `@sparkles-db/engine` emits an `error` event for a graph name that
   is no IRI, where it threw an uncaught exception, and `import` and `remove` accept streams
   that have only `read()` and events.
 
@@ -351,11 +351,11 @@
 
 ### Cancellation in the Node.js packages
 
-- Requests of `@sparkles-rdf/client` keep their abort signal and timeout after a garbage
+- Requests of `@sparkles-db/client` keep their abort signal and timeout after a garbage
   collection. A stalled answer could wait forever before. A write that is aborted before it
   is sent no longer reaches the server, and `transferIdleTimeout` also bounds the read of
   the CSRF token.
-- Calls of `@sparkles-rdf/engine` and `client.request()` read their options once, so a
+- Calls of `@sparkles-db/engine` and `client.request()` read their options once, so a
   caller may change its options object while a call runs.
 - Updates, loads, clones and restores of the engine report their result once they have
   committed, even if an abort or a timeout races with the answer. Closing the dataset does

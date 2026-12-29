@@ -109,7 +109,7 @@ crates/sparkles-py/
 The compiled module is `sparkles._sparkles`. `sparkles/__init__.py` re-exports its
 classes and functions, and defines the exception hierarchy in pure Python (§5), which is
 the simplest way to give an exception two built-in bases. The distribution name is
-`sparkles-rdf`, because a short name like `sparkles` is likely taken on PyPI. The import
+`sparkles-db`, because a short name like `sparkles` is likely taken on PyPI. The import
 name is `sparkles`.
 
 ### 2.2 Keeping the crate out of the default workspace
@@ -623,8 +623,8 @@ passed to a term constructor raises `ValueError`, and a wrong argument type rais
 
 ## 11. Open questions
 
-1. **Distribution name.** `sparkles-rdf` is a placeholder until a PyPI name is chosen.
-   Default: `sparkles-rdf`, import name `sparkles`.
+1. **Distribution name.** `sparkles-db` is the PyPI distribution name, with import name
+   `sparkles`.
 2. **rdflib integration depth.** A `Store` plugin would let `rdflib.Graph(store="sparkles")`
    run SPARQL in Sparkles. Default: term conversion only in Phase 1, and the plugin after
    a measurement of its per-triple overhead.

@@ -67,7 +67,7 @@ with Dataset("ops") as ds:
     ds.load(path="services.ttl.gz")
     for row in ds.query("SELECT ?s ?p ?o { ?s ?p ?o } LIMIT 10"):
         print(row["s"], row["p"], row["o"])`,
-  node: `import { Dataset } from "@sparkles-rdf/engine";
+  node: `import { Dataset } from "@sparkles-db/engine";
 
 const ds = await Dataset.open("ops");
 try {

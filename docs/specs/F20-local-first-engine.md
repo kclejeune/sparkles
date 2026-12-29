@@ -79,13 +79,13 @@ local replica and a server on top of the existing endpoints.
 
 ### 2.1 The package
 
-A new package, `@sparkles-rdf/local`, holds the WebAssembly module, a worker script and a
+A new package, `@sparkles-db/local`, holds the WebAssembly module, a worker script and a
 TypeScript layer. Its API follows the engine package of P05 §3, so that code written
-against `@sparkles-rdf/engine` runs against it, and it shares the term classes, errors
-and the `SparqlDataset` interface of `@sparkles-rdf/common`.
+against `@sparkles-db/engine` runs against it, and it shares the term classes, errors
+and the `SparqlDataset` interface of `@sparkles-db/common`.
 
 ```ts
-import { openLocal } from '@sparkles-rdf/local';
+import { openLocal } from '@sparkles-db/local';
 
 const db = await openLocal('notes', {
   storage: 'opfs',                                  // or 'memory'
@@ -482,7 +482,7 @@ The package is tested in Node.js 22 and 24, Deno and a headless browser.
 | `crates/sparkles-core/src/clock.rs` | `now()` and `monotonic()`. |
 | `crates/sparkles-core/Cargo.toml` | Features `parallel`, `remote`, `xz`, `mmap` (default on), `zstd-decode-pure`, and `wasm`, which selects the wasm set. |
 | `crates/sparkles-wasm/` | A new cdylib, out of the root workspace with its own lock as `sparkles-node` is: wasm-bindgen exports, `OpfsStorage` over `web-sys`'s `FileSystemSyncAccessHandle`, the host-storage adapter, the batch encoder, and the sync engine (`sync.rs`), which drives pulls, pushes and merges against the server with `fetch` from the worker's event loop between engine calls. |
-| `js/local/` | `@sparkles-rdf/local`: the worker script, the TypeScript layer, the tab election and the transport for the UI. |
+| `js/local/` | `@sparkles-db/local`: the worker script, the TypeScript layer, the tab election and the transport for the UI. |
 | `crates/sparkles-runtime/src/http/` | §10's routes and changes. |
 | `ui/src/lib/api.ts`, `ui/src/lib/local/` | The transport interface and local mode. |
 | `scripts/build-local-wasm.sh`, `mise.toml` | A `js:local` task, next to `ui:wasm`, with the wasm-bindgen CLI pinned to the crate's version and `wasm-opt` for size. |
@@ -498,7 +498,7 @@ and has no HTTP client of its own.
 **Phase 1.** `Storage` with `FsStorage` and `MemStorage`, in-memory stores without
 temporary directories on every target, the `clock` module, the features of §12, the
 pure-Rust zstd decoder, the wasm build in CI, `crates/sparkles-wasm` with `memory`
-storage, `@sparkles-rdf/local` with queries, updates, loads, dumps and transactions in a
+storage, `@sparkles-db/local` with queries, updates, loads, dumps and transactions in a
 worker, and the W3C suites in a headless browser.
 
 **Phase 2.** `OpfsStorage`, local branches, the sync engine, §10's server changes,

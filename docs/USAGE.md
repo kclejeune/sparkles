@@ -1320,7 +1320,7 @@ for shared features.
 |---|---|---|
 | Python | `sparkles.build_info()` | A `dict` |
 | JVM | `Sparkles.buildInfo()` | A Jena `JsonObject` |
-| Node.js | `buildInfo()` from `@sparkles-rdf/engine` | A typed `BuildInfo` object |
+| Node.js | `buildInfo()` from `@sparkles-db/engine` | A typed `BuildInfo` object |
 
 ```python
 import sparkles
@@ -8809,8 +8809,8 @@ The `sparkles` Python package embeds the same engine. It is built from
 not on PyPI. Build and install it from the repository:
 
 ```sh
-mise run py:build                                  # target/wheels/sparkles_rdf-*.whl
-pip install target/wheels/sparkles_rdf-*.whl
+mise run py:build                                  # target/wheels/sparkles_db-*.whl
+pip install target/wheels/sparkles_db-*.whl
 pip install ./crates/sparkles-py                   # or build from source with pip (needs Rust)
 mise run py:sdist                                  # the source distribution
 nix build .#sparkles-py                            # or the flake's package for nixpkgs' Python
@@ -9926,12 +9926,12 @@ holds the writer.
 
 ### Query in Node.js
 
-Use `@sparkles-rdf/engine` for local data. This example creates a temporary
+Use `@sparkles-db/engine` for local data. This example creates a temporary
 dataset, inserts a title and prints `A book`. The [file-based example](../js/engine/README.md#query-a-local-file)
 shows where to save and run the script in a source checkout.
 
 ```js
-import { Dataset } from '@sparkles-rdf/engine';
+import { Dataset } from '@sparkles-db/engine';
 
 const ds = Dataset.memory();
 try {
@@ -9950,12 +9950,12 @@ for reads of pending changes. A thrown error or timeout rolls back an
 
 ### Query over HTTP
 
-Use `@sparkles-rdf/client` for a running server. With the quickstart's
+Use `@sparkles-db/client` for a running server. With the quickstart's
 `books` dataset, this read prints `A book`. A branch name as the second
 argument to `dataset` selects that branch for both reads and writes.
 
 ```js
-import { SparklesClient } from '@sparkles-rdf/client';
+import { SparklesClient } from '@sparkles-db/client';
 
 const client = new SparklesClient('http://127.0.0.1:3030');
 const books = client.dataset('books');
@@ -9970,7 +9970,7 @@ A [remote batch](../js/client/README.md#writes-and-batches) combines updates
 into one request. Its synchronous callback cannot query pending changes.
 Check history before repeating a write whose response was lost.
 
-Both implementations re-export `@sparkles-rdf/common`. Its `SparqlDataset`
+Both implementations re-export `@sparkles-db/common`. Its `SparqlDataset`
 interface shares queries and updates. Commit numbers and counts in typed
 receipts use `bigint`. The [client reference](../js/client/README.md)
 covers Graph Store, authentication, generated administration methods and

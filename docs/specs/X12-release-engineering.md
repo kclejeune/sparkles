@@ -103,9 +103,9 @@ A tag `vX.Y.Z` on `main` produces:
 | `SHA256SUMS` and its Sigstore bundle | GitHub Release assets | one file for all |
 | Container images `sparkles` and `sparkles` with the `-ocr` suffix | `ghcr.io/kclejeune/sparkles` | `linux/amd64`, `linux/arm64` |
 | Helm chart | `oci://ghcr.io/kclejeune/charts/sparkles` | — |
-| `sparkles-rdf` wheels and sdist | PyPI | §3.2 |
+| `sparkles-db` wheels and sdist | PyPI | §3.2 |
 | `io.github.kclejeune:sparkles-jena`, `-natives`, `-all` | Maven Central | §3.3 |
-| `@sparkles-rdf/*` packages | npm | §3.4 |
+| `@sparkles-db/*` packages | npm | §3.4 |
 | `sparkles`, `sparkles-client` and the crates they depend on | crates.io | source |
 
 The GitHub Release is created as a draft by the workflow and published by the
@@ -461,8 +461,8 @@ triples, run a SELECT and an ASK, check the answers, and for the server, check
 | Server tarball | `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`, `windows-2025`; containers `debian:11`, `rockylinux:8`, `alpine:3` for the musl build. The script also runs `sha256sum --check` and `gh attestation verify`. |
 | Image | `docker run` on amd64 and arm64 runners, waiting for the health check to report healthy; the `-ocr` image converts a one-page PDF |
 | Helm chart | `scripts/helm-smoke.sh` against a kind cluster with the published chart and image |
-| PyPI | `pip install sparkles-rdf==X.Y.Z` with CPython 3.10 and 3.14 on each OS, 3.14t, PyPy 3.11, and `python:3.13-alpine` |
-| npm | `npm install @sparkles-rdf/engine@X.Y.Z` on Node 22, 24 and 26 on each OS and on `node:24-alpine`, plus Bun and Deno as `node-packages.yml` runs them today |
+| PyPI | `pip install sparkles-db==X.Y.Z` with CPython 3.10 and 3.14 on each OS, 3.14t, PyPy 3.11, and `python:3.13-alpine` |
+| npm | `npm install @sparkles-db/engine@X.Y.Z` on Node 22, 24 and 26 on each OS and on `node:24-alpine`, plus Bun and Deno as `node-packages.yml` runs them today |
 | Maven Central | A Gradle project that depends on `sparkles-jena-all:X.Y.Z`, on Java 17 and 21 on each OS |
 | crates.io | `cargo install sparkles-server --version X.Y.Z --locked` on Linux |
 
@@ -535,7 +535,7 @@ Phase 3 should land before the first release so that 0.1's databases can be read
   manifest, and the container reports healthy within the health check's start period.
 * **A4.** The `x86_64-unknown-linux-gnu` binary runs on Rocky Linux 8 (glibc 2.28). The
   musl binary runs on Alpine with no other package installed.
-* **A5.** `pip install sparkles-rdf` on Windows x64 with CPython 3.12, on PyPy 3.11, and
+* **A5.** `pip install sparkles-db` on Windows x64 with CPython 3.12, on PyPy 3.11, and
   on CPython 3.14t installs a wheel, not the sdist, and the suite passes. On 3.14t,
   `sys._is_gil_enabled()` is false after import.
 * **A6.** On Alpine with a JDK, `sparkles-jena-all` loads its musl library and runs the
@@ -604,7 +604,7 @@ Phase 3 should land before the first release so that 0.1's databases can be read
    another account, so the image name is chosen at Phase 1.
 2. **crates.io names.** On 2026-10-13 the crate `sparkles` was taken by an unrelated
    project (0.1.8, last updated July 2025). Decided: ask its owner for the name before
-   Phase 1, and fall back to `sparkles-rdf` as the Python and npm names do.
+   Phase 1, and fall back to `sparkles-db` as the Python and npm names do.
 3. **Code signing.** Unsigned macOS binaries downloaded with a browser are quarantined by
    Gatekeeper, and unsigned Windows binaries raise SmartScreen warnings. Both need paid
    certificates. Default: document `xattr -d com.apple.quarantine` and the Windows

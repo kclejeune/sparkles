@@ -100,12 +100,12 @@ Deno, browsers and edge runtimes, because it needs only `fetch` and Web Streams.
 
 | Package | Contents | Runtime |
 |---|---|---|
-| `@sparkles-rdf/engine` | The embedded engine. A TypeScript layer over the native addon. | Node.js, and Bun and Deno through Node-API |
-| `@sparkles-rdf/engine-<platform>` | One prebuilt addon each, such as `@sparkles-rdf/engine-linux-x64-gnu`. | The platform it names |
-| `@sparkles-rdf/client` | The client for a remote server. Pure TypeScript with generated API types. | Any runtime with `fetch` and Web Streams |
-| `@sparkles-rdf/common` | The term classes and data factory, the error classes, the receipt types and the shared `SparqlDataset` interface. Pure TypeScript. | Any |
+| `@sparkles-db/engine` | The embedded engine. A TypeScript layer over the native addon. | Node.js, and Bun and Deno through Node-API |
+| `@sparkles-db/engine-<platform>` | One prebuilt addon each, such as `@sparkles-db/engine-linux-x64-gnu`. | The platform it names |
+| `@sparkles-db/client` | The client for a remote server. Pure TypeScript with generated API types. | Any runtime with `fetch` and Web Streams |
+| `@sparkles-db/common` | The term classes and data factory, the error classes, the receipt types and the shared `SparqlDataset` interface. Pure TypeScript. | Any |
 
-The scope matches the Python distribution name, `sparkles-rdf`, because a short name
+The scope matches the Python distribution name, `sparkles-db`, because a short name
 like `sparkles` is likely taken on npm. Open question 1 covers the name.
 
 The common package exists so that the engine and the client share their term classes,
@@ -123,11 +123,11 @@ crates/sparkles-node/      the cdylib crate, its own cargo workspace and Cargo.l
   src/                     the native module
 js/
   pnpm-workspace.yaml      the workspace of the three TypeScript packages
-  common/                  @sparkles-rdf/common
-  engine/                  @sparkles-rdf/engine: TypeScript layer, generated loader and
+  common/                  @sparkles-db/common
+  engine/                  @sparkles-db/engine: TypeScript layer, generated loader and
     npm/                   binding declarations, one directory per platform package,
     test/                  and the tests
-  client/                  @sparkles-rdf/client, with src/openapi.d.ts generated
+  client/                  @sparkles-db/client, with src/openapi.d.ts generated
 ```
 
 The crate is kept out of the root workspace and has its own `Cargo.lock`, for the
@@ -193,7 +193,7 @@ use top-level `await`. Times are in milliseconds, as is usual in JavaScript.
 ### 3.1 Datasets
 
 ```ts
-import { Dataset, factory } from '@sparkles-rdf/engine';   // re-exports the common package
+import { Dataset, factory } from '@sparkles-db/engine';   // re-exports the common package
 
 const mem = Dataset.memory();                         // synchronous, nothing to wait for
 const ds = await Dataset.open('mydb', {               // creates the directory if missing
@@ -747,7 +747,7 @@ and such data has to be rewritten with reifiers before it is loaded.
 ### 7.1 Prebuilt binaries
 
 The napi-rs CLI's release model provides the packaging. The root package
-`@sparkles-rdf/engine` lists one platform package per target as an
+`@sparkles-db/engine` lists one platform package per target as an
 `optionalDependency`. Each platform package holds one `.node` file and declares `os`,
 `cpu` and, on Linux, `libc`, so npm, pnpm, Yarn, Bun and Deno install only the matching
 one. The loader that the CLI generates picks the package at run time.
@@ -824,7 +824,7 @@ CLI. The UI already brings pnpm through mise.
 ### 8.1 API
 
 ```ts
-import { SparklesClient } from '@sparkles-rdf/client';
+import { SparklesClient } from '@sparkles-db/client';
 
 const client = new SparklesClient('https://db.example.org', { token, fetch });
 const books = client.dataset('books');               // a RemoteDataset
@@ -1207,9 +1207,8 @@ in-memory datasets use today.
 
 ## 15. Open questions
 
-1. **Package names.** `@sparkles-rdf/*` is a placeholder until the npm scope is
-   registered. Default: `@sparkles-rdf/engine`, `@sparkles-rdf/client` and
-   `@sparkles-rdf/common`.
+1. **Package names.** `@sparkles-db/*` is the npm scope: `@sparkles-db/engine`,
+   `@sparkles-db/client` and `@sparkles-db/common`.
 2. **Batch decoding.** Lazy decoding in JavaScript from one buffer, or eager JavaScript
    strings made by the addon. Default: lazy, unless the Phase 1 benchmark shows eager
    decoding faster on `export-500k` with all terms read.
@@ -1344,8 +1343,8 @@ and excludes the inferred graph from a union default graph. Eager and cursor rea
 and Explain resolve the current policy at execution and use the requested snapshot.
 A write transaction derives automatic answers from its private view.
 
-The workspace now builds `@sparkles-rdf/common`, `@sparkles-rdf/engine` and
-`@sparkles-rdf/client`. The engine uses a separate Node-API Cargo workspace and
+The workspace now builds `@sparkles-db/common`, `@sparkles-db/engine` and
+`@sparkles-db/client`. The engine uses a separate Node-API Cargo workspace and
 keeps JavaScript handles local to their environment. Rust-only persistent store
 sharing supports aliases and workers; transaction ownership checks reject unsafe
 snapshot capture and writes from an active callback. Queued writers preserve FIFO

@@ -1,19 +1,19 @@
 ---
-description: Node.js and TypeScript reference for @sparkles-rdf/engine (embedded N-API addon), @sparkles-rdf/client (HTTP client), and @sparkles-rdf/common.
+description: Node.js and TypeScript reference for @sparkles-db/engine (embedded N-API addon), @sparkles-db/client (HTTP client), and @sparkles-db/common.
 ---
 
 # Node.js and TypeScript libraries
 
-Sparkles ships three ES module packages: `@sparkles-rdf/engine` embeds the Rust engine in
+Sparkles ships three ES module packages: `@sparkles-db/engine` embeds the Rust engine in
 Node.js via Node-API (standalone local directories under `sparkles.lock` or in-memory
-stores), `@sparkles-rdf/client` connects to `sparkles serve` or any SPARQL 1.1 server over
-HTTP from Node.js or browsers, and `@sparkles-rdf/common` provides shared RDF/JS and result
+stores), `@sparkles-db/client` connects to `sparkles serve` or any SPARQL 1.1 server over
+HTTP from Node.js or browsers, and `@sparkles-db/common` provides shared RDF/JS and result
 types. Worked examples live in [USAGE.md](../../USAGE.md#javascript-and-typescript).
 
 ## Installation
 
 Requires Node.js 22.12 or later (browsers require standard `fetch` and Web Streams for
-`@sparkles-rdf/client` only; WebAssembly database builds are unsupported):
+`@sparkles-db/client` only; WebAssembly database builds are unsupported):
 
 ```sh
 mise run node:build
@@ -22,18 +22,18 @@ nix build .#sparkles-node
 ```
 
 Set `SPARKLES_NODE_NATIVE` to override the `.node` addon path loaded by
-`@sparkles-rdf/engine`. The native addon uses `mimalloc` by default for its own allocations.
+`@sparkles-db/engine`. The native addon uses `mimalloc` by default for its own allocations.
 
 ## Embedded vs. HTTP quick start
 
-Both packages implement the shared `SparqlDataset` interface from `@sparkles-rdf/common`,
+Both packages implement the shared `SparqlDataset` interface from `@sparkles-db/common`,
 using `bigint` for commit numbers and quad counts so code runs identically against a local
 store or a live server:
 
 ```ts
-import { factory, type SparqlDataset } from '@sparkles-rdf/common';
-import { Dataset } from '@sparkles-rdf/engine';
-import { SparklesClient } from '@sparkles-rdf/client';
+import { factory, type SparqlDataset } from '@sparkles-db/common';
+import { Dataset } from '@sparkles-db/engine';
+import { SparklesClient } from '@sparkles-db/client';
 
 async function countTitles(ds: SparqlDataset): Promise<string | undefined> {
   const rows = await ds.select('SELECT (COUNT(*) AS ?n) { ?s <https://example.org/title> ?o }');
@@ -59,7 +59,7 @@ console.log(await countTitles(remote));
 
 ## Entry points and handles
 
-| Area | Embedded (`@sparkles-rdf/engine`) | HTTP (`@sparkles-rdf/client`) |
+| Area | Embedded (`@sparkles-db/engine`) | HTTP (`@sparkles-db/client`) |
 |---|---|---|
 | Opening stores | `Dataset.memory()`, `await Dataset.open(path)`, `Catalog.open(dir)` | `new SparklesClient(url)`, `client.dataset(name, branch?)` |
 | Queries | `await ds.select(q)` (async iterable), `ask`, `construct`, `query` | Streaming `select`, `ask`, `construct`, `query` (closes on end or `break`) |
@@ -69,7 +69,7 @@ console.log(await countTitles(remote));
 | Reasoning, ontology, validation | `ds.reasoning`, `ds.ontology` (commit-pinned JSON pages), `ds.validation`, `ds.schema` | Typed admin methods generated from OpenAPI |
 | Search, views, mappings, GraphQL | `ds.indexes.{text,vector,geo}`, `ds.views`, `ds.live`, `ds.queries`, `ds.mappings`, `ds.graphql` | Typed search, view, live, and GraphQL endpoints |
 | Algorithms, evidence, jobs | `ds.algorithms`, `ds.evidence`, `ds.jobs`, `ds.backups`, `ds.settings` | Admin HTTP routes |
-| RDF/JS and formatting | RDF/JS `DataFactory`, `match`, `hasAll`, `format`, `lint`, `checkData` | Shared `@sparkles-rdf/common` RDF/JS types and read receipts |
+| RDF/JS and formatting | RDF/JS `DataFactory`, `match`, `hasAll`, `format`, `lint`, `checkData` | Shared `@sparkles-db/common` RDF/JS types and read receipts |
 
 ## Ownership, cancellation, and errors
 
@@ -82,6 +82,6 @@ console.log(await countTitles(remote));
   inspect commit history before retrying to avoid duplicate writes.
 - **Error mapping:** native and HTTP failures carry the shared Sparkles error code and
   category from `ErrorCategory`.
-- **Limits:** `@sparkles-rdf/engine` omits a table loader, Arrow exports, custom JS query
+- **Limits:** `@sparkles-db/engine` omits a table loader, Arrow exports, custom JS query
   functions, and `ds.forms`; ordered live queries resume with a `reset`. See
   [Limits and tradeoffs](../limits.md#libraries-server-and-deployment).

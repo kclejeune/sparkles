@@ -5486,7 +5486,7 @@ function buildBindingsCharts(docsDir: string): BenchmarkChartSection {
   ] as const;
 
   const nodeCols = [
-    { label: "@sparkles-rdf/engine", col: /@sparkles-rdf/i, highlight: true },
+    { label: "@sparkles-db/engine", col: /@sparkles-db/i, highlight: true },
     { label: "oxigraph (JS)", col: /oxigraph/i },
     { label: "N3.js + Comunica", col: /N3\.js/i },
   ] as const;
@@ -5670,7 +5670,7 @@ function buildBindingsCharts(docsDir: string): BenchmarkChartSection {
           {
             id: "bind-node-percall",
             title: "Node.js per-call operations · 7 micro-benchmarks",
-            subtitle: "Lower is better · log scale · @sparkles-rdf/engine median latency",
+            subtitle: "Lower is better · log scale · @sparkles-db/engine median latency",
             direction: "lower",
             scale: "log",
             headline: nodePerCallBars[0]!.display,

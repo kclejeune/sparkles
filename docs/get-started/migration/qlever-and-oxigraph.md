@@ -48,7 +48,7 @@ Map embedded calls to the matching [Sparkles library](../../reference/libraries/
 
 - **Rust:** replace `oxigraph::store::Store` with `sparkles::Dataset` ([Rust library](../../reference/libraries/rust.md)).
 - **Python:** replace `pyoxigraph` with `sparkles`, `sparkles.aio`, or the `rdflib` store plugin ([Python library](../../reference/libraries/python.md)).
-- **Node.js:** replace Oxigraph JS with `@sparkles-rdf/engine`, a native Node-API addon ([Node.js library](../../reference/libraries/node.md)).
+- **Node.js:** replace Oxigraph JS with `@sparkles-db/engine`, a native Node-API addon ([Node.js library](../../reference/libraries/node.md)).
 
 Account for durability and call granularity during testing. Oxigraph's default RocksDB configuration writes without fsyncing its WAL, making serial single-triple commits fast while stalling concurrent readers. Sparkles synchronizes persistent commits by default with group commit and keeps snapshot readers unblocked beside a writer. For loops executing millions of microsecond point lookups in Python or Node.js, batch lookups into SPARQL queries or measure against [Language bindings](../../benchmarks/bindings/RESULTS.md).
 

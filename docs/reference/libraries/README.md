@@ -18,7 +18,7 @@ flowchart TD
 
 All four native bindings embed the Rust engine directly under `sparkles.lock`. Browser
 WebAssembly database builds are not supported; browser code connects to `sparkles serve`
-through `@sparkles-rdf/client`.
+through `@sparkles-db/client`.
 
 ## Language packages and runtimes
 
@@ -26,7 +26,7 @@ through `@sparkles-rdf/client`.
 |---|---|---|---|
 | [Rust](rust.md) | `sparkles` | `sparkles-client` | Rust toolchain (Tokio optional via `blocking`) |
 | [Python](python.md) | `sparkles` (`sparkles.aio`, `rdflib` store) | Standard SPARQL HTTP or MCP | CPython 3.10 or later (`abi3` wheel) |
-| [Node.js and TypeScript](node.md) | `@sparkles-rdf/engine` | `@sparkles-rdf/client` | Node.js 22.12 or later (Fetch and Streams in browsers) |
+| [Node.js and TypeScript](node.md) | `@sparkles-db/engine` | `@sparkles-db/client` | Node.js 22.12 or later (Fetch and Streams in browsers) |
 | [JVM and Apache Jena](jvm.md) | `sparkles-jena` (`DatasetGraphSparkles`) | Apache Jena `RDFConnection` | Java 17 or later (Jena 5.6 or 6.2) |
 
 All libraries build from source; none are published to public package registries. Inspect
@@ -37,7 +37,7 @@ also exports a C ABI (`libsparkles_ffi`) for merge gates on existing stores; see
 
 ## Feature parity matrix
 
-| Capability | Rust (`sparkles`) | Python (`sparkles`) | Node.js (`@sparkles-rdf/engine`) | JVM (`sparkles-jena`) |
+| Capability | Rust (`sparkles`) | Python (`sparkles`) | Node.js (`@sparkles-db/engine`) | JVM (`sparkles-jena`) |
 |---|---|---|---|---|
 | Persistent (`--loc`) and in-memory stores | Yes | Yes | Yes | Yes |
 | Async API | Native + Tokio client | `sparkles.aio` (all 26 handles) | Native async/await | Sync Jena + async tasks |

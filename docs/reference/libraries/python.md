@@ -17,7 +17,7 @@ Build and install the wheel from source or via Nix:
 
 ```sh
 mise run py:build
-pip install target/wheels/sparkles_rdf-*.whl
+pip install target/wheels/sparkles_db-*.whl
 # Or build with Nix:
 nix build .#sparkles-py
 ```

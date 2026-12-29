@@ -107,8 +107,8 @@ Applications that own a local database directory embed the engine in process, wh
 | Language | Packages |
 |---|---|
 | [Rust](../reference/libraries/rust.md) | `sparkles` (embedded), `sparkles-client` (HTTP) |
-| [Python](../reference/libraries/python.md) | `sparkles-rdf` (`sparkles`, `sparkles.aio`, `rdflib` store; CPython 3.10+) |
-| [Node.js and TypeScript](../reference/libraries/node.md) | `@sparkles-rdf/engine` (Node.js 22.12+ native addon), `@sparkles-rdf/client` (HTTP) |
+| [Python](../reference/libraries/python.md) | `sparkles-db` (`sparkles`, `sparkles.aio`, `rdflib` store; CPython 3.10+) |
+| [Node.js and TypeScript](../reference/libraries/node.md) | `@sparkles-db/engine` (Node.js 22.12+ native addon), `@sparkles-db/client` (HTTP) |
 | [JVM and Apache Jena](../reference/libraries/jvm.md) | `sparkles-jena` (`DatasetGraph` over JNI, Java 17+) |
 
 ## Next steps

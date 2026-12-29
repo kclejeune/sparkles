@@ -77,7 +77,7 @@ Billing API,Billing
 Checkout,Commerce
 ```
 
-The same `/ops/sparql` endpoint works with Apache Jena HTTP clients, `sparkles-client`, `@sparkles-rdf/client`, and any standard SPARQL client.
+The same `/ops/sparql` endpoint works with Apache Jena HTTP clients, `sparkles-client`, `@sparkles-db/client`, and any standard SPARQL client.
 
 ## Write previews and commits
 

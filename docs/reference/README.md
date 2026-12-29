@@ -19,7 +19,7 @@ and operational procedures live in [Deployment and configuration](../deploy/READ
 - **[Libraries overview](libraries/README.md):** runtime ownership, embedded versus HTTP feature parity, and concurrency rules across languages.
 - **[Rust](libraries/rust.md):** embedded `sparkles` crate, feature flags, and the `sparkles-client` HTTP crate.
 - **[Python](libraries/python.md):** native PyO3 bindings and `sparkles.aio` async interface.
-- **[Node.js and TypeScript](libraries/node.md):** `@sparkles-rdf/engine` N-API addon, RDF/JS compatibility, and `@sparkles-rdf/client`.
+- **[Node.js and TypeScript](libraries/node.md):** `@sparkles-db/engine` N-API addon, RDF/JS compatibility, and `@sparkles-db/client`.
 - **[JVM and Apache Jena](libraries/jvm.md):** JNI `DatasetGraph` bridge and ARQ integration.
 
 ## Architecture and internals
