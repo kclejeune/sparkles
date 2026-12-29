@@ -17,7 +17,7 @@
 import { test as base, expect, type APIRequestContext, type Page } from '@playwright/test';
 import { encodeHandoff } from '../../src/lib/handoff';
 import { ontologyUrl } from '../helpers/workbench';
-import { settle, shoot, shotPath, type ShotTheme } from '../shoot';
+import { seedLayout, settle, shoot, shotPath, type ShotTheme } from '../shoot';
 import { worldFlights } from '../../mock/world.mjs';
 
 const DATASET = 'org';
@@ -125,7 +125,7 @@ test.beforeAll(async ({ request }) => {
 });
 
 test('branches', async ({ page }) => {
-  await page.goto(`/ui/datasets/${DATASET}`);
+  await page.goto(`/ui/datasets/${DATASET}?tab=data`);
   const panel = page.getByRole('region', { name: 'Branches' });
   await expect(panel.getByRole('row').filter({ hasText: 'reorg-2027' })).toBeVisible({
     timeout: 30_000,
@@ -275,6 +275,138 @@ test('memory-facts', async ({ page }) => {
   await expect(history).toContainText('res:platform');
   await history.scrollIntoViewIfNeeded();
   await shoot(page, 'memory-facts');
+});
+
+test('memory-matches', async ({ page }) => {
+  const EV = 'urn:x-sparkles:evidence:';
+  const EX = 'http://example.org/ontology#';
+  const RES = 'http://example.org/resource/';
+  const CRM = 'http://crm.example.org/record/';
+  const FOAF = 'http://xmlns.com/foaf/0.1/';
+  const RDFS = 'http://www.w3.org/2000/01/rdf-schema#';
+  const SKOS = 'http://www.w3.org/2004/02/skos/core#';
+  const uri = (value: string) => ({ type: 'uri', value });
+  const lit = (value: string) => ({ type: 'literal', value });
+
+  await page.route(
+    (url) =>
+      url.pathname === `/api/v1/datasets/${DATASET}/settings/evidence` ||
+      url.pathname === `/${DATASET}/sparql`,
+    async (route) => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (url.pathname === `/api/v1/datasets/${DATASET}/settings/evidence`) {
+        return route.fulfill({
+          json: {
+            settings: {
+              enabled: true,
+              matchingPolicies: {
+                'people-identity': {
+                  version: 2,
+                  boundary: [`${EV}proposals/crm`, `${EV}proposals/hr`],
+                  decisions: `${EV}decisions/people-identity`,
+                },
+              },
+            },
+          },
+        });
+      }
+      const body = req.postData() ?? url.searchParams.get('query') ?? '';
+      if (body.includes('ev:IdentityProposal')) {
+        return route.fulfill({
+          json: {
+            queryType: 'SELECT',
+            vars: [
+              'proposal',
+              'digest',
+              'g',
+              'preferred',
+              'method',
+              'version',
+              'by',
+              'decision',
+              'disposition',
+              'entities',
+            ],
+            rows: [
+              [
+                uri(`${EV}proposal/ana-hr-crm`),
+                lit('sha256:9f24a0d1c8b7'),
+                uri(`${EV}proposals/crm`),
+                uri(`${RES}ana`),
+                lit('blocking-email-name'),
+                lit('1.2'),
+                lit('service:entity-matcher'),
+                null,
+                null,
+                lit(`${RES}ana ${CRM}ana-lima`),
+              ],
+              [
+                uri(`${EV}proposal/atlas-org-crm`),
+                lit('sha256:41c8e2ab3019'),
+                uri(`${EV}proposals/hr`),
+                uri(`${RES}atlas`),
+                lit('trigram-org-name'),
+                lit('1.2'),
+                lit('service:entity-matcher'),
+                uri(`${EV}decision/atlas-defer-1`),
+                uri(`${EV}NeedsEvidence`),
+                lit(`${RES}atlas ${CRM}atlas-foundation`),
+              ],
+            ],
+            meta: { commit: 4, totalRows: 2, status: 'complete' },
+          },
+        });
+      }
+      if (body.includes(`${CRM}ana-lima`) || body.includes(`${CRM}atlas-foundation`)) {
+        const gCrm = uri(`${EV}graph/crm`);
+        const gHr = uri(`${EV}graph/hr`);
+        return route.fulfill({
+          json: {
+            queryType: 'SELECT',
+            vars: ['s', 'p', 'o', 'g'],
+            rows: [
+              [uri(`${RES}ana`), uri(`${RDFS}label`), lit('Ana Lima'), gHr],
+              [uri(`${RES}ana`), uri(`${SKOS}altLabel`), lit('A. Lima'), gHr],
+              [uri(`${RES}ana`), uri(`${FOAF}mbox`), lit('ana.lima@example.org'), gHr],
+              [uri(`${RES}ana`), uri(`${EX}memberOf`), uri(`${RES}payments`), gHr],
+              [uri(`${RES}ana`), uri(`${EX}location`), lit('Lisbon'), gHr],
+              [uri(`${RES}ana`), uri(`${EX}role`), lit('Staff Engineer'), gHr],
+              [uri(`${CRM}ana-lima`), uri(`${RDFS}label`), lit('Ana Lima'), gCrm],
+              [uri(`${CRM}ana-lima`), uri(`${FOAF}mbox`), lit('ana.lima@example.org'), gCrm],
+              [uri(`${CRM}ana-lima`), uri(`${EX}memberOf`), uri(`${RES}payments`), gCrm],
+              [uri(`${CRM}ana-lima`), uri(`${EX}location`), lit('Lisbon'), gCrm],
+              [uri(`${CRM}ana-lima`), uri(`${EX}role`), lit('Principal Engineer'), gCrm],
+              [uri(`${RES}atlas`), uri(`${RDFS}label`), lit('Atlas Open Data'), gHr],
+              [uri(`${RES}atlas`), uri(`${EX}domain`), lit('atlasopendata.org'), gHr],
+              [uri(`${RES}atlas`), uri(`${EX}city`), lit('Zurich'), gHr],
+              [
+                uri(`${CRM}atlas-foundation`),
+                uri(`${RDFS}label`),
+                lit('Atlas Data Foundation'),
+                gCrm,
+              ],
+              [uri(`${CRM}atlas-foundation`), uri(`${EX}domain`), lit('atlasopendata.org'), gCrm],
+              [uri(`${CRM}atlas-foundation`), uri(`${EX}city`), lit('Basel'), gCrm],
+            ],
+            meta: { commit: 4, totalRows: 17, status: 'complete' },
+          },
+        });
+      }
+      return route.fallback();
+    },
+  );
+
+  await page.goto(`/ui/memory?ds=${DATASET}&tab=matches`);
+  const matches = page.getByRole('region', { name: 'Entity matches' });
+  const anaCard = matches.getByRole('article', { name: 'Possible match: Ana Lima' });
+  await expect(anaCard).toBeVisible({ timeout: 30_000 });
+  await expect(anaCard).toContainText('4 of 5 shared attributes agree');
+  await expect(anaCard.getByRole('button', { name: 'Accept match' })).toBeVisible();
+  await expect(
+    matches.getByRole('article', { name: /Possible match: Atlas Open Data/ }),
+  ).toBeVisible();
+  await shoot(page, 'memory-matches');
 });
 
 test('communities-map', async ({ page }) => {
@@ -927,6 +1059,81 @@ INSERT DATA {
   await shoot(page, 'explore-why');
 });
 
+test('explore-why-flow', async ({ page, request }) => {
+  // Interactive SVG Proof Flow DAG for the inferred type derivation of Alice Ng, with
+  // Tree | Flow switched to Flow, an asserted premise pinned to highlight its path, and
+  // the Copy Mermaid action visible.
+  const ds = 'staff';
+  const r = await request.post('/api/v1/datasets', { data: { dbName: ds, dbType: 'persistent' } });
+  expect(r.ok() || r.status() === 409).toBe(true);
+  if (r.ok()) {
+    const u = await request.post(`/${ds}/update`, {
+      headers: { 'Content-Type': 'application/sparql-update' },
+      data: `PREFIX ex: <http://example.org/ontology#>
+PREFIX res: <http://example.org/resource/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+INSERT DATA {
+  ex:Manager rdfs:subClassOf ex:Employee .
+  ex:Employee rdfs:subClassOf ex:Person .
+  res:alice a ex:Manager ; rdfs:label "Alice Ng" .
+}`,
+    });
+    expect(u.ok()).toBe(true);
+    const t = await request.post(`/api/v1/datasets/${ds}/reasoning`, { form: { profile: 'rdfs' } });
+    expect(t.ok()).toBe(true);
+    await expect
+      .poll(
+        async () => (await (await request.get(`/api/v1/datasets/${ds}/reasoning`)).json()).profile,
+        { timeout: 20_000 },
+      )
+      .toBe('rdfs');
+  }
+  await page.addInitScript((d) => localStorage.setItem('sparkles.dataset', d), ds);
+  await page.goto(
+    `/ui/explore?ds=${ds}&iri=${encodeURIComponent('http://example.org/resource/alice')}`,
+  );
+  const graph = page.locator('.wrap[data-graph]');
+  await expect(graph).toBeVisible({ timeout: 30_000 });
+  await expect
+    .poll(async () => {
+      const g = JSON.parse((await graph.getAttribute('data-graph')) ?? '{"edges":[]}');
+      return (g.edges as [string, string, string][]).some(([, , i]) => i === 'inferred');
+    })
+    .toBe(true);
+  const at = await page
+    .locator('.wrap canvas')
+    .first()
+    .evaluate((canvas) => {
+      type Node = { data(k: string): unknown };
+      type Edge = { source(): Node; target(): Node; renderedMidpoint(): { x: number; y: number } };
+      let el: HTMLElement | null = canvas.parentElement;
+      while (el && !('_cyreg' in el)) el = el.parentElement;
+      const cy = (el as unknown as { _cyreg: { cy: { edges(): Edge[] } } })._cyreg.cy;
+      const e = [...cy.edges()].find(
+        (x) =>
+          x.source().data('id') === '<http://example.org/resource/alice>' &&
+          x.target().data('id') === '<http://example.org/ontology#Person>',
+      )!;
+      const p = e.renderedMidpoint();
+      const box = el!.getBoundingClientRect();
+      return { x: box.left + p.x, y: box.top + p.y };
+    });
+  await page.mouse.click(at.x, at.y);
+  const panel = page.getByTestId('why-panel');
+  await expect(panel.getByRole('list', { name: 'Derivation' })).toBeVisible();
+  await panel.getByTestId('proof-view-toggle').getByRole('button', { name: 'Flow' }).click();
+  const flow = panel.getByTestId('proof-flow');
+  await expect(flow).toBeVisible();
+  await expect(flow.getByTestId('copy-mermaid')).toBeVisible();
+  // Pin the first asserted premise node so the active inference path highlights across the DAG.
+  const asserted = flow.locator('.flow-node[data-node-kind="asserted"]').first();
+  await expect(asserted).toBeVisible();
+  await asserted.click();
+  await expect(asserted).toHaveAttribute('aria-pressed', 'true');
+  await settle(page, panel);
+  await shoot(page, 'explore-why-flow');
+});
+
 test('explore-why-stale', async ({ page, request }) => {
   // a derivation from stale inferences: the note above the tree, and Next on the second
   // of two derivations whose top rules differ
@@ -1055,6 +1262,7 @@ SELECT ?person ?name WHERE {
 const Q = 'http://example.org/quality/';
 
 test('validation-overlay', async ({ page, request }) => {
+  await page.addInitScript(seedLayout);
   const made = await request.post('/api/v1/datasets', { data: { dbName: 'team', dbType: 'mem' } });
   expect(made.ok() || made.status() === 409).toBe(true);
   const u = await request.post('/team/update', {
@@ -1083,7 +1291,7 @@ q:PersonShape a sh:NodeShape ; sh:targetClass q:Person ;
   await page.getByRole('button', { name: /omar, 1 violation/i }).click();
   const panel = page.getByRole('dialog', { name: /Validation results of/ });
   await panel.getByRole('button', { name: 'Show triples' }).click();
-  await page.getByRole('button', { name: /p17, 1 violation/ }).click();
+  await page.getByRole('button', { name: /p17, 1 violation/ }).click({ force: true });
   await panel.getByRole('button', { name: 'Suggest fix' }).click();
   const editor = panel.getByRole('textbox', { name: 'Suggested update' });
   await editor.fill((await editor.inputValue()).replace('?value .', '"Priya Shah" .'));
@@ -1399,7 +1607,7 @@ test('reasoning-support-preview', async ({ page }) => {
       },
     }),
   );
-  await page.goto(`/ui/datasets/${DATASET}`);
+  await page.goto(`/ui/datasets/${DATASET}?tab=views`);
   await page.getByRole('checkbox', { name: 'Find minimal supports' }).check();
   await page.getByRole('button', { name: 'Run checks', exact: true }).click();
   await page.getByText('Minimal asserted supports', { exact: true }).first().click();

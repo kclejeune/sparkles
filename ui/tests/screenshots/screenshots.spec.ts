@@ -215,6 +215,17 @@ test('dataset', async ({ page }) => {
   await shoot(page, 'dataset');
 });
 
+test('display-menu', async ({ page }) => {
+  await page.goto(`/ui/datasets/${DATASET}`);
+  await expect(page.getByRole('heading', { name: 'Top classes' })).toBeVisible();
+  await page.getByTestId('display-menu-trigger').click();
+  const menu = page.getByTestId('display-menu-content');
+  await expect(menu).toBeVisible();
+  await expect(menu.getByTestId('display-raw-rdf')).toBeVisible();
+  await expect(menu.getByTestId('display-density-comfortable')).toBeVisible();
+  await shoot(page, 'display-menu', { focus: true });
+});
+
 test('map', async ({ page }) => {
   const results = await run(
     page,
@@ -239,7 +250,7 @@ ORDER BY ?name`,
 });
 
 test('validate', async ({ page }) => {
-  await page.goto(`/ui/datasets/${DATASET}`);
+  await page.goto(`/ui/datasets/${DATASET}?tab=schema`);
   const panel = page.locator('section.panel').filter({
     has: page.getByRole('heading', { name: 'Validate', exact: true }),
   });
@@ -305,6 +316,17 @@ test('palette', async ({ page }) => {
   await page.keyboard.type('>form');
   await expect(list.getByRole('option', { name: /^Format query/ })).toBeVisible();
   await shoot(page, 'palette-commands', { focus: true });
+});
+
+test('shortcuts-dialog', async ({ page }) => {
+  await page.goto('/ui/query');
+  await expect(page.locator('.cm-content')).toBeVisible();
+  await page.getByTestId('display-menu-trigger').click();
+  await page.getByTestId('display-shortcuts').click();
+  const dialog = page.getByTestId('shortcuts-dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByTestId('shortcuts-list')).toContainText('Current page');
+  await shoot(page, 'shortcuts-dialog');
 });
 
 test('palette-phone', async ({ browser, colorScheme }) => {

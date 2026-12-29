@@ -47,7 +47,7 @@ export default async function globalSetup(_config: FullConfig) {
   for (const f of files) {
     const loaded = spawnSync(
       bin,
-      ['load', '--create', '--loc', join(dir, DATASET), join(DEMO, f)],
+      ['load', '--create', '--store', join(dir, DATASET), join(DEMO, f)],
       {
         encoding: 'utf8',
       },
@@ -59,13 +59,13 @@ export default async function globalSetup(_config: FullConfig) {
     bin,
     [
       'serve',
-      '--data',
+      '--data-dir',
       join(dir, 'data'),
       '--host',
       '127.0.0.1',
       '--port',
       '0',
-      '--loc',
+      '--mount',
       `${DATASET}=${join(dir, DATASET)}`,
       '--geo',
       DATASET,
