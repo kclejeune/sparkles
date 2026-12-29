@@ -59,6 +59,7 @@
   let copyState = $state<'idle' | 'copied' | 'failed'>('idle');
   let copyAnnouncement = $state('');
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let copyGen = 0;
 
   function clearCopyTimer() {
     if (copyTimer !== null) {
@@ -67,14 +68,19 @@
     }
   }
 
-  onDestroy(clearCopyTimer);
+  function invalidateCopy() {
+    copyGen += 1;
+    clearCopyTimer();
+  }
+
+  onDestroy(invalidateCopy);
 
   $effect(() => {
     void graph;
     hoveredId = null;
     focusedId = null;
     pinnedId = null;
-    clearCopyTimer();
+    invalidateCopy();
     copyState = 'idle';
     copyAnnouncement = '';
   });
@@ -101,7 +107,8 @@
   }
 
   async function copyMermaid() {
-    clearCopyTimer();
+    invalidateCopy();
+    const gen = copyGen;
     const writeText =
       typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function'
         ? navigator.clipboard.writeText.bind(navigator.clipboard)
@@ -110,6 +117,7 @@
       copyState = 'failed';
       copyAnnouncement = 'Copy failed: clipboard is unavailable.';
       copyTimer = setTimeout(() => {
+        if (gen !== copyGen) return;
         copyState = 'idle';
         copyAnnouncement = '';
         copyTimer = null;
@@ -118,17 +126,21 @@
     }
     try {
       await writeText(mermaid);
+      if (gen !== copyGen) return;
       copyState = 'copied';
       copyAnnouncement = 'Copied Mermaid diagram to clipboard.';
       copyTimer = setTimeout(() => {
+        if (gen !== copyGen) return;
         copyState = 'idle';
         copyAnnouncement = '';
         copyTimer = null;
       }, 1800);
     } catch {
+      if (gen !== copyGen) return;
       copyState = 'failed';
       copyAnnouncement = 'Copy failed: could not write to clipboard.';
       copyTimer = setTimeout(() => {
+        if (gen !== copyGen) return;
         copyState = 'idle';
         copyAnnouncement = '';
         copyTimer = null;

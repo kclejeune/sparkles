@@ -41,6 +41,8 @@
         profile?: string;
         inputs?: JustificationInputs;
         scopeNotice?: string;
+        stale?: boolean | null;
+        commitsSince?: number | null;
         title?: string;
         subtitle?: string;
         finding?: DiagnosticFinding;
@@ -324,6 +326,8 @@
           profile={target.profile}
           inputs={target.inputs}
           scopeNotice={target.scopeNotice}
+          stale={target.stale}
+          commitsSince={target.commitsSince}
           {prefixes}
           onremove={permitted && writable
             ? (fact) => {

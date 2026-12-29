@@ -35,6 +35,7 @@
     groupResults,
     MARK,
     MAX_DRAWN,
+    overlayTraceGuidance,
     PANEL_LIMIT,
     previewUpdate,
     probeGuard,
@@ -679,6 +680,7 @@
       <section class="vo-group">
         <h4 class="small">{shapeName(g.shape)} · {kindName(g.results[0])}</h4>
         {#each g.results as r, i (i)}
+          {@const guidance = overlayTraceGuidance(r)}
           <div class="vo-result {r.severity}">
             <div class="small">
               <span class="sev">{MARK[r.severity]} {r.severity}</span>
@@ -686,39 +688,18 @@
                 path
                 <span class="mono">{r.pathText}</span>{/if}
               {#if r.value}· value <span class="mono">{displayTerm(r.value, prefixes)}</span
-                >{:else if r.kind === 'minCount' || (r.kind === 'cardinality' && (r.count ?? 0) < (r.min ?? 0))}·
-                no value{/if}
+                >{:else if guidance.summary}· {guidance.summary}{/if}
               {#if r.constraint}· <span class="mono">{r.constraint}</span>{/if}
             </div>
             {#if r.path || r.pathText || r.value}
-              {@const isTooMany =
-                !r.value &&
-                (r.kind === 'maxCount' ||
-                  (r.kind === 'cardinality' && r.max != null && (r.count ?? 0) > r.max))}
-              {@const isMissing =
-                !r.value &&
-                (r.kind === 'minCount' ||
-                  (r.kind === 'cardinality' && (r.count ?? 0) === 0 && (r.min ?? 0) > 0))}
-              {@const underMinCount =
-                !r.value &&
-                r.kind === 'cardinality' &&
-                (r.count ?? 0) > 0 &&
-                (r.count ?? 0) < (r.min ?? 0)}
               <div class="vo-trace">
                 <ValidationTraceStrip
                   focus={r.focus}
                   path={r.path ?? r.pathText ?? null}
-                  value={r.value ??
-                    (isTooMany
-                      ? r.kind === 'cardinality' && r.count != null && r.max != null
-                        ? `(too many: ${r.count}/${r.max})`
-                        : '(too many)'
-                      : underMinCount
-                        ? `(${r.count} found, need ≥ ${r.min})`
-                        : null)}
+                  value={guidance.value}
                   constraint={r.constraint ?? kindName(r)}
                   severity={r.severity}
-                  missingValue={isMissing}
+                  missingValue={guidance.missingValue}
                   {prefixes}
                 />
               </div>

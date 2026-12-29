@@ -1,6 +1,7 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { ShexReport, SupportFact, Term } from './api';
+import DiagnosticsPanel from './components/DiagnosticsPanel.svelte';
 import JustificationPanel from './components/JustificationPanel.svelte';
 import ProofFlowDiagram from './components/ProofFlowDiagram.svelte';
 import ProofTree from './components/ProofTree.svelte';
@@ -19,6 +20,7 @@ import {
 } from './proof-flow';
 import { RDF_TYPE, WELL_KNOWN } from './rdf';
 import { shaclTraceAbsence } from './shacl';
+import { fromShacl, fromShex, overlayTraceGuidance } from './validation-overlay';
 import type { Derivation, WhyTriple } from './why';
 
 const EX = 'http://example.org/';
@@ -743,4 +745,319 @@ it('renders accurate SHACL/ShEx cardinality trace guidance without mislabeling m
   expect(text(strips[0])).toContain('(too many: 3/1)');
   expect(text(strips[0])).not.toContain('(missing)');
   expect(text(strips[1])).toContain('(missing)');
+});
+
+it('preserves stale freshness and incomplete justification metadata through DiagnosticsPanel and JustificationPanel Mermaid exports', async () => {
+  const fact = (triple: WhyTriple, role: SupportFact['role']): SupportFact => ({
+    triple: [triple.s, triple.p, triple.o],
+    graph: 'default',
+    role,
+  });
+
+  // 1. Direct JustificationPanel with stale + commitsSince + incomplete
+  component = mount(JustificationPanel, {
+    target,
+    props: {
+      ds: 'org',
+      commit: 7,
+      prefixes,
+      classIri: `${EX}Cat`,
+      stale: true,
+      commitsSince: 3,
+      initials: [
+        {
+          facts: [
+            fact(t('Cat', SUB, 'Animal'), 'schema'),
+            fact(t('tom', RDF_TYPE, 'Cat'), 'assertion'),
+          ],
+        },
+      ],
+      initialComplete: false,
+    },
+  });
+  flushSync();
+
+  clickButton('Flow');
+  const directMmd =
+    target.querySelector('[data-testid="proof-flow"]')?.getAttribute('data-mermaid') ?? '';
+  expect(directMmd).toContain('Stale inferences #40;3 commits behind#41;');
+  expect(directMmd).toContain('Support search incomplete');
+  expect(directMmd).toContain(':::warning');
+
+  await unmount(component);
+  component = undefined;
+  target.innerHTML = '';
+
+  // 2. Full production DiagnosticsPanel -> JustificationPanel -> ProofFlowDiagram path
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () =>
+      Response.json({
+        diagnosticsFormat: 1,
+        dataset: 'org',
+        commit: 9,
+        computedAt: '2026-01-01T00:00:00Z',
+        scope: {
+          graph: 'default',
+          inferences: {
+            included: true,
+            profile: 'owl-rl',
+            stale: true,
+            commitsSince: 2,
+          },
+          closure: 'subclass',
+        },
+        status: 'incomplete',
+        note: 'Checked against materialized inferences.',
+        checks: [
+          {
+            id: 'disjoint-classes',
+            rules: ['cax-dw'],
+            severity: 'inconsistency',
+            status: 'truncated',
+            findings: 1,
+            millis: 2,
+          },
+        ],
+        findings: [
+          {
+            check: 'disjoint-classes',
+            rule: 'cax-dw',
+            severity: 'inconsistency',
+            focus: iri('tom'),
+            evidence: { classes: [iri('Cat'), iri('Dog')] },
+            basis: 'uses-inferences',
+            message: 'ex:tom is both ex:Cat and ex:Dog',
+            justification: {
+              facts: [
+                fact(t('Cat', SUB, 'Animal'), 'schema'),
+                fact(t('tom', RDF_TYPE, 'Cat'), 'assertion'),
+              ],
+            },
+            justificationComplete: false,
+          },
+        ],
+        justificationsComplete: false,
+        justificationChecks: 1,
+      }),
+    ),
+  );
+
+  component = mount(DiagnosticsPanel, {
+    target,
+    props: {
+      name: 'org',
+      hasInferences: true,
+      stale: true,
+      prefixes,
+      explore: (u: string) => `/explore?iri=${encodeURIComponent(u)}`,
+    },
+  });
+  flushSync();
+
+  clickButton('Run checks');
+  await vi.waitFor(() => {
+    flushSync();
+    expect(target.querySelector('tbody details')).not.toBeNull();
+  });
+
+  const details = target.querySelector<HTMLDetailsElement>('tbody details')!;
+  details.open = true;
+  flushSync();
+
+  clickButton('Flow');
+  const panelMmd =
+    target.querySelector('[data-testid="proof-flow"]')?.getAttribute('data-mermaid') ?? '';
+  expect(panelMmd).toContain('Stale inferences #40;2 commits behind#41;');
+  expect(panelMmd).toContain('Support search incomplete');
+  expect(panelMmd).toContain(':::tbox');
+  expect(panelMmd).toContain(':::abox');
+});
+
+it('renders overlayTraceGuidance consistently for SHACL HasValue/Qualified counts and ShEx positive under-min counts', () => {
+  const SH = WELL_KNOWN.sh;
+  const hasVal = fromShacl({
+    focusNode: iri('alice'),
+    resultPath: iri('role'),
+    value: null,
+    sourceShape: iri('AdminShape'),
+    sourceConstraintComponent: { type: 'uri', value: `${SH}HasValueConstraintComponent` },
+    severity: { type: 'uri', value: `${SH}Violation` },
+    messages: [],
+  });
+  const qMax = fromShacl({
+    focusNode: iri('alice'),
+    resultPath: iri('tag'),
+    value: null,
+    sourceShape: iri('TagShape'),
+    sourceConstraintComponent: {
+      type: 'uri',
+      value: `${SH}QualifiedMaxCountConstraintComponent`,
+    },
+    severity: { type: 'uri', value: `${SH}Violation` },
+    messages: [],
+  });
+  const [underMin] = fromShex({
+    node: iri('bob'),
+    shape: iri('NeedTwo'),
+    status: 'nonconformant',
+    appinfo: {
+      failures: [
+        {
+          kind: 'cardinality',
+          predicate: `${EX}tag`,
+          inverse: false,
+          min: 2,
+          max: 4,
+          count: 1,
+        },
+      ],
+    },
+  });
+
+  const gHasVal = overlayTraceGuidance(hasVal);
+  const gQMax = overlayTraceGuidance(qMax);
+  const gUnderMin = overlayTraceGuidance(underMin);
+
+  expect(gHasVal.missingValue).toBe(true);
+  expect(gQMax.value).toBe('(too many)');
+  expect(gUnderMin).toEqual({
+    summary: '(too few: 1/2)',
+    value: '(too few: 1/2)',
+    missingValue: false,
+  });
+
+  component = mount(ValidationTraceStrip, {
+    target,
+    props: {
+      focus: underMin.focus,
+      path: underMin.path,
+      value: gUnderMin.value,
+      constraint: underMin.kind,
+      severity: underMin.severity,
+      missingValue: gUnderMin.missingValue,
+      prefixes,
+    },
+  });
+  flushSync();
+
+  const stripText = text(target.querySelector('[data-testid="validation-trace-strip"]'));
+  expect(stripText).toContain('(too few: 1/2)');
+  expect(stripText).not.toContain('(missing)');
+  expect(stripText).not.toContain('no value');
+});
+
+it('invalidates pending clipboard writes on unmount, graph replacement, and newer copy attempts', async () => {
+  vi.useFakeTimers();
+  try {
+    const deferred = () => {
+      let resolve!: () => void;
+      let reject!: (err: unknown) => void;
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const flushMicrotasks = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      flushSync();
+    };
+
+    const tree1 = sco('tom', 'Cat', 'Animal', leaf(t('tom', RDF_TYPE, 'Cat')));
+    const tree2 = sco('rex', 'Dog', 'Animal', leaf(t('rex', RDF_TYPE, 'Dog')));
+
+    // 1. Deferred resolution after unmount must not schedule a timer.
+    const d1 = deferred();
+    vi.stubGlobal('navigator', { clipboard: { writeText: vi.fn(() => d1.promise) } });
+    component = mount(ProofFlowDiagram, {
+      target,
+      props: { tree: tree1, syntax: 'plain', prefixes },
+    });
+    flushSync();
+    target.querySelector<HTMLButtonElement>('[data-testid="copy-mermaid"]')!.click();
+    await unmount(component);
+    component = undefined;
+    d1.resolve();
+    await flushMicrotasks();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // 2. Deferred rejection after unmount must not schedule a timer.
+    const d2 = deferred();
+    vi.stubGlobal('navigator', { clipboard: { writeText: vi.fn(() => d2.promise) } });
+    component = mount(ProofFlowDiagram, {
+      target,
+      props: { tree: tree1, syntax: 'plain', prefixes },
+    });
+    flushSync();
+    target.querySelector<HTMLButtonElement>('[data-testid="copy-mermaid"]')!.click();
+    await unmount(component);
+    component = undefined;
+    d2.reject(new Error('denied after unmount'));
+    await flushMicrotasks();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // 3. Deferred resolution after graph replacement must bail without updating state or scheduling timers.
+    const d3 = deferred();
+    vi.stubGlobal('navigator', { clipboard: { writeText: vi.fn(() => d3.promise) } });
+    const reactiveProps1 = $state({ tree: tree1, syntax: 'plain' as const, prefixes });
+    component = mount(ProofFlowDiagram, { target, props: reactiveProps1 });
+    flushSync();
+    const btn3 = target.querySelector<HTMLButtonElement>('[data-testid="copy-mermaid"]')!;
+    btn3.click();
+    reactiveProps1.tree = tree2;
+    flushSync();
+    d3.resolve();
+    await flushMicrotasks();
+    expect(btn3.getAttribute('data-copy-state')).toBe('idle');
+    expect(text(target.querySelector('[data-testid="copy-status"]'))).toBe('');
+    expect(vi.getTimerCount()).toBe(0);
+    await unmount(component);
+    component = undefined;
+
+    // 4. Deferred rejection after graph replacement must bail without updating state or scheduling timers.
+    const d4 = deferred();
+    vi.stubGlobal('navigator', { clipboard: { writeText: vi.fn(() => d4.promise) } });
+    const reactiveProps2 = $state({ tree: tree1, syntax: 'plain' as const, prefixes });
+    component = mount(ProofFlowDiagram, { target, props: reactiveProps2 });
+    flushSync();
+    const btn4 = target.querySelector<HTMLButtonElement>('[data-testid="copy-mermaid"]')!;
+    btn4.click();
+    reactiveProps2.tree = tree2;
+    flushSync();
+    d4.reject(new Error('denied after graph swap'));
+    await flushMicrotasks();
+    expect(btn4.getAttribute('data-copy-state')).toBe('idle');
+    expect(text(target.querySelector('[data-testid="copy-status"]'))).toBe('');
+    expect(vi.getTimerCount()).toBe(0);
+    await unmount(component);
+    component = undefined;
+
+    // 5. Superseded copy attempt: older deferred rejection must not clobber newer success.
+    const first = deferred();
+    const second = deferred();
+    const writeText = vi
+      .fn<() => Promise<void>>()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    component = mount(ProofFlowDiagram, {
+      target,
+      props: { tree: tree1, syntax: 'plain', prefixes },
+    });
+    flushSync();
+    const btn5 = target.querySelector<HTMLButtonElement>('[data-testid="copy-mermaid"]')!;
+    btn5.click();
+    btn5.click();
+    second.resolve();
+    await flushMicrotasks();
+    expect(btn5.getAttribute('data-copy-state')).toBe('copied');
+    first.reject(new Error('stale failure'));
+    await flushMicrotasks();
+    expect(btn5.getAttribute('data-copy-state')).toBe('copied');
+    expect(text(target.querySelector('[data-testid="copy-status"]'))).toContain('Copied');
+  } finally {
+    vi.useRealTimers();
+  }
 });

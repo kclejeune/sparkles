@@ -251,6 +251,8 @@
             classIri: iri,
             commit: report!.commit,
             profile: report!.scope.inferences.included ? undefined : 'asserted',
+            stale: staleScope ? (report!.scope.inferences.stale ?? null) : false,
+            commitsSince: staleScope ? (report!.scope.inferences.commitsSince ?? null) : null,
             title:
               unsatReport?.clustered === false
                 ? 'Unsatisfiable class justification'
@@ -329,6 +331,10 @@
                       initial={f.justification}
                       initialComplete={f.justificationComplete}
                       profile={report.scope.inferences.included ? undefined : 'asserted'}
+                      stale={staleScope ? (report.scope.inferences.stale ?? null) : false}
+                      commitsSince={staleScope
+                        ? (report.scope.inferences.commitsSince ?? null)
+                        : null}
                       onopen={openIri}
                       onremove={canWrite && auth.can(name, 'write')
                         ? (fact) => {

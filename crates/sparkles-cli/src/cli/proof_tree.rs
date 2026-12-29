@@ -1173,36 +1173,53 @@ impl ProofTree {
             return flow.finish();
         }
         // Fallback for diagnostics JSON (`findings` array, with or without attached justification)
+        let mut emitted_incomplete = false;
         for finding in report["findings"].as_array().into_iter().flatten() {
             let check = plain(finding["check"].as_str().unwrap_or("finding"));
             let focus = self.term(&finding["focus"]);
             let finding_id = flow.node("X", &format!("✗ {check} at {focus}"), "finding");
             if let Some(facts) = finding["justification"]["facts"].as_array() {
-                for fact in facts {
-                    let t = &fact["triple"];
-                    let triple = format!(
-                        "{} {} {}",
-                        self.term(&t[0]),
-                        self.predicate(&t[1]),
-                        self.term(&t[2])
-                    );
-                    let graph = self.graph(&fact["graph"]);
-                    let is_schema = fact["role"] == "schema";
-                    let prefix = if is_schema { "TBox" } else { "ABox" };
-                    let class = if is_schema { "tbox" } else { "abox" };
-                    let fid = flow.node(
-                        if is_schema { "T" } else { "A" },
-                        &format!("{prefix}: {triple} {graph}"),
-                        class,
-                    );
-                    flow.edge(&fid, &finding_id, false);
+                if facts.is_empty() {
+                    let rid = flow.rule_node("Rule program (no asserted facts)");
+                    flow.edge(&rid, &finding_id, false);
+                } else {
+                    for fact in facts {
+                        let t = &fact["triple"];
+                        let triple = format!(
+                            "{} {} {}",
+                            self.term(&t[0]),
+                            self.predicate(&t[1]),
+                            self.term(&t[2])
+                        );
+                        let graph = self.graph(&fact["graph"]);
+                        let is_schema = fact["role"] == "schema";
+                        let prefix = if is_schema { "TBox" } else { "ABox" };
+                        let class = if is_schema { "tbox" } else { "abox" };
+                        let fid = flow.node(
+                            if is_schema { "T" } else { "A" },
+                            &format!("{prefix}: {triple} {graph}"),
+                            class,
+                        );
+                        flow.edge(&fid, &finding_id, false);
+                    }
                 }
             } else if let Some(rule) = finding["rule"].as_str() {
                 let rid = flow.rule_node(&plain(rule));
                 flow.edge(&rid, &finding_id, false);
             }
+            if finding["justificationComplete"] == false {
+                emitted_incomplete = true;
+                let wid = flow.node(
+                    "W",
+                    "⚠ Support search incomplete: other justifications may exist",
+                    "warning",
+                );
+                flow.edge(&wid, &finding_id, true);
+            }
         }
-        if report["complete"] == false || report["justificationsComplete"] == false {
+        if !emitted_incomplete
+            && (report["complete"] == false || report["justificationsComplete"] == false)
+        {
             let _ = flow.node(
                 "W",
                 "⚠ Support search incomplete: other justifications may exist",
@@ -1243,11 +1260,18 @@ impl ProofTree {
         }
         let inf = &report["scope"]["inferences"];
         if inf["included"] == true && inf["stale"].as_bool() != Some(false) {
-            let _ = flow.node(
-                "W",
-                "⚠ Stale inferences: findings using inferences may be outdated",
-                "warning",
-            );
+            let label = match (inf["stale"].as_bool(), inf["commitsSince"].as_u64()) {
+                (Some(true), Some(n)) if n > 0 => format!(
+                    "⚠ Stale inferences ({n} {} behind): findings using inferences may be outdated",
+                    if n == 1 { "commit" } else { "commits" }
+                ),
+                (None, _) => {
+                    "⚠ Stale inferences (freshness unknown): findings using inferences may be outdated"
+                        .to_owned()
+                }
+                _ => "⚠ Stale inferences: findings using inferences may be outdated".to_owned(),
+            };
+            let _ = flow.node("W", &label, "warning");
         }
     }
 
@@ -2310,6 +2334,78 @@ note: support search incomplete
         assert!(
             !orphan_mmd.contains("[\"ex:tom a ex:Pet\"]:::derived"),
             "must not emit unresolved shared premise as ordinary derived node:\n{orphan_mmd}"
+        );
+    }
+
+    #[test]
+    fn justifications_mermaid_preserves_combined_diagnostics_metadata_and_empty_facts() {
+        let t = |s: &str, p: &str, o: &str| {
+            json!([term_json(&iri(s)), term_json(&iri(p)), term_json(&iri(o))])
+        };
+        let combined = json!({
+            "status": "incomplete",
+            "justificationsComplete": false,
+            "scope": {
+                "inferences": {
+                    "included": true,
+                    "stale": true,
+                    "commitsSince": 2
+                }
+            },
+            "checks": [
+                {"id": "disjoint-classes", "status": "truncated", "findings": 1},
+                {"id": "unsatisfiable-class", "status": "timeout", "findings": 0}
+            ],
+            "findings": [
+                {
+                    "check": "disjoint-classes",
+                    "rule": "cax-dw",
+                    "focus": term_json(&iri("x")),
+                    "justification": {
+                        "facts": [
+                            {"triple": t("A", SUB, "B"), "graph": "default", "role": "schema"},
+                            {"triple": t("x", RDF_TYPE, "A"), "graph": "default", "role": "assertion"}
+                        ]
+                    },
+                    "justificationComplete": false
+                },
+                {
+                    "check": "thing-empty",
+                    "rule": "cls-nothing",
+                    "focus": term_json(&iri("y")),
+                    "justification": {"facts": []},
+                    "justificationComplete": true
+                }
+            ]
+        });
+        let mmd = ProofTree::new([("ex".into(), "http://ex.org/".into())])
+            .justifications_mermaid(&combined);
+        assert!(mmd.starts_with("flowchart TD\n"), "{mmd}");
+        assert!(mmd.contains(":::tbox"), "{mmd}");
+        assert!(mmd.contains(":::abox"), "{mmd}");
+        assert!(
+            mmd.contains("Rule program #40;no asserted facts#41;"),
+            "{mmd}"
+        );
+        assert!(mmd.contains("Support search incomplete"), "{mmd}");
+        assert!(mmd.contains("Diagnostics incomplete"), "{mmd}");
+        assert!(mmd.contains("Check disjoint-classes truncated"), "{mmd}");
+        assert!(mmd.contains("Check unsatisfiable-class timed out"), "{mmd}");
+        assert!(
+            mmd.contains("Stale inferences #40;2 commits behind#41;"),
+            "{mmd}"
+        );
+
+        // Unknown freshness (`stale: null`) also produces a stale-inferences warning.
+        let unknown_freshness = json!({
+            "status": "violations-found",
+            "scope": {"inferences": {"included": true, "stale": null}},
+            "findings": []
+        });
+        let unknown_mmd = ProofTree::new([]).justifications_mermaid(&unknown_freshness);
+        assert!(
+            unknown_mmd.contains("Stale inferences #40;freshness unknown#41;"),
+            "{unknown_mmd}"
         );
     }
 }

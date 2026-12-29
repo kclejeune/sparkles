@@ -23,6 +23,8 @@
     profile,
     inputs,
     scopeNotice,
+    stale,
+    commitsSince,
     onopen,
     autoStart = false,
   }: {
@@ -39,6 +41,10 @@
     inputs?: api.JustificationInputs;
     /** Optional inline note clarifying reasoning profile or graph scope for justification. */
     scopeNotice?: string;
+    /** Freshness of inferences used by the parent report (true: stale, null: unknown). */
+    stale?: boolean | null;
+    /** Commits since the materialized inferences were computed, when stale. */
+    commitsSince?: number | null;
     onopen?: (iri: string) => void;
     /** Automatically request justifications when opened (used by WhyDrawer). */
     autoStart?: boolean;
@@ -152,6 +158,8 @@
           justification={{
             facts: support.facts,
             incomplete: search.complete === false,
+            stale,
+            commitsSince,
             ...targetMeta,
           }}
           {syntax}

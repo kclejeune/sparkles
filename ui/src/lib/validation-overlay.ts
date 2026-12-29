@@ -29,6 +29,7 @@ import {
 } from './reviewed-revision';
 import { fmtInt } from './format';
 import { termKey, WELL_KNOWN, type PrefixMap } from './rdf';
+import { shaclTraceAbsence } from './shacl';
 
 export type { Revision } from './reviewed-revision';
 
@@ -153,6 +154,54 @@ export function fromShex(r: ShexResult): VResult[] {
         return { ...base, kind: f.kind };
     }
   });
+}
+
+export type OverlayTraceGuidance = {
+  /** Short text shown in the result summary line when `r.value` is absent, or null. */
+  summary: string | null;
+  /** Value passed to `ValidationTraceStrip` (`r.value`, a parenthesized placeholder, or null). */
+  value: Term | string | null;
+  /** Whether `ValidationTraceStrip` should render `(missing)`. */
+  missingValue: boolean;
+};
+
+/**
+ * Compute consistent summary and trace-strip guidance for an overlay validation result.
+ * SHACL delegates absent-value handling to `shaclTraceAbsence`; ShEx cardinality
+ * distinguishes zero-count missing values from positive under-minimum and over-maximum counts.
+ */
+export function overlayTraceGuidance(r: VResult): OverlayTraceGuidance {
+  if (r.value) {
+    return { summary: null, value: r.value, missingValue: false };
+  }
+  if (r.lang === 'shacl') {
+    const absence = shaclTraceAbsence(r.component || r.kind);
+    return {
+      summary: absence.missingValue
+        ? r.kind === 'minCount'
+          ? 'no value'
+          : 'missing value'
+        : absence.value,
+      value: absence.value,
+      missingValue: absence.missingValue,
+    };
+  }
+  if (r.kind === 'cardinality') {
+    const count = r.count ?? 0;
+    const min = r.min ?? 0;
+    if (r.max != null && count > r.max) {
+      const label = r.count != null ? `(too many: ${r.count}/${r.max})` : '(too many)';
+      return { summary: label, value: label, missingValue: false };
+    }
+    if (count === 0 && min > 0) {
+      return { summary: 'no value', value: null, missingValue: true };
+    }
+    if (count > 0 && count < min) {
+      const label = `(too few: ${count}/${min})`;
+      return { summary: label, value: label, missingValue: false };
+    }
+  }
+  return { summary: null, value: null, missingValue: false };
 }
 
 // --- where the overlay's shapes come from --------------------------------------------

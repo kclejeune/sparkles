@@ -596,16 +596,21 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
     let closure = match Closure::parse(&closure) {
         Some(c) => c,
         None => crate::cli::report::invalid(format_args!(
-            "error: unknown closure '{closure}' (expected subclass or none)"
+            "{}",
+            format_unknown_closure(&closure, crate::cli::report::structured())
         )),
     };
     if let Err(bad) = diagnostics::select_checks(&checks) {
-        crate::cli::report::invalid(format_args!("error: unknown diagnostics check '{bad}'"))
+        crate::cli::report::invalid(format_args!(
+            "{}",
+            format_unknown_diagnostics_check(&bad, crate::cli::report::structured())
+        ))
     }
     let graphs = match diagnostics::parse_graphs(&graphs) {
         Ok(g) => g,
         Err(bad) => crate::cli::report::invalid(format_args!(
-            "error: --graph must be default or an absolute IRI, not '{bad}'"
+            "{}",
+            format_invalid_diagnostics_graph(&bad, crate::cli::report::structured())
         )),
     };
     let extras = sparkles_reasoner::Extras::parse(&vocab, geo_default_geometry)?;
@@ -881,50 +886,25 @@ pub fn run(cmd_args: InferCommandArgs, opts: StoreOptions, no_validate: bool) ->
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_else(|| "db".into());
     let (diagnostic_dataset, _keep_main) = store.into_dataset();
-    let supports = if justify {
-        Some(diagnostic_dataset.reasoning().diagnostics_justified(
-            &dopts,
-            &sparkles::reasoning::analysis::AnalysisOptions {
-                timeout: dopts.timeout,
-                ..Default::default()
-            },
-            max_checks,
-        )?)
-    } else {
-        None
-    };
-    let (report, mut j) = match supports
-        .as_ref()
-        .map(|supports| {
-            Ok(reasoning::diagnostics_render(
-                &name,
-                supports.diagnostics.clone(),
-            ))
-        })
-        .unwrap_or_else(|| {
-            reasoning::diagnostics_json(&name, diagnostic_dataset.store(), info.as_ref(), &dopts)
-        }) {
+    let (report, j, supports) = match evaluate_local_diagnostics(
+        &name,
+        &diagnostic_dataset,
+        info.as_ref(),
+        &dopts,
+        justify,
+        max_checks,
+    ) {
         Ok(r) => r,
-        Err(e) => crate::cli::report::invalid(format_args!(
+        Err(LocalDiagnosticsError::Invalid(e)) => crate::cli::report::invalid(format_args!(
             "{}",
             format_cli_error(&format!("{e:#}"), crate::cli::report::structured())
         )),
+        Err(LocalDiagnosticsError::Other(e)) => return Err(e),
     };
-    if let Some(supports) = &supports {
-        supports.attach(&mut j);
-    }
     if format == "json" {
         println!("{}", serde_json::to_string_pretty(&j)?);
     } else if format == "mermaid" {
-        let tree = crate::cli::proof_tree::ProofTree::new(dopts.prefixes.iter().cloned());
-        if let Some(supports) = &supports {
-            print!(
-                "{}",
-                tree.justifications_mermaid(&supports.supports.to_json())
-            );
-        } else {
-            print!("{}", tree.justifications_mermaid(&j));
-        }
+        print!("{}", diagnostics_mermaid(&dopts.prefixes, &j));
     } else if format == "turtle" {
         let inf = &j["scope"]["inferences"];
         print!(
@@ -1305,6 +1285,105 @@ fn format_cli_error(message: &str, structured: bool) -> String {
         format!(
             "error: {}",
             crate::cli::style::sanitize_terminal_text(message)
+        )
+    }
+}
+
+#[cfg(feature = "reasoning")]
+enum LocalDiagnosticsError {
+    Invalid(anyhow::Error),
+    Other(anyhow::Error),
+}
+
+#[cfg(feature = "reasoning")]
+fn evaluate_local_diagnostics(
+    name: &str,
+    diagnostic_dataset: &sparkles::Dataset,
+    info: Option<&state::ReasoningInfo>,
+    dopts: &sparkles_reasoner::diagnostics::DiagnoseOptions,
+    justify: bool,
+    max_checks: usize,
+) -> std::result::Result<
+    (
+        sparkles_reasoner::diagnostics::DiagnosticsReport,
+        serde_json::Value,
+        Option<sparkles::reasoning::justify::JustifiedDiagnostics>,
+    ),
+    LocalDiagnosticsError,
+> {
+    let supports = if justify {
+        Some(
+            diagnostic_dataset
+                .reasoning()
+                .diagnostics_justified(
+                    dopts,
+                    &sparkles::reasoning::analysis::AnalysisOptions {
+                        timeout: dopts.timeout,
+                        ..Default::default()
+                    },
+                    max_checks,
+                )
+                .map_err(|e| LocalDiagnosticsError::Other(e.into()))?,
+        )
+    } else {
+        None
+    };
+    let (report, mut j) = supports
+        .as_ref()
+        .map(|supports| {
+            Ok(reasoning::diagnostics_render(
+                name,
+                supports.diagnostics.clone(),
+            ))
+        })
+        .unwrap_or_else(|| {
+            reasoning::diagnostics_json(name, diagnostic_dataset.store(), info, dopts)
+        })
+        .map_err(LocalDiagnosticsError::Invalid)?;
+    if let Some(supports) = &supports {
+        supports.attach(&mut j);
+    }
+    Ok((report, j, supports))
+}
+
+#[cfg(feature = "reasoning")]
+fn diagnostics_mermaid(prefixes: &[(String, String)], report_json: &serde_json::Value) -> String {
+    crate::cli::proof_tree::ProofTree::new(prefixes.iter().cloned())
+        .justifications_mermaid(report_json)
+}
+
+#[cfg(feature = "reasoning")]
+fn format_unknown_closure(closure: &str, structured: bool) -> String {
+    if structured {
+        format!("error: unknown closure '{closure}' (expected subclass or none)")
+    } else {
+        format!(
+            "error: unknown closure '{}' (expected subclass or none)",
+            crate::cli::style::sanitize_inline(closure)
+        )
+    }
+}
+
+#[cfg(feature = "reasoning")]
+fn format_unknown_diagnostics_check(check: &str, structured: bool) -> String {
+    if structured {
+        format!("error: unknown diagnostics check '{check}'")
+    } else {
+        format!(
+            "error: unknown diagnostics check '{}'",
+            crate::cli::style::sanitize_inline(check)
+        )
+    }
+}
+
+#[cfg(feature = "reasoning")]
+fn format_invalid_diagnostics_graph(graph: &str, structured: bool) -> String {
+    if structured {
+        format!("error: --graph must be default or an absolute IRI, not '{graph}'")
+    } else {
+        format!(
+            "error: --graph must be default or an absolute IRI, not '{}'",
+            crate::cli::style::sanitize_inline(graph)
         )
     }
 }
@@ -2699,6 +2778,177 @@ ex:c ex:sameTown ex:d .
         assert_eq!(
             json_raw_conflict,
             format!("error: --raw and --format {bad_fmt} cannot be used together")
+        );
+
+        let evil_arg = "bad\x1b[31mred\x1b]0;pwn\x07\r\n\u{9b}1m\u{9d}";
+        for (human, structured, expected_structured) in [
+            (
+                format_unknown_closure(evil_arg, false),
+                format_unknown_closure(evil_arg, true),
+                format!("error: unknown closure '{evil_arg}' (expected subclass or none)"),
+            ),
+            (
+                format_unknown_diagnostics_check(evil_arg, false),
+                format_unknown_diagnostics_check(evil_arg, true),
+                format!("error: unknown diagnostics check '{evil_arg}'"),
+            ),
+            (
+                format_invalid_diagnostics_graph(evil_arg, false),
+                format_invalid_diagnostics_graph(evil_arg, true),
+                format!("error: --graph must be default or an absolute IRI, not '{evil_arg}'"),
+            ),
+        ] {
+            assert!(!human.contains('\x1b'), "{human}");
+            assert!(!human.contains('\x07'), "{human}");
+            assert!(!human.contains('\r'), "{human}");
+            assert!(!human.contains('\n'), "{human}");
+            assert!(!human.contains('\u{9b}'), "{human}");
+            assert!(!human.contains('\u{9d}'), "{human}");
+            assert!(human.contains("\\u{1b}"), "{human}");
+            assert!(human.contains("\\u{9b}"), "{human}");
+            assert_eq!(structured, expected_structured);
+        }
+    }
+
+    #[cfg(feature = "reasoning")]
+    #[test]
+    fn local_justified_diagnostics_mermaid_preserves_stale_status_checks_and_justifications() {
+        use sparkles_reasoner::diagnostics::{Closure, DiagnoseOptions};
+
+        #[derive(clap::Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            args: InferCommandArgs,
+        }
+        let parse_args = |argv: &[&str]| -> InferCommandArgs {
+            use clap::Parser;
+            TestCli::try_parse_from(argv).unwrap().args
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("diag_db");
+        let store = Store::open(&db, StoreOptions::default()).unwrap();
+        store
+            .load(&[sparkles::io::Source::from_bytes(
+                b"@prefix ex: <http://ex.org/> .\n\
+                  @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+                  @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+                  ex:A owl:disjointWith ex:B .\n\
+                  ex:Sub rdfs:subClassOf ex:A .\n\
+                  ex:x a ex:Sub, ex:B .\n\
+                  ex:y a ex:Sub, ex:B .\n"
+                    .to_vec(),
+                sparkles::io::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        drop(store);
+
+        // Materialize OWL 2 RL inferences so ex:x and ex:y derive ex:A and trigger disjoint-classes.
+        run(
+            parse_args(&[
+                "infer",
+                "--loc",
+                db.to_str().unwrap(),
+                "--profile",
+                "owl-rl",
+                "--threads",
+                "1",
+            ]),
+            StoreOptions::default(),
+            true,
+        )
+        .unwrap();
+
+        // Advance the store by one commit without re-materializing so inferences become stale.
+        let store = Store::open(&db, StoreOptions::default()).unwrap();
+        store
+            .load(&[sparkles::io::Source::from_bytes(
+                b"@prefix ex: <http://ex.org/> .\nex:extra ex:p \"1\" .\n".to_vec(),
+                sparkles::io::RdfFormat::Turtle,
+                None,
+            )])
+            .unwrap();
+        drop(store);
+
+        let info = state::read_reasoning_file(&db);
+        let store = Store::open(&db, StoreOptions::default()).unwrap();
+        let prefixes: Vec<(String, String)> = store.prefixes().into_iter().collect();
+        let dataset = sparkles::Dataset::from_store(store);
+        let dopts = DiagnoseOptions {
+            checks: vec!["disjoint-classes".into()],
+            limit: 1,
+            inferences: true,
+            graphs: Vec::new(),
+            closure: Closure::Subclass,
+            timeout: None,
+            prefixes: prefixes.clone(),
+            grant: None,
+        };
+
+        // 1. Justified run with max_checks = 0 (incomplete supports) + stale + truncated check.
+        let (_report, j_incomplete, supports_incomplete) =
+            match evaluate_local_diagnostics("diag_db", &dataset, info.as_ref(), &dopts, true, 0) {
+                Ok(v) => v,
+                Err(LocalDiagnosticsError::Invalid(e) | LocalDiagnosticsError::Other(e)) => {
+                    panic!("diagnostics failed: {e:#}")
+                }
+            };
+        assert!(!supports_incomplete.unwrap().supports.complete);
+        assert_eq!(j_incomplete["scope"]["inferences"]["stale"], true);
+        assert_eq!(j_incomplete["scope"]["inferences"]["commitsSince"], 1);
+        assert_eq!(j_incomplete["justificationsComplete"], false);
+
+        let mmd_incomplete = diagnostics_mermaid(&prefixes, &j_incomplete);
+        assert!(
+            mmd_incomplete.starts_with("flowchart TD\n"),
+            "{mmd_incomplete}"
+        );
+        assert!(
+            mmd_incomplete.contains("✗ disjoint-classes at"),
+            "{mmd_incomplete}"
+        );
+        assert!(
+            mmd_incomplete.contains("Stale inferences #40;1 commit behind#41;"),
+            "{mmd_incomplete}"
+        );
+        assert!(
+            mmd_incomplete.contains("Check disjoint-classes truncated"),
+            "{mmd_incomplete}"
+        );
+        assert!(
+            mmd_incomplete.contains("Support search incomplete"),
+            "{mmd_incomplete}"
+        );
+
+        // 2. Justified run with full support search still preserves stale + truncated metadata alongside TBox/ABox nodes.
+        let (_report, mut j_supported, supports_full) =
+            match evaluate_local_diagnostics("diag_db", &dataset, info.as_ref(), &dopts, true, 500)
+            {
+                Ok(v) => v,
+                Err(LocalDiagnosticsError::Invalid(e) | LocalDiagnosticsError::Other(e)) => {
+                    panic!("diagnostics failed: {e:#}")
+                }
+            };
+        assert!(supports_full.unwrap().supports.complete);
+        let mmd_supported = diagnostics_mermaid(&prefixes, &j_supported);
+        assert!(mmd_supported.contains(":::tbox"), "{mmd_supported}");
+        assert!(mmd_supported.contains(":::abox"), "{mmd_supported}");
+        assert!(
+            mmd_supported.contains("Stale inferences #40;1 commit behind#41;"),
+            "{mmd_supported}"
+        );
+        assert!(
+            mmd_supported.contains("Check disjoint-classes truncated"),
+            "{mmd_supported}"
+        );
+
+        // 3. Diagnostics status "incomplete" is also preserved in Mermaid output.
+        j_supported["status"] = "incomplete".into();
+        let mmd_status_incomplete = diagnostics_mermaid(&prefixes, &j_supported);
+        assert!(
+            mmd_status_incomplete.contains("Diagnostics incomplete"),
+            "{mmd_status_incomplete}"
         );
     }
 }

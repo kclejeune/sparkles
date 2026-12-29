@@ -16,6 +16,7 @@ import {
   groupResults,
   literalNodeId,
   nodesOf,
+  overlayTraceGuidance,
   probeGuard,
   resolution,
   resultsByNode,
@@ -106,6 +107,82 @@ describe('results', () => {
       uri('a'),
       { type: 'bnode', value: 'b1' },
     ]);
+  });
+
+  it('computes unified SHACL and ShEx overlay trace guidance without mislabeling positive under-min counts', () => {
+    // SHACL absent-value constraints delegate to shaclTraceAbsence
+    expect(
+      overlayTraceGuidance(
+        r({ value: null, sourceConstraintComponent: uri(SH + 'MinCountConstraintComponent') }),
+      ),
+    ).toEqual({ summary: 'no value', value: null, missingValue: true });
+    expect(
+      overlayTraceGuidance(
+        r({
+          value: null,
+          sourceConstraintComponent: uri(SH + 'QualifiedMinCountConstraintComponent'),
+        }),
+      ),
+    ).toEqual({ summary: 'missing value', value: null, missingValue: true });
+    expect(
+      overlayTraceGuidance(
+        r({ value: null, sourceConstraintComponent: uri(SH + 'HasValueConstraintComponent') }),
+      ),
+    ).toEqual({ summary: 'missing value', value: null, missingValue: true });
+    expect(
+      overlayTraceGuidance(
+        r({ value: null, sourceConstraintComponent: uri(SH + 'MaxCountConstraintComponent') }),
+      ),
+    ).toEqual({ summary: '(too many)', value: '(too many)', missingValue: false });
+    expect(
+      overlayTraceGuidance(
+        r({
+          value: null,
+          sourceConstraintComponent: uri(SH + 'QualifiedMaxCountConstraintComponent'),
+        }),
+      ),
+    ).toEqual({ summary: '(too many)', value: '(too many)', missingValue: false });
+    expect(
+      overlayTraceGuidance(
+        r({ value: null, sourceConstraintComponent: uri(SH + 'DatatypeConstraintComponent') }),
+      ),
+    ).toEqual({ summary: null, value: null, missingValue: false });
+    // Present value passes through untouched
+    const withValue = r();
+    expect(overlayTraceGuidance(withValue)).toEqual({
+      summary: null,
+      value: withValue.value,
+      missingValue: false,
+    });
+
+    // ShEx cardinality: zero count vs positive count below min vs over max
+    const [zeroMin, posUnderMin, overMax] = fromShex({
+      node: uri(EX + 'p1'),
+      shape: uri(EX + 'PersonShape'),
+      status: 'nonconformant',
+      appinfo: {
+        failures: [
+          { kind: 'cardinality', predicate: EX + 'name', inverse: false, min: 1, max: 1, count: 0 },
+          { kind: 'cardinality', predicate: EX + 'tag', inverse: false, min: 2, max: 5, count: 1 },
+          { kind: 'cardinality', predicate: EX + 'role', inverse: false, min: 0, max: 1, count: 3 },
+        ],
+      },
+    });
+    expect(overlayTraceGuidance(zeroMin)).toEqual({
+      summary: 'no value',
+      value: null,
+      missingValue: true,
+    });
+    expect(overlayTraceGuidance(posUnderMin)).toEqual({
+      summary: '(too few: 1/2)',
+      value: '(too few: 1/2)',
+      missingValue: false,
+    });
+    expect(overlayTraceGuidance(overMax)).toEqual({
+      summary: '(too many: 3/1)',
+      value: '(too many: 3/1)',
+      missingValue: false,
+    });
   });
 });
 

@@ -455,7 +455,8 @@ export type JustificationFlowInput = {
   targetBadge?: string;
   targetIri?: string;
   incomplete?: boolean;
-  stale?: boolean;
+  stale?: boolean | null;
+  commitsSince?: number | null;
   heading?: string;
   notices?: FlowNotice[];
 };
@@ -529,10 +530,19 @@ export function buildJustificationFlow(
       text: 'Support search incomplete: other justifications may exist',
     });
   }
-  if (input.stale) {
+  if (input.stale === true) {
+    const behind =
+      typeof input.commitsSince === 'number' && input.commitsSince > 0
+        ? ` (${input.commitsSince} ${input.commitsSince === 1 ? 'commit' : 'commits'} behind)`
+        : '';
     notices.push({
       level: 'warning',
-      text: 'Stale inferences: findings using inferences may be outdated',
+      text: `Stale inferences${behind}: findings using inferences may be outdated`,
+    });
+  } else if (input.stale === null) {
+    notices.push({
+      level: 'warning',
+      text: 'Stale inferences (freshness unknown): findings using inferences may be outdated',
     });
   }
 
