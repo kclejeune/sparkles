@@ -404,6 +404,10 @@ mod deadline_tests {
             r"\\?\C:\data\NUL.ttl",
             r"\\?\C:\data\con",
             r"\\?\C:\data\COM9.txt",
+            r"\\?\C:\data\COM¹",
+            r"\\?\C:\data\com¹ .ttl",
+            r"\\?\C:\data\lpt².ttl",
+            r"\\?\C:\data\LPT³.ttl",
             r"\\?\C:\data\lpt1",
             r"\\?\C:\data\NUL .ttl",
             r"\\?\C:\data\.\db",
@@ -467,7 +471,11 @@ mod deadline_tests {
             r"\\",
             r"\\server",
             r"\\?\UNC\server",
+            r"\\.\PhysicalDrive0",
+            r"\\.\pipe\sparkles",
+            r"\\./PhysicalDrive0",
             r"\\?\Volume{1234}\db",
+            r"\\?\pipe\sparkles",
         ] {
             assert_eq!(
                 file_url_from_str(rejected),
@@ -478,8 +486,17 @@ mod deadline_tests {
 
         let rel_url = file_url_from_path(Path::new("data/input.ttl"))
             .expect("relative path should resolve against current_dir");
-        assert!(rel_url.starts_with("file:///"), "got {rel_url}");
-        assert!(rel_url.ends_with("/data/input.ttl"), "got {rel_url}");
+        let rel_rest = rel_url
+            .strip_prefix("file://")
+            .unwrap_or_else(|| panic!("expected file:// prefix, got {rel_url}"));
+        let rel_prefix = rel_rest
+            .strip_suffix("/data/input.ttl")
+            .unwrap_or_else(|| panic!("expected /data/input.ttl suffix, got {rel_url}"));
+        let is_local = rel_rest.starts_with('/');
+        let is_unc = rel_prefix.split_once('/').is_some_and(|(host, rest)| {
+            !host.is_empty() && !rest.split('/').next().unwrap_or("").is_empty()
+        });
+        assert!(is_local || is_unc, "got {rel_url}");
         oxrdf::NamedNode::new(&rel_url).expect("absolutized relative path must be a valid IRI");
 
         for (base_path, expected_resolved) in [

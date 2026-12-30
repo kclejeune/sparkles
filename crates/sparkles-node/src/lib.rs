@@ -155,10 +155,24 @@ fn is_reserved_windows_device_name(component: &str) -> bool {
     {
         return true;
     }
-    let bytes = stem.as_bytes();
-    bytes.len() == 4
-        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
-        && matches!(bytes[3], b'1'..=b'9')
+    let Some(prefix) = stem.get(..3) else {
+        return false;
+    };
+    (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+        && matches!(
+            &stem[3..],
+            "1" | "2"
+                | "3"
+                | "4"
+                | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+                | "\u{00B9}"
+                | "\u{00B2}"
+                | "\u{00B3}"
+        )
 }
 
 fn is_safe_windows_component(component: &str) -> bool {
@@ -232,6 +246,8 @@ pub(crate) fn file_url_from_str(raw: &str) -> Option<String> {
             return None;
         }
         ("file:///", rest, true)
+    } else if s.starts_with(r"\\.\") || s.starts_with(r"\\./") {
+        return None;
     } else if let Some(rest) = s.strip_prefix(r"\\") {
         if !has_unc_server_and_share(rest) {
             return None;
