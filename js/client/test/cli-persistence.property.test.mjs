@@ -3,7 +3,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -431,12 +431,14 @@ if (mode === 'serve') {
 
       // 1. Cancellation during an active CLI child reaps both the server and the CLI child.
       let activeCwd;
+      let canonicalCwd;
       const childSignal = AbortSignal.timeout(1000);
       await assert.rejects(
         withCli(
           fakeBin,
           async (cli) => {
             activeCwd = cli.cwd;
+            canonicalCwd = await realpath(cli.cwd);
             assert.equal(existsSync(activeCwd), true);
             await cli.run(fakeArgs('hang-child', childPidFile));
           },
@@ -449,8 +451,9 @@ if (mode === 'serve') {
       assertPidExited(serverInfo.pid, 'server');
       assertPidExited(childInfo.pid, 'CLI child');
       assert.ok(activeCwd);
-      assert.equal(serverInfo.dir, activeCwd);
-      assert.equal(childInfo.dir, activeCwd);
+      assert.ok(canonicalCwd);
+      assert.equal(serverInfo.dir, canonicalCwd);
+      assert.equal(childInfo.dir, canonicalCwd);
       assert.equal(existsSync(activeCwd), false, 'trial tempdir should be removed on cancellation');
 
       // 2. Subsequent trial with the aborted signal fails immediately without spawning.
