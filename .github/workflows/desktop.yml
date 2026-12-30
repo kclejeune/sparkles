@@ -17,6 +17,10 @@ on:
       - '.github/workflows/desktop.yml'
       - 'scripts/ci-rust-volume.sh'
 
+concurrency:
+  group: desktop-${{ github.ref }}-${{ (github.ref_type == 'tag' || github.event_name == 'release' || github.event_name == 'workflow_dispatch') && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 

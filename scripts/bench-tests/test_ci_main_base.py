@@ -230,10 +230,26 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("github.event.before", self.text)
         self.assertIn("      - name: " + base.API_STEP + "\n", checks)
 
-    def test_a_manual_run_on_main_does_not_replace_a_queued_push(self):
-        # It compares no API inventory, so it must not stand in for a push.
-        group = re.search(r"^concurrency:\n  group: (.*)$", self.text, re.M)[1]
-        self.assertIn("github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_id || 'latest'", group)
+    def test_tag_release_and_manual_runs_have_independent_groups(self):
+        for name in ("ci", "desktop", "advisories", "codeql", "windows-storage"):
+            workflow = (ROOT / f".github/workflows/{name}.yml").read_text()
+            group = re.search(r"^concurrency:\n  group: (.*)$", workflow, re.M)[1]
+            with self.subTest(name=name):
+                self.assertIn("github.event_name == 'workflow_dispatch'", group)
+                self.assertIn("&& github.run_id || 'latest'", group)
+                if name in ("ci", "desktop", "advisories"):
+                    self.assertIn("github.ref_type == 'tag' ||", group)
+                if name == "advisories":
+                    self.assertTrue(group.startswith("advisories-${{ github.workflow }}-"))
+                if name == "desktop":
+                    self.assertIn("github.event_name == 'release'", group)
+                    self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", workflow)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' || "
+                      "github.event_name == 'merge_group' }}", self.text)
+
+    def test_server_release_queues_every_publication(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        self.assertIn("concurrency:\n  group: server-release\n  cancel-in-progress: false\n  queue: max\n", workflow)
 
 
 if __name__ == "__main__":

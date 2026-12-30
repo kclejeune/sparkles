@@ -17,8 +17,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-storage-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: windows-storage-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.event_name == 'schedule' }}
 
 env:
   # The target is a plain directory in the checkout, which rust-cache saves and restores,

@@ -28,11 +28,10 @@ permissions:
 
 # On main a running check finishes, and only the newest push waits behind it, so a burst of
 # pushes tests its last commit rather than every one. Separate API and Rust baselines cover
-# replaced pushes. A manual run on main has a group of its own. Pull request updates
-# supersede earlier checks.
+# replaced pushes. Tags and dispatches each have a group of their own.
 concurrency:
-  group: ci-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_id || 'latest' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.ref }}-${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 env:
   # The target is a plain directory in the checkout, which rust-cache saves and restores,

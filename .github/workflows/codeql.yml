@@ -5,10 +5,10 @@ on:
     - cron: '25 4 * * *'
   workflow_dispatch:
 
-# Cancel an earlier run on the same event and ref when a new one starts.
+# Only scheduled runs can supersede each other.
 concurrency:
-  group: codeql-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: codeql-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.event_name == 'schedule' }}
 
 permissions:
   contents: read
