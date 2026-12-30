@@ -170,6 +170,12 @@ jobs:
           # only the build's downloads after that bootstrap has completed.
           before-script-linux: |
             export CARGO_HOME="$GITHUB_WORKSPACE/.cache/cargo"
+            # Moving CARGO_HOME hides rust-musl-cross's config.toml. Keep its
+            # target linker so the extension cannot pick up the host's glibc.
+            if [[ '${{ matrix.libc }}' == musllinux ]]; then
+              arch='${{ matrix.target }}'
+              export "CARGO_TARGET_${arch^^}_UNKNOWN_LINUX_MUSL_LINKER=${arch}-unknown-linux-musl-gcc"
+            fi
             source scripts/install-mbx-container.sh
           args: ${{ env.PROFILE_ARG }} --locked --manifest-path ${{ env.MANIFEST }} --target-dir target --out dist
       - name: Disk space after build
