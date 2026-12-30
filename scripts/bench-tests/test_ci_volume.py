@@ -44,8 +44,21 @@ class RunnerPolicy(unittest.TestCase):
                 if name.endswith(("packages", "bindings", "wheels")):
                     self.assertNotIn("github.ref_type != 'tag'", line)
             if name.endswith(("packages", "bindings", "wheels")):
-                publish = re.split(r"\n  [a-z][a-z-]+:\n", text.split("\n  publish:\n", 1)[1], maxsplit=1)[0]
-                self.assertIn("\n    runs-on: ubuntu-24.04\n", publish)
+                small = [line for line in text.splitlines()
+                         if "runs-on:" in line and re.search(r"vars\.SPARKLES_RUNNER\b", line)]
+                small_jobs = {"jvm-bindings": ("jars", "compatibility"),
+                              "node-packages": (), "python-wheels": ("sdist",)}[name]
+                self.assertEqual(len(small), len(small_jobs), name)
+                small_guard = GUARD.replace("SPARKLES_RUNNER_LARGE", "SPARKLES_RUNNER")
+                for job in small_jobs:
+                    block = re.split(r"\n  [a-z][a-z-]+:\n", text.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
+                    self.assertIn(f"\n    runs-on: ${{{{ !inputs.github-hosted && {small_guard} }}}}\n",
+                                  block, f"{name}:{job}")
+                hosted_jobs = (("publish", "prune-caches") if name == "jvm-bindings"
+                               else ("collect", "publish", "prune-caches"))
+                for job in hosted_jobs:
+                    block = re.split(r"\n  [a-z][a-z-]+:\n", text.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
+                    self.assertIn("\n    runs-on: ubuntu-24.04\n", block, f"{name}:{job}")
             for block in re.split(r"^  [a-z][a-z-]+:$", text, flags=re.M):
                 if "scripts/ci-rust-volume.sh " not in block and "*builder-volume" not in block:
                     continue
