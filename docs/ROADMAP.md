@@ -155,6 +155,12 @@ web workbench and Desktop under item 1827. Configuration and private Desktop
 routes can ship in v0.1.0. Shared switching, keychain logins and local recovery
 follow in v0.1.1 or later.
 
+[Opt-in prefix packs and dataset-scoped prefix resolution](ROADMAP-DETAILS.md#graph-interaction-ui)
+follow in item 1828 on top of [C20](specs/C20-declared-prefixes.md) and
+[C30](specs/C30-resource-catalog/SPEC.md#vocabulary-header-and-prefix-bundles).
+The feature pairs offline registry discovery for stored IRIs with explicit pack
+imports through UI Settings or the CLI.
+
 Application and security platforms in Wave G also include the OpenTelemetry,
 eBPF, audit and SBOM threat correlation graph (`1825`,
 [C37](specs/C37-otel-threat-correlation-graph/README.md)) and the self-hosted
