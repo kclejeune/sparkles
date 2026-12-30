@@ -23,7 +23,7 @@ Start at Chapter 1 for the fundamentals and read straight through to follow the 
 
 ## Stack overview
 
-Every layer operates on the same graph of facts, so inferred results flow directly into queries and write-time validation.
+Every layer operates on the same graph model. When reasoning is enabled and the relevant graphs are selected, inferred facts feed into queries and entailed-graph validation.
 
 ```mermaid
 flowchart TD
@@ -48,4 +48,4 @@ Each core standard parallels a familiar database or schema tool and extends it f
 
 ## Running the examples
 
-Chapters 1 through 6 share one software operations dataset of services, data stores, runbooks, incidents, and a telemetry feed, using standard W3C syntax that runs in any compliant store. Each chapter ends with an **In Sparkles** section linking to the matching feature guide. See [Install](../get-started/install.md) to set up Sparkles and run the examples locally.
+Chapters 1 through 6 share one software operations dataset of services, data stores, runbooks, incidents, and a telemetry feed. The examples use standard W3C syntax, though the RDF 1.2, SPARQL 1.2, reasoning, and ShEx examples require a store that implements those features. Chapters 1 through 7 each end with an **In Sparkles** section linking to the matching feature guide. See [Install](../get-started/install.md) to set up Sparkles and run the examples locally.
