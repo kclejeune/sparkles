@@ -118,19 +118,24 @@ source of truth.
 |---|---|---|
 | Explicit `pricing` block | Operator config (`--config`, `--model-config` or runtime `models.json`) | Never merged with catalog pricing; zero prices and explicit cache defaults win in full |
 | Limits and capabilities | Explicit per-model or provider defaults in `ProviderConfig` | Catalog fills only unset fields when explicitly applied or opted in |
-| Locks and pins | `server.locked`, root deployment `pinned` and `--lock-config` | Refuses runtime edits on locked or pinned paths with `409 locked-by-config` |
+| Runtime locks | `server.locked` and `--lock-config` | Refuses runtime admin edits on locked model paths (`server.locked`) or all configuration domains (`--lock-config`) with `409 locked-by-config` |
+| Startup pins | Root deployment `pinned` | Governs startup override resolution in `crates/sparkles-cli/src/cli/commands/serve/plan.rs` by requiring declared values and refusing conflicting CLI or environment overrides; does not act as a runtime field lock |
 | Optimistic concurrency | Settings `ETag` and `If-Match` on `/api/v1/server/settings/models` | Catalog fill writes submit `If-Match` and reload on `412` |
 | In-flight requests | Captured `Arc<Models>` snapshot and `Models::revision` | Active requests retain their pricing and limits until completion |
 
 Any explicit `pricing` object on a model entry or provider default, including
-`0.0` prices and cache-write or cache-read defaults derived from
-`inputPerMTok`, replaces catalog pricing completely. Sparkles never blends
-catalog cache rates into an operator-supplied `pricing` object.
+zero prices and cache-write or cache-read defaults derived from `inputPerMTok`
+in `crates/sparkles-runtime/src/models/config.rs`, replaces catalog pricing
+completely. Sparkles never blends catalog cache rates into an operator-supplied
+pricing block, and operator-declared `Pricing` defaults (1.25x five-minute
+write, 2.0x one-hour write and 0.1x read) stay intact.
 
 Catalog-derived runtime pricing fallback is opt-in (controlled by an explicit
 provider or server setting such as `catalogPricing`), so upgrading Sparkles
-never changes cost accounting unexpectedly. Effective configuration inspection
-in the CLI and `GET /api/v1/server/models` report field provenance,
+never changes cost accounting unexpectedly. In Phase 1, catalog fallback never
+constructs a `Pricing` struct that silently inherits derived cache multipliers
+for missing rates and declines tiered catalog entries. Effective configuration
+inspection in the CLI and `GET /api/v1/server/models` report field provenance,
 distinguishing declared, runtime, default and catalog sources.
 
 ### 3.2 Security boundary
@@ -189,11 +194,14 @@ Aggregated totals across multi-step asks, ingestion runs and daily usage in
 separately:
 
 - When every step in a rollup has a complete price, `costStatus` is `complete`.
-- When no step has a price, `costStatus` is `unknown` and `estimatedCost` is
-  omitted.
-- When priced and unpriced steps combine in one ask or daily rollup,
-  `costStatus` is `partial`, and the response reports the unpriced step or token
-  count alongside the partial dollar total.
+- When no step has a usable price, `costStatus` is `unknown` (or `unsupported`
+  when every declined step is unsupported) and `estimatedCost` is omitted.
+- When complete steps combine with unknown, incomplete or unsupported steps in
+  one ask or daily rollup, or when any step has only a known subset of
+  components, `costStatus` is `partial`. The rollup sums only priced complete
+  steps or explicitly priced components without fabricating missing ones, and
+  reports separate unpriced, incomplete and unsupported step or token counts
+  alongside the partial dollar total.
 
 Every catalog-derived model description and cost estimate carries a
 `pricingProvenance` object whose `origin` field distinguishes operator and
@@ -205,17 +213,35 @@ Catalog-derived provenance records `source`, `retrievedAt` and
 ### 4.2 Per-attempt tiered pricing and v1 limitations
 
 `Models::call_prompt` in `crates/sparkles-runtime/src/models/mod.rs` currently
-accumulates `Usage` across retries into `StepRecord` before calling
-`Usage::cost`. That order misprices tiered context windows because two small
-attempts can cross a threshold only when summed.
+accumulates usage across retries into `StepRecord` before calling
+`Usage::cost`. Likewise, `extract::estimate` in
+`crates/sparkles-assist/src/ingest/extract.rs` sums token usage across all
+document chunks before pricing the total once. That order misprices tiered
+context windows because two small attempts or chunks can cross a threshold only
+when summed.
+
+Starting in Phase 1, catalog-derived flat-price fallback declines unsupported
+catalog entries rather than applying `Pricing`'s derived cache defaults from
+`crates/sparkles-runtime/src/models/config.rs`. Tiered catalog entries report
+`costStatus: "unsupported"` until Phase 3 implements per-attempt tier
+evaluation, and missing applicable cache-write or cache-read rates on a
+catalog entry report `costStatus: "incomplete"` without fabricating missing
+components. Operator-declared `Pricing` blocks keep their existing default
+multipliers intact.
 
 In Phase 3, tiered context pricing evaluates each HTTP attempt individually at
-settlement inside `Models::call_prompt` and
-`client::send_admitted_cancellable`, covering rate-limit retries, schema
-corrections, structured-output fallbacks, abandoned late completions and
-per-chunk document ingestion. Each attempt determines its tier from that
-attempt's prompt token count (`input + cache_write_5m + cache_write_1h +
-cache_read`) and adds the attempt's settled cost to `StepRecord`.
+settlement inside `Models::call_prompt`, `client::send_admitted_cancellable`
+and the `abandoned_cb` callback (`crates/sparkles-runtime/src/models/mod.rs`),
+covering rate-limit retries, schema corrections, structured-output fallbacks,
+abandoned late completions and per-chunk document ingestion.
+
+Because an originating step may have already returned on cancellation or
+deadline expiry, late completions settle their per-attempt cost through
+`abandoned_cb` and forward it to `on_abandoned`. Document ingestion previews in
+`extract::estimate` price each chunk individually before summing the preview
+total. Each attempt or chunk determines its tier from that call's prompt token
+count (`input + cache_write_5m + cache_write_1h + cache_read`) and adds its
+settled cost to the rollup.
 
 Reasoning token accounting avoids double-counting. When a provider already
 includes reasoning or thinking tokens inside billed completion tokens (as OpenAI
@@ -255,27 +281,31 @@ warnings never alter configured `roles`, edit files or reroute live requests.
 `ui/src/lib/models-settings.ts` extend the existing provider editor without
 breaking layered settings semantics:
 
-- Replace the static `modelSuggestions` list with a searchable catalog picker
-  filtered to the provider's matched or explicitly mapped catalog provider,
-  while always allowing arbitrary free-text model IDs and enforcing
-  `allowedModels` validation.
+- Augment the dynamic `modelSuggestions` helper in
+  `ui/src/lib/models-settings.ts`, which combines allowlisted models, configured
+  per-model options, role entries and `GET /$/models` status models in that
+  order, with entries from the provider's matched or explicitly mapped catalog
+  provider in a searchable picker. Unmatched gateways keep their existing
+  dynamic suggestions, arbitrary free-text model IDs stay allowed and
+  `allowedModels` validation still applies.
 - Display catalog provenance and freshness (bundled or synced source, retrieval
   date, snapshot revision and deprecation or retirement badges) in the Models
   panel.
 - Provide a lock-aware **Fill unset fields** action per model entry that
   populates only currently unset, unlocked fields (`contextTokens`,
   `maxOutputTokens` and optional reference pricing).
-- Disable fill actions for paths locked by `server.locked`, root `pinned` or
-  `--lock-config`, and submit changes through the settings panel with
-  `If-Match`.
+- Disable fill actions for paths locked by `server.locked` or when
+  `--lock-config` freezes configuration writes, and submit changes through the
+  settings panel with `If-Match`. Root deployment `pinned` governs startup CLI
+  and environment override resolution rather than runtime field locks.
 
 ## 5. Phased delivery plan
 
 | Phase | Target | Scope |
 |---|---|---|
-| 1 | `v0.1.1` | Normalized bundled snapshot, offline adapter, exact endpoint and ID mapping, `catalogProvider`/`catalogModel` opt-in, `ModelsSettings.svelte` picker and lock-aware fill, CLI inspection, provenance, opt-in flat-price fallback and `unknown`/`partial` reporting |
+| 1 | `v0.1.1` | Normalized bundled snapshot, offline adapter, exact endpoint and ID mapping, `catalogProvider`/`catalogModel` opt-in, `ModelsSettings.svelte` picker augmentation and lock-aware fill, CLI inspection, provenance, opt-in flat-price fallback declining tiered and incomplete cache rates, and `unknown`/`incomplete`/`unsupported`/`partial` reporting |
 | 2 | `v0.1.1+` | Explicit CLI, HTTP and UI sync or offline import of `models.dev` `api.json`, `ETag` conditional GET, versioned atomic cache with corruption recovery, Anthropic `/v1/models` discovery and deprecation warnings |
-| 3 | Later | Per-attempt tiered context pricing across retries and ingest chunks, reasoning-token and TTL completeness checks, `models.dev` v2 shard support and admin-authorized billing reconciliation over `scripts/provider-spend` |
+| 3 | Later | Per-attempt tiered context pricing across retries, abandoned completions and `extract::estimate` ingest chunks, reasoning-token and TTL completeness checks, `models.dev` v2 shard support and exact admin-authorized billing reconciliation over `scripts/provider-spend` |
 
 Phase 3 billing reconciliation compares Sparkles' daily per-provider and
 per-model usage and estimated cost records against organization usage and cost
@@ -284,7 +314,14 @@ APIs (such as OpenAI `/v1/organization/usage/completions` and
 `/v1/organizations/usage_report/messages` and
 `/v1/organizations/cost_report`) using an explicitly configured administrator
 secret, preserving the read-only and no-key-logging guarantees of
-`scripts/provider-spend`.
+`scripts/provider-spend`. Reconciliation joins forbid lossy normalization such
+as `scripts/provider-spend`'s `short_model` lowercasing and dot-to-hyphen
+replacement. Matching requires exact case-sensitive `(provider, model)`
+identities or an explicit operator-declared mapping, and reports unmatched or
+ambiguous records separately instead of merging them. Because existing server
+usage counters in `crates/sparkles-runtime/src/assistant.rs` live only in
+memory, reconciliation marks days interrupted by a server restart as incomplete
+coverage instead of reporting a full-day diff.
 
 ## 6. Acceptance criteria
 
@@ -308,19 +345,31 @@ secret, preserving the read-only and no-key-logging guarantees of
    handles `304 Not Modified`, writes atomically and falls back cleanly to the
    bundled snapshot with a diagnostic warning when the cache file is corrupted
    or uses an unknown `formatVersion`.
-6. **A6 (Missing and partial cost status):** Unpriced steps omit
-   `estimatedCost` with an unknown `costStatus`, mixed rollups report a partial
-   status with unpriced counts, and catalog-derived estimates carry source,
-   retrieval date and snapshot revision in `pricingProvenance`.
-7. **A7 (Per-attempt tiers and reasoning tokens):** Two retries below a context
-   tier threshold whose combined prompt tokens exceed the threshold are both
-   priced at the lower tier; OpenAI and Anthropic reasoning tokens included in
-   output are not billed twice; ambiguous v1 boundaries or missing cache-write
-   TTL rates report `unsupported` or `incomplete`.
+6. **A6 (Missing, incomplete and partial cost status):** Unpriced steps omit
+   `estimatedCost` with an unknown cost status. In Phase 1, catalog entries
+   that are tiered or omit applicable cache rates report unsupported or
+   incomplete without applying `Pricing`'s derived cache defaults. Mixed
+   rollups report `partial` with separate unpriced, incomplete and unsupported
+   counts without fabricating missing components, and catalog-derived estimates
+   carry source, retrieval date and snapshot revision in `pricingProvenance`.
+7. **A7 (Per-attempt tiers, previews and reasoning tokens):** Two retries or
+   two `extract::estimate` document chunks whose individual prompt sizes stay
+   below a context tier threshold but whose summed prompt tokens exceed it are
+   each priced at the lower tier. Late completions arriving after cancellation
+   or deadline expiry settle at their attempt tier through `abandoned_cb`.
+   OpenAI and Anthropic reasoning tokens included in output are not billed
+   twice, and ambiguous v1 boundaries or missing cache-write TTL rates report
+   `unsupported` or `incomplete`.
 8. **A8 (UI lock awareness and deprecation safety):** In
    `ModelsSettings.svelte`, **Fill unset fields** skips populated and locked
-   fields, honors `If-Match` conflicts and `allowedModels`, and deprecated model
-   warnings do not alter roles or routing.
+   fields, honors `If-Match` conflicts and `allowedModels`, preserves dynamic
+   `modelSuggestions` on unmatched gateways, and deprecated model warnings do
+   not alter roles or routing.
+9. **A9 (Exact reconciliation identity and restart coverage):** Two distinct
+   model IDs that collide under lowercasing or dot-to-hyphen folding stay
+   separate as unmatched or ambiguous records unless explicitly mapped, and a
+   server restart mid-day reports incomplete daily coverage rather than treating
+   truncated in-memory usage counters from `assistant.rs` as a complete day.
 
 ## Provenance
 

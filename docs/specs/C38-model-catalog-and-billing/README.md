@@ -7,9 +7,9 @@ cost estimation and billing reconciliation.
 
 | Phase | Target | Scope | Status |
 |---|---|---|---|
-| 1 | `v0.1.1` | Normalized bundled snapshot, offline catalog adapter, exact endpoint and model ID mapping, `ModelsSettings.svelte` picker and fill action, CLI inspection, catalog provenance, opt-in flat-price fallback and missing-price reporting | specified |
+| 1 | `v0.1.1` | Normalized bundled snapshot, offline catalog adapter, exact endpoint and model ID mapping, `ModelsSettings.svelte` picker augmentation and fill action, CLI inspection, catalog provenance, opt-in flat-price fallback declining tiered and incomplete cache rates, and missing-price reporting | specified |
 | 2 | `v0.1.1+` | Explicit CLI, HTTP and UI sync or file import against `models.dev` with `ETag` conditional GET, versioned persistent cache with atomic writes and corruption recovery, provider-native discovery and deprecation warnings | specified |
-| 3 | Later | Per-attempt tiered context pricing across retries and ingest chunks, reasoning-token and TTL rate completeness checks, `models.dev` v2 shard support and admin-authorized billing reconciliation | specified |
+| 3 | Later | Per-attempt tiered context pricing across retries, abandoned completions and ingest chunks, reasoning-token and TTL rate completeness checks, `models.dev` v2 shard support and exact billing reconciliation | specified |
 
 Read the [design specification](SPEC.md), its
 [offline catalog and sync contract](SPEC.md#2-offline-first-snapshot-and-explicit-sync),
