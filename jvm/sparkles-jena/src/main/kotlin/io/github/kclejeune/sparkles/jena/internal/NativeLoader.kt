@@ -5,13 +5,19 @@ import io.github.kclejeune.sparkles.jena.internal.ffi.ffiVersion
 import io.github.kclejeune.sparkles.jena.internal.ffi.jniAbiVersion
 import java.io.File
 import java.io.IOException
-import java.nio.file.Files
-import java.nio.file.Path
+import java.io.InputStream
 import java.nio.channels.Channels
+import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermissions
-import java.io.InputStream
 import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.Locale
@@ -23,8 +29,8 @@ import java.util.Properties
  * The system property `sparkles.native.path` names a library file to use as is.
  * Otherwise the library for this platform is extracted from the jar into a new
  * directory under `sparkles.native.dir` or `java.io.tmpdir` that only the current user
- * can write. Its SHA-256 is checked while it is written, and the copy is deleted when the
- * JVM exits.
+ * can write. Its SHA-256 is checked while it is written. The JVM removes the copy at
+ * exit on POSIX systems. On Windows a later extraction removes it after the JVM exits.
  */
 internal object NativeLoader {
     /** The UniFFI component's name, the namespace of the generated bindings. */
@@ -169,53 +175,111 @@ internal object NativeLoader {
                 throw UnsatisfiedLinkError("the Sparkles native library in the jar does not match its SHA-256")
             }
         } catch (e: Throwable) {
+            if (!posix) releaseWindowsDirectory(dir)
             Files.deleteIfExists(target)
             Files.deleteIfExists(dir)
             throw e
         }
-        // A loaded library can be unlinked on POSIX systems but not on Windows, where
-        // cleanStale removes copies after the extracting JVM exits.
-        dir.toFile().deleteOnExit()
-        target.toFile().deleteOnExit()
+        if (posix) {
+            dir.toFile().deleteOnExit()
+            target.toFile().deleteOnExit()
+        }
         return target
     }
 
-    // Windows protects a DLL from deletion only once loaded. Put the PID in the
-    // directory name at creation so cleanup also protects extraction and the gap
-    // before JNA opens the file. Older loaders sweep every sparkles-native-* directory.
+    // Keep each successful extraction locked until JVM exit, including the gap before
+    // JNA loads the DLL. A FileLock also keeps its channel reachable.
+    private val windowsLocks = mutableMapOf<Path, FileLock>()
+
+    @Synchronized
     internal fun createWindowsDirectory(base: Path): Path {
         cleanStale(base)
-        return Files.createTempDirectory(base, "$WINDOWS_PREFIX${ProcessHandle.current().pid()}-")
+        // Keep the existing name for older loaders. The PID is not evidence of liveness.
+        val dir = Files.createTempDirectory(base, "$WINDOWS_PREFIX${ProcessHandle.current().pid()}-")
+        val pending = dir.resolve(".pending")
+        try {
+            val channel = FileChannel.open(pending, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+            try {
+                val lock = channel.tryLock() ?: throw IOException("cannot lock $pending")
+                // Publish only a held lock. A concurrent sweep skips directories without .lock.
+                Files.move(pending, dir.resolve(LOCK_FILE), ATOMIC_MOVE)
+                windowsLocks[dir] = lock
+                return dir
+            } catch (e: Throwable) {
+                channel.close()
+                throw e
+            }
+        } catch (e: Throwable) {
+            Files.deleteIfExists(pending)
+            Files.deleteIfExists(dir)
+            throw e
+        }
     }
 
-    /** A reused PID simply postpones cleanup until a later run. */
-    private fun cleanStale(base: Path) {
-        val me = System.getProperty("user.name")
+    /** Only an extraction that failed before loading may release its lock early. */
+    @Synchronized
+    internal fun releaseWindowsDirectory(dir: Path) {
+        val lock = windowsLocks.remove(dir) ?: return
+        lock.channel().close()
+        Files.deleteIfExists(dir.resolve(LOCK_FILE))
+    }
+
+    private fun attributes(path: Path): BasicFileAttributes =
+        Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+
+    private fun ordinaryFile(path: Path): Boolean =
+        attributes(path).run { isRegularFile && !isSymbolicLink && !isOther }
+
+    private fun removeStale(dir: Path, user: String) {
+        // Closing even a second channel can release this process's locks on POSIX.
+        if (!WINDOWS_DIRECTORY.matches(dir.fileName.toString())) return
+        if (windowsLocks.keys.any { it.fileName == dir.fileName }) return
+        val attrs = attributes(dir)
+        if (!attrs.isDirectory || attrs.isSymbolicLink || attrs.isOther) return
+        if (!Files.getOwner(dir, NOFOLLOW_LINKS).name.substringAfterLast('\\').equals(user, ignoreCase = true)) return
+
+        val marker = dir.resolve(LOCK_FILE)
+        if (!ordinaryFile(marker)) return
+        FileChannel.open(marker, StandardOpenOption.WRITE, NOFOLLOW_LINKS).use { channel ->
+            val lock = channel.tryLock() ?: return
+            lock.use {
+                val dll = dir.resolve(WINDOWS_DLL)
+                try {
+                    if (!ordinaryFile(dll)) return
+                    Files.delete(dll)
+                } catch (_: NoSuchFileException) {
+                    // The owner may have exited before creating the DLL.
+                }
+            }
+        }
+        // Windows may keep the marker open until the channel closes.
+        Files.delete(marker)
+        Files.delete(dir)
+    }
+
+    @Synchronized
+    internal fun cleanStale(base: Path) {
+        val user = System.getProperty("user.name") ?: return
         try {
             Files.newDirectoryStream(base, "$WINDOWS_PREFIX*").use { dirs ->
-                for (d in dirs) {
+                for (dir in dirs) {
                     try {
-                        val match = WINDOWS_DIRECTORY.matchEntire(d.fileName.toString()) ?: continue
-                        val pid = match.groupValues[1].toLongOrNull() ?: continue
-                        if (!Files.isDirectory(d, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
-                        if (!Files.getOwner(d).name.substringAfterLast('\\').equals(me, ignoreCase = true)) continue
-                        if (ProcessHandle.of(pid).isPresent) continue
-                        Files.deleteIfExists(d.resolve(WINDOWS_DLL))
-                        Files.deleteIfExists(d)
-                    } catch (_: IOException) {
-                        // in use by another JVM, or not ours
-                    } catch (_: UnsupportedOperationException) {
+                        removeStale(dir, user)
+                    } catch (_: Exception) {
+                        // Missing or inaccessible entries and overlapping locks are inconclusive.
                     }
                 }
             }
-        } catch (_: IOException) {
+        } catch (_: Exception) {
+            // Enumeration is best effort and must not prevent a new extraction.
         }
     }
 
     private const val EXTRACT_PREFIX = "sparkles-native-"
     private const val WINDOWS_PREFIX = "sparkles-ffi-"
+    private const val LOCK_FILE = ".lock"
     private const val WINDOWS_DLL = "sparkles_ffi.dll"
-    private val WINDOWS_DIRECTORY = Regex("${WINDOWS_PREFIX}([1-9][0-9]*)-[0-9]+")
+    private val WINDOWS_DIRECTORY = Regex("${WINDOWS_PREFIX}[1-9][0-9]*-[0-9]+")
     private val PRIVATE = PosixFilePermissions.fromString("rwx------")
 
     private fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }

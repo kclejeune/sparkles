@@ -8,10 +8,15 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.condition.DisabledOnOs
+import org.junit.jupiter.api.condition.EnabledOnOs
+import org.junit.jupiter.api.condition.OS
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption.WRITE
 import java.util.concurrent.TimeUnit
 
 /** Opens a database directory and prints the simple name of what happened (for A3). */
@@ -27,13 +32,16 @@ object LockProbe {
     }
 }
 
-/** Leave an unloaded DLL behind, as a JVM that exited before loading it would. */
+/** Run cleanup in another JVM and check the kernel lock on the first JVM's unloaded DLL. */
 object ExtractionProbe {
     @JvmStatic
     fun main(args: Array<String>) {
-        val dir = NativeLoader.createWindowsDirectory(Path.of(args[0]))
-        Files.createFile(dir.resolve("sparkles_ffi.dll"))
-        println(dir.fileName)
+        val live = Path.of(args[0])
+        NativeLoader.createWindowsDirectory(live.parent)
+        FileChannel.open(live.resolve(".lock"), WRITE).use { channel ->
+            check(channel.tryLock() == null) { "the extracting JVM lost its lock" }
+        }
+        println("locked")
     }
 }
 
@@ -56,16 +64,89 @@ class LoaderAndLockTest {
         java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     @Test
-    fun windows_cleanup_waits_for_the_extracting_jvm_to_exit(@TempDir base: Path) {
-        val dir = NativeLoader.createWindowsDirectory(base)
-        val dll = Files.createFile(dir.resolve("sparkles_ffi.dll"))
-        val stale = base.resolve(probe(ExtractionProbe::class.java, base))
-        assertTrue(Files.isRegularFile(dll), "child removed the DLL before the parent could load it")
-        assertTrue(Files.isRegularFile(stale.resolve("sparkles_ffi.dll")))
+    fun windows_cleanup_preserves_another_live_jvms_unloaded_dll(@TempDir base: Path) {
+        val live = NativeLoader.createWindowsDirectory(base)
+        try {
+            val dll = Files.createFile(live.resolve("sparkles_ffi.dll"))
+            // Even a sweep through another spelling of the same base must leave our lock held.
+            NativeLoader.cleanStale(base.resolve("."))
+            assertEquals("locked", probe(ExtractionProbe::class.java, live))
+            assertTrue(Files.isRegularFile(dll), "child removed the DLL before the parent could load it")
+        } finally {
+            NativeLoader.releaseWindowsDirectory(live)
+        }
+    }
 
-        NativeLoader.createWindowsDirectory(base)
+    private fun extraction(base: Path, suffix: Int, withDll: Boolean = true): Path {
+        // A live PID in the name must not prevent reclaiming an unlocked directory.
+        val dir = Files.createDirectory(base.resolve("sparkles-ffi-${ProcessHandle.current().pid()}-$suffix"))
+        if (withDll) Files.createFile(dir.resolve("sparkles_ffi.dll"))
+        return dir
+    }
+
+    @Test
+    fun windows_cleanup_reclaims_only_unlocked_extractions(@TempDir base: Path) {
+        val stale = extraction(base, 1)
+        Files.createFile(stale.resolve(".lock"))
+        val active = extraction(base, 2)
+        val missing = extraction(base, 3)
+        val invalid = extraction(base, 4)
+        Files.createDirectory(invalid.resolve(".lock"))
+        val invalidDll = extraction(base, 5, withDll = false)
+        Files.createFile(invalidDll.resolve(".lock"))
+        Files.createDirectory(invalidDll.resolve("sparkles_ffi.dll"))
+
+        FileChannel.open(Files.createFile(active.resolve(".lock")), WRITE).use { channel ->
+            channel.lock().use {
+                NativeLoader.cleanStale(base)
+                for (dir in listOf(active, missing, invalid)) {
+                    assertTrue(Files.isRegularFile(dir.resolve("sparkles_ffi.dll")), dir.toString())
+                }
+            }
+        }
+        assertTrue(Files.isDirectory(invalidDll.resolve("sparkles_ffi.dll")))
+        assertTrue(Files.isRegularFile(invalidDll.resolve(".lock")))
         assertTrue(Files.notExists(stale))
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    fun windows_cleanup_skips_linked_directories_locks_and_libraries(@TempDir base: Path) {
+        val outside = Files.createDirectory(base.resolve("outside"))
+        val dll = Files.createFile(outside.resolve("sparkles_ffi.dll"))
+        val lock = Files.createFile(outside.resolve(".lock"))
+        Files.createSymbolicLink(base.resolve("sparkles-ffi-1-1"), outside)
+        val linkedLock = extraction(base, 2)
+        Files.createSymbolicLink(linkedLock.resolve(".lock"), lock)
+        val linkedDll = extraction(base, 3, withDll = false)
+        Files.createFile(linkedDll.resolve(".lock"))
+        Files.createSymbolicLink(linkedDll.resolve("sparkles_ffi.dll"), dll)
+
+        NativeLoader.cleanStale(base)
         assertTrue(Files.isRegularFile(dll))
+        assertTrue(Files.isRegularFile(lock))
+        assertTrue(Files.isRegularFile(linkedLock.resolve("sparkles_ffi.dll")))
+        assertTrue(Files.isSymbolicLink(linkedDll.resolve("sparkles_ffi.dll")))
+        assertTrue(Files.isRegularFile(linkedDll.resolve(".lock")))
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun windows_cleanup_skips_directory_junctions(@TempDir base: Path) {
+        val outside = Files.createDirectory(base.resolve("outside"))
+        val dll = Files.createFile(outside.resolve("sparkles_ffi.dll"))
+        val lock = Files.createFile(outside.resolve(".lock"))
+        val junction = base.resolve("sparkles-ffi-1-1")
+        val mklink = ProcessBuilder("cmd.exe", "/d", "/c", "mklink", "/J", "sparkles-ffi-1-1", "outside")
+            .directory(base.toFile()).redirectErrorStream(true).start()
+        assertEquals(0, mklink.waitFor(), mklink.inputStream.bufferedReader().readText())
+        try {
+            NativeLoader.cleanStale(base)
+            assertTrue(Files.isRegularFile(dll))
+            assertTrue(Files.isRegularFile(lock))
+        } finally {
+            Files.deleteIfExists(junction)
+        }
     }
 
     @Test
@@ -93,6 +174,9 @@ class LoaderAndLockTest {
             NativeLoader.extractTo(base, "libsparkles_ffi.so", "tampered".toByteArray().inputStream(), expected)
         }
         assertEquals(before, java.nio.file.Files.list(base).use { it.count() })
+        // These test copies will never be loaded. Let JUnit remove the temporary directory.
+        NativeLoader.releaseWindowsDirectory(first.parent)
+        NativeLoader.releaseWindowsDirectory(second.parent)
     }
 
     private fun probe(main: Class<*>, dir: Path): String {
