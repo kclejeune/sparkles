@@ -74,12 +74,11 @@ sparkles server ready --server http://localhost:3030
 sparkles dataset list --server http://localhost:3030 --format json
 ```
 
-`config check --config FILE` checks the server plan. `config show --effective --config FILE`
-reports field provenance. `config import fuseki FILE --check` previews a Fuseki import.
-For live settings, `config show`, `config diff`, `config set`, `config edit` and
-`config reset` use `--dataset NAME` or `--scope server`. Local validation settings
-use `config show validation --store PATH`, `config set validation` and
-`config reset validation`.
+Configuration commands validate plans, inspect resolved provenance, and manage settings:
+
+- **Offline plans:** `config check --config FILE` validates a server plan, `config show --effective --config FILE` reports field provenance, and `config import fuseki FILE --check` previews a Fuseki import.
+- **Live server settings:** `config show`, `config diff`, `config set`, `config edit`, and `config reset` target `--dataset NAME` or `--scope server`.
+- **Local validation settings:** `config show validation --store PATH`, `config set validation`, and `config reset validation` manage local write guards.
 
 ### Query and task monitoring
 

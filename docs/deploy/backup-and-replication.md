@@ -107,63 +107,61 @@ routing traffic, and leave damaged directories intact if integrity checks fail.
 
 ### Dataset configuration and recovery
 
-A dataset backup includes its runtime settings. This includes the RDFS setting and
-uploaded schema, query reasoning, assistant, temporal, paths, forms, ontology imports,
-ingest and backup notification settings. Those files return to their active paths.
-A dataset manifest requires `dataset-config/1` only when it contains one or more of the
-fourteen additional files. Replication keeps its own file selection.
+Dataset backups include runtime settings (RDFS settings and uploaded schema, query
+reasoning, assistant, temporal, paths, forms, ontology imports, ingest, and backup
+notifications) and restore them to their active paths. A dataset manifest requires
+`dataset-config/1` only when it contains any of those fourteen additional files;
+replication keeps its own file selection.
 
-Standalone, multi-dataset and server restores put `git-sync.json`, `graphrag.json`,
-`memory.json` and `ontology-classify.json` under `restore-paused/` inside each restored
-dataset. The `quarantined` list in the restore report and each dataset's `restore.json`
-identifies files to review. With the server stopped, check destinations, credentials and
-job policies before moving a selected file back to the dataset root. Git sync
-settings require an integer `formatVersion` and must fit within 1 MiB.
+Standalone, multi-dataset, and server restores quarantine external-integration settings
+under `restore-paused/` inside each restored dataset:
 
-Restore removes embedding providers from the active `vector.json` before the
-first open. Existing vector indexes remain searchable. A standalone restore keeps
-the original file in the dataset's `restore-paused/vector.json`. A server or
-multi-dataset restore keeps it under `restore-paused/databases/NAME/vector.json`
-in the catalog. Review the provider and restore its model configuration before
-reinstating the original file.
+- **Paused integration files:** `git-sync.json`, `graphrag.json`, `memory.json`, and
+  `ontology-classify.json` appear in the restore report's `quarantined` list and each
+  dataset's `restore.json`. Stop the server, verify destinations, credentials, and job
+  policies, then move reviewed files back to the dataset root (`git-sync.json` requires
+  an integer `formatVersion` and must stay within 1 MiB).
+- **Vector providers:** restore strips embedding providers from the active `vector.json`
+  before first open while keeping existing vector indexes searchable. Standalone restores
+  save the original file at `restore-paused/vector.json`; server and multi-dataset
+  restores save it at `restore-paused/databases/NAME/vector.json` in the catalog. Restore
+  model settings before reinstating the file.
 
-Whole-server runs require `config-provenance/1` for a checked advisory blob. The local
-inspection command shows the recovery checklist and the known configuration facts.
+Whole-server backups record an advisory provenance blob (`config-provenance/1`). Inspect
+its recovery checklist and recorded configuration facts locally:
 
 ```sh
 sparkles backup show RUN --repo REPO --format json
 ```
 
-Online captures record the accepted generation, counts of declarations and locks,
-policy flags and fingerprints of keys that open the captured sealed values.
-The configuration digest covers selected access flags, limits, timeouts and index
-defaults. It excludes paths, credentials and URLs. A live capture fails if the
-key set changes during capture or a sealed value has no matching key.
-Offline captures mark unavailable facts as unknown. The checklist warns
-when the Sparkles version or platform differs. Restore never installs the provenance
-file. Keep deployment inputs and historical keys separately.
+Online captures record the accepted generation, declaration and lock counts, policy flags,
+key fingerprints for captured sealed values, and a digest of selected access flags,
+limits, timeouts, and index defaults (excluding paths, credentials, and URLs). A live
+capture fails if the key set changes mid-capture or a sealed value lacks a matching key.
+Offline captures mark unavailable facts as unknown, and the checklist warns when versions
+or platforms differ. Restore never installs the provenance file; store deployment inputs
+and historical keys separately.
 
 ### Restore on a mounted volume
 
-Mount a writable volume at a parent such as `/data`. Leave the target child absent.
-For a fresh catalog, inspect the restore checklist before starting the server.
+Mount a writable volume at a parent directory such as `/data` and leave the target child
+absent. Inspect the restore checklist before starting a restored catalog:
 
 ```sh
 sparkles backup restore-server RUN --repo REPO --data-dir /data/catalog
 sparkles serve --data-dir /data/catalog
 ```
 
-A standalone dataset follows the same layout.
+Standalone datasets use the same parent-mount layout:
 
 ```sh
 sparkles backup restore NAME --repo REPO --to /data/books
 ```
 
-The staging directory and target share a parent on the volume. A single rename
-publishes the checked directory and Sparkles syncs its parent. The mount root and
-`lost+found` stay in place. If the parent sync fails after the rename, the complete
-child remains visible and its durability is uncertain. Check it before retrying.
-Preserve an existing root layout until its data has been migrated. Use regular configuration files inside
+Staging and target share a parent on the volume, so one atomic rename publishes the
+verified directory and leaves the mount root and `lost+found` intact. If syncing the
+parent directory fails after the rename, the completed child remains visible with
+uncertain durability; verify it before retrying. Keep regular configuration files inside
 the data directory and mount external declarations separately.
 
 ## Replication

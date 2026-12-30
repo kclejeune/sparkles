@@ -91,82 +91,59 @@ mbx build --release
 mbx run --release -p sparkles-server -- serve --data ./data --port 3030   # UI at http://localhost:3030/ui/
 ```
 
-`rust-toolchain.toml` pins Rust and installs the `wasm32-unknown-unknown` target.
-Run `mise install mr-boxington` once on each build host to install the default
-compiler cache version. A compatible release may also be used. Check `mbx --version`
-and ensure child Cargo calls use its matching shim. Use `mbx build`, `mbx check`, `mbx test` and `mbx nextest run`
-directly. Mise tasks use `mbx` and wrap Cargo calls made by their child scripts
-and build tools, including maturin. The same setup applies on atlas, forge, wally
-and ephemeral build runners. Rustup continues to select the pinned Rust toolchain.
+`rust-toolchain.toml` pins Rust and installs the `wasm32-unknown-unknown` target. Run
+`mise install mr-boxington` once on each build host to install the default compiler cache
+(compatible releases also work). Check `mbx --version` and ensure child Cargo calls use
+its matching shim. Use `mbx build`, `mbx check`, `mbx test`, and `mbx nextest run`
+directly; mise tasks wrap Cargo calls made by child scripts and tools (including maturin)
+across local build hosts, benchmark hosts, and ephemeral runners while rustup selects the
+pinned toolchain.
 
-Boxington shares matching compiler outputs across projects and worktrees on each
-host. Keep its default cache directory rather than assigning one per checkout.
-Boxington manages each worktree's default target directory and leaves a `target`
-symlink in the checkout. Matching restored outputs can share storage through
-filesystem clones or hard links, while active Cargo targets and private incremental
-state remain separate for each worktree. `target.views` is enabled by default.
-Avoid `CARGO_TARGET_DIR` and `--target-dir` for ordinary worktree builds because
-these overrides opt out. Binding tasks retain their explicit target paths so their
-generated artifacts stay where the packaging scripts expect them.
+### Boxington cache, managed targets, and leases
 
-CI logs, review reports and benchmark results live under `.artifacts`, outside
-managed compiler targets. They remain available after the build or test command
-exits and after Boxington collects its target. `mbx clean` leaves this evidence
-alone. Existing explicit benchmark work directories remain supported.
+- **Shared cache and target views:** Boxington shares matching compiler outputs across
+  projects and worktrees on each host (`target.views` is on by default), managing each
+  worktree's default target behind a `target` symlink while keeping active Cargo targets
+  and private incremental state isolated. Keep the default cache directory and avoid
+  setting `CARGO_TARGET_DIR` or `--target-dir` for ordinary builds (binding tasks keep
+  explicit target paths for packaging scripts).
+- **Evidence outside targets:** CI logs, review reports, and benchmark results live under
+  `.artifacts`, outside managed compiler targets, so `mbx clean` and target collection
+  leave them intact.
+- **Adoption and inspection:** run `mise run cache:adopt` in an idle checkout to adopt an
+  existing target without discarding outputs (`mise run cache:stats` reports usage;
+  `mise run cache:gc:preview` previews collection). Never move targets of active jobs, and
+  keep isolated targets for controlled benchmarks or long-lived binaries outside a lease
+  (see the [managed-target guide](https://mr-boxington.jdx.dev/managed-targets)).
+- **Target leases (`mbx sparkles-task`):** Boxington collects whole managed targets when
+  budgets are exceeded or free disk drops below `gc.min_free_size`, and only an active
+  `mbx` lease protects a target. `scripts/ci.sh` holds `mbx sparkles-task` across the
+  entire run; tasks that consume binaries (`jvm:test`, `jvm:build`, `jvm:sample`,
+  `node:test:client`, `ui:e2e`, benchmarks, screenshots, and binding checks passing
+  `--target-dir target`) build and run inside their own lease. While leased, low-disk GC
+  evicts shared cache objects first, though a nearly full disk can still run out of space.
+- **Script rules and dangling links:** scratch output not built by Cargo goes under
+  `.artifacts`. Scripts running binaries after a build either stay inside
+  `mbx sparkles-task` or copy the binary out first (`stage_binary` in
+  `scripts/bench-tools.sh`). If collection leaves a dangling `target` symlink, any `mbx`
+  build or `mbx sparkles-task -- true` repairs it (`scripts/premerge.sh` runs this before
+  its checks).
+- **Host independence:** each machine keeps its own cache, and GitHub Actions restores
+  caches separately (see the [Boxington setup guide](https://mr-boxington.jdx.dev/setup)).
+  The wrapper preserves existing linker settings; linker and incremental experiments must
+  record their settings and use separate targets.
 
-Run `mise run cache:adopt` in an idle checkout to adopt its existing target without
-discarding compiled outputs. Boxington skips directories that Cargo is using, and
-existing target symlinks remain unchanged. `mise run cache:stats` reports storage,
-and `mise run cache:gc:preview` previews collection without removing files. Do not
-move targets of active validation jobs. Keep explicit isolated targets for controlled
-benchmarks and binaries run after their build command exits, since those separate
-processes do not hold Boxington's target lease unless the task helper wraps them. See the
-[managed-target guide](https://mr-boxington.jdx.dev/managed-targets) for the placement
-and collection rules.
+### Browser formatter and Docker builds
 
-Boxington collects a whole managed target at once, including a live checkout's target,
-when targets exceed their size budget or free disk falls below `gc.min_free_size`. Only
-an active `mbx` target lease protects a target, so consecutive `mbx` commands leave a gap
-where background collection can remove build outputs such as
-`target/release/libsparkles_ffi.so` or `target/jvm/uniffi`.
+The optional formatter WebAssembly module lets the UI format text in the browser.
+`mise run ui:wasm` builds `crates/sparkles-fmt-wasm` into git-ignored `ui/src/lib/wasm/`,
+which later UI builds refresh. Without it, the UI formats through `POST /$/format`. Nix
+packages and the Docker image always embed it (see
+[ui/README.md](../ui/README.md#formatting-in-the-browser)).
 
-`scripts/ci.sh` closes that gap by holding `mbx sparkles-task` across preparation and all
-checks until the script exits, including on batch-gate hosts. Tasks that consume a build
-also build inside their own lease: `jvm:test`, `jvm:build` and `jvm:sample` run
-`scripts/jvm-native.sh` first. `node:test:client` and `ui:e2e` build the server. Benchmark and
-screenshot tasks rebuild the release binary. Binding lint and test tasks that pass
-`--target-dir target` also run under `mbx sparkles-task` so a fresh target is placed
-beforehand instead of failing on a dangling `target` symlink. While a lease is held,
-low-disk collection evicts shared cache objects rather than the active target, so a nearly
-full disk can still run out of space mid-gate.
-
-Scripts follow two rules that keep a collection from breaking them. Scratch output that
-no compiler produces, such as logs, downloaded suites, test binaries built with plain
-`rustc` and benchmark results, goes under `.artifacts` and never under `target`. A script
-that runs a built binary after the build command has exited either runs inside
-`mbx sparkles-task` or copies the binary out of the target first. The benchmark and probe
-scripts do the second through `stage_binary` in `scripts/bench-tools.sh`, which copies a
-binary that lies in the managed target to the run's work directory, as the query
-screens stage theirs. A collection can also leave `target` as a link to a directory that
-no longer exists, and a command that writes there then fails with "File exists" or "Not a
-directory". Any `mbx` build places a fresh target, and so does `mbx sparkles-task -- true`.
-`scripts/premerge.sh` runs that repair before its checks.
-
-Each machine has its own cache.
-GitHub Actions cache restoration is configured separately. See the
-[Boxington setup guide](https://mr-boxington.jdx.dev/setup) for editor integration.
-The wrapper preserves the existing linker selection. Linker and incremental
-experiments must record their settings and use separate targets.
-
-The formatter's WebAssembly module lets the UI format text in the page. It is optional.
-`mise run ui:wasm` builds `crates/sparkles-fmt-wasm` into `ui/src/lib/wasm/`, which is
-git-ignored, and later UI builds keep it up to date. Without the module, the UI formats
-through `POST /$/format`. The Nix packages and the Docker image always build it in. See
-[ui/README.md](../ui/README.md#formatting-in-the-browser).
-
-The `Dockerfile` builds the module, the UI and the release binary in stages, without
-Node, pnpm or Rust on the host. `mise run docker:build` builds the image of
-`compose.yaml`, and [USAGE.md](USAGE.md#docker) covers running it.
+The `Dockerfile` builds the Wasm module, UI, and release binary in stages without host
+Node, pnpm, or Rust toolchains. `mise run docker:build` builds the `compose.yaml` image
+([USAGE.md](USAGE.md#docker)).
 
 ## mise tasks
 
@@ -271,40 +248,29 @@ mise run ui:e2e        # Playwright end-to-end tests against a real server
 mise run test:jena-clients  # Apache Jena's own HTTP clients against a real server
 ```
 
-`mise run ci` validates the default Linux server and the binding contracts. The
-optional-feature lint and stripped-server tests run only when requested with
-`--exhaustive-features` or their task names. This flag also adds those checks to a
-named task selection or the fast gate.
+`mise run ci` validates the default Linux server and binding contracts. Optional-feature
+lint and stripped-server tests run only with `--exhaustive-features` or by task name
+(this flag also extends named selections and the fast gate).
 
-`mise run ci` prepares the UI and TypeScript packages, then runs
-the checks with the cheap ones first. It prints a line as each task passes or fails, and
-it writes each task's output to `.artifacts/ci/logs/<task>.log`. While it runs,
-`.artifacts/ci/summary.txt` shows which tasks are waiting, running, passed or failed, with
-their times. Every task runs to the end, and the final summary repeats the last lines of
-each failed task's log. `--fail-fast` stops after the first failure, `--jobs N` runs more
-tasks at once, and naming tasks runs only those, as in `mise run ci lint test`. Only
-one run at a time can use a checkout. `test`, `test:features`, `test:quickstart` and
-`node:test:client` take turns whatever the `--jobs` value, because each links
-`target/debug/sparkles` with different features. The `test` binary includes the
-formatter's fault injection for its refused-output tests. A concurrent
-`node:test:client` would replace it with a build without that feature.
+- **Task runner and logs:** `mise run ci` prepares the UI and TypeScript packages, then
+  runs cheaper checks first, logging each task to `.artifacts/ci/logs/<task>.log` and
+  live status to `.artifacts/ci/summary.txt`. Every task runs to completion unless
+  `--fail-fast` is set (`--jobs N` adjusts parallelism; named arguments run a subset).
+- **Binary serialization:** only one CI run may use a checkout at a time. `test`,
+  `test:features`, `test:quickstart`, and `node:test:client` serialize regardless of
+  `--jobs` because each links `target/debug/sparkles` with different features (for
+  example, `test` enables formatter fault injection).
+- **Fast CI split:** `fmt:rust:check` and `clippy` check Rust only (`fmt:check` and
+  `lint` include frontend checks). Fast CI runs Rust checks alongside `lint:shell`,
+  `lint:doc-paths` (`doc:paths`, `doc:links`, `doc:style`), and `api:check`
+  (`api:fixtures`, `api:compat`, `api:parity`) in parallel when slots allow.
+- **No mise pass replay:** checks execute on every invocation (Boxington, Gradle, and
+  pnpm still reuse their caches) because installed modules, Git history, and external
+  suites can change verdicts.
 
-The Rust-only checks are `fmt:rust:check` and `clippy`. The public `fmt:check` and
-`lint` tasks also run the frontend checks. Fast CI keeps the Rust checks and runs
-`lint:shell`, `lint:doc-paths` and `api:check` with their independent checks in
-parallel when job slots are available. The individual tasks include `doc:paths`,
-`doc:links`, `doc:style`, `api:fixtures`, `api:compat` and `api:parity`.
-
-The checks run on every invocation. Boxington, Gradle and pnpm still reuse their own
-cached work. The input lists in `mise.toml` include build profiles and test settings,
-but installed modules, Git history and external suites can also affect the verdict.
-Sparkles therefore disables mise pass replay and avoids timestamp markers for partial
-builds and installs.
-
-On macOS, `mise run test` and `mise run test:cargo` run the native key-policy test
-before preparing their test shells with zero soft and hard core-dump limits. This
-preparation applies to those child shells, not the caller's shell. For standalone
-workspace tests, use the same explicit host preparation:
+On macOS, `mise run test` and `mise run test:cargo` run the native key-policy test before
+lowering soft and hard core-dump limits to zero in child shells. For standalone workspace
+tests, use the same host preparation:
 
 ```sh
 (
@@ -316,131 +282,70 @@ workspace tests, use the same explicit host preparation:
 )
 ```
 
-The Rust tests run under cargo-nextest, which runs test binaries in parallel and lists
-every failure at the end. A test that runs past ten minutes is stopped and counted as a
-failure. `.config/nextest.toml` holds these settings. Debug builds keep line tables only,
-so backtraces have file and line numbers but a debugger cannot show variables. Set
-`CARGO_PROFILE_DEV_DEBUG=true` for full debug information.
+Rust tests run under `cargo-nextest` (`.config/nextest.toml`) with a 10-minute per-test
+timeout and line-table-only debug info by default (set `CARGO_PROFILE_DEV_DEBUG=true` for
+full variable debug info).
 
-The default development and inherited test profile uses optimization level 0 so
-`sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`, `sparkles-http`, `sparkles-mcp`,
-`sparkles-assist`, `sparkles-cli`, `sparkles-server`, `sparkles`, `sparkles-backup` and the other
-non-engine crates compile their libraries and test harnesses without optimization
-overhead. Eleven compute-heavy engine and formatter crates (`sparkles-core`, `sparkles-owl`,
-`sparkles-reasoner`, `sparkles-shacl`, `sparkles-shex`, `sparkles-incremental`,
-`sparkles-graph`, `sparkles-text`, `sparkles-geometry`, `sparkles-ontology` and
-`sparkles-fmt`) override `profile.dev` to optimization level 1 across all of their targets,
-including their test harnesses. That optimization reduces execution time in compute-heavy
-OWL, SPARQL, SHACL, ShEx, reasoner and formatter suites, while Boxington's cache reuses
-their compiled library artifacts across builds. Line tables, debug assertions and overflow
-checks remain enabled, and nextest enforces a ten-minute per-test timeout.
-[Item 190](ROADMAP-DETAILS.md#tier-5-backlog) tracks the remaining reasoning development-build and runtime costs.
-
-For debugging an engine crate with unoptimized code and full variable information while
-non-workspace dependencies remain at optimization level 2 without debug info, override
-that package's optimization level on the command line:
+- **Per-crate dev optimization:** the default dev profile uses `opt-level = 0` for
+  non-engine crates (`sparkles-openapi`, `sparkles-lsp`, `sparkles-runtime`,
+  `sparkles-http`, `sparkles-mcp`, `sparkles-assist`, `sparkles-cli`, `sparkles-server`,
+  `sparkles`, `sparkles-backup`). Eleven compute-heavy crates (`sparkles-core`,
+  `sparkles-owl`, `sparkles-reasoner`, `sparkles-shacl`, `sparkles-shex`,
+  `sparkles-incremental`, `sparkles-graph`, `sparkles-text`, `sparkles-geometry`,
+  `sparkles-ontology`, `sparkles-fmt`) override `profile.dev` to `opt-level = 1` with
+  line tables, debug assertions, and overflow checks intact
+  ([item 190](ROADMAP-DETAILS.md#tier-5-backlog)).
+- **Unoptimized engine debugging:** override a single crate while keeping third-party
+  dependencies at `opt-level = 2`:
 
 ```sh
 CARGO_PROFILE_DEV_DEBUG=true mbx test -p sparkles-reasoner --config 'profile.dev.package.sparkles-reasoner.opt-level=0'
 ```
 
-The server stack is split across `sparkles-runtime` (the core runtime state,
-authentication, replication, backup, settings and observability), `sparkles-http`
-(the HTTP router, middleware, SPARQL/GSP/Fuseki handlers and domain routes),
-`sparkles-mcp` (MCP protocol, tool adapters, wire schemas and memory CLI),
-`sparkles-assist` (document ingestion, GraphRAG, Ask and Explain), `sparkles-openapi`,
-`sparkles-lsp`, `sparkles-cli` and `sparkles-server`. The executable in `sparkles-server`
-passes its build identity and UI routes to `sparkles-cli`, which parses commands and starts
-the server. A new Git revision or embedded UI rebuilds the executable without changing the
-CLI library's inputs. Locally, `mise run test` runs
-`mbx test --workspace --no-run --lib` before invoking nextest so ordinary upstream
-libraries and library `cfg(test)` unit-test harnesses build ahead of integration tests and
-binary targets. The Linux CI job invokes nextest directly so Cargo can overlap small
-integration test builds with the long unit test builds. The optional Linux arm64
-and macOS jobs also invoke nextest directly.
-
-No single test should dominate a run, since nextest ends only when its slowest test does.
-A test that loops over independent configurations, such as the crash images of each
-commit mode in `power_loss.rs` or the cursor batch sizes in `w3c.rs`, is therefore split
-into one test per configuration with the same assertions, so that the configurations run
-in parallel. `.config/nextest.toml` starts the slowest tests first.
+- **Server crate split and build order:** the server splits across `sparkles-runtime`,
+  `sparkles-http`, `sparkles-mcp`, `sparkles-assist`, `sparkles-openapi`, `sparkles-lsp`,
+  `sparkles-cli`, and `sparkles-server` (so Git revision or UI changes rebuild only the
+  final binary). Locally, `mise run test` runs `mbx test --workspace --no-run --lib`
+  before nextest; CI jobs invoke nextest directly to overlap integration and unit builds.
+- **Splitting slow tests:** tests looping over independent configurations (such as
+  `power_loss.rs` commit modes or `w3c.rs` batch sizes) split into separate tests so
+  nextest runs them in parallel, prioritizing slowest tests first via `.config/nextest.toml`.
 
 ### Checks of a change
 
-`mise run ci --changed <base>` and `scripts/ci.sh --fast --changed <base>` narrow the
-`lint` and `test` tasks to the
-workspace packages that the change since the merge base of `<base>` and `HEAD` can
-affect. `scripts/changed-crates.py` maps each changed, uncommitted or untracked file to
-the packages that read it. A file in a package's directory belongs to that package, and a
-few files outside the crates, such as `docs/openapi.json` and `ui/`, belong to the
-packages whose builds or tests read them. The selection then grows by every package that
-depends on a chosen one through normal, build or dev-dependencies. Documentation and
-scripts select no package. A change to a shared root, such as `Cargo.toml`, `.config/`,
-`testsuite/` or `rust-toolchain.toml`, or to a file that the rules do not cover, keeps
-the whole workspace. A change to `crates/sparkles-core` selects it and the packages that
-depend on it, which leaves out about a tenth of the test time.
+`mise run ci --changed <base>` and `scripts/ci.sh --fast --changed <base>` narrow `lint`
+and `test` to workspace packages affected since the merge base of `<base>` and `HEAD`.
 
-`Cargo.lock` and `mise.toml` are compared at the merge base and at the change. A lock
-change selects the workspace packages whose locked dependencies, normal, build or dev,
-reach an entry that it adds, removes or alters. A `mise.toml` change selects no package
-when it alters only the definitions of tasks that the `lint` and `test` tasks do not
-name, directly or through the tasks they name. Any other `mise.toml` change, and a lock
-that does not parse or names a package it does not list, keeps the whole workspace.
-
-Clippy runs with `-p` for each chosen package. nextest still builds the whole workspace,
-so its test binaries are the ones a full run builds and the shared cache already holds,
-and a `package()` filter runs only the chosen packages' tests. The doctests run for the
-chosen packages that have a library. The batch gate uses the same
-selection for the packages of a batch, as [Batch gate](#batch-gate) describes.
-
-For a shorter local cycle, `mise run dev:check:changed [base]` uses the same selection
-and passes the packages to both compilation and nextest. The base defaults to
-`origin/main`. It checks all targets, builds library tests, runs nextest and runs the
-selected doctests. An empty selection skips those commands. Package selection can
-change the Cargo features that dependencies share, so the gate still checks the
-workspace configuration.
-
-`mise run dev:check:server-lean` and `mise run dev:check:http-lean` enable only
-`auth` on the selected crate. These local checks leave the UI alone. The server
-embeds an existing UI build or uses its built-in placeholder.
-
-Run these checks on available local implementation and build hosts first. Use
-Boat for overflow, isolation or additional parallel capacity, after checking the actual
-worker's tools and resources. Keep designated benchmark workers free of builds and gates
-unless the host policy explicitly permits an idle fallback. The
-[remote executor guidance](#remote-executors) applies to both implementation and validation.
-
-`scripts/remote-ci.sh --host <host> --base origin/main HEAD` runs these checks on a gate
-host or an admitted Boat worker and brings the logs back to `.artifacts/remote-ci`.
-`scripts/remote-ci.sh --host <host> --premerge <rev>` runs `scripts/premerge.sh` there in
-the same way. Each job is one systemd user unit on the host that holds the host's heavy
-lock, so jobs from several lanes queue rather than compete. `--no-wait` starts a job and
-returns, and `--status` and `--fetch` follow it later. The
-[remote CI section](REMOTE-EXECUTORS.md#remote-ci) describes the bounds on a Boat worker.
-
-`mise run check:remote --host <host> '<command>'` runs one targeted step the same way, such
-as `mbx check`, `mbx clippy --all-targets -- -D warnings` or `mbx nextest run -p <crate>
---test <name>`, and prints the command's log and exits with its code. It checks the
-working tree as it is, with its uncommitted and untracked files, unless `--commit` asks for
-`HEAD`. The tree travels as a temporary commit object whose parent is `HEAD`, which a
-private index writes, so the branch, the index and the stash are left alone. The host
-checks out the whole commit, `rust-toolchain.toml` and `mise.toml` included, exports
-`RUSTUP_TOOLCHAIN` from `rust-toolchain.toml` and runs the command under `mise exec`, so the
-pinned compiler and the pinned mbx apply. The log starts with the `rustc --version` and
-`mbx --version` the command used. The step is a job of `scripts/remote-ci.sh --cmd`, so it
-waits for the host's heavy lock and needs the host's disk floor, as lane CI does.
-
-A job of `scripts/remote-ci.sh` exits with the code of its check, and with codes of its own
-when the check did not finish. Exit 2 means the job could not be set up and exit 3 that too
-little time was left before its end. Exit 4 means the host refused the job at admission,
-most often because its disk was below its floor, and exit 5 that the disk fell under
-`REMOTE_CI_RUN_FLOOR_GIB` during the run. A refusal for the disk writes `disk-below-floor`
-to the job's `outcome` file, and `remote-ci.sh` then says that the result says nothing about
-the commit. Any other refusal names its reason in the job's `progress.log`. Exit 6 means the check was stopped and its
-processes could not be shown gone, so the worktree stays on the host for a later cleanup. A
-command that itself exits with one of these codes is told apart by the `outcome` file and
-the job's `progress.log`. The [remote CI section](REMOTE-EXECUTORS.md#remote-ci) gives the
-details.
+- **File-to-package mapping:** `scripts/changed-crates.py` maps changed, uncommitted, and
+  untracked files to owning packages (plus shared inputs such as `docs/openapi.json` and
+  `ui/`) and expands across reverse normal, build, and dev dependencies. Docs and scripts
+  select no packages; shared roots (`Cargo.toml`, `.config/`, `testsuite/`,
+  `rust-toolchain.toml`) or unmapped files select the whole workspace.
+- **Lockfile and `mise.toml` diffs:** `Cargo.lock` changes select packages whose locked
+  dependencies touch modified entries; `mise.toml` changes select no packages when only
+  unrelated tasks change. Unparseable locks or other `mise.toml` edits select the whole
+  workspace.
+- **Narrowed runs:** Clippy runs with `-p` for chosen packages; nextest builds the whole
+  workspace (reusing shared cache binaries) and filters with `package()`, followed by
+  doctests for chosen libraries. `mise run dev:check:changed [base]` narrows compilation
+  too, and `mise run dev:check:server-lean` / `dev:check:http-lean` check `auth`-only
+  builds without touching the UI.
+- **Remote CI and targeted checks:** run on local build hosts first, using Boat for
+  overflow and keeping benchmark hosts idle ([remote executors](#remote-executors)).
+  `scripts/remote-ci.sh --host <host> --base origin/main HEAD` runs changed CI (and
+  `--premerge <rev>` runs `scripts/premerge.sh`) in one serialized systemd user unit
+  holding the heavy lock (`--no-wait`, `--status`, `--fetch`; see
+  [remote CI](REMOTE-EXECUTORS.md#remote-ci)).
+- **Single remote command (`mise run check:remote`):** runs one command (such as
+  `mbx check` or `mbx nextest run`) against the working tree (as a temporary detached
+  commit, or `HEAD` with `--commit`) under the commit's pinned `RUSTUP_TOOLCHAIN` and
+  `mbx`, logging `rustc --version` and `mbx --version`.
+- **Remote CI exit codes:** besides the check's own exit code, `scripts/remote-ci.sh`
+  returns `2` (setup failure), `3` (insufficient remaining time), `4` (admission refusal,
+  usually disk below floor), `5` (disk fell below `REMOTE_CI_RUN_FLOOR_GIB` mid-run), and
+  `6` (stopped check left processes alive; worktree retained). Disk refusals write
+  `disk-below-floor` to `outcome`, and `progress.log` distinguishes harness codes from
+  command exits ([remote CI](REMOTE-EXECUTORS.md#remote-ci)).
 
 ### Script tests
 
@@ -485,45 +390,28 @@ config so fixture repositories see only their own settings.
 
 ### Remote executors
 
-Prefer available local resources before renting another worker. A 16 GiB Boat worker is
-the normal starting point for overflow builds and tests. Check aggregate memory, swap,
-disk and competing work before admitting a heavy job, and cap it where systemd is
-available. Boxington schedules builds but does not isolate other memory consumers.
-Start with one heavy job per worker, and use measurements to justify more concurrency or
-a larger machine. These workers run development and gate tasks. The
+Prefer available local hosts before renting a remote worker. A 16 GiB Boat worker is the
+default overflow target: verify aggregate memory, swap, disk, and competing work before
+admitting one heavy job per worker, and cap jobs with systemd where available (Boxington
+schedules builds without isolating other memory consumers). The
 [Namespace profile](#larger-runners) applies only to GitHub Actions.
 
-Keep ordinary implementation and test iterations on a warm worker within its assigned
-lifetime. Record its explicit sandbox ID, environment version, source and branch,
-resource deadline and snapshot identity when applicable.
-
-Use named controllers or native units for long commands, and retain command logs and
-exit results alongside the source and configuration used. Observe an uncertain launch by
-its existing IDs before submitting another one. Copy selected source and result files,
-and forward private application ports when needed. Before stopping, snapshotting or
-deleting a worker, retain evidence, close its owned processes and release Boxington
-leases. A resumed worker needs fresh source, tool and resource checks before work
-continues. Update its recorded deadline and cleanup guard when extending its lifetime.
-Reuse workers and prepared snapshots to reduce setup work and sandbox starts, within
-the account's shared daily and rate limits.
-
-Development environments and CI runners have separate setup and authentication. Inject
-development credentials into owned development sandboxes. Rust CI uses GitHub's caches or the
-attached Namespace volume and needs no cache credentials. Reusable dev and CI seeds are separate
-and contain no credentials or live leases.
-Verify snapshot and credential behavior before treating a seed as reusable. Tool setup
-alone does not qualify a compiler workload or snapshot lifecycle.
-
-The provider-neutral `bench:remote`, `bench:remote-writes` and `bench:jena-remote`
-commands accept an explicit admitted `boat:bx_ID` worker, as do build hosts, partitioned
-test shares and gate hosts. [REMOTE-EXECUTORS.md](REMOTE-EXECUTORS.md) covers
-qualification, job environments, warm reuse, artifact transport and cleanup. The batch
-query screen runs on a quiet Intel host (`atlas` or `forge`) as the screen of record,
-while `mise run bench:remote --executor boat:bx_ID --build-host boat:bx_ID origin/main HEAD`
-provides an approximate quick screen on an admitted Boat worker, as
-[BENCHMARKING.md](BENCHMARKING.md) describes. The
-retired `bench:nsc` tasks are unsupported. Changing placement preserves tests, benchmark
-comparability and acceptance criteria.
+- **Warm worker discipline:** keep ordinary fix and test iterations on a warm worker
+  within its assigned lifetime, recording sandbox ID, environment version, source and
+  branch, deadline, and snapshot identity. Run long commands in named units, reconcile
+  uncertain launches before retrying, and retain evidence, close processes, and release
+  Boxington leases before stopping or snapshotting. Re-verify resumed workers before
+  continuing.
+- **Credential and seed separation:** development workers and CI runners keep separate
+  setup and authentication. Reusable dev and CI seeds carry no credentials or live leases
+  and require snapshot and workload verification before reuse.
+- **Provider-neutral commands:** `bench:remote`, `bench:remote-writes`,
+  `bench:jena-remote`, build hosts, partitioned test shares, and gate hosts all accept an
+  admitted `boat:bx_ID` worker ([REMOTE-EXECUTORS.md](REMOTE-EXECUTORS.md)). The batch
+  query screen runs on a quiet Intel Core i5-13500 benchmark host as the screen of record,
+  while `mise run bench:remote --executor boat:bx_ID --build-host boat:bx_ID origin/main HEAD`
+  gives an approximate quick screen on Boat ([BENCHMARKING.md](BENCHMARKING.md)). Retired
+  `bench:nsc` tasks are unsupported.
 
 ### Fuzzing decoders
 
@@ -569,181 +457,96 @@ address once the child closes its listener.
 ### Partitioned test runs
 
 `mise run test:partitioned` builds every test binary once with `mbx nextest archive`,
-runs one share of the tests on this machine and sends the archive to the other machines,
-where nextest runs the other shares with `--partition slice:K/N`. The machines come from
-`--hosts`, `TEST_PARTITION_HOSTS` or a `TEST_PARTITION_HOSTS=` line in
-`~/.config/sparkles/test-partition.env`. An entry is an ssh host or `boat:bx_ID` for an
-admitted warm worker. The `nsc` and `nsc:MACHINE` selectors are retired and unsupported.
-An ssh host that is busy is left out, which means that another process holds its
-`~/lanes/.heavy.lock`, a gate unit runs there, its load exceeds half its processors or it
-has less than `TEST_PARTITION_MIN_FREE_GB` (default 40) GiB free. `--transport hc` starts
-each ssh host's share as a named terminal of the maintainer's terminal service, and the
-default starts it detached over plain ssh. Either way the share survives a dropped
-connection.
+runs one share locally, and dispatches remaining shares via `--partition slice:K/N` to
+hosts listed in `--hosts`, `TEST_PARTITION_HOSTS`, or `~/.config/sparkles/test-partition.env`
+(SSH hosts or admitted `boat:bx_ID` workers; `nsc` selectors are retired).
 
-A Boat share checks its admission and remaining lifetime, uses the qualified installed
-tools and retains the existing archive and coverage checks. It never installs or
-refreshes toolchain pins during a job ([ROADMAP.md](ROADMAP.md), item 762).
-
-The test binaries hold the absolute paths of the checkout that built them, from
-`CARGO_MANIFEST_DIR`, `CARGO_BIN_EXE_*` and `CARGO_TARGET_TMPDIR`. Each share therefore
-runs at the same absolute path as the building checkout. The run creates that directory
-on each machine, marks it as a share directory and refuses a machine where the path exists
-without the mark. It copies the tracked files, `ui/build` and the conformance suite
-directories the local tests read, and it extracts the archive there as it arrives. A
-binary whose loader the machine lacks, such as one built against a Nix
-store, gets the machine's own loader.
-Each share's JUnit report, log and exit code land in
-`.artifacts/test-partitioned/<time>/share-K/`, and the run fails unless every share passed
-and the shares together ran exactly the tests that an unpartitioned run selects.
-A run that ends, times out or is interrupted stops each remote share's process group,
-with KILL after 30 seconds, and removes the share's directory and lock only once the group
-is gone. When the group survives, the directory and its lock stay and the run names them.
-Arguments after `--` are nextest filters for both the listing and the shares, and
-`--reuse DIR` sends an earlier run's archive again without a build. Doctests do not
-archive, so `mise run test` still runs them.
+- **Host admission:** busy SSH hosts (holding `~/lanes/.heavy.lock`, running a gate unit,
+  load above half their CPUs, or free disk below `TEST_PARTITION_MIN_FREE_GB`, default
+  40 GiB) are skipped. `--transport hc` uses a named terminal; plain SSH runs detached so
+  shares survive dropped connections. Boat shares verify admission, remaining lifetime,
+  and pinned tools without reinstalling toolchains ([ROADMAP.md](ROADMAP.md), item 762).
+- **Path-matched staging and results:** because test binaries embed build paths
+  (`CARGO_MANIFEST_DIR`, `CARGO_BIN_EXE_*`, `CARGO_TARGET_TMPDIR`), each remote machine
+  stages tracked files, `ui/build`, suites, and the archive at the exact same marked
+  absolute path (patching ELF loaders when built against Nix). Results land in
+  `.artifacts/test-partitioned/<time>/share-K/`, and the run fails unless all shares pass
+  and cover the exact unpartitioned test set.
+- **Cleanup and filters:** on finish, timeout, or interrupt, remote process groups get
+  SIGTERM then SIGKILL after 30 s, removing the directory and lock only once gone.
+  Arguments after `--` pass through as nextest filters, `--reuse DIR` reuses a prior
+  archive, and doctests still run through `mise run test`.
 
 ### Access-control matrix
 
-`crates/sparkles-http/tests/router_tests/auth/acl_canary.rs` checks what callers without
-access learn from every route. Each route of `auth::ROUTES` has a row in
-`acl_canary/matrix.rs` that states who may call each method and gives requests that would
-show hidden data, and a route without a row fails `every_route_is_classified`. The requests
-run without credentials and as a reader of another dataset, a reader and a writer of one
-graph, and a reader under triple protections. They run against servers that differ only in
-data that the caller may not see. An answer fails the test when its body or headers contain
-a token of the hidden data, or when the servers answer differently, which finds counts and
-estimates that depend on hidden data. The administrator sends the same reads and has to
-receive the tokens, so a request that reads nothing fails too. A row names the figures that
-a specification makes visible to every reader, such as the bytes that a branch uses on
-disk. Routes that other crates mount are listed as such and are checked to be absent from
-the router of `sparkles-http`.
+`crates/sparkles-http/tests/router_tests/auth/acl_canary.rs` verifies that unauthorized
+callers learn no hidden data from any HTTP route. Every `auth::ROUTES` entry requires a
+row in `acl_canary/matrix.rs` (`every_route_is_classified` fails on missing rows), while
+routes mounted by other crates are verified absent from `sparkles-http`.
+
+Tests run requests anonymously and as cross-dataset, single-graph, and triple-protected
+callers against two servers differing only in hidden data. Any leaked token or response
+difference (catching hidden-data counts or estimates) fails the test, and administrator
+requests must see the tokens so vacuous requests fail too. Explicitly public figures
+(such as branch disk bytes) are declared per row.
 
 ### Conformance suites
 
-`crates/sparkles-core/tests/w3c.rs` runs the W3C SPARQL suites vendored in an Apache
-Jena checkout. It looks for the checkout at `../../apache/jena`, next to this
-repository, or at `SPARKLES_W3C_DIR`. The SHACL suites come from the same checkout, or from
-`SPARKLES_SHACL_TESTS`. Without the checkout, the suites are skipped.
-`scripts/fetch-test-suites.sh DIR` fetches every suite the tests read, at the commits CI
-pins, as shallow sparse checkouts of about 50 MB, and prints the variables that point the
-tests at them (`export $(scripts/fetch-test-suites.sh .artifacts/test-suites)`).
-`mise run test:w3c` runs each suite and each cursor batch size as its own test, and the
-tests run in parallel, since each keeps its own state and prints its summary as one line.
-On a 20-core gate host that took the suite from 433 to 82 seconds, and the plain spill
-matrix from 156 to 66.
+`scripts/fetch-test-suites.sh DIR` fetches pinned shallow sparse checkouts (~50 MB total)
+of all external suites and prints environment exports
+(`export $(scripts/fetch-test-suites.sh .artifacts/test-suites)`).
 
-All of these suites pass: 482/482, 328/328, 157/157 and 269/269 for SPARQL, and 98/98
-and 20/20 for SHACL. The eight SHACL 1.2 list tests pass, and all 32 test pairs of the
-SHACLC suite read to the expected graph and write back to it.
-`crates/sparkles-core/tests/w3c-known-failures.txt` lists known failures and is empty.
-
-The `reference_` tests of `w3c.rs` answer the query evaluation tests with the test-only
-reference evaluator in `crates/sparkles-core/tests/support/reference`, which follows the
-SPARQL algebra literally and shares only the parser with the engine. They compare
-literals by their exact form, numbers by value and ORDER BY results in order, and
-`crates/sparkles-core/tests/w3c-reference-known.txt` lists the tests it answers
-otherwise, which is none. The seeded queries of `tests/query_cursor.rs` take the
-evaluator as their oracle, and the optimizer, index-join and string-filter tests of
-`src/sparql` compare the engine with it as well as with `Optimizations::NONE`. Both go
-through `check.rs` beside the evaluator, which passes no answer that the specification
-forbids and reports a partial, unordered or skipped comparison where it cannot decide. A column of open values,
-such as a SAMPLE or a RAND, is compared only by its place in the rows. A number in a column
-that only computed values bind is compared by datatype and value, and every other term
-exactly. An ordered or sliced answer must be a slice of an order that ORDER BY allows,
-with the sort keys that the evaluator reports. An answer whose rows an open value decides
-is not compared. The evaluator follows Jena where Jena's reading differs from the
-specification's text and the engine follows Jena, and `with_spec_readings(true)` selects
-the text, which the W3C suites take. `SPARKLES_REFERENCE_KEEP_GOING=1` makes the seeded
-queries report every disagreement before they fail, and `SPARKLES_REFERENCE_SKIPS=1` makes
-the seeded queries count their partial, unordered and skipped answers by reason and the
-other tests print each query they do not compare with the evaluator.
-
-`crates/sparkles-core/tests/sparql_diff_proptest.rs` draws random datasets and SELECT
-queries and compares the eager executor, the streaming cursor at three batch sizes and the
-cursor under a small memory budget with spill enabled against the same evaluator. A run
-draws the same 1,000 cases each time. `PROPTEST_CASES=2000` draws that many new cases, which
-suits a longer unattended run. A failing case is shrunk, and the failure prints its dataset
-and query. The store keeps no empty graph, so a `FROM NAMED` clause of a graph without
-quads names no graph for the engine, and the test gives the evaluator that reading.
-
-`mise run test:jsonld` fetches the W3C `json-ld-api` and `json-ld-framing` suites and runs
-their expansion, compaction, flattening, RDF conversion and framing manifests, with positive
-and negative tests, against `sparkles_io::jsonld`. Remote contexts are answered from the
-checkout, so the tests make no network request. Tests of the JSON-LD 1.0 processing mode and
-specification are skipped, since only 1.1 is implemented. Framing tests that ask for the 1.0
-mode run with its two different defaults, except those that use the `@last` embed flag. The remote document and HTML manifests
-are not run, because they test HTTP content negotiation and script extraction, which the
-module does not provide. Each run prints the number of tests passed, failed and skipped.
-`crates/sparkles-io/tests/jsonld-known-failures.txt` lists known failures, and a listed test
-that passes is reported. A run that sets `SPARKLES_JSONLD_SUITES`, as the task does, fails when
-a manifest is missing. The task also stops when the suites cannot be fetched. The batch gate does not run this suite.
-
-The shexTest suite comes from the same Jena checkout (`jena-shex`). Set
-`SPARKLES_SHEX_TESTS` to use an upstream shexTest checkout instead.
-`crates/sparkles-shex/tests/known-failures.txt` lists the tests that fail, with reasons.
-Sparkles passes all 425 syntax, 99 negative-syntax, 14 negative-structure and 418
-representation tests, and reads and writes all 418 ShExR schemas. Of the validation
-tests, 1,062 pass and one is a known failure. The 42 tests that check blank-node labels
-are skipped, because the store does not keep them.
-
-The OWL 2 test cases of the W3C OWL Working Group come from their approved export,
-`all.rdf`, which `scripts/fetch-test-suites.sh` downloads at a pinned checksum and
-`SPARKLES_OWL2_TESTS` names. `mise run test:owl` reads each of the 335 cases with an
-RDF/XML ontology. A case the suite places in OWL 2 DL must read strictly and pass the DL
-check, and a case outside OWL 2 DL must fail it. The EL, QL and RL checks must agree with
-the profiles each case lists, and every ontology in OWL 2 DL must round-trip through
-the forward and reverse mappings. `crates/sparkles-owl/tests/w3c_owl_known.txt` lists 31
-known differences with their reasons. Most are cases that type their entities in the
-OWL 1 way or use anonymous individuals in a profile whose grammar has none.
-
-`mise run test:tck` runs the read scenarios of the openCypher TCK from a checkout that
-`scripts/fetch-test-suites.sh` fetches and `SPARKLES_TCK_DIR` names. The harness builds each
-scenario's graph as RDF, runs the query through `sparkles-cypher` and compares the rows or
-the error. An expected error must have the type that the scenario names and occur in the
-phase that it names, compile time or run time.
-`crates/sparkles-cypher/tests/tck-exclusions.txt` lists the scenarios that
-Sparkles does not pass, each with a reason that `tests/tck.rs` knows. A reason excuses only
-the kind of failure that it explains, so a panic, an engine error or a gap in the harness
-fails the run even for an excluded scenario. An excluded scenario that passes also fails
-the run, which keeps the list exact. The task fails when the fetch fails or the checkout
-holds fewer scenarios than the pinned commit. `SPARKLES_TCK_SUGGEST=1` prints an entry for
-each scenario that fails and is not listed.
-
-`mise run test:bolt` runs the official Neo4j drivers at pinned versions against two debug
-servers, one with TLS, over the `bolt` and `neo4j` address schemes. The versions cover Bolt 5.4,
-5.6 and 5.8. `scripts/bolt-drivers/run.py` downloads the drivers into `.artifacts/bolt-drivers`
-and needs Python, Node.js, Go and a Java development kit. Naming drivers, as in
-`mise run test:bolt python go`, runs only those. The drivers run as separate programs, and nothing
-of them is copied into the repository. `mise run bolt:fuzz` fuzzes the codec and the state
-machine.
-
-`mbx test -p sparkles-reasoner --test w3c_owl2_rl` runs the 70 approved cases that list
-the OWL 2 RL profile against the `owl-rl` profile. It reads `SPARKLES_OWL2_TESTS`, or the
-file that `scripts/fetch-test-suites.sh` writes by default, and is skipped when neither
-exists. Each consistency, inconsistency, positive entailment and negative entailment test
-of a case is one verdict, and each verdict runs with the default closure operators and
-with every rule evaluated as written. The [test roster](../crates/sparkles-reasoner/tests/w3c_owl2_rl.rs)
-expects 97 of 102 verdicts to pass in each mode. Four conclusions contain no
-checkable axiom. The remaining case expects a reflexive property inference
-outside OWL 2 RL. A change to a known outcome fails the test.
-An error of the test, such as a diagnostic check that does
-not finish, fails it whether or not the verdict is listed, and the test pins the number
-of verdicts of each kind in both modes.
+- **W3C SPARQL and SHACL:** `crates/sparkles-core/tests/w3c.rs` reads `../../apache/jena`
+  or `SPARKLES_W3C_DIR` (`SPARKLES_SHACL_TESTS` for SHACL), running each suite and cursor
+  batch size in parallel (cutting full runtime from 433 s to 82 s and plain spill from
+  156 s to 66 s on a 20-core gate host). All suites pass: SPARQL 482/482, 328/328,
+  157/157, and 269/269; SHACL 98/98 and 20/20; 8 SHACL 1.2 list tests; and 32 SHACLC
+  round-trip pairs (`w3c-known-failures.txt` is empty).
+- **Reference evaluator oracle:** `reference_` tests in `w3c.rs`, `tests/query_cursor.rs`,
+  and `src/sparql` optimizer/filter tests compare against the literal algebra reference
+  evaluator in `crates/sparkles-core/tests/support/reference` (`w3c-reference-known.txt`
+  is empty). `check.rs` validates open columns by position, computed numbers by datatype
+  and value, other terms exactly, and ordered slices against allowed sort orders.
+  `with_spec_readings(true)` selects strict W3C readings over Jena differences;
+  `SPARKLES_REFERENCE_KEEP_GOING=1` and `SPARKLES_REFERENCE_SKIPS=1` report all
+  disagreements and skip reasons.
+- **Property-based differential fuzzing:** `sparql_diff_proptest.rs` compares eager,
+  3-batch-size cursor, and low-memory spill cursor modes against the reference evaluator
+  on 1,000 fixed random cases (`PROPTEST_CASES=2000` scales runs), shrinking failures and
+  matching empty-graph `FROM NAMED` semantics.
+- **JSON-LD 1.1 (`mise run test:jsonld`):** runs W3C `json-ld-api` and `json-ld-framing`
+  manifests offline against `sparkles_io::jsonld`, skipping 1.0-only, remote HTTP, and
+  HTML script manifests (`jsonld-known-failures.txt` fails if a listed test passes). Not
+  in the batch gate.
+- **ShEx 2.2 (`mise run test:shex`):** reads `jena-shex` or `SPARKLES_SHEX_TESTS`. Passes
+  425 syntax, 99 negative-syntax, 14 negative-structure, 418 representation, 418 ShExR,
+  and 1,062 validation tests (1 listed in `known-failures.txt`; 42 blank-node label tests
+  skipped).
+- **W3C OWL 2 (`mise run test:owl` and `w3c_owl2_rl`):** reads pinned `all.rdf`
+  (`SPARKLES_OWL2_TESTS`). `test:owl` checks 335 RDF/XML cases for strict DL reads,
+  EL/QL/RL profile checks, and round-trips (`w3c_owl_known.txt` lists 31 OWL 1 / anonymous
+  individual differences). `mbx test -p sparkles-reasoner --test w3c_owl2_rl` runs 70
+  OWL 2 RL cases in both closure and direct-rule modes, pinning 97 of 102 passing verdicts
+  (4 uncheckable conclusions, 1 reflexive inference outside OWL 2 RL).
+- **openCypher TCK and Bolt drivers:** `mise run test:tck` runs read scenarios from
+  `SPARKLES_TCK_DIR`, matching expected error types and phases (`tck-exclusions.txt`
+  excuses only matching reasons and fails if excluded cases pass; `SPARKLES_TCK_SUGGEST=1`
+  suggests new entries). `mise run test:bolt` runs pinned official Neo4j Python, Node.js,
+  Go, and Java drivers (Bolt 5.4, 5.6, 5.8) via `scripts/bolt-drivers/run.py` against
+  plain and TLS debug servers (`mise run bolt:fuzz` fuzzes codec and state machine).
 
 ### Fast parser comparison
 
-`mbx test -p sparkles-io --test fast_parsers_proptest` gives random documents to the fast
-parsers and to the reference parsers, and fails when they disagree. The documents are
-N-Triples, N-Quads, Turtle, TriG and SPARQL results in JSON, TSV and XML, and some hold a
-small defect. The RDF parsers also run on several threads with small chunks, so that a piece
-can start in any part of a document. The test counts the documents that strict mode reads in
-more than one piece and fails when they are too few to say much about the parallel readers.
-SPARQL results in RDF Thrift have no reference parser and are written and read back.
-`PROPTEST_CASES` scales the number of documents from its default of 256, so
-`PROPTEST_CASES=25600` runs a hundred times as many. The test allows a known difference from
-`sparesults` only where the document itself shows it, through an independent check or a
-repaired document on which both sides agree.
+`mbx test -p sparkles-io --test fast_parsers_proptest` feeds random N-Triples, N-Quads,
+Turtle, TriG, and SPARQL JSON/TSV/XML documents (some with small defects) to both the fast
+and reference parsers, failing on disagreement. RDF parsers also run across multiple
+threads on small chunks, asserting that strict mode parses enough multi-piece documents to
+exercise parallel chunking.
+
+SPARQL RDF Thrift has no reference parser and tests via round-trip. Scale from the
+default 256 cases with `PROPTEST_CASES` (for example, `PROPTEST_CASES=25600`); known
+differences from `sparesults` are permitted only when independently verified or matched
+on a repaired document.
 
 ### Feature builds and cited paths
 
@@ -800,59 +603,32 @@ Setting `SPARKLES_BIN` to the absolute path of a built CLI adds a loopback
 
 ### Jena client tests
 
-`mise run test:jena-clients` (`scripts/test-jena-clients.sh`) builds a debug server, starts
-it with a temporary data directory, a kernel-assigned loopback port and
-`--gsp-direct-naming`, and runs
-`testsuite/jena-clients/JenaClients.java` with Java's single-file launcher. The program
-uses Jena's `RDFConnectionRemote`, `RDFConnectionFuseki`, `GSP`, `DSP`, `QueryExecHTTP`
-and `UpdateExecHTTP` with every query send mode, result format and RDF syntax Jena has,
-gzip in both directions, uploads, direct naming and SHACL. It sends patches written by
-Jena's text and binary patch writers to the patch endpoint and compares the result with
-Jena's own application of them. It also makes the admin calls
-Fuseki's clients make, such as creating datasets from forms and assemblers, backups,
-compaction, tasks, statistics, offline datasets and the validators. It prints a line per
-check and exits with the number of failures. Jena and a JDK come from nixpkgs unless
-`JENA_HOME` and `JAVA` name them, `SPARKLES_BIN` picks another server binary, and `PORT`
-another port. The task is not part of `mise run ci`.
+`mise run test:jena-clients` (`scripts/test-jena-clients.sh`) builds a debug server on a
+kernel-assigned loopback port with `--gsp-direct-naming` and runs
+`testsuite/jena-clients/JenaClients.java`. It exercises Jena's `RDFConnectionRemote`,
+`RDFConnectionFuseki`, `GSP`, `DSP`, `QueryExecHTTP`, and `UpdateExecHTTP` across send
+modes, result formats, RDF syntaxes, gzip, uploads, direct naming, SHACL, text/binary RDF
+Patch, and Fuseki admin routes. Set `JENA_HOME`, `JAVA`, `SPARKLES_BIN`, or `PORT` to
+override defaults (not part of `mise run ci`).
 
-The JVM binding's tests compile the same file. `JenaClientsTest` runs its SPARQL and Graph
-Store protocol checks against Jena's Fuseki, first over Jena's in-memory dataset and then
-over a `sparkles:DatasetSparkles` that Fuseki's assembler opens, and fails when Sparkles
-does not pass a check that Jena passes. It also runs the connection checks on an embedded
-`RDFConnection.connect(dataset)` over both. These run with `mise run jvm:test`, so the
-file keeps to Java 17 and to Jena's own classes.
+`JenaClientsTest` in `mise run jvm:test` compiles the same Java 17 file against Fuseki
+(comparing Jena's in-memory dataset with `sparkles:DatasetSparkles`) and an embedded
+`RDFConnection.connect(dataset)`.
 
 ### Browser integration tests
 
-`mise run ui:e2e` builds the formatter's WebAssembly module, the UI with the module and a
-debug server. It starts two `sparkles serve` processes on kernel-assigned loopback
-ports, each with a temporary data directory. The first has a small dataset and an auth configuration
-with users and API tokens. The second runs without auth and allows private outbound
-addresses. The task then runs the Playwright tests in `ui/tests/e2e` in headless Chromium
-and stops the servers. The Pattern pane, the plan's pattern and **Apply to query** in the
-facets of a query have no server fallback, so their tests need the module. Before the
-servers start, the setup looks for the module in the directory that `SPARKLES_UI_DIR`
-names. Without that setting it looks in `ui/build` when the binary is the default debug
-build, and it skips the check for another binary, whose UI it cannot see. It stops with a
-message when the module is missing. `SPARKLES_E2E_NO_WASM=1` skips the check, and the
-tests that need the module still fail without it.
+`mise run ui:e2e` builds the formatter WebAssembly module, UI, and debug server, starts
+two loopback `sparkles serve` instances (one authenticated, one unauthenticated allowing
+private outbound addresses), and runs Playwright (`ui/tests/e2e`) in headless Chromium.
+The Pattern pane, plan pattern, and **Apply to query** facets require the Wasm module
+(checked in `SPARKLES_UI_DIR` or `ui/build`; `SPARKLES_E2E_NO_WASM=1` skips the precheck).
+Use `nix develop -c mise run ui:e2e` for the pinned Chromium, `SPARKLES_BIN` to swap the
+server binary, or `-- -g Pattern` for Playwright filters (not in `mise run ci`; runs as
+the Linux flake `ui-e2e` check).
 
-To test another binary, set `SPARKLES_BIN=path/to/sparkles`. Extra arguments go to
-`playwright test`, as in `mise run ui:e2e -- -g Similar`. The flake's dev shell provides
-a Chromium that matches the pinned `@playwright/test`, so run the task as
-`nix develop -c mise run ui:e2e`. Elsewhere, the task downloads Chromium with
-`playwright install chromium`. The task is not part of `mise run ci`. On Linux, the
-flake runs the same tests as its `ui-e2e` check (see [Nix](#nix)).
-
-`mise run ui:e2e:mock` runs the Playwright tests in `ui/tests/mock` against the mock
-server in `ui/mock`, which covers pages and states that a real server reaches only with
-effort. The mock keeps its state across tests, so the suite runs in one worker and takes
-about eleven minutes. A test that needs a dataset in a known state makes its own, because
-other tests write to the seeded `foaf` dataset and a backup restore replaces its history.
-The Pattern pane, the visual query builder and the facets of a query have no server
-fallback and need the formatter's WebAssembly module. The task builds it with `ui:wasm`
-first, and a direct `pnpm e2e:mock` stops with a message when the module is missing. The
-task is not part of `mise run ci`.
+`mise run ui:e2e:mock` builds `ui:wasm` and runs `ui/tests/mock` sequentially (~11 min)
+against the stateful mock server in `ui/mock` (not in `mise run ci`). Tests requiring a
+clean dataset create their own because other tests mutate `foaf`.
 
 ### Crash tests
 
@@ -917,171 +693,71 @@ free before starting the full matrix.
 
 ### Python bindings
 
-`crates/sparkles-py` builds the `sparkles` Python package
-([USAGE](USAGE.md#python), [spec P01](specs/P01-python-bindings.md)). The crate is its
-own cargo workspace, excluded from the root one, so `mbx build`, `mise run lint` and
-`mise run test` neither compile PyO3 nor need Python. It has its own `Cargo.lock`. When
-the library crates gain a dependency, `py:test`, `py:lint` and `mise run licenses` add it
-to that lock, as cargo does with the root lock, and the changed file is committed with
-the rest. `mise run py:lock` refreshes the lock from the root one, so that both resolve
-the same versions. `py:build`, `licenses:check` and the flake's check use the lock as it
-is and fail while it lacks something the crate needs.
+`crates/sparkles-py` builds the `sparkles` Python package ([USAGE](USAGE.md#python),
+[spec P01](specs/P01-python-bindings.md)) as a standalone Cargo workspace with its own
+`Cargo.lock` so ordinary Rust builds need no Python or PyO3. Refresh its lockfile from the
+root lock with `mise run py:lock` when shared library dependencies change.
 
-`mise run py:test` (`scripts/py-test.sh`) builds the extension with cargo in the root
-`target` directory, so it reuses the workspace's compiled dependencies. It assembles the
-package in `target/py` and runs `crates/sparkles-py/tests` with pytest. The tests include
-mypy's `stubtest`, which checks the `.pyi` stubs against the compiled module, and rdflib
-interoperability tests. `crates/sparkles-py/tests/requirements-test.txt` pins pytest, mypy
-and rdflib, and the wheel workflow's `scripts/py-wheel-test.sh` installs the same versions,
-so both run the same stubtest. The script uses the `python3` on PATH when it has those
-versions, and otherwise installs them into a virtual environment in `target/py-venv`.
-Both scripts set `SPARKLES_PY_TEST_DEPS=required`, which makes a missing mypy or rdflib
-fail the run. Without that variable, as under a bare `pytest`, those tests skip. Extra
-arguments go to pytest, as in `mise run py:test -- -k transaction`.
-
-`test_rdflib_conformance.py` runs rdflib's own store, graph, dataset and SPARQL tests with
-Sparkles as rdflib's default store. The unmodified upstream files are in
-`crates/sparkles-py/tests/rdflib_upstream`, whose
-[README](../crates/sparkles-py/tests/rdflib_upstream/README.md) says what they cover and how
-to update them. `exclusions.py` there names each test that differs, with its reason, and an
-excluded test that starts to pass fails the run.
-
-`py:test` then runs the stub test again on the oldest Python that the package supports,
-which it reads from `requires-python` in `crates/sparkles-py/pyproject.toml`, since the
-stubs can differ there. The extension is built for the stable ABI, so the same build loads
-on that interpreter. `uv` makes the interpreter's virtual environment in
-`target/py-venv-<version>` with the same pinned dependencies, and only `test_stubtest`
-runs in it, which adds a few seconds. The extra arguments do not reach this run. When
-the interpreter on PATH is already the oldest one, it runs the stub test a second time with
-that interpreter and needs no `uv`. Without
-`uv` a plain run prints a warning and goes on. The batch gate sets
-`SPARKLES_PY_OLDEST=required`, and there a missing `uv` fails the run. `mise run py:lint` runs clippy on the crate with its
-default features and with none. Both tasks are part of `mise run ci`. The first run
-compiles the crate and the engine for the Python build, and later runs take seconds.
-
-`mise run py:sdist` writes the source distribution to `target/wheels` with
-`scripts/py-sdist.py`. `maturin sdist` copies the crate and its path dependencies but not
-the vendored crates that the crate's `[patch.crates-io]` names, so the script adds them
-to the archive and points the patches at them. `mise run py:wheel-test -- <wheel or sdist>
-<python>...` installs a package into a fresh virtual environment for each interpreter
-and runs the pytest suite against the installation (`scripts/py-wheel-test.sh`).
+- **Local test suite (`mise run py:test`):** builds the extension into the root `target`,
+  stages the package in `target/py`, and runs pytest (`crates/sparkles-py/tests`),
+  including mypy `stubtest` and upstream `rdflib` conformance tests
+  (`crates/sparkles-py/tests/rdflib_upstream/`; `exclusions.py` fails if an excluded test
+  starts passing). Pinned dependencies come from `requirements-test.txt`
+  (`SPARKLES_PY_TEST_DEPS=required` fails when mypy or rdflib is missing; extra args pass
+  through, as in `mise run py:test -- -k transaction`).
+- **Oldest Python stubtest and lint:** `py:test` re-runs `test_stubtest` against the
+  oldest `requires-python` interpreter via `uv` (`SPARKLES_PY_OLDEST=required` in the
+  batch gate). `mise run py:lint` runs Clippy with default features and with none. Both
+  run in `mise run ci`.
+- **Source distributions and wheel checks:** `mise run py:sdist` (`scripts/py-sdist.py`)
+  bundles vendored `[patch.crates-io]` crates into `target/wheels`. `mise run py:wheel-test -- <wheel or sdist> <python>...`
+  validates installed packages in fresh virtual environments (`scripts/py-wheel-test.sh`).
 
 #### Release workflow
 
-`.github/workflows/python-wheels.yml` runs on pushes to `main` and pull requests that
-touch the bindings or a crate they build on, on `v*` and `py-v*` tags and by hand. Tags and manual
-runs build abi3 wheels with maturin-action for manylinux 2.28 and musllinux 1.2 on x86_64
-and aarch64, macOS and Windows on both architectures, and a source distribution. Pushes and pull
-requests build only the x86_64 manylinux wheel, in the dev profile. The arm64 wheels build
-on arm64 runners, so their tests run natively. Each job installs what it built with `py-wheel-test.sh` and
-runs the tests on CPython 3.10 and 3.14 where the runner has both. The musllinux
-wheels are tested in an Alpine container, and the sdist job builds a wheel from the
-sdist before testing it. Every package is uploaded as an artifact.
-
-The publish job sends the artifacts to PyPI. [Releases](#releases) describes how to
-set it up and run it.
-
-The x86_64 manylinux and musllinux builds can be reproduced locally with Docker in the
-`quay.io/pypa/manylinux_2_28_x86_64` and `musllinux_1_2_x86_64` images, with
-`maturin build --compatibility manylinux_2_28` or `musllinux_1_2`, and the musllinux
-wheel can be built from the sdist. The macOS and aarch64 wheels are built only by the
-workflow.
-`actionlint` checks the workflow file.
+`.github/workflows/python-wheels.yml` runs on `main` pushes and PRs touching the binding
+or its crates (building the x86_64 manylinux dev wheel), and on `v*` / `py-v*` tags or
+manual dispatches (building abi3 wheels for manylinux 2.28, musllinux 1.2, macOS, and
+Windows across x86_64 and aarch64 plus an sdist). Each job tests installed wheels on
+CPython 3.10 and 3.14 (Alpine for musl; wheel-from-sdist for sdist) before publishing
+([Releases](#releases)). Reproduce x86_64 Linux wheels locally with Docker
+(`quay.io/pypa/manylinux_2_28_x86_64` or `musllinux_1_2_x86_64`).
 
 ### JVM bindings
 
-`crates/sparkles-ffi` is the native library of the JVM bindings
-([USAGE](USAGE.md#jvm-apache-jena), [spec P04](specs/P04-jvm-bindings/README.md)). It exports
-the engine through UniFFI 0.32. The library and the `sparkles-ffi-bindgen` generator
-package share a Cargo workspace and a single `Cargo.lock`, so the Kotlin bindings and
-the library's scaffolding use the same UniFFI version. Separate Cargo invocations keep
-the generator's dependencies out of the native library. `mise run jvm:lock` refreshes
-the shared lockfile from the root workspace's lockfile.
+`crates/sparkles-ffi` builds the native JVM library ([USAGE](USAGE.md#jvm-apache-jena),
+[spec P04](specs/P04-jvm-bindings/README.md)) over UniFFI 0.32 alongside
+`sparkles-ffi-bindgen` in one Cargo workspace (`mise run jvm:lock` syncs `Cargo.lock`).
+The library also exports the hand-written C merge-gate ABI (`include/sparkles.h`,
+`src/c_api.rs`; `SPARKLES_C_ABI_VERSION` bumps on breaking changes, verified against
+strict C11 `examples/gate.c`).
 
-The library also exports the C interface of `crates/sparkles-ffi/include/sparkles.h`, which
-is written by hand in `crates/sparkles-ffi/src/c_api.rs`. `SPARKLES_C_ABI_VERSION` rises
-with a change that breaks a compiled caller, such as a changed signature, a reused status
-value or a changed meaning. A new function or status leaves it alone. The crate's tests
-compare the header with the library's functions, statuses and version, and compile
-`crates/sparkles-ffi/examples/gate.c` as strict C11 where `cc` is installed.
-
-`mise run jvm:native` (`scripts/jvm-native.sh`) builds the library in release mode in the
-root `target` directory and writes its generated Kotlin to `target/jvm/uniffi`.
-`jvm:build`, `jvm:test` and `jvm:sample` run Gradle through `scripts/jvm-gradle.sh`, which
-runs the same script first inside the target lease that Gradle then runs in. It holds a
-checkout lock from that build until Gradle exits, so two JVM tasks at once do not
-regenerate the bindings while the other's Gradle reads them. The Gradle build in `jvm/` runs through
-its checked-in wrapper and reads both paths, which the Gradle properties
-`sparkles.nativeLib` and `sparkles.bindings` can change. It compiles the generated code
-on its own, puts the library into the jar under
-`io/github/kclejeune/sparkles/native/<os>-<arch>/` with its SHA-256, and compiles the
-library in explicit API mode with warnings as errors. `mise run jvm:test` runs Jena's
-contract tests from Jena's published test jars, the acceptance examples of the spec, and
-jena-core's JUnit 3 graph suite. `mise run jvm:sample` builds the Java sample with
-`-Xlint:all -Werror` and runs it.
-
-`JVM_PROFILE=dev` selects the development build, which reserves more stack per query
-plan level. Gradle runs its tests with `-Xss4m` for Java threads and
-`RUST_MIN_STACK=4194304` for Rust workers in this profile. These settings keep the
-tests' query and update callbacks on the original thread stacks. HotSpot can refuse
-a JNA callback on a stack segment that the engine allocates for a deeper plan.
-
-The library also exports hand-written JNI entry points for the reads that small requests
-make most often (`crates/sparkles-ffi/src/jni_calls.rs`). The Kotlin side of them is
-`SparklesJni` in `jvm/sparkles-jena/src/ffi/kotlin`. They are in the same library file,
-which `SparklesJni` loads a second time with `System.load` so that the JVM binds them, and
-they work on the objects UniFFI made. Their signatures name the transparent wrappers of
-`crates/sparkles-ffi/src/jni_calls/typed.rs`, which hold every JNI call and refuse a zero
-handle and one with UniFFI's mark of a foreign handle. The `ffiBindings` Gradle task adds
-a helper that borrows an object's handle to every generated class, and it sends the frees
-of read transactions, queries and cursors through JNI. The task fails the build when the
-generated code does not have the shape it expects, as after a UniFFI upgrade. The system
-property `sparkles.jni=false` keeps every call on UniFFI, and a list of `read`,
-`contains`, `count`, `find`, `query` and `write` turns on only those groups. A pattern
-and a write batch cross as the Kotlin writer's own array and its length, and a query's
-later batches return their native time in the same call. A query's bindings resolve their
-cells from the batch when they are read, so a binding that an application keeps holds its
-whole batch and the term table of that time in memory. `mise run jvm:test` runs the
-suite twice, as `test` with the JNI calls and as `testUniffi` without them, and
-`mise run bench:bindings --jvm-opts=-Dsparkles.jni=false` measures the UniFFI calls alone.
-
-The first run starts the JVM with `-Xcheck:jni`, which checks the arguments and the pending
-exceptions of every JNI call. JNA causes about 190,000 reports of its own, so the JVM writes
-them to a file of over 1 GB. The task fails on any report whose innermost Java frame is not a
-native method of JNA, and on any JNI call inside a critical region. It deletes the file
-however the tests end. After a failure it keeps an excerpt in
-`jvm/sparkles-jena/build/tmp/test/jni-check.txt`.
-
-`mise run bench:jena` compares realistic Jena work on Sparkles, TDB2 and Jena's in-memory
-dataset at one and four threads. Its cases are Model and Graph calls, Jena's RDFS
-reasoner, small SPARQL queries, parameterized queries, small updates and Model writes, a
-bulk load and queries through Fuseki. Every arm runs in fresh JVMs in A/B/B/A order, the
-answers are checked first, and the results go to `.artifacts/bench-jena/results` as
-`summary.md` and `raw.json`. An arm is an engine with JVM options, so a system property
-that turns a feature off gives a before arm. `mise run bench:jena-remote --executor
-boat:bx_ID` runs the same comparison on an admitted Boat worker. It builds the bindings
-here, ships them with a Temurin JDK and a standalone CPython, and downloads the results
-to `.artifacts/screen-jena/<time>`.
-
-`./gradlew :sparkles-jena:perfCheck -Pdata=DATA.nt -Pqueries=QUERIES.tsv`, run in `jvm/`,
-times queries through Jena on Sparkles, through the native library alone and on an
-in-memory TDB2 dataset. `mbx run --release --example perf --manifest-path
-crates/sparkles-ffi/Cargo.toml --target-dir target -- DATA.nt QUERIES.tsv 10` times the same
-queries through the Rust API. Each line of `QUERIES.tsv` is a name, a tab and a query.
-
-The build assembles `sparkles-jena`, `sparkles-jena-natives` and a Fuseki bundle,
-`sparkles-jena-all`. Source and Dokka documentation jars accompany the SDK. Native
-resources have SHA-256 checksums; Gradle dependency locks and verification metadata
-pin the release graph. The compatibility workflow uses Java 17/Jena 5.6 and Java
-21/Jena 6.2 while emitting Java 17 SDK class files. Nix builds include the host's native
-library. Ordinary builds and tests do not publish artifacts. [Releases](#releases)
-describes publication to Maven Central.
+- **Build and test tasks:** `mise run jvm:native` (`scripts/jvm-native.sh`) builds the
+  release library into `target` and writes Kotlin bindings to `target/jvm/uniffi`.
+  `jvm:build`, `jvm:test`, and `jvm:sample` run Gradle through `scripts/jvm-gradle.sh`
+  under a shared checkout and target lease (`sparkles.nativeLib` and `sparkles.bindings`
+  override paths). `jvm:test` runs Jena contract tests, spec examples, and jena-core's
+  JUnit 3 graph suite; `jvm:sample` builds and runs the Java sample with `-Xlint:all -Werror`.
+- **Dev profile stack sizing:** `JVM_PROFILE=dev` sets `-Xss4m` and
+  `RUST_MIN_STACK=4194304` so HotSpot JNA callbacks stay on original thread stacks.
+- **Direct JNI fast paths:** `crates/sparkles-ffi/src/jni_calls.rs` (`SparklesJni`)
+  accelerates frequent small calls (`read`, `contains`, `count`, `find`, `query`, `write`)
+  on UniFFI handles, toggled via `-Dsparkles.jni=false` or a comma-separated group list.
+  `mise run jvm:test` runs both `test` (JNI with `-Xcheck:jni`, filtering JNA's own
+  reports and failing on any non-JNA or critical-region defect) and `testUniffi` (UniFFI
+  only).
+- **Benchmarks and packaging:** `mise run bench:jena` (and `bench:jena-remote --executor
+  boat:bx_ID`) compares Sparkles, TDB2, and Jena TIM in fresh A/B/B/A JVMs;
+  `./gradlew :sparkles-jena:perfCheck -Pdata=DATA.nt -Pqueries=QUERIES.tsv` and the Rust
+  `perf` example time targeted TSV queries. Builds produce `sparkles-jena`,
+  `sparkles-jena-natives`, `sparkles-jena-all` (Fuseki bundle), source/Dokka JARs, and
+  SHA-256 checksums across Java 17/Jena 5.6 and Java 21/Jena 6.2 ([Releases](#releases)).
 
 ### JavaScript bindings
 
-`crates/sparkles-node` is a separate Cargo workspace with its own lockfile. The
-`js/` pnpm workspace contains `@sparkles-db/common`, `@sparkles-db/engine` and
-`@sparkles-db/client`. Node 24 is pinned for these tasks.
+`crates/sparkles-node` has its own Cargo workspace and lockfile (`mise run node:lock`),
+paired with the `js/` pnpm workspace (`@sparkles-db/common`, `@sparkles-db/engine`,
+`@sparkles-db/client`) pinned to Node 24.
 
 ```sh
 pnpm --dir js install --frozen-lockfile
@@ -1096,29 +772,13 @@ mise run node:client:check  # verify generated types are current
 mise run node:fmt:check
 ```
 
-`scripts/node-native.sh` builds into the root `target` directory and stages the host
-addon under `js/engine/native`. Its default is release mode; `NODE_PROFILE=dev` uses
-the debug build. `SPARKLES_NODE_NATIVE` selects an explicit addon path. The package
-loader also resolves a platform-specific npm package. Generated addons and package
-archives are ignored by Git. `mise run node:lock` refreshes the native lockfile.
-
-The runtime suite checks transactions, cancellation, worker cleanup, streams, RDF/JS
-terms and adapters. It also runs the test suites that `@rdfjs/data-model` and
-`@rdfjs/dataset` publish, on the term factory and on the engine's dataset. The second suite is
-synchronous, so a worker thread runs the engine for it. RDF/JS publishes no suite for the
-`Source`, `Sink` and `Store` interfaces, and `rdfjs-store.test.mjs` checks them against the
-specification. Packed-package checks install concrete archives into a fresh
-project and compile a consumer of their published declarations. The remote client has
-protocol and streaming-parser tests, and its generated administrative types are
-checked against the OpenAPI document. The release workflow builds the native target
-matrix and runs runtime checks. [Releases](#releases) describes publication to npm.
-
-The `*.property.test.mjs` files under `js/client/test` and `js/engine/test` make random
-sequences of calls with `@anomaly/tear` and check them against a model. Their seed is fixed.
-`PBT_SEED` and `PBT_MAX_RUNS` choose other sequences, and `PBT_REPLAY` repeats a failure
-from the token in its report. Most engine properties run on
-`js/engine/test/fixtures/memory-addon.cjs`, a stand-in for the native addon in JavaScript,
-so they need the TypeScript build alone.
+`scripts/node-native.sh` stages the host release addon in `js/engine/native`
+(`NODE_PROFILE=dev` for debug; `SPARKLES_NODE_NATIVE` overrides the path). Tests cover
+transactions, cancellation, streams, `@rdfjs/data-model` and `@rdfjs/dataset` suites
+(via worker thread), `rdfjs-store.test.mjs`, packed-archive installation, remote client
+OpenAPI types, and `@anomaly/tear` property tests (`*.property.test.mjs`, tunable via
+`PBT_SEED`, `PBT_MAX_RUNS`, `PBT_REPLAY`, mostly running on `memory-addon.cjs`). See
+[Releases](#releases) for npm publication.
 
 ## Rust HTTP client models
 
@@ -1191,248 +851,128 @@ cold-recovery checks before it moves to the next process.
 
 ### Campaign report
 
-`scripts/bench-indexed-report.py` summarizes finished campaigns of that harness. For
-every scenario it prints the median and range of each metric with the ordinary writer and
-with grouping, the ratio of the two medians, and the ratio between neighbouring processes
-of each ABBA block. For the serial and writer scenarios it also prints the mean time of a
-commit synchronization, read from each process's server counters. For the serial
-scenarios it prints the engine overhead, which is the mean request latency less that
-synchronization time. A drive whose flush latency changes between processes moves the
-synchronization column, and the overhead column shows whether the two writers still
-differ once that change is taken out. The pass and fail marks come from the harness's
-own `gate-summary.json`, which keeps the verdicts as first written. The report also
-judges the serial and four-writer throughput thresholds on the ratios between
-neighbouring processes, as X09 section 17.9 defines them, and prints those verdicts on
-separate lines.
+`scripts/bench-indexed-report.py` summarizes finished campaigns by printing the median and
+range for each metric under ordinary and grouped writers, their median ratio, and
+adjacent-process ABBA ratios.
+
+For serial and writer scenarios, the report also prints mean commit synchronization time
+from server counters; for serial scenarios, it adds engine overhead (mean request latency
+minus sync time) to separate engine changes from drive flush jitter. Pass/fail verdicts
+come from the harness's `gate-summary.json`, alongside X09 section 17.9 serial and
+four-writer adjacent-ratio checks.
 
 ## Batch gate
 
-`mise run premerge` and `scripts/premerge.sh` run the same ten checks before the batch
-gate. Two checks run at a time by default. The command
-`mise run premerge --jobs 3 client-ts client-rust doc-paths` runs three checks together.
-Each check writes a log under `.artifacts/premerge/`. A failed prerequisite stops its own check while the
-independent checks continue. The managed target stays leased until the graph exits.
+### Premerge checks
 
-Premerge checks that the TypeScript and Rust clients match `docs/openapi.json`, that
-the Cargo.lock files of the Python, Node.js and JVM binding workspaces resolve as they are,
-that every planned Python binding in `crates/sparkles/bindings.toml` is on the parity
-test's deferred list and no deferred key is stale, and that the third-party licence files
-match the Cargo locks. It evaluates Nix pins when Nix is installed and runs the
-documentation and script tests. The Rust notice check needs no UI build. The separate
-`licenses:ui:check` compares the built bundle with its checked-in notice. Each failure
-names its fix. Even for a subset, `--fix` regenerates the clients, lock files and
-licence files in order before any check starts and lists the files to commit. If a
-generator fails, premerge reports the failed repair and stops before the checks.
+`mise run premerge` (`scripts/premerge.sh`) runs ten fast checks before the batch gate
+(two in parallel by default; e.g., `mise run premerge --jobs 3 client-ts client-rust doc-paths`),
+logging under `.artifacts/premerge/` and holding the managed-target lease until exit.
 
-The batch gate before a push runs `scripts/ci.sh --jobs 1`, `test:w3c`, `test:shacl`,
-`test:shex` and the plain and encrypted spill matrices on the build hosts rather than the
-laptop, each only when the batch's changes call for it, as
-[Checks a batch selects](#checks-a-batch-selects) describes. The nightly gate runs all of
-them with `--force` on `origin/main`. `scripts/gate/gate.sh <rev>` pushes the commit to the
-host's bare repository `~/gate/repo.git`, starts the run and waits for it. On the host each run is a
-systemd user unit `gate-<name>` in the detached worktree `~/gate/wt-<name>`, where the name
-is the first eight hex digits of the commit. The unit holds `~/gate/.lock`, which is the
-same file as `~/lanes/.heavy.lock`, so gates and the heavy work of lanes on that host take
-turns. Its memory cap is the smaller of 24 GiB and the host's RAM less 2 GiB, with 2 GiB of
-swap. On a Boat worker the cap is the 12 GiB job that qualification admits, as
-[remote executors](REMOTE-EXECUTORS.md) describes, and the worker's user slice allows no
-swap. A passing run removes its worktree, and a failing one keeps the sources and drops the
-build directories.
+Premerge verifies TypeScript and Rust generated clients against `docs/openapi.json`,
+Python/Node/JVM binding lockfiles, P06 parity deferred lists in
+`crates/sparkles/bindings.toml`, Rust third-party license notices (`licenses:ui:check`
+separately checks the built UI bundle), Nix pins (when installed), documentation checks,
+and script tests. Pass `--fix` to regenerate clients, lockfiles, and notices in order
+before checking.
 
-The CI half retains its task logs and summary in `ci-receipts` under the gate output
-before cleanup. While its original managed-target lease is held, the normal Rust `test`
-task also copies the actual nextest XML into
-`ci-receipts/junit/test/<profile>/junit.xml`, together with the target's adjacent MBX
-metadata when present. The versioned `junit/manifest.json` records the capture source,
-selection, profile, original task exit and hashes of the copied bytes. Failed tests keep
-their actual report. A report unchanged since the task started has unproven generation;
-its presence does not show that the cached task executed again. This retains the primary
-normal test report, rather than every intermediate report from the feature matrix.
+### Remote gate execution and evidence
 
-`ci.exit` keeps the original CI result. The separate `ci-receipts.exit` fails if a
-selected Rust task has no retained report or evidence cannot be copied and verified.
-Not-selected tasks, tasks that never started and selections with no Rust packages are
-recorded separately. No replacement XML is generated for a missing report. Compiler
-cache directories are not a store for validation evidence.
+Before pushing, `scripts/gate/gate.sh <rev>` runs selected checks (`scripts/ci.sh --jobs 1`,
+`test:w3c`, `test:shacl`, `test:shex`, and plain/encrypted spill matrices; see
+[Checks a batch selects](#checks-a-batch-selects)) on build hosts instead of the local
+workstation. Each run pushes `<rev>` to `~/gate/repo.git` and starts systemd user unit
+`gate-<short8>` in `~/gate/wt-<short8>` under `~/gate/.lock` (shared with
+`~/lanes/.heavy.lock`), capped at `min(24 GiB, RAM - 2 GiB)` with 2 GiB swap on SSH hosts
+or 12 GiB (no swap) on Boat ([remote executors](REMOTE-EXECUTORS.md)). Passing runs
+remove their worktree; failures keep sources and drop build directories.
 
-For older revisions that reuse a passing Rust test task, its replayed log names the gate run that
-produced the report and gives the hash of that run's JUnit manifest. The current
-manifest records the same reference. The `ci-receipts` step verifies the source
-manifest, its passing test result and the hashes of its retained files on the CI host.
-At least one report must have been created or changed during the source test task.
-The check looks in archived output if the gate name has since been used again. A missing
-or changed source still fails evidence retention even when the cached task passes.
-The gate does not rerun that task automatically. Use `gate.sh --full <rev>` to run
-the checks again if a cached pass has an invalid origin. An error while recording the
-origin fails the gate's test task before mise caches a pass. Custom gate run names
-must start with a letter, digit, underscore or hyphen for JUnit origin recording.
-
-`scripts/ci.sh` runs on the primary host, which is `GATE_PRIMARY` or the first gate host.
-When the batch needs a conformance step, the steps run on a second gate host for the same
-commit, the first one that is free: its heavy lock is free, it runs no gate unit and it has
-the disk for a conformance half. The conformance half takes about 18 minutes and the ci
-half about 45, so the gate's critical path is the ci half alone. With no free host the
-conformance steps run on the primary host after ci, and `--helper H` names a helper to
-queue on whether or not it is free. Each host keeps its own lock, mbx cache and queue. The
-gate hosts cannot reach each other over ssh, so the laptop merges the halves when it
-waits, fetches or prints the status. The merged directory has one `steps.txt` that names
-the host of each step and one `gate.exit` that is 0 only when both halves pass. A fetch
-after both halves finish also copies the merged files back into the primary host's
-`~/gate/out/<name>/`. When an SSH helper cannot be reached at the start, the primary host runs
-every step in sequence and its `progress.log` records the fallback. An explicitly
-selected Boat helper fails closed without crossing providers, and an uncertain start
-keeps its recorded intent for reconciliation.
+- **Retained CI receipts:** before cleanup, the CI half copies task logs, summary, and
+  (under its managed-target lease) nextest JUnit XML plus adjacent MBX metadata into
+  `ci-receipts/junit/test/<profile>/junit.xml` with hashes in `junit/manifest.json`.
+  `ci-receipts.exit` fails if any selected Rust task lacks verified fresh or traceable
+  origin evidence (`gate.sh --full <rev>` forces fresh runs; custom run names must start
+  with an alphanumeric, underscore, or hyphen).
+- **Split CI and conformance halves:** `scripts/ci.sh` (~45 min) runs on the primary host
+  (`GATE_PRIMARY` or first gate host) while conformance steps (~18 min) dispatch to the
+  first idle helper host (`--helper H` forces a helper; `--helper none` disables split).
+  The coordinator merges both halves into one `steps.txt` and `gate.exit`, falling back
+  to sequential execution on unreachable SSH helpers (explicit Boat helpers fail closed).
 
 | Invocation | Effect |
 |---|---|
-| `gate.sh <rev>` | Pushes and starts the gate, waits for it, fetches the merged results and exits with the gate's code. |
-| `gate.sh --no-wait <rev>` | Pushes and starts the gate, then returns, for agents with bounded waits. |
-| `gate.sh --status <rev>` | Prints each half's progress, steps and last memory sample. The last line is `active` while either half runs. |
-| `gate.sh --fetch <rev>` | Copies and merges the results into `.artifacts/gates/main-gate-<name>-<host>/` of the main checkout. |
-| `gate.sh --hosts` | Prints each host's lock state, number of gate units and free GiB, and whether that meets the disk floor of a whole gate or of a conformance half. |
-| `gate.sh --host wally <rev>` | Runs ci on wally, with the conformance half on a free configured helper. |
-| `gate.sh --host wally --helper none <rev>` | Runs the whole gate on one host. |
-| `gate.sh --base origin/main~3 <rev>` | Selects the checks from the changes since the merge base of `origin/main~3` and the commit. The default base is `GATE_BASE` or `origin/main`. |
-| `gate.sh --host wally --link-only <rev>` | Runs only the server artifact link check on the named host, which needs podman. |
-| `gate.sh --full <rev>` | Runs every check with `--force` and no selection, as the nightly gate does. |
-| `gate.sh --cargo-jobs 6 <rev>` | Sets `CARGO_BUILD_JOBS` to 6 on every host of the run. |
-| `gate.sh --auto <rev>` | Splits when both hosts are idle and otherwise runs the whole gate on the idle host that has the disk for it. With no idle host it puts ci on the shortest queue and splits only onto a helper whose queue is no longer. |
-| `gate.sh --jobs 2 --tag j2 <rev>` | Passes `--jobs 2` to `scripts/ci.sh` and names the run `<short>-j2`, so it can run beside a default run of the same commit. |
+| `gate.sh <rev>` | Pushes and starts the gate, waits, fetches merged results, and exits with the gate code. |
+| `gate.sh --no-wait <rev>` | Pushes and starts the gate, then returns for bounded waits. |
+| `gate.sh --status <rev>` | Prints each half's progress, steps, and last memory sample (`active` while running). |
+| `gate.sh --fetch <rev>` | Copies and merges results into `.artifacts/gates/main-gate-<name>-<host>/`. |
+| `gate.sh --hosts` | Prints lock state, gate units, free GiB, and disk-floor status for each host. |
+| `gate.sh --host <host> <rev>` | Runs ci on the named host, with the conformance half on a free configured helper. |
+| `gate.sh --host <host> --helper none <rev>` | Runs the whole gate on one host. |
+| `gate.sh --base origin/main~3 <rev>` | Selects checks from changes since the merge base of `origin/main~3` and `<rev>` (default `GATE_BASE` or `origin/main`). |
+| `gate.sh --host <host> --link-only <rev>` | Runs only the server artifact link check on the named host (requires podman). |
+| `gate.sh --full <rev>` | Runs every check with `--force` and no selection, matching the nightly gate. |
+| `gate.sh --cargo-jobs 6 <rev>` | Sets `CARGO_BUILD_JOBS=6` on every host of the run. |
+| `gate.sh --auto <rev>` | Splits when two hosts are idle, otherwise picks an idle host with disk or shortest queue. |
+| `gate.sh --jobs 2 --tag j2 <rev>` | Passes `--jobs 2` to `scripts/ci.sh` and tags the run `<short>-j2` (also used with `--status` and `--fetch`). |
 
-The tag also applies to `--status` and `--fetch`. `GATE_HELPER=none` turns the split off,
-`GATE_HELPER=<host>` always splits onto that host, and a `GATE_HELPER` that does not
-resolve exercises the unreachable-host fallback.
-`GATE_PRIMARY` changes the default primary host. The results directory names the host that
-ran the ci half. A gate that the older driver started has no record on the laptop, so the
-status and fetch look for its out directory on each gate host and use the newest.
-`~/.local/bin/wally-gate.sh` on the laptop is a wrapper that runs this script from the main
-checkout, so older invocations keep working.
+### Host placement, setup, disk floors, and build jobs
 
-Atlas and Forge are identical machines reserved for benchmark work. Forge is the
-canonical benchmark host and runs no gates, builds or tests. Atlas can take a gate only
-as an explicitly permitted quiet migration fallback, with no benchmark using or reserved
-on it. Prefer local build hosts and Boat overflow for other work.
-
-`SPARKLES_BENCH_HOST` names the canonical benchmark host and defaults to forge. The
-driver drops that host from `GATE_HOSTS`, whose built-in default is wally, and refuses
-it even when `--host` names it. The default helper is the first gate
-host other than the primary. Settings may also be lines in
-`~/.config/sparkles/gate.env`, and the environment takes precedence over that file.
-The driver's configurable host list does not override the placement policy. Keep Forge
-excluded and check Atlas reservations before admitting a gate.
-
-The driver installs `scripts/gate/remote/gate-start.sh` and `gate-inner.sh` on each host
-under `~/gate/bin/v-<hash>/`, named by the hash of their contents. A new version therefore
-never rewrites a script that a queued or running gate is reading. The host also needs
-`~/gate/suites` with the conformance suites, `~/gate/conformance.env` and the pytest venv
-`~/gate/py-venv`. `scripts/gate/setup-host.sh <host>` creates them, copies the suites from
-wally through the laptop and checks linger, mbx and free disk.
-
-Every gate enforces a disk floor — 110 GiB by default (the room a cold workspace build
-needs on a Boat worker), configurable via `GATE_NEED_CI_GB`, `GATE_NEED_CONF_GB` and
-`GATE_BOAT_MIN_FREE_GIB`. Before starting, the driver checks free space under each host's
-home directory and warns without collecting (another job or benchmark may hold the host).
-Under the heavy lock before building, an SSH host runs `mbx gc` with `gc.min_free_size`
-raised to the floor and a Boat worker runs its disk cleanup; if still short, the gate
-exits 4 with `disk-below-floor` in `outcome` (`outcome-conf` for the conformance half, and
-a merged exit 4 if every failed half hit the floor). SSH gates still create their worktree
-before acquiring the heavy lock ([ROADMAP.md](ROADMAP.md), item 762).
-
-For scheduling without collecting, `--auto` and helper selection count a host as having
-room at `GATE_MIN_FREE_GB` (40 GiB) for a whole gate and `GATE_MIN_FREE_HALF_GB` (20 GiB)
-for a conformance half. `gate.sh --hosts` reports `room-for-whole` / `room-for-half` or
-`whole-after-gc` / `half-after-gc`; hosts that need GC on each start evict more cache
-between gates.
-
-Each run sets `CARGO_BUILD_JOBS` from its host's gate memory cap, the cap in GiB less one,
-halved, between 2 and 8. That gives 5 jobs at a Boat worker's 12 GiB cap, 6 jobs on a host
-with 15 GiB of RAM and a 13 GiB cap, and 8 jobs on a host with a 24 GiB cap. A Rust test build at 4 jobs peaked at about 9 GiB of
-process memory, and one at 8 jobs ran the ci half about 18% faster than at 4 on a host with
-a 24 GiB cap. `--cargo-jobs N` sets the jobs for every host of a run.
-`GATE_CARGO_JOBS_HOSTS`, a space-separated list such as `hostA=6 hostB=8` in the
-environment or the configuration file, sets them per host, and `GATE_CARGO_JOBS` sets them
-for the hosts that list leaves out. The value is recorded in `progress.log`.
+- **Benchmark host isolation:** two identical Intel Core i5-13500 hosts are reserved for
+  benchmark work. The reference benchmark host (`SPARKLES_BENCH_HOST`) runs no gates,
+  builds, or tests and is always excluded and refused by `gate.sh`. A secondary Intel
+  Core i5-13500 benchmark host accepts a gate only as an explicitly permitted quiet
+  migration fallback when unreserved; prefer local build hosts (`GATE_HOSTS`, defaulting
+  to the configured local build/gate host) and Boat overflow. Settings can live in
+  `~/.config/sparkles/gate.env` (environment variables override).
+- **Remote script versioning and setup:** `gate.sh` installs `gate-start.sh` and
+  `gate-inner.sh` under `~/gate/bin/v-<hash>/` so running gates are never overwritten.
+  `scripts/gate/setup-host.sh <host>` prepares `~/gate/suites`, `~/gate/conformance.env`,
+  and `~/gate/py-venv` (copying suites from the primary gate host through the coordinator
+  host) and verifies linger, `mbx`, and disk space.
+- **Disk floors:** every gate enforces a 110 GiB floor (`GATE_NEED_CI_GB`,
+  `GATE_NEED_CONF_GB`, `GATE_BOAT_MIN_FREE_GIB`), running `mbx gc` (SSH) or disk cleanup
+  (Boat) under the heavy lock and exiting 4 (`disk-below-floor`) if still short.
+  Scheduling without GC uses `GATE_MIN_FREE_GB` (40 GiB whole) and `GATE_MIN_FREE_HALF_GB`
+  (20 GiB conformance half); `gate.sh --hosts` reports `room-for-*` or `*-after-gc`.
+- **Compile concurrency:** `CARGO_BUILD_JOBS` scales as `(cap_GiB - 1) / 2` clamped to
+  `2..=8` (5 jobs at Boat's 12 GiB cap, 6 at 13 GiB, 8 at 24 GiB), overridable via
+  `--cargo-jobs`, `GATE_CARGO_JOBS_HOSTS` (`hostA=6 hostB=8`), or `GATE_CARGO_JOBS`.
 
 ### Reruns of failed tests
 
-When the ci step of a gate fails, `scripts/gate/remote/test_retry.py` reruns each failed
-Rust test once, alone, before the conformance steps start, and the gate passes if every
-rerun passes. It does so only when the evidence shows that the failure belongs to a few
-tests and to nothing else. The ci step must have run to its end. Its exit must be 1,
-which is `scripts/ci.sh`'s own failure exit, its log must end with `CI failed: test`,
-and the retained `summary.txt` must list exactly the tasks that the gate selected, each
-in a final state that agrees with its state file. A ci step that was killed, stopped or
-interrupted, or that left a task waiting, running or skipped, is never forgiven. Every
-other ci task and the shared prerequisites must have passed. The retained JUnit manifest
-must record a fresh report of the failed `test` task for the gate's commit, and
-nextest's final summary must be complete, with its failed and timed-out counts equal to
-the failures in the report. The worktree must still be at the gate's commit with no
-tracked change and no untracked file outside git's ignore rules, both before the reruns
-and after them. There must be between 1 and `GATE_RETRY_MAX_FAILURES` failures, 8 by
-default, which is above the largest number that recent gates recorded for a
-load-sensitive failure and far below a real breakage.
+When a gate's `ci` step exits 1 with `CI failed: test`, `scripts/gate/remote/test_retry.py`
+reruns each failed Rust test once, alone, before conformance starts, forgiving the CI step
+only when every rerun passes.
 
-Each test runs with `mbx nextest run --no-capture --retries 0` and an exact binary and
-test filter, under one lease on the managed target, within `GATE_RETRY_SECONDS` in all,
-2400 by default, and at most 900 seconds each. Each rerun gets a new empty `TMPDIR`, and
-`target/tmp`, which tests reach as `CARGO_TARGET_TMPDIR`, is emptied before it, so
-scratch that the failed run left behind cannot make the rerun pass. Other ignored paths
-in the worktree and state outside it, such as a service the test talks to, are not
-reset, so a test that depends on such state can still be forgiven. Each command runs in
-its own session. When it runs out of time, or the gate stops the helper, every process
-left in that session gets SIGTERM and then SIGKILL after 20 seconds, which also reaches
-the test processes that nextest puts in their own process groups. A rerun passes only
-when its own JUnit report lists exactly that test as passed and its log shows no
-workspace crate compiled. A failed nextest run ends the `test` task before its doctests,
-so the doctests of the task's packages run next. When all of these pass, the run writes
-`ci.forgiven`, with one line for each flaky test, and `steps.txt` gets a `FLAKY` line
-under the ci step.
-
-`ci.exit` keeps the original result, and the gate's verdict skips it only when
-`ci.forgiven` exists and `test-retry.exit` is 0. Any other outcome, including a rerun
-that fails, times out or matches no test, leaves the ci step failed. `test-retry.txt`
-gives the reason and the outcome of each rerun, and `test-retry/` holds each rerun's log
-and JUnit report beside the first run's evidence in `ci-receipts`. The nightly gate uses
-the same rule. A test that the gate forgave belongs on the list of
-[known flaky tests](#known-flaky-tests) once it recurs.
+- **Strict eligibility:** `ci.sh` must have finished cleanly (not killed or interrupted)
+  with every other task passing, a fresh JUnit report matching nextest's failure and
+  timeout totals, a clean worktree before and after reruns, and `1` to
+  `GATE_RETRY_MAX_FAILURES` (default 8) failed tests.
+- **Isolated reruns:** each test runs alone via `mbx nextest run --no-capture --retries 0`
+  under the managed-target lease with fresh `TMPDIR` and emptied `target/tmp`
+  (`GATE_RETRY_SECONDS` total, default 2,400 s; 900 s per test; SIGTERM/SIGKILL after
+  20 s), requiring a passing JUnit report with zero crate recompilation, followed by
+  package doctests.
+- **Verdict and evidence:** full passage writes `ci.forgiven` (listing flaky tests) and
+  marks `FLAKY` in `steps.txt`; `ci.exit` keeps the original status, and `test-retry.txt`
+  plus `test-retry/` keep full logs and JUnit reports. Recurring forgiven tests belong
+  under [known flaky tests](#known-flaky-tests).
 
 ### Timing cohort
 
-Some tests assert a wall-clock bound, such as a lock held for under 5 ms while writes run
-or an answer within 4 s, and other work on a loaded gate host breaks those bounds without
-any change to the code. They form the `host-timing` test group of `.config/nextest.toml`,
-where one override names each test exactly. The batch gate sets
-`SPARKLES_TEST_EXCLUDE_GROUP=host-timing` for its ci step, and `scripts/changed-crates.py`
-then adds `!group(host-timing)` to the one filter that the `test` task passes to nextest,
-so the group leaves the gate's pass/fail run, the nightly gate's included.
-Lane CI, GitHub's CI and every other run of `mise run test` still run these tests.
+Wall-clock-sensitive tests belong to the `host-timing` group in `.config/nextest.toml`
+and are excluded from batch and nightly gate CI (`SPARKLES_TEST_EXCLUDE_GROUP=host-timing`,
+adding `!group(host-timing)` via `scripts/changed-crates.py`), while lane CI, GitHub CI,
+and `mise run test` still execute them.
 
-The group runs after the gate with `mise run test:timing-cohort`, alone and one test at a
-time, on one dedicated worker that runs no other job. `scripts/timing-cohort.py check`
-compares each test's time with the worker's thresholds and reports a test that failed,
-timed out or ran past its threshold. It also reports a test that the group selects and
-the report lacks, lists twice or marks skipped, a qualified test that the group no longer
-selects, and a nextest run that ended badly with no failing test, since each of these
-means that a test the gate leaves out did not run. A regression writes `regression.md`
-with a roadmap row for a fix-forward item, and it does not block the push.
-
-Each run records its identity in `run.json`, which carries a version. The identity holds
-a unique run ID, the commit, the worker, the compiler, the build configuration, nextest's
-exit status and the tests that the group selected. The build configuration covers the
-Boxington version, each environment override of Cargo's and the compiler's flags and
-profiles, such as `CARGO_ENCODED_RUSTFLAGS` and `CARGO_PROFILE_*`, the manifest's profiles
-and a hash of each Cargo configuration file that applies. `SPARKLES_TIMING_WORKER` names the
-worker, such as `boat:bx_ID`, and defaults to the host name. The thresholds come from
-three or more runs at `origin/main` on the idle worker with
-`scripts/timing-cohort.py qualify RUN RUN RUN --out FILE`, which sets each test's
-threshold to its slowest time plus three times the spread of the runs, and to at least
-1.5 times the slowest. Qualification refuses a run directory given twice, a repeated run
-ID, runs from more than one commit, worker or build configuration, and a run that does
-not report each selected test exactly once with a pass. The thresholds file keeps the
-accepted runs' identities, and a check of a run from another worker or build
-configuration exits 2 and asks for a new qualification. `SPARKLES_TIMING_THRESHOLDS` or
-`--thresholds` names that file. Each run's results go to
-`.artifacts/timing-cohort/<time>-<commit>/`.
+`mise run test:timing-cohort` runs the group serially after the gate on one dedicated
+idle worker (`SPARKLES_TIMING_WORKER`, e.g., `boat:bx_ID`, defaulting to hostname).
+`scripts/timing-cohort.py check` compares timings against qualified thresholds
+(`SPARKLES_TIMING_THRESHOLDS` or `--thresholds`) and writes a fix-forward `regression.md`
+row on failure without blocking push. Qualify thresholds from 3+ `origin/main` runs via
+`scripts/timing-cohort.py qualify RUN RUN RUN --out FILE` (`max(slowest + 3 * spread, 1.5 * slowest)`),
+pinned to worker, Boxington version, Cargo flags, profiles, and config hashes in
+`run.json` (results under `.artifacts/timing-cohort/<time>-<commit>/`).
 
 ### Checks a batch selects
 
@@ -1457,16 +997,15 @@ and the commit to the checks it calls for, and writes the choice and its reasons
 | `Cargo.toml`, the toolchain, `.config/`, `vendor/`, `scripts/ci.sh`, `scripts/gate/` and the other CI scripts | Everything. |
 | A file that no rule covers, or no changed file | Everything. |
 
-The run then calls `scripts/ci.sh` without `--force`, with the chosen tasks and with
-`--changed` when the packages are not the whole workspace. The conformance steps
-that the selection leaves out appear in `steps.txt` as skipped. A commit without
-`select-checks.py`, or a run without a base, runs every check without `--force`. The Rust
-tests of the ci half also run the W3C, SHACL and ShEx suites whenever their packages are
-chosen, since the gate sets the suites' directories, so the conformance steps add the
-per-suite summaries and the spill matrices. The laptop runs the same selection on the
-changed paths to decide whether to start a conformance half at all. The selection covers
-a batch's direct effects. The nightly gate covers what it leaves out, such as a server
-change that a binding's tests would notice.
+The run invokes `scripts/ci.sh` without `--force` using the selected tasks (adding
+`--changed` for partial workspace selections) and marks omitted conformance steps as
+skipped in `steps.txt`. Commits without `select-checks.py` or runs without a base run
+every check.
+
+When Rust packages are selected, the CI half runs W3C, SHACL, and ShEx suites directly,
+so conformance steps add per-suite summaries and spill matrices. The coordinator runs the
+same selector to decide whether to launch a conformance half; the nightly gate covers
+cross-cutting effects omitted by batch selection.
 
 `python3 scripts/gate/select-checks.py --base origin/main` prints the selection for the
 checkout's `HEAD`, and `gate.sh --dry-run <rev>` prints whether the batch needs the
@@ -1483,91 +1022,42 @@ The rule reads the changed paths, not the selected packages, because a change to
 crate selects sparkles-core's dependents, the server among them, through the dependency
 graph without touching query execution.
 
-The screen is skipped only when every changed file is one that cannot reach the server's
-query path or the screen. These are documentation, the GitHub workflows, deployment and
-Nix files, the test suites' data, the JavaScript and JVM packages, the CI, gate, binding,
-licence and release scripts with the script tests, the tests, benchmarks, examples and
-fuzz targets at the top of any crate, the unit-test files inside a crate's `src`, and the OWL,
-SHACL, SHACLC, ShEx, client, office import, memory import, browser formatter and binding
-crates. Any other file runs the screen. That includes the query engine, the server and
-every other crate it links, every crate's `Cargo.toml` and `build.rs`, since a manifest
-can turn on a feature of a dependency the server shares, `Cargo.lock`, the toolchain, `mise.toml`,
-`vendor/`, the UI and the OpenAPI files that the server embeds, the scripts that build
-and time the screen, a file that no rule names, and an empty change. `--full` runs it.
+The screen is skipped only when every changed file cannot affect the server's query path
+or screen scripts:
+
+- **Skipped paths:** documentation, GitHub workflows, deployment and Nix files, test-suite
+  data, JavaScript and JVM packages, CI/gate/binding/license/release scripts and script
+  tests, crate-level tests/benchmarks/examples/fuzz targets, in-`src` unit-test files, and
+  the OWL, SHACL, SHACLC, ShEx, client, office-import, memory-import, browser-formatter,
+  and binding crates.
+- **Screen-triggering paths:** the query engine, the server and linked crates, any
+  `Cargo.toml` or `build.rs`, `Cargo.lock`, toolchain files, `mise.toml`, `vendor/`,
+  embedded UI and OpenAPI files, screen build/timing scripts, unmapped files, empty diffs,
+  and `--full` runs.
 
 ### Nightly gate
 
-`scripts/gate/nightly.sh` runs the gate on `origin/main` with `--full`, which runs every
-check with `--force` and no selection, on the hosts that `gate.sh --auto` finds idle. It
-fetches `origin` first and does nothing when the commit is the last one that passed.
-`scripts/gate/nightly.sh --install` installs a systemd user timer on the laptop that runs it
-every night at `GATE_NIGHTLY_AT` (default `*-*-* 02:30:00`, a systemd `OnCalendar` value),
-and catches up after the laptop wakes. `--uninstall` removes the timer and
-`--dry-run` prints the commit and the hosts. The timer's service needs the ssh agent that
-the ssh configuration names, so an agent socket at a fixed path, as with an
-`IdentityAgent` setting, works where a per-login agent does not.
+`scripts/gate/nightly.sh` fetches `origin` and runs `gate.sh --full` on `origin/main`
+when the commit differs from `last-pass` (`--install` adds a systemd user timer at
+`GATE_NIGHTLY_AT`, default `*-*-* 02:30:00`; `--uninstall` and `--dry-run` manage it;
+requires a fixed SSH `IdentityAgent` socket).
 
-A full gate, and so the nightly gate, also runs `mise run test:bench-scripts:compare` after
-its ci step. It runs the script tests serially with `python3 -m unittest discover` and then
-with the parallel runner, one after the other, and fails when their exit statuses or their
-counts of tests run and skipped differ. The parallel runner reaches the serial verdict only
-under assumptions about the tests that it does not check, which
-[Script tests](#script-tests) lists, and this comparison catches a test that breaks one.
-The comparison adds about 13 minutes to a full gate, and it runs only on full and nightly
-gates, not on a batch gate that selects its checks.
-
-Each run writes a log to `.artifacts/gates/nightly/` in the main checkout, and the gate's
-results go to `.artifacts/gates/main-gate-<short>-nightly-<host>/`. The server artifact link
-check, described below, writes its own log beside it and its results to
-`.artifacts/gates/main-gate-<short>-nightly-link-<host>/`. A pass records the
-commit in `last-pass`. A failure writes `FAILED`, with the range from the last passing
-commit to the failing one, the failed steps and the merges in that range. A failure is
-fixed forward. Bisect the range's merges with the failing step, for example with
-`scripts/ci.sh --force <task>` in a worktree of each merge, or with
-`gate.sh --full --tag bisect-<n> <merge>` for a conformance step. Then fix the merge that
-broke it in a follow-up commit and gate that commit as usual. A batch whose selection
-skipped the failing check gets a rule in `scripts/gate/select-checks.py` when the miss is
-one the rules should have caught.
-
-The nightly gate also runs the server artifact link check, which builds the release
-binary the way the server artifact workflow does and checks it against the glibc 2.28
-baseline. The check is `scripts/server-artifact-link-check.sh`. It builds `sparkles-server`
-in the pinned manylinux 2.28 image from `scripts/server-artifact-images.json` with
-rootless podman and a memory limit, then runs `scripts/server-artifact.py audit`, which
-applies the same `parse_elf` check as the packer. A call to a symbol from a newer glibc,
-such as `gettid` from 2.30, fails at the link or in that check. The build needs no UI or
-Wasm and takes about 12 minutes with the image pulled. `gate.sh --link-only --host H
-<rev>` runs it as a gate on one host. The nightly gate picks the first gate host that has
-podman from the configured gate hosts, or `GATE_LINK_HOST`, and runs the check before the full gate so
-that the full gate finds the host idle. A failure shows in `FAILED` as the `server-link`
-step, and a run where the check could not start counts as a failure while the full gate
-ran. The batch gate does not run the check.
-
-The other GitHub workflows run on GitHub and not in either gate. Among them are the wheel
-tests on several CPython versions and the Linux Rust job.
-`scripts/gate/github-runs.py` prints the newest finished run of each workflow on `main`
-with the failed jobs of a failed run. A workflow with scheduled runs gets a second line for
-those, so a push or manual run that covers less than a scheduled run does not hide a daily
-failure. `gate.sh` prints the report before it starts and warns when
-a run failed, and `GATE_GITHUB_RUNS=0` skips it. The nightly gate writes it to
-`github-runs.txt` beside its log and copies it to `GITHUB-FAILED` while a run failed. A
-failed run only warns and never changes either gate's exit status. A batch that fixes a
-red run has to pass the gate while `main` is still red, so a blocking check would stop
-the fix from landing. Fix the run in the next batch, or say in the batch why it can wait.
-
-The script also follows failure streaks. Each report works out, from each workflow's
-history on the branch, the failed runs since its newest run that neither failed nor was
-cancelled, and fetches up to 200 runs when the newest 20 do not reach such a run. A run
-that finished late or a rerun that changed its result therefore counts as it now stands.
-When there are two or more failed runs, the report writes a roadmap row draft to
-`.artifacts/gates/github-streaks/drafts/` in the main checkout and prints its path. A
-versioned record beside each draft names its repository, branch, workflow and failed
-runs, and each report extends it. A streak that shares a failed run with a record already
-has its draft, so a streak opens one draft, and a streak that ended between two reports
-opens none. A record closes only when the fetched runs include the run that ended its
-streak. Add the drafted row to the roadmap with the next free number. The script
-never edits the roadmap, commits or pushes, an error in following the streaks only
-prints a line, and `--no-streaks` turns them off.
+- **Serial vs. parallel script-test check:** full and nightly gates run
+  `mise run test:bench-scripts:compare` (~13 min) after `ci`, failing if serial
+  `unittest discover` and parallel runner verdicts or counts differ.
+- **Logs and fix-forward:** logs live under `.artifacts/gates/nightly/` and results under
+  `main-gate-<short>-nightly-<host>/`. Failures write `FAILED` with the failing range and
+  merges to bisect (`scripts/ci.sh --force <task>` or `gate.sh --full --tag bisect-<n> <merge>`)
+  and fix forward; update `scripts/gate/select-checks.py` if a batch rule missed it.
+- **glibc 2.28 link check:** before the full gate, the nightly gate runs
+  `scripts/server-artifact-link-check.sh` (~12 min) on `GATE_LINK_HOST` (or first host
+  with rootless podman), building `sparkles-server` in the pinned manylinux 2.28 image
+  and running `scripts/server-artifact.py audit` (`gate.sh --link-only --host H <rev>`).
+- **GitHub workflow report and streaks:** `scripts/gate/github-runs.py` summarizes latest
+  push and scheduled runs on `main` (warning without blocking; `GATE_GITHUB_RUNS=0` skips).
+  Workflows with 2+ consecutive failures open one roadmap row draft under
+  `.artifacts/gates/github-streaks/drafts/` until a green run closes the streak
+  (`--no-streaks` disables).
 
 ## Continuous integration
 
@@ -1625,40 +1115,20 @@ On runners with less than 24 GiB of RAM, `scripts/ci-swap.sh` requests 2 GiB
 of swap. It uses zram when the root filesystem is on device mapper and a swap
 file elsewhere. The job removes its own swap on exit.
 
-On `main` a running CI check finishes and a newer push replaces the one queued
-behind it. The binding workflows do the same for matching pushes. Each runs its
-full development configuration on the resulting tree. The main CI workflow compares the API inventory against the last push whose run passed that check.
-`scripts/ci-main-base.py` finds this base so the comparison covers replaced pushes.
-The run fails when no such push exists. The repository variable
-`CI_MAIN_ACCEPTED_BASE` names a reviewed commit to compare with instead, for a repository
-without a passing run or after a release baseline update, which the check rejects by design.
-That commit must be on `main` and needs no run of its own. Later pushes ignore the variable
-once a newer run passes. A manual run on `main` replaces
-nothing. Pull request updates cancel earlier checks, while binding release tags remain protected from cancellation. A manual run
-with **all-platforms** checked also runs Clippy and the tests on Linux arm64
-and macOS. The macOS nextest and doctest shells lower both core-dump limits to zero
-before running encrypted library tests. This preparation applies only to those test
-processes. The native key-policy test runs before that preparation to exercise the
-unprepared host policy. The engine's shared state goes through snapshot swaps, locks and channels, and
-its relaxed atomics are counters and flags, so the risk of a fault that only arm64's
-weaker memory ordering or macOS would show is low. Pushes run the selected Linux x86_64
-jobs, while Windows storage tests run separately on a daily schedule and on manual
-dispatch.
-
-The binding workflows, `python-wheels.yml`, `node-packages.yml` and `jvm-bindings.yml`,
-run on pushes to `main` and pull requests that touch the binding or a crate it builds on,
-leaving out those crates' tests, benches and examples. Such a run builds the binding in
-the dev profile and tests it on Linux x86_64 only, in one job. The Node workflow also
-tracks the default-feature server and its dependencies for the remote client test, which
-runs in a second job beside the addon's. On GitHub's runners, that job
-can reuse a tested standalone binary from `main` when only `js/` changes and the compiler
-and platform match. This fixture reports an unknown commit. A cache miss builds the
-server with its default features. The workspace test binary enables extra features. Shared
-core patch fixtures also trigger the Python wheel tests that read them. Pull requests also run
-the JVM compatibility matrix. The matrix and JAR assembly run in parallel after the native
-artifacts are available. Release tags and manual runs build and test every platform in the
-release profile. Every job has a timeout, so a hung job stops instead of running for GitHub's
-default six hours.
+- **Concurrency and API baseline:** on `main`, a running CI job finishes while a newer
+  push replaces any queued run (PR updates cancel earlier runs; binding release tags never
+  cancel). `scripts/ci-main-base.py` selects the last passing push on `main` as the API
+  inventory comparison base, overridable via `CI_MAIN_ACCEPTED_BASE` for initial runs or
+  after a release baseline update.
+- **Platforms:** pushes run Linux x86_64 jobs while Windows storage tests run daily and
+  on demand. Manual dispatches with **all-platforms** add Linux arm64 and macOS arm64
+  Clippy and tests (macOS lowers core-dump limits to zero in test shells after running
+  the unprepared native key-policy test).
+- **Binding workflows:** `python-wheels.yml`, `node-packages.yml`, and `jvm-bindings.yml`
+  run dev-profile Linux x86_64 checks on pushes/PRs touching each binding or its crates
+  (excluding tests/benches/examples), plus the JVM compatibility matrix on PRs. The Node
+  remote-client job reuses a cached `main` server binary when only `js/` changes; release
+  tags and manual runs build and test all platforms in release mode, with per-job timeouts.
 
 Jena 6 removed the query builder's initial-binding API. Its compatibility run skips
 that API's test, and the Jena 5 run keeps it. The remaining small-query tests run on both
@@ -1716,15 +1186,14 @@ Neither OCR library limits the choice, since PDFium and ONNX Runtime need glibc 
 most. [X12](specs/X12-release-engineering.md#debian-release-of-the-images) records the
 comparison of the two releases.
 
-The image scan needs Docker or Podman. It builds the `base` stage without the layer cache,
-so it sees the packages that a release would install at that moment. Every image starts from
-that stage and adds no Debian packages, which a test checks. Debian can publish a fixed
-package for one architecture before the other, so the workflow scans the amd64 and arm64
-images on a native runner each, with `--image-only`. Its last job reads both inventories
-with `--images` and stops when one is missing or holds the packages of another
-architecture. A finding names its architectures, and it fails when Debian has fixed it
-in either. A local run scans only the architecture that its host builds, so it does not
-replace the workflow before a release.
+The image scan requires Docker or Podman and builds the `base` stage without layer cache
+so every installed Debian package is inspected (tests verify later stages add no Debian
+packages).
+
+Because Debian can publish fixes on one architecture first, CI scans amd64 and arm64
+natively (`--image-only`) and evaluates both inventories together (`--images`), failing
+when Debian has fixed a CVE on either architecture. Local runs scan only the host
+architecture and do not replace the release workflow.
 
 The settings of the host do not change the result. The script removes the environment
 variables that configure `grype` and `pnpm`, gives `grype` an empty configuration and
@@ -1744,15 +1213,14 @@ A server release waits for the scan before it builds anything. The publish jobs 
 finding without a decision stops every registry upload. The scan of a tag runs beside the
 builds of those three workflows.
 
-The `owner` in the `[policy]` table of `.github/advisory-exceptions.toml` triages a failed
-scan. The first choice is to update the dependency in every lockfile that holds it. When
-no fixed version exists or shipped code cannot reach the defect, an `[[exception]]` entry
-accepts one advisory for one package in the lockfiles it names. A vendored crate is named by
-its manifest, and the images are named by `Dockerfile` with a CVE id and a Debian package.
-The entry records an owner, a rationale and the dates it was added and expires, at most 90
-days apart. The scan fails when an exception expires, when it is dated after the current UTC
-day and when it no longer matches a finding, so stale entries are removed.
-`python3 scripts/advisories.py --check-policy` checks the file without the network.
+The `owner` in `.github/advisory-exceptions.toml` (`[policy]`) triages failed scans by
+updating dependencies across all affected lockfiles first.
+
+When no fix exists or shipped code cannot reach the defect, add an `[[exception]]` entry
+naming the advisory, package, and lockfiles (manifest for vendored crates; `Dockerfile`,
+CVE ID, and Debian package for images) with owner, rationale, start date, and expiry (at
+most 90 days). Expired, future-dated, or stale entries fail the scan; check policy
+offline with `python3 scripts/advisories.py --check-policy`.
 
 An advisory for a vendored crate is checked against the patches in its `PATCHED.md`. When a
 patch already fixes the defect, the exception names that patch in its rationale. Each
@@ -1859,18 +1327,15 @@ uses the following paths.
 | Checkout `target/` | `/cache/sparkles-ci/target` |
 | Pinned nextest | `/cache/sparkles-ci/nextest/` followed by the version |
 
-After checkout the job mounts the cached target at its usual path with a
-bind mount. The desktop Linux job also binds `desktop/src-tauri/target` to
-`/cache/sparkles-desktop/desktop-target` and removes
-`desktop/src-tauri/target/release/bundle` before packaging so older installers
-never remain on the volume. The server builder passes the volume into the
-manylinux container. GNU Node and JVM release builders mount a separate
-`/build/target` for each binding, builder image and toolchain, and extract
-source archives without commit timestamps so cached targets rebuild when
-sources move backwards. The Alpine Node container and each Python wheel builder
-mount the checkout with a separate cached `target/` for each platform. The
-wheel container also sees `.cache/` through the checkout.
-The clean runtime containers receive only the candidate binary.
+After checkout, the job bind-mounts the cached target at its normal path (desktop builds
+also bind `desktop/src-tauri/target` to `/cache/sparkles-desktop/desktop-target` and clear
+old `release/bundle` outputs).
+
+Container builders pass the volume in with isolated targets per binding, image, and
+toolchain: GNU Node and JVM builders mount `/build/target` and extract source archives
+without commit timestamps so backwards source moves trigger rebuilds, Alpine Node and
+Python wheel builders mount per-platform `target/` directories, and clean runtime
+containers receive only the candidate binary.
 
 Namespace runs skip both Rust cache transfers to GitHub. An empty volume
 starts a cold build. GitHub-hosted Rust CI uses `Swatinem/rust-cache` for
@@ -1902,18 +1367,15 @@ CI uses Boxington's CI defaults, which disable learned and Cargo incremental reu
 unless eager reuse is explicitly selected. No eager policy is forced for disposable
 runners. Production profiles, compiler optimization and linker selection stay unchanged.
 
-Mise tasks that use compiled outputs after a build internally wrap the downstream
-command with a small Cargo subcommand, `sparkles-task`. It keeps the workspace's
-managed-target lease alive for the full command, including benchmarks, binding
-tests and browser tests. Each such task also builds what it consumes inside that
-lease, since a build made by a dependency task in an earlier lease can be collected
-before the task starts. `scripts/ci.sh` takes the lease itself for the whole run.
-Collection cannot remove their target files while they run. Regression checks cover
-collection both without and with the lease, for a single task and between two
-`scripts/ci.sh` tasks. Mise's cached validation keys also include the effective non-secret
-Boxington build policy, so changing a global linker or incremental setting reruns
-a check. Raw benchmark evidence still needs to be retained in its immutable record
-before temporary build data is collected.
+Mise tasks consuming compiled binaries wrap downstream commands in `sparkles-task` to
+hold the managed-target lease across the full run (benchmarks, binding tests, browser
+tests), rebuilding what they consume inside that lease. `scripts/ci.sh` holds one lease
+for the whole run, preventing mid-run collection.
+
+Regression tests verify target collection with and without leases across single tasks and
+CI steps. Mise task keys include effective non-secret Boxington build policy so linker or
+incremental changes re-trigger checks; retain raw benchmark evidence in its immutable
+record before temporary build outputs are collected.
 
 Gradle and pnpm retain their existing caches. Hermetic Nix builds retain their
 Crane dependency artifacts and Nix binary caches. The dev profile keeps line tables for
@@ -1976,41 +1438,32 @@ slash, for example `123456/2` for the first rerun. Set it before approving the
 publisher job or rerunning the failed job. Clear the recovery variable after
 use. A later attempt needs its own Portal check.
 
-`package-smoke.yml` checks public packages weekly and on demand. PyPI and npm
-also invoke it immediately after publishing and on a GitHub release. Central
-requires separate approval, so the GitHub release event skips Maven. After
-releasing in the Portal, select Maven and the version for a manual smoke run.
-The staged JVM check requires the local manifest. Public checks verify the
-publisher's GitHub attestations against the release commit and workflow before
-running the installed packages without a GitHub token.
-The npm check compares the integrity hashes of the packages selected during
-installation with the attested tarballs, including the native addon.
-The smoke programs insert ten triples and check SELECT and ASK on Linux, macOS
-and Windows on both architectures. Alpine exercises the Python and Node.js
-musl builds. Hosted publication and installation evidence remains outstanding.
+`package-smoke.yml` checks public packages weekly, on demand, and immediately after PyPI
+and npm publishes or GitHub releases (Maven Central requires Portal release first, then a
+manual smoke run; staged JVM checks need the local manifest).
+
+Public checks verify GitHub attestations against the release commit and workflow without
+a GitHub token, match npm tarball integrity hashes (including the native addon), and
+insert ten triples plus SELECT/ASK across Linux, macOS, Windows (both architectures), and
+Alpine musl (Python and Node.js). Hosted publication and installation evidence remains
+outstanding.
 
 ### Server artifact candidates
 
-The `server-artifacts.yml` workflow builds unpublished candidates on demand, daily and for
-changes to the packaging files. Changes to the engine, the UI and the Cargo and pnpm lock
-files wait for the daily run. New pushes to `main` cancel superseded candidate builds of earlier pushes. Tag and
-manual runs each have a separate concurrency group. The six archives cover GNU
-and static musl on x86_64 and arm64 Linux, Apple silicon macOS and Windows x64. A dedicated manylinux x86_64 job
-builds the UI and formatter Wasm once and checks that generation left the checkout
-clean. All six native builds can then start in parallel. Linux installation and image
-checks start as soon as their own archive is ready. Windows validation runs alongside
-packaging. Collection waits for all six targets and Windows validation. Release
-preflight starts the advisory scan and candidate builds together. Both must pass
-before publication.
-Each verifies the digest of the downloaded assets before compilation. The GNU x86_64
-builder also checks the UI tool versions against the producer before recording them.
-Native builders package the same UI, generate
-documentation and separate debug symbols. The collector rejects missing targets,
-wrong executable architectures, mismatched commits or lockfiles and invalid checksums.
-Each installed server answers SELECT and ASK queries and reopens a persistent dataset.
-The Docker jobs exercise health checks and queries in both variants on both Linux
-architectures. The OCR image also ingests a one-page PDF without model inference.
-They repeat these checks on a Debian 12 base and upload only the Debian 13 images.
+`server-artifacts.yml` builds unpublished candidates on demand, daily, and on packaging
+changes (engine, UI, and lockfile changes wait for the daily run; new `main` pushes
+cancel superseded candidates while tag and manual runs isolate concurrency).
+
+- **Parallel matrix:** one manylinux x86_64 job builds the UI and formatter Wasm once and
+  verifies a clean checkout. Six native builders then run in parallel (GNU and static
+  musl on x86_64 and arm64 Linux, Apple Silicon macOS, Windows x64), packaging the shared
+  UI, generated docs, and split debug symbols while verifying asset digests.
+- **Validation and collection:** Linux install and container checks start as each archive
+  finishes (exercising SELECT, ASK, persistent reopen, health checks, OCR PDF ingestion,
+  and both Debian 13 and Debian 12 bases; only Debian 13 images upload), while Windows
+  validation runs beside packaging. The collector rejects missing targets, wrong
+  architectures, mismatched commits or lockfiles, and bad checksums. Release preflight
+  starts advisory scans and candidate builds together; both must pass before publication.
 
 The [Namespace profile](#larger-runners) also selects remote Docker builds
 for same-repository candidate runs. In the Namespace dashboard, open
@@ -2057,11 +1510,11 @@ ELF audit, as [the nightly gate section](#nightly-gate) describes.
 
 The image digests in `scripts/server-artifact-images.json` identify the builder and
 clean runtimes. Update a digest only after reading its official registry metadata and
-repeating baseline and installed acceptance. A GNU candidate must use only the
-baseline system libraries, have no runtime search path and require no GLIBC version
-newer than 2.28. A Nix or Forge binary does not establish that baseline. The default
-OCR and embedding features remain enabled, while model execution requires separate
-configuration and is outside the installed query smoke.
+repeating baseline and installed acceptance. A GNU candidate must use only baseline system
+libraries, have no runtime search path, and require no GLIBC newer than 2.28 (a Nix
+binary or a binary built on a newer Linux workstation does not establish that baseline).
+Default OCR and embedding features stay enabled, while model execution requires separate
+configuration outside the installed query smoke.
 
 Linux embedding workers obtain their kernel thread ID through `syscall(SYS_gettid)`
 when adjusting priority. This preserves per-thread scheduling on the glibc 2.28
@@ -2406,30 +1859,19 @@ major release. Deprecated HTTP routes or parameters are to carry Deprecation and
 when scheduled, Sunset headers. CLI use is to warn on stderr and bindings are to
 use their language's warning mechanism. Those warning mechanisms remain unimplemented.
 
-HTTP coverage follows `docs/openapi.json` and includes paths, methods, parameters,
-request and response members, status codes and represented error codes. Error-message
-prose, private UI routes and baseline members marked `x-sparkles-experimental` are
-excluded. Adding that marker to a covered member does not erase protection.
-Supported SPARQL and Fuseki behavior follows the existing Jena conformance scope.
-Deliberate differences stay in COMPARISON and require a changelog entry when changed.
-CLI coverage includes visible command names, aliases, flags, exit codes and explicit
-machine output such as `--format json` and `--results`. Human-readable prose is excluded.
-The contract records a hidden flag or command with `hidden: true`. A flag added hidden
-makes no promise, and a visible flag that becomes hidden keeps its promise, because a
-command line that passes it still parses, so only its removal or a change to how it
-parses is reported.
-
-The public Rust roots are `sparkles` and `sparkles-client`. Core items reexported
-through `sparkles` are covered even though the core crate is internal. Public Python
-exports include declarations reexported from `_sparkles.pyi` and exception classes
-from `_errors.py`, along with the public query-builder and rdflib modules. Public
-protocol methods retain coverage despite underscore spelling. Node coverage includes
-common, engine and client package roots and their transitive declaration exports.
-JVM coverage includes public package APIs outside `internal`. Native libraries and
-JARs still require an exact matching crate and encoding version. That pairing is
-separate from public source compatibility and the database reader window.
-MCP tool names, input schemas and output members are covered, while descriptions
-are excluded. Metric names and label keys are covered, while help prose is excluded.
+- **HTTP and SPARQL:** follows `docs/openapi.json` (paths, methods, parameters, request
+  and response members, status codes, represented error codes), excluding error prose,
+  private UI routes, and baseline `x-sparkles-experimental` members (adding that marker
+  later does not drop protection). SPARQL and Fuseki semantics follow Jena conformance,
+  with deliberate differences tracked in [COMPARISON.md](COMPARISON.md).
+- **CLI:** covers visible command names, aliases, flags, exit codes, and explicit machine
+  outputs (`--format json`, `--results`), excluding human prose. Flags added `hidden: true`
+  make no promise; visible flags later hidden keep their parsing contract.
+- **Libraries, MCP, and metrics:** covers `sparkles` and `sparkles-client` (including
+  re-exported core items), Python `_sparkles.pyi` / `_errors.py` / query-builder / rdflib
+  exports, Node `@sparkles-db/{common,engine,client}` roots, JVM public APIs outside
+  `internal` (native libraries and JARs still require exact version pairing), MCP tool
+  names and schemas, and Prometheus metric names and label keys.
 
 ### Implemented compatibility checks
 
@@ -2465,21 +1907,16 @@ mbx test -p sparkles-server --no-default-features --test cli_docs scenarios::
 
 The scenarios also exercise usage errors, which return 2 with diagnostics on stderr.
 
-The manifest `docs/api-compatibility.toml` names the explicit baseline source, feature
-profile, package version, files and SHA-256 digests. The current bootstrap names an
-unreleased commit. Its HTTP description retains `info.version` of `0.0.0` and is not
-a fictitious published 0.1.0 API. CI checks baseline immutability against its explicit
-base revision. Initial trust requires the fixed approved bootstrap source and digest,
-that source in the current history, and a trusted base on the same ancestor chain.
-Shallow or missing history fails proof. The checker never fetches missing Git objects. Missing files, bad versions and an unavailable source commit fail.
-The second development baseline at `513dc1c37706` protects additions since
-the original bootstrap. The checker reads that commit's HTTP description,
-Rust facade exports, parity mappings, binding names and binding sources from Git.
-The checker pins the path and digest of the compressed standard CLI capture
-and the digest of its parser supplement. It checks
-the original CLI exceptions against it. The Rust tests compare the live
-command tree to both captures. An exception against the older baseline
-cannot waive a change to the newer one.
+`docs/api-compatibility.toml` pins the explicit baseline source, feature profile, package
+version, files, and SHA-256 digests. The initial bootstrap names an unreleased commit
+(`info.version` `0.0.0`, not a published `0.1.0` API), and CI verifies baseline
+immutability on an intact ancestor chain without fetching missing Git objects.
+
+The second development baseline (`513dc1c37706`) protects post-bootstrap additions by
+reading its HTTP spec, Rust facade exports, parity mappings, binding names/sources,
+compressed CLI capture, and parser supplement directly from Git. Rust tests compare the
+live command tree against both captures, and exceptions against the older baseline cannot
+waive changes against the newer one.
 
 The source check reads the public modules and reexports in the two Rust
 facade roots and rejects new feature requirements for an existing export.

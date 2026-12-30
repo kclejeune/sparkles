@@ -65,34 +65,35 @@ Each persistent generation records its layout in `meta.json` as `format_version`
 ### Format 6 writer switches and tradeoffs
 
 - **Virtual GSPO (`SPARKLES_FORMAT6_DEFAULT_GSPO`, Reader 19):** enabled by default on the
-  first partitioned build of a new dataset without named graphs, omitting physical GSPO
-  files and projecting GSPO from SPO. On the 10.5M-triple synthetic dataset, virtual GSPO
-  takes 254.16 MiB versus 298.50 MiB for `flat` (14.85% smaller). Setting `0` writes
-  physical GSPO while preserving already-virtual bases; `1` converts existing bases. A
-  virtual base stays virtual across default-only partial compactions; the first
-  named-graph write stays in the delta until a full rebuild materializes physical GSPO.
-  Datasets whose reader floor already sits between 15 and 18 (converted `flat` datasets or
-  older branches) keep physical GSPO so their reader floor does not jump to 19.
+  first partitioned build of a new dataset without named graphs, projecting GSPO from SPO
+  without physical GSPO files. On the 10.5M-triple synthetic dataset, virtual GSPO takes
+  254.16 MiB versus 298.50 MiB for `flat` (14.85% smaller).
+- **Virtual GSPO lifecycle:** setting `0` writes physical GSPO while preserving
+  already-virtual bases, and `1` converts existing bases. A virtual base stays virtual
+  across default-only partial compactions; the first named-graph write stays in the delta
+  until a full rebuild materializes physical GSPO. Datasets with reader floor 15 to 18
+  keep physical GSPO so their reader floor does not jump to 19.
 - **BP128 column packing (`SPARKLES_FORMAT6_BP128=1`, Reader 18):** opt-in bit-packed
   integer column encoding for new ranges; off by default because it can enlarge sparse
   indexes.
-- **Format 6 build-lock and full-compaction costs:** bulk loads into a populated
-  `partitioned` dataset hold the writer lock across the rebuild instead of staging beside
-  concurrent writers, and full compactions re-sort through the bulk builder rather than
-  streaming the prior generation. Deployments requiring staged bulk loads into populated
-  stores can select `SPARKLES_INDEX_FORMAT=flat` before the initial load. Existing datasets
-  keep their format unless explicitly converted via `CompactOptions::format6`.
+- **Build-lock and compaction costs:** bulk loads into a populated `partitioned` dataset
+  hold the writer lock across the rebuild instead of staging beside concurrent writers,
+  and full compactions re-sort through the bulk builder instead of streaming the prior
+  generation. Select `SPARKLES_INDEX_FORMAT=flat` before the first load when populated
+  stores need staged bulk loads; existing datasets keep their format unless converted
+  via `CompactOptions::format6`.
 
 ### Format 7 LSM delta runs
 
 Under `SPARKLES_INDEX_FORMAT=lsm` on Unix, net delta changes flush into linked immutable
 runs and merge the two oldest runs before adding a fifth. Permission masks and metered
-overlays copy edited leaves into private storage, and retained snapshots keep old rows
-alive until released. Format 7 falls back to a full rebuild on cold, tier-bound, or linked
-seeds, run-budget overflows, exhausted vocabulary gaps, or working sets exceeding the
-build-memory limit. Generations carrying unmerged runs remain local and cannot offload to
-the segment tier; in-memory compactions granted less than 128 MiB are refused under the
-`lsm` writer.
+overlays copy edited leaves into private storage, while retained snapshots keep old rows
+alive until released.
+
+Format 7 falls back to a full rebuild on cold, tier-bound, or linked seeds, run-budget
+overflows, exhausted vocabulary gaps, or working sets past the build-memory limit.
+Generations with unmerged runs stay local and cannot offload to the segment tier, and
+in-memory compactions with under 128 MiB fail under the `lsm` writer.
 
 ## Bulk build pipeline and memory planning
 
@@ -102,26 +103,28 @@ parsing, vocabulary construction, external sorting, and statistics collection.
 
 - **Multi-file compressed parsing:** when two or more large compressed N-Triples or
   N-Quads files run sequentially, Sparkles reads up to one-third of build workers' files
-  concurrently, starting the largest files first. Each file uses one decompression thread
-  slicing line-aligned chunks into shared parser pools. The memory plan reserves worst-case
-  decompressor windows for all concurrent files minus one (256 MiB xz, 129 MiB zstd,
-  1 MiB gzip), so a 2 GiB plan reads xz and zstd files sequentially. Large Brotli files
-  run one at a time because large-window Brotli decoders can request up to 1 GiB (small
-  Brotli files run concurrently via `document_window`). Blank-node labels remain file-local
-  and errors report the earliest damaged file in input order.
+  concurrently, starting with the largest files. One decompression thread per file feeds
+  line-aligned chunks into shared parser pools, keeping blank-node labels file-local and
+  reporting errors for the earliest damaged file in input order.
+- **Decompressor memory reservation:** the memory plan reserves worst-case windows for
+  concurrent files minus one (256 MiB xz, 129 MiB zstd, 1 MiB gzip), so a 2 GiB plan
+  reads xz and zstd files sequentially. Large Brotli files run one at a time because
+  large-window decoders can request up to 1 GiB (small Brotli files run concurrently via
+  `document_window`).
 - **Vocabulary merge:** batch-local vocabularies sort at 16 bytes per term and merge in
   parallel across sampled key ranges. One merge pass opens up to 2,048 non-empty partial
-  vocabularies when file-descriptor headroom leaves at least 256 free descriptors, falling
-  back to multi-pass merges of up to 64 inputs when descriptors or cursor budgets are tight.
-- **Sorting and partner permutations:** primary orders (`SPO`, `OSP`, `PSO`) sort into
+  vocabularies when at least 256 file descriptors remain free, falling back to multi-pass
+  merges of up to 64 inputs when descriptors or cursor budgets are tight.
+- **Primary and partner sorting:** primary orders (`SPO`, `OSP`, `PSO`) sort into
   compressed external runs and merge in parallel; partner orders (`SOP`, `OPS`, `POS`)
-  build from shared streams by re-sorting shared first-column runs. When subjects and
-  predicates fit in 31 bits plus a tag on an in-memory default graph, packed 16-byte sort
-  rows allow up to three concurrent sort orders (up to two packed copies or one 32-byte
-  copy after deduplication) plus up to 768 KiB of sampled link statistics. Builds with
-  headroom for two or more orders run statistics collection and block writing on dedicated
-  threads, assigning one reader thread per run (about 4 MiB each) when an order has at most
-  eight runs and capping concurrent predicate spill queues to three on-disk predicates.
+  re-sort shared first-column runs. When subjects and predicates fit in 31 bits plus a
+  tag on an in-memory default graph, packed 16-byte sort rows allow up to three
+  concurrent sort orders (up to two packed copies or one 32-byte copy after deduplication)
+  plus up to 768 KiB of sampled link statistics.
+- **Parallel writers and spill queues:** builds with headroom for two or more orders run
+  statistics collection and block writing on dedicated threads. Orders with at most eight
+  runs get one reader thread per run (~4 MiB each), and concurrent predicate spill queues
+  cap at three on-disk predicates.
 
 ## Segment tiering and cold-read prefetching
 
@@ -213,15 +216,16 @@ durable jobs and metadata). Readers and the writer share persistent structurally
 delta and control maps.
 
 Group commit (`SPARKLES_GROUP_COMMIT=on` by default) batches concurrent updates, Graph
-Store writes, uploads, and patches behind one durability fsync, queuing up to 64 commits or
-4 MiB per dataset (15 to 21 MiB RSS under 16 concurrent writers at 10.5M triples). Bulk
-loads, forced commits, and writes during full-text rebuilds take the direct path. Full-text
-indexing applies only after the durability fence, and spatial overlays ride speculative
-snapshots so no derived file references an unsynced commit. An uncertain sync failure
-poisons the writer to prevent sequence-number reuse until restart. On reopen, crash
-recovery trims torn WAL tails, deletes incomplete build directories, renames stray
-generations above `CURRENT`, repairs the commit catalog from durable storage, and refuses
-mid-log corruption or missing `CURRENT`.
+Store writes, uploads, and patches behind one durability fsync. It queues up to 64 commits
+or 4 MiB per dataset (15 to 21 MiB RSS under 16 concurrent writers at 10.5M triples); bulk
+loads, forced commits, and writes during full-text rebuilds take the direct path.
+
+Derived indexes stay behind the durability fence: full-text indexing applies after fsync,
+and spatial overlays ride speculative snapshots so no derived file references an unsynced
+commit. An uncertain sync failure poisons the writer until restart so sequence numbers are
+never reused. On reopen, recovery trims torn WAL tails, removes incomplete build
+directories, renames stray generations above `CURRENT`, repairs the commit catalog, and
+refuses mid-log corruption or a missing `CURRENT`.
 
 ## Online compaction, history, branches, and backups
 
@@ -246,15 +250,15 @@ sequenceDiagram
     Comp->>Comp: Reclaim unheld old generations
 ```
 
-- **Online and partial compaction:** `gen-NNNN` builds without blocking writes; concurrent
-  commits remap into the new vocabulary and replay under their original commit numbers
-  without minting new logical commits. Partial compaction of a `partitioned` dataset
-  charges newly added vocabulary, buffers, statistics, predicate patterns, and reifier
-  indexes against the build-memory limit, falling back to a spilling full rebuild if the
-  working set overflows. Prefix copies cannot spill; compacting with less than 128 MiB
-  falls back to Format 5 (`flat`) with a warning. Automatic compaction triggers on delta
-  size, WAL size, age, or idle thresholds while deferring to active loads, backups, and
-  retention holds.
+- **Online compaction:** `gen-NNNN` builds without blocking writes; concurrent commits
+  remap into the new vocabulary and replay under their original commit numbers without
+  minting new logical commits. Automatic compaction triggers on delta size, WAL size, age,
+  or idle thresholds while deferring to active loads, backups, and retention holds.
+- **Partial compaction budgets:** partial compaction of a `partitioned` dataset charges
+  newly added vocabulary, buffers, statistics, predicate patterns, and reifier indexes
+  against the build-memory limit, falling back to a spilling full rebuild on overflow.
+  Prefix copies cannot spill, and compacting with less than 128 MiB falls back to
+  Format 5 (`flat`) with a warning.
 - **History and sparse WAL anchors:** point-in-time (`--at` / `AS OF`) queries reconstruct
   past commits using a sparse WAL index (replaying forward or undoing backward). Named
   snapshots and retention windows pin generations; expired generations remain readable if

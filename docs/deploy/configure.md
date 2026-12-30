@@ -129,16 +129,16 @@ small hosts so resident memory stays inside container limits.
 ### Published scale measurements
 
 Benchmark runs measure one workload on a dedicated host and are not production SLAs. On
-the reference host `forge`, full English DBpedia (1.01B distinct triples, 205.9M terms)
-inside a 14 GiB cap with no swap and an 8 GiB query budget built a 28.7 GiB index in
-Sparkles (versus 33.4 GiB for QLever and 69.7 GiB for Fluree), finished at 4,480 MiB RSS
-(`mmap` counts reclaimable file pages, whereas QLever's `pread` at 1,426 MiB excludes
-them), and served 1,517 q/s on `entity-facts-1` at 16 clients
-([DBpedia results](../benchmarks/dbpedia/RESULTS.md)).
+the reference Intel Core i5-13500 benchmark host (16 GiB RAM, NVMe SSD), full English
+DBpedia (1.01B distinct triples, 205.9M terms) ran inside a 14 GiB cap with no swap and
+an 8 GiB query budget. Sparkles built a 28.7 GiB index (versus 33.4 GiB for QLever and
+69.7 GiB for Fluree) and served 1,517 q/s on `entity-facts-1` at 16 clients
+([DBpedia results](../benchmarks/dbpedia/RESULTS.md)). Peak RSS reached 4,480 MiB because
+`mmap` counts reclaimable file pages, whereas QLever's `pread` at 1,426 MiB excludes them.
 
-On `forge` with the 10.5M-triple synthetic set (378 MiB working set), a 256 MiB block
-cache matched 1,024 MiB (237 q/s and 1,056 ms versus 234 q/s and 1,058 ms), while
-disabling the cache dropped throughput to 127 q/s and 3,548 ms
+On the same host with the 10.5M-triple synthetic set (378 MiB working set), a 256 MiB
+block cache matched 1,024 MiB (237 q/s and 1,056 ms versus 234 q/s and 1,058 ms).
+Disabling the cache dropped throughput to 127 q/s and raised latency to 3,548 ms
 ([Memory and disk results](../benchmarks/memory/RESULTS.md)).
 
 ### Disk spill and capacity errors

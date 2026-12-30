@@ -207,8 +207,9 @@ python3 scripts/check-doc-links.py
 python3 scripts/check-doc-paths.py
 ```
 
-The first command compares the working tree with `origin/main`. It reports only the lines
-the change adds or edits, together with problems that belong to a whole page. Another base
-can follow the flag. A path checks the whole page. Without arguments the script checks the pages
-that already meet this guide, which is what `mise run lint:doc-paths` runs. Inline code is
-exempt from the wording rules, so a page can still name a word.
+The first command compares the working tree with `origin/main` and reports added or edited
+lines alongside whole-page checks; pass another base after the flag to change the
+comparison point. A path argument checks an entire page.
+
+Running the script without arguments checks the conforming pages, which `mise run lint:doc-paths`
+invokes. Inline code is exempt from the wording rules so pages can still name exact words.

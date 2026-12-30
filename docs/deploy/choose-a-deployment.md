@@ -82,10 +82,12 @@ helm upgrade --install sparkles deploy/helm/sparkles \
 ```
 
 Pods default to non-root UID 10001, a read-only root filesystem, dropped Linux
-capabilities, and no mounted Kubernetes API token. Enable `ocr.enabled=true` with a model
-claim or image volume for scanned PDFs, and choose local embedding delivery through
-`models.delivery` (direct download, init-container pull, or OCI image volumes). The chart
-also wires Ingress or Gateway API HTTPRoute hosts straight into `--public-host`.
+capabilities, and no mounted Kubernetes API token. The chart also wires Ingress or Gateway
+API HTTPRoute hosts directly into `--public-host`.
+
+Enable `ocr.enabled=true` with a model claim or image volume for scanned PDFs. Local
+embedding delivery uses `models.delivery` for direct downloads, init-container pulls, or
+OCI image volumes.
 
 ## Kubernetes with Kustomize
 

@@ -48,12 +48,13 @@ two block decodes) and estimates join and filter cardinalities from the followin
   106x.
 - **Bidirectional node characteristic sets (`node_sets`):** captures outgoing predicates,
   incoming predicates, and classes (top 32,768 plus remainder) in one parallel SPO/OPS pass
-  using a deterministic count-min sketch when signatures exceed budget. Also records
-  sampled characteristic pairs and maximum subject/object degrees on unchanged full builds
-  (cleared by partial compaction until the next full build). On WatDiv L1 and C2, errors
-  drop from 10 to 87x down to 2 to 11x and from 1,222x to 30x; on DBpedia `birthPlace`,
-  from 1,478x to 8x. On DBpedia 8.2M, the tradeoff is `stats.json` 5.0 MB to 44.3 MB, open
-  time 0.07 s to 0.30 s, and RSS 133 MB to 214 MB.
+  using a deterministic count-min sketch when signatures exceed budget. Full builds also
+  record sampled characteristic pairs and maximum subject/object degrees (cleared by
+  partial compaction until the next full build).
+- **Node set accuracy and footprint:** on WatDiv L1 and C2, errors drop from 10 to 87x
+  down to 2 to 11x and from 1,222x to 30x; on DBpedia `birthPlace`, from 1,478x to 8x.
+  On DBpedia 8.2M, the tradeoff is `stats.json` 5.0 MB to 44.3 MB, open time 0.07 s to
+  0.30 s, and RSS 133 MB to 214 MB.
 - **Multi-key join backoff (`key_backoff`):** scales multi-key join distinct-tuple divisors
   with exponential backoff (exponents `1`, `1/2`, `1/4`, `1/8`), capped at input size
   (LUBM `q9` estimates 792 for 2,540 rows; `q2` estimates 115 for 28 rows).
@@ -133,15 +134,16 @@ estimation applies QLever's 0.7 factor.
   runs of at least 3 bytes to skip FSST blocks before decompression. Homogeneous columnar
   filter kernels (`colfilter.rs`) evaluate inline integer, boolean, and double expressions
   in chunks without `Value` boxing.
-- **Run-based scans and range pushdown:** `count_filter_runs` evaluates single-variable
+- **Run-based scans (`count_filter_runs`, `filter_scan_runs`):** evaluates single-variable
   filters once per distinct ID run in parallel 8,192-row pieces (10.5M `foaf:name` count:
-  14 ms to ~4 ms); `filter_scan_runs` filters runs on sorted scans. Fixed-prefix anchored
-  `STRSTARTS`/`REGEX` restricts base scans to exact ID ranges (DBpedia `"^The B"` labels:
-  18.8 ms to 3.8 ms warm, 1,040 ms to 90 ms cold). Numeric range filters binary-search
-  inline integer and single-scale decimal segments (`IndexRangeScan`), and
-  `range_pushdown` decides non-scan numeric and calendar comparisons directly on raw IDs
-  (BSBM BI `q3`: 41.4 ms to 31.5 ms). `point_patterns` substitutes unique constant matches
-  when estimated rows are at most 4.
+  14 ms to ~4 ms) and filters runs directly on sorted scans.
+- **Range pushdown and point patterns (`range_pushdown`, `point_patterns`):** fixed-prefix
+  anchored `STRSTARTS`/`REGEX` restricts base scans to exact ID ranges (DBpedia `"^The B"`
+  labels: 18.8 ms to 3.8 ms warm, 1,040 ms to 90 ms cold). Numeric range filters
+  binary-search inline integer and single-scale decimal segments (`IndexRangeScan`),
+  `range_pushdown` decides non-scan numeric and calendar comparisons on raw IDs (BSBM BI
+  `q3`: 41.4 ms to 31.5 ms), and `point_patterns` substitutes unique constant matches when
+  estimated rows are at most 4.
 - **Expression caching (`expr_cache`):** caches pure single-variable `FILTER`, `BIND`,
   `ORDER BY`, and aggregate evaluations per distinct ID. Cursor `BIND` retains a
   cross-batch map up to 65,536 entries (~6 MiB, or 16,384 for dense inline integers),
@@ -162,12 +164,13 @@ estimation applies QLever's 0.7 factor.
     (`topk_first_key`), `BIND` key reuse (`bound_order_keys`), ordered-scan early stop
     (`IndexTopK` when reading <= 50% of rows), and deferred `SUM`/`AVG` evaluation in
     1,024-row batches for only the kept `k` groups.
-- **Set-oriented `GRAPH`, `IN`, federation, and wire rendering:** eligible `GRAPH ?g` runs
-  set-oriented over quad indexes; large constant `IN (...)` lists probe hashed ID sets in
-  O(1); federated `SERVICE` pushes bound outer rows as remote `VALUES` clauses and supports
-  `loop:`, `bulk:`, and `cache:` enhancers. Result writers pull up to 8 cursor batches
-  ahead (`grow_input` doubles filter batches 32,768 to 262,144 and top-k batches to 65,536)
-  and pre-render wire-ready TSV, CSV, JSON, or XML rows in parallel (`rendered.rs`) with a
+- **Set-oriented `GRAPH`, `IN`, and federation:** eligible `GRAPH ?g` runs set-oriented
+  over quad indexes, and large constant `IN (...)` lists probe hashed ID sets in O(1).
+  Federated `SERVICE` pushes bound outer rows as remote `VALUES` clauses and supports
+  `loop:`, `bulk:`, and `cache:` enhancers.
+- **Pipelined wire rendering (`grow_input`, `rendered.rs`):** result writers pull up to 8
+  cursor batches ahead (`grow_input` doubles filter batches 32,768 to 262,144 and top-k
+  batches to 65,536) and pre-render TSV, CSV, JSON, or XML rows in parallel with a
   bounded `SELECT` serialization cache (cutting 10.5M HTTP wall time to 0.35x on
   `export-500k` and 0.47x on `optional-chain`).
 

@@ -99,18 +99,19 @@ Oxigraph is one of the engines compared in [BENCHMARKS.md](BENCHMARKS.md).
 ## 2b. Features beyond the audited projects
 
 [Fluree DB](https://github.com/fluree/db) is licensed under BUSL-1.1, and Sparkles does
-not depend on it. Sparkles added several features that Fluree and other databases offer:
-durable commit ids, point-in-time reads and named snapshots, full-text and vector search,
-dataset access control, an MCP server, and backups to object storage. Their specs were
-written from the W3C and IETF standards, the documentation of permissively licensed
-libraries, published papers and Sparkles' existing code. The specs are in
+not depend on it. Sparkles added features that Fluree and other databases offer: durable
+commit IDs, point-in-time reads, named snapshots, full-text and vector search, dataset
+access control, an MCP server, and backups to object storage.
+
+Their design specs were written clean-room from W3C and IETF standards, permissively
+licensed library documentation, published papers, and Sparkles' existing code. See
 [`specs/`](specs/README.md) ([CI](specs/CI-commit-identity.md),
 [F06](specs/F06-snapshots-and-point-in-time.md), [F03](specs/F03-full-text-search/README.md),
 [F04](specs/F04-vector-search.md), [C09](specs/C09-dataset-access-control.md),
-[C11](specs/C11-mcp-server.md), [F05](specs/F05-snapshot-repositories/README.md)), and
-[`specs/PROVENANCE.md`](specs/PROVENANCE.md) records the sources of each. Fluree appears
-as a benchmark engine, downloaded at benchmark time, and in
-[COMPARISON.md](COMPARISON.md#vs-fluree), which draws on its public documentation.
+[C11](specs/C11-mcp-server.md), [F05](specs/F05-snapshot-repositories/README.md)) and
+[`specs/PROVENANCE.md`](specs/PROVENANCE.md). Fluree appears as a benchmark peer,
+downloaded at benchmark time, and in [COMPARISON.md](COMPARISON.md#vs-fluree) based on
+its public documentation.
 
 ## 3. Language decision: Rust
 

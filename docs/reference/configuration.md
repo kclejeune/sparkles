@@ -99,33 +99,22 @@ rejecting conflicting overrides), and up to ten domain sections: `server`, `data
 `sparkles config show --effective --config FILE` to inspect resolved values and field
 provenance (`default`, `config:PATH`, `env:VAR`, `cli:--flag`).
 
-Precedence runs from explicit CLI flags, then environment variables, then configuration
-documents, then built-in defaults. Declared `sources` catalogs shadow runtime files and
-refuse runtime edits with `409 locked-by-config`, while declared `backup` and
-`replication` files protect their declared entries against runtime mutation unless
-`--lock-config` locks the whole server. Layered `settings` and `models` sections enforce
-field-level locks listed in `server.locked` or per-dataset `locked` arrays. Passing
-`--lock-config` (or `server.lockConfig: true`) rejects every runtime configuration edit
-and token mint (`409 locked-by-config`) while keeping data reads and writes, session or
-revoke calls, secret rotation, and replication transitions active.
+Precedence runs from explicit CLI flags to environment variables, configuration
+documents, and built-in defaults. Declared sections govern runtime mutability:
 
-On Unix, `--watch-config` (enabled by default) polls reloadable config files every 2 s
-through symlinks and `SIGHUP` reloads immediately, retaining the active generation when a
-candidate fails validation. Listener, bind, TLS profile, and storage-path changes require
-a restart. For runtime secrets, `--secrets-key` accepts `file:PATH`, `ring-file:PATH`
-(absolute path to a JSON format 1 key ring, primary key first; external `file:` and
-`ring-file:` paths accept mode `0440` with the service GID), `env:VAR`, `credential:NAME`,
-`command:CMD`, or `none`. Create an offline recovery kit before retiring a generated key
-with `sparkles server secrets rekey --recovery-kit --data-dir DIR --output FILE`.
+- **Declared sources, backups, and replication:** declared `sources` catalogs shadow runtime files and reject runtime edits with `409 locked-by-config`. Declared `backup` and `replication` entries stay protected against runtime mutation unless `--lock-config` locks the whole server.
+- **Field-level locks:** layered `settings` and `models` sections enforce locks listed in `server.locked` or per-dataset `locked` arrays.
+- **Server-wide lock:** `--lock-config` (or `server.lockConfig: true`) rejects runtime configuration edits and token minting with `409 locked-by-config`. Data reads, writes, session or revoke calls, secret rotation, and replication transitions remain active.
 
-Dataset backups capture the fourteen additional runtime configuration files derived from
-the placement registry (requiring `dataset-config/1`), reject symlinks, strip embedding
-providers from active `vector.json`, and quarantine `git-sync.json`, `graphrag.json`,
-`memory.json`, `ontology-classify.json`, and original `vector.json` under
-`restore-paused/`. Whole-server runs record a checked advisory `config-provenance/1` blob
-(`sparkles backup show RUN --repo REPO --format json`) and quarantine server policies,
-registrations, notifications, watches, connections, and `models.json` under
-`restore-paused/`.
+Live reloads and sealed secrets follow separate rules:
+
+- **Live reload:** on Unix, `--watch-config` (on by default) polls reloadable files every 2 s through symlinks and `SIGHUP` reloads immediately, keeping the active generation on invalid edits. Listener, bind, TLS profile, and storage-path changes require a restart.
+- **Sealing keys:** `--secrets-key` accepts `file:PATH`, `ring-file:PATH` (absolute path to a JSON format 1 key ring, primary key first; external files accept mode `0440` with the service GID), `env:VAR`, `credential:NAME`, `command:CMD`, or `none`. Create an offline recovery kit before retiring a generated key with `sparkles server secrets rekey --recovery-kit --data-dir DIR --output FILE`.
+
+Backup restores handle configuration files defensively:
+
+- **Dataset backups:** capture the fourteen additional runtime configuration files from the placement registry (requiring `dataset-config/1`), reject symlinks, strip embedding providers from active `vector.json`, and quarantine `git-sync.json`, `graphrag.json`, `memory.json`, `ontology-classify.json`, and the original `vector.json` under `restore-paused/`.
+- **Whole-server backups:** record a checked advisory `config-provenance/1` blob (`sparkles backup show RUN --repo REPO --format json`) and quarantine server policies, registrations, notifications, watches, connections, and `models.json` under `restore-paused/`.
 
 | File or setting | Format | Reload | Scope and sections |
 |---|---|---|---|

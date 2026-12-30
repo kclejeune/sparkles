@@ -74,14 +74,16 @@ by live snapshots.
 
 ### Server runtime layer
 
-`sparkles-runtime` wraps each `Dataset` in `DatasetState` to provide authentication,
+`sparkles-runtime` wraps each `Dataset` in `DatasetState` to manage authentication,
 authorization, replication, backup scheduling, layered settings, governance, outbound
-notifications, durable jobs, and telemetry. Above it, `sparkles-http` serves SPARQL, Graph
-Store, Fuseki, and ontology routes via Axum; `sparkles-mcp` exposes MCP tools and the
-memory CLI; `sparkles-assist` orchestrates Ask, Explain, ingestion, and GraphRAG;
-`sparkles-openapi` builds the OpenAPI 3.1 schema; `sparkles-lsp` drives `sparkles tools fmt`,
-`sparkles tools lint`, and `sparkles tools lsp`; and `sparkles-server` assembles the CLI binary and
-embedded SvelteKit UI.
+notifications, durable jobs, and telemetry. Above it sit the protocol and tooling crates:
+
+- **`sparkles-http`:** serves SPARQL, Graph Store, Fuseki, and ontology routes via Axum.
+- **`sparkles-mcp`:** exposes MCP tools and the agent memory CLI.
+- **`sparkles-assist`:** orchestrates Ask, Explain, ingestion, and GraphRAG.
+- **`sparkles-openapi`:** builds the OpenAPI 3.1 schema.
+- **`sparkles-lsp`:** drives `sparkles tools fmt`, `sparkles tools lint`, and `sparkles tools lsp`.
+- **`sparkles-server`:** assembles the CLI binary and embedded SvelteKit UI.
 
 ## Engine-enforced access control and policy
 

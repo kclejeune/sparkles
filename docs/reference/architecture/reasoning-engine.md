@@ -23,13 +23,15 @@ comparisons against ELK, Konclude, Whelk, HermiT, Nemo, and Ontop appear in
 
 - **Direct reachability and `owl:sameAs` union-find in RL:** overlapping transitive paths
   such as `partOf` cause naive semi-naive joins to re-derive identical pairs. Sparkles
-  condenses mutually reachable nodes into strongly connected components (using a
+  condenses mutually reachable nodes into strongly connected components (with a
   bounded-batch unique-successor fast path for directed cycles) and computes reachability
-  once per component. Union-find stores `owl:sameAs` equivalence classes in linear space,
-  and constant-predicate `owl:sameAs` patterns route directly through the equivalence
-  table (`equiv.rs`). On OWL2Bench Q7, peak RSS dropped from 2,323 MiB to 1,226 MiB with
-  identical 1,685-row answers; on 5-university materialization, closure operators derived
-  52,966,139 triples in under 45 s where joins exhausted 14 GiB.
+  once per component.
+- **Equivalence compression and measured impact:** union-find stores `owl:sameAs`
+  equivalence classes in linear space, and constant-predicate `owl:sameAs` patterns route
+  through the equivalence table (`equiv.rs`). On OWL2Bench Q7, peak RSS dropped from
+  2,323 MiB to 1,226 MiB with identical 1,685-row answers; on 5-university
+  materialization, closure operators derived 52,966,139 triples in under 45 s where joins
+  exhausted 14 GiB.
 - **Worker-local EL contexts:** grouping deductions for one class or expression into a
   context lets workers saturate local chains before queueing cross-context messages. On
   ORE 1559, local contexts and parallel taxonomy construction cut classification from
@@ -108,13 +110,14 @@ stateDiagram-v2
 
 The background auto-refresh worker listens for commits on every open dataset and reconciles
 the catalog at startup and every minute. Pending refreshes wait until the debounce interval
-or maximum delay expires. A yielding refresh selects the automatic profile and checks
-explicit OWL RL inputs on a pinned snapshot, restarting if the head commit moves. After
-three snapshot conflicts or sustained writes past the maximum delay, the worker acquires
-the writer lock across rule evaluation and inferred-graph replacement, recording hold
-duration in `writerHoldNanos`. When `owl:imports` are fetched, authority and configuration
-are rechecked before each fetch, inside the publish transaction, after waiting for the
-writer, and before opening the source.
+or maximum delay expires, then run a yielding check on a pinned snapshot and restart if
+the head commit moves.
+
+After three snapshot conflicts or sustained writes past the maximum delay, the worker
+acquires the writer lock across rule evaluation and inferred-graph replacement, recording
+hold duration in `writerHoldNanos`. When `owl:imports` are fetched, authority and
+configuration are rechecked before each fetch, inside the publish transaction, after
+waiting for the writer, and before opening the source.
 
 ## Query-time reasoning, QL rewriting, and proofs
 
@@ -159,27 +162,27 @@ flowchart TD
 ```
 
 - **Bounds and module fallback:** weakening disjunctions yields a lower Horn bound while
-  selecting one disjunct yields an upper Horn bound. Only undecided candidate pairs invoke
+  selecting one disjunct yields an upper Horn bound; only undecided candidate pairs invoke
   a preserving axiom module check. Inputs with at least 1 million axioms raise the default
-  Horn allowance from 2 GiB to 4 GiB inside the memory cap. Repeated Horn passes
-  share a prefix cache of normalized simple inclusions and assertions (up to one-eighth of
-  budget, max 384 MiB, skipped under cancellation, deadlines, or external memory charging).
-  Budgets of at least 4 GiB retain up to 768 MiB of refined lower-bound state (combined
-  scratch capped at one-quarter of budget). Definition projection bounds unions per batch,
-  unit-clause shortcuts bypass full bucket traversal (`dl_clause.rs`), and normalization
-  prunes vacuous bottom-filler restrictions (`dl_norm.rs`).
+  Horn allowance from 2 GiB to 4 GiB inside the memory cap.
+- **Horn prefix and scratch caches:** repeated Horn passes share a prefix cache of
+  normalized simple inclusions and assertions (up to one-eighth of budget, max 384 MiB,
+  skipped under cancellation, deadlines, or external memory charging). Budgets of at least
+  4 GiB retain up to 768 MiB of refined lower-bound state (combined scratch capped at
+  one-quarter of budget), while definition projection bounds unions per batch, unit-clause
+  shortcuts bypass bucket traversal (`dl_clause.rs`), and normalization prunes vacuous
+  bottom-filler restrictions (`dl_norm.rs`).
 - **Incremental EL context reuse:** dependency tracking invalidates only affected class
   contexts. Across 600 edits and restores in the EL edit benchmark, every edit reused prior
   work with a median of 1 cleared context. Rooted edits and changes to keys, data
   properties, datatypes, anonymous individuals, or role ranges force full reclassification.
-- **Measured peer baselines:** on 44 ORE Horn-with-individuals ontologies (1 thread geomean),
-  Sparkles measured 9.61 ms versus Konclude 119.5 ms and HermiT 390.6 ms. On 8-thread EL
-  classification, Sparkles classified GO in 77 ms versus ELK 579 ms and ChEBI lite in
-  393 ms versus ELK 2,591 ms (ELK is faster on large removals). On LUBM(100) 1-thread
-  RL materialization, Sparkles took 32.8 s versus Nemo 304.3 s total (202.4 s reasoning).
-  On GO ROBOT `reason`, Sparkles took 3.45 s versus ROBOT 14.04 s. Full host and workload
-  methodology lives in [OWL 2 EL](../../benchmarks/owl-el.md),
-  [OWL 2 DL](../../benchmarks/owl-dl.md), and [OWL 2 RL and QL](../../benchmarks/owl-rl-ql.md).
+- **Measured peer baselines:** on 44 ORE Horn-with-individuals ontologies (1-thread
+  geomean), Sparkles measured 9.61 ms versus Konclude 119.5 ms and HermiT 390.6 ms; on
+  8-thread EL, GO took 77 ms (ELK 579 ms) and ChEBI lite 393 ms (ELK 2,591 ms; ELK leads
+  large removals). On LUBM(100) 1-thread RL materialization, Sparkles took 32.8 s versus
+  Nemo 304.3 s total (202.4 s reasoning), and on GO ROBOT `reason`, 3.45 s versus 14.04 s
+  ([OWL 2 EL](../../benchmarks/owl-el.md), [OWL 2 DL](../../benchmarks/owl-dl.md),
+  [OWL 2 RL and QL](../../benchmarks/owl-rl-ql.md)).
 
 ## SHACL and ShEx validation compilation
 
