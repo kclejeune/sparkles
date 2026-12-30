@@ -86,6 +86,9 @@ adds to this file and does not override it.
   and in the commit or report.
 - Every on-disk format change needs a version and a clean refusal of versions the reader
   does not know.
+- For new unified configuration schemas, prefer maps keyed by a stable identifier over
+  lists of objects whenever evaluation order is not semantically required, so multi-file
+  composition can merge disjoint keys cleanly and report per-key provenance.
 - Features inspired by Fluree are built clean-room. Work from the W3C standards and
   Fluree's public documentation only, and never read Fluree's source code.
 - Performance claims need measurements. `mise run bench:remote --executor boat:bx_ID A B`
