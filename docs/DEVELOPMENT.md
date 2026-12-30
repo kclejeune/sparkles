@@ -1076,9 +1076,9 @@ requires a fixed SSH `IdentityAgent` socket).
 ## Continuous integration
 
 The workflows in `.github/workflows` use GitHub's standard runners by default.
-The [larger runner configuration](#larger-runners) moves selected Linux x86_64
-builds to Namespace. On both Namespace and GitHub-hosted runners, `Clippy (linux-amd64)`
-and `Rust (linux-amd64)` run in parallel when the change selects both jobs.
+`Clippy (linux-amd64)` always runs on `ubuntu-24.04`. When a change selects
+both Clippy and `Rust (linux-amd64)`, the jobs run in parallel. The Rust job
+uses a [larger runner](#larger-runners) when one is configured.
 
 The workflow in `.github/workflows/ci.yml` runs on pushes to `main`, tags matching
 `v*`, merge groups, pull requests and manual dispatches. Tags, merge groups and manual runs select all Rust checks.
@@ -1265,11 +1265,20 @@ fail the scan at any severity, so the owner reads them in the report before a re
 ### Larger runners
 
 The repository variable `SPARKLES_RUNNER_LARGE` selects the Linux x86_64
-runner for Rust CI, server candidates, JVM natives, the Node addon, the Node
-client's test server, Python wheels and the Linux desktop bundle.
-`SPARKLES_RUNNER_ARM_LARGE` selects the Linux arm64 runner for the optional
-`other-platforms` CI job, ARM64 server candidates, ARM64 JVM natives, ARM64
-Node addons and ARM64 Python wheels. The following steps configure
+runner for Rust tests in CI and for desktop bundles on tag pushes and
+published releases. `SPARKLES_RUNNER_ARM_LARGE` selects the Linux arm64
+runner for the optional `other-platforms` CI job.
+
+Linux server candidates and binding builds default to `ubuntu-24.04` and
+`ubuntu-24.04-arm`, including on binding release tags. Desktop pull requests
+use `ubuntu-24.04` for Linux. On a manual run of any of these workflows,
+**use_namespace_runners** selects the configured runners for each architecture.
+This includes the Node client's test server. The smaller JVM and Python
+packaging jobs use `SPARKLES_RUNNER` with the same opt-in. The server's
+production UI always builds on `ubuntu-24.04`. The **github-hosted** input
+takes precedence over **use_namespace_runners**.
+
+The following steps configure
 [Namespace for GitHub Actions](https://namespace.so/docs/solutions/github-actions).
 
 1. In the [repository settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository) under **Actions** and **General**, find
@@ -1302,8 +1311,7 @@ Removing `SPARKLES_RUNNER_LARGE` restores `ubuntu-24.04`, and removing
 `SPARKLES_RUNNER_ARM_LARGE` restores `ubuntu-24.04-arm`. Fork pull requests
 use GitHub runners even after approval. Merge groups run the Linux Rust CI jobs
 on GitHub because their events omit the head repositories of individual pull
-requests. Same-repository binding release tags, desktop tags and desktop
-releases use the configured Namespace runners on Linux.
+requests.
 
 `SPARKLES_RUNNER_WINDOWS` selects the Windows x64 runner for storage tests,
 desktop bundles, Python wheels, Node addons, JVM natives and server candidate
@@ -1329,7 +1337,7 @@ and [OIDC federation](https://namespace.so/docs/federation/github-actions)
 with `id-token: write`.
 
 The large GNU server builder allows 30 GiB of RAM and up to 4 GiB of swap in
-its container. Cargo uses the available CPUs. The GitHub fallback limits the
+its container. Cargo uses the available CPUs. The default GitHub runner limits the
 container to four CPUs and 14 GiB of RAM and runs one Cargo job for ThinLTO.
 The job logs its cgroup limits, memory peak and events around the build.
 
@@ -1494,8 +1502,9 @@ cancel superseded candidates while tag and manual runs isolate concurrency).
   architectures, mismatched commits or lockfiles, and bad checksums. Release preflight
   starts advisory scans and candidate builds together; both must pass before publication.
 
-The [Namespace profile](#larger-runners) also selects remote Docker builds
-for same-repository candidate runs. In the Namespace dashboard, open
+On a manual run of the server candidate workflow, **use_namespace_runners**
+also selects remote Docker builds when `SPARKLES_RUNNER_LARGE` names a
+[Namespace profile](#larger-runners). In the Namespace dashboard, open
 [Federation](https://cloud.namespace.so/workspace/settings/federation).
 Under **Associated GitHub organizations**, choose **Connect Organization**,
 select the GitHub owner and grant the app access to this repository.
@@ -1513,10 +1522,9 @@ Linux platform explicitly. Skopeo imports the Debian 13 OCI archive into
 the local Docker daemon before `scripts/server_image.py` tests it.
 Buildx loads the Debian 12 image directly for the same checks.
 
-Fork pull requests, manual runs with **github-hosted** checked and runs
-without a Namespace profile use local Buildx. The release workflow also
-selects the local jobs. They have read access to repository contents and
-use no Namespace credentials.
+All other runs, including release builds and dispatches with **github-hosted**
+checked, use local Buildx. These jobs have read access to repository contents
+and use no Namespace credentials.
 
 On a manual dispatch, **nix-image** adds the Nix binaries and both Nix
 image variants for each Linux architecture. The job verifies versions and

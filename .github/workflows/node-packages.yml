@@ -79,8 +79,12 @@ on:
     paths: *paths
   workflow_dispatch:
     inputs:
+      use_namespace_runners:
+        description: Use configured Linux runners
+        type: boolean
+        default: false
       github-hosted:
-        description: Use GitHub's runners even when the runner variables are set
+        description: Force GitHub runners even when Namespace or a Windows runner is selected
         type: boolean
         default: false
 permissions:
@@ -119,10 +123,7 @@ jobs:
           - platform: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'darwin-x64' || 'none' }}
           - platform: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'win32-x64-msvc' || 'none' }}
           - platform: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'win32-arm64-msvc' || 'none' }}
-    # Linux x64 uses SPARKLES_RUNNER_LARGE and Linux arm64 uses
-    # SPARKLES_RUNNER_ARM_LARGE for same-repository events, including tags.
-    # Fork pull requests use GitHub's runners.
-    runs-on: ${{ matrix.platform == 'darwin-x64' && 'macos-15-intel' || matrix.platform == 'win32-x64-msvc' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_WINDOWS || 'windows-2025') || matrix.platform == 'win32-arm64-msvc' && 'windows-11-arm' || matrix.platform == 'darwin-arm64' && 'macos-15' || matrix.platform == 'linux-arm64' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm') || !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.platform == 'darwin-x64' && 'macos-15-intel' || matrix.platform == 'win32-x64-msvc' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_WINDOWS || 'windows-2025') || matrix.platform == 'win32-arm64-msvc' && 'windows-11-arm' || matrix.platform == 'darwin-arm64' && 'macos-15' || matrix.platform == 'linux-arm64' && (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm') || github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     defaults:
@@ -262,7 +263,7 @@ jobs:
   client-server:
     name: Remote client against a server
     timeout-minutes: 60
-    runs-on: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       # the tests only run this server, so it carries no debug information
@@ -361,10 +362,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-    # amd64 uses SPARKLES_RUNNER_LARGE and arm64 uses SPARKLES_RUNNER_ARM_LARGE
-    # for same-repository events, including tags. Fork pull requests use
-    # GitHub's runners.
-    runs-on: ${{ matrix.arch == 'arm64' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm') || !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.arch == 'arm64' && (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm') || github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     steps:
       - *namespace-arch
       - *mirror-checkout

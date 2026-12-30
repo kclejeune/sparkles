@@ -5,8 +5,12 @@ on:
     types: [published]
   workflow_dispatch:
     inputs:
+      use_namespace_runners:
+        description: Use configured Linux runners
+        type: boolean
+        default: false
       github-hosted:
-        description: Use GitHub's runners even when the runner variables are set
+        description: Force GitHub runners even when Namespace or a Windows runner is selected
         type: boolean
         default: false
   push:
@@ -104,12 +108,11 @@ jobs:
       matrix:
         os: [ubuntu-24.04, windows-latest]
     # Keep the artifact names stable when routing Linux and Windows bundles.
-    # Tags and published releases use the configured runners too.
-    # Fork pull requests use GitHub's runners.
-    runs-on: ${{ matrix.os == 'ubuntu-24.04' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04') || matrix.os == 'windows-latest' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_WINDOWS || 'windows-2025') || matrix.os }}
+    # Tag pushes and published releases keep the configured Linux runner.
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && (!inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04') || matrix.os == 'windows-latest' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_WINDOWS || 'windows-2025') || matrix.os }}
     timeout-minutes: 150
     env:
-      CARGO_BUILD_JOBS: ${{ matrix.os == 'ubuntu-24.04' && !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE && 'default' || '2' }}
+      CARGO_BUILD_JOBS: ${{ matrix.os == 'ubuntu-24.04' && !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_LARGE && 'default' || '2' }}
       MBX_TARGET_VIEWS: '0'
       MBX_BUILD_SCRIPT_EXECUTION: '0'
       MISE_DISABLE_TOOLS: mr-boxington

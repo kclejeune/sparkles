@@ -864,12 +864,10 @@ class ReleasePreflight(unittest.TestCase):
             self.assertRegex(docker, rf"namespacelabs/{action}@[0-9a-f]{{40}} # v[.0-9]+\n"
                              r"        if: env.REMOTE_BUILDX == 'true'")
         self.assertIn("if: env.REMOTE_BUILDX != 'true'", docker)
-        self.assertIn("!inputs.github-hosted && (github.event_name != 'pull_request' || "
-                      "github.event.pull_request.head.repo.full_name == github.repository) && "
-                      "startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')", docker)
-        self.assertIn("inputs.github-hosted || (github.event_name == 'pull_request' && "
-                      "github.event.pull_request.head.repo.full_name != github.repository) || "
-                      "!startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')", jobs["images-local"])
+        remote = ("github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && "
+                  "!inputs.github-hosted && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')")
+        self.assertIn("if: &remote-images ${{ " + remote + " }}", docker)
+        self.assertIn("if: &local-images ${{ !(" + remote + ") }}", jobs["images-local"])
         self.assertIn("if: *local-images", jobs["images-local-arm"])
         for suffix, arch, producer in (("", "amd64", "build"), ("-arm", "arm64", "linux")):
             local = jobs["images-local" + suffix]
@@ -1373,13 +1371,23 @@ for arg in sys.argv:
         workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
         branches = re.search(r"^    branches: \[([^\]]+)\]$", workflow, re.M).group(1)
         self.assertEqual([value.strip() for value in branches.split(",")], ["main"])
+        self.assertIn("  workflow_call:\n    inputs:\n      github-hosted:\n"
+                      "        type: boolean\n        default: true", workflow)
+        ui, rest = workflow.split("\n  production-ui:\n")[1].split("\n  build:\n")
+        build = rest.split("\n  linux:\n")[0]
+        hosted = "--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048"
+        self.assertIn("runs-on: ubuntu-24.04\n", ui)
+        self.assertIn("options: " + hosted + "\n", ui)
+        self.assertIn("CARGO_BUILD_JOBS: '1'", ui)
+        self.assertNotIn("namespace", ui)
         # Keep both runner sizes' container limits tied to the runner selection.
-        runner = re.search(r"^    runs-on: (.+)$", workflow, re.M).group(1)
-        self.assertIn("&& vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}", runner)
-        options = re.search(r"^      options: (.+)$", workflow, re.M).group(1)
-        self.assertIn("|| '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }}", options)
-        self.assertIn("vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048'", options)
-        self.assertIn("vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}", workflow)
+        opt_in = "github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted"
+        large = opt_in + " && vars.SPARKLES_RUNNER_LARGE"
+        self.assertIn("runs-on: &builder-runner ${{ " + large + " || 'ubuntu-24.04' }}", build)
+        self.assertIn("options: ${{ " + large + " && '--memory 30g --memory-swap 34g --pids-limit 2048' || '"
+                      + hosted + "' }} ${{ " + opt_in + " && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')"
+                      " && '--volume /cache:/cache --volume /gitmirror:/gitmirror' || '' }}", build)
+        self.assertIn("CARGO_BUILD_JOBS: ${{ " + large + " && 'default' || '1' }}", build)
         self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["30", "120", "180", "300", "180",
                          "10", "10", "10", "10", "330", "180", "20", "30", "30", "30", "30", "330"])
         self.assertLess(workflow.index("scripts/server_preflight.py capacity"),
@@ -1401,7 +1409,9 @@ for arg in sys.argv:
 
     def test_builder_pin_does_not_drift_from_candidate_configuration(self):
         workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
-        self.assertEqual(workflow.count(artifact.IMAGES["builder"]), 2)
+        self.assertIn("image: &builder-image " + artifact.IMAGES["builder"], workflow)
+        self.assertIn("image: *builder-image", workflow)
+        self.assertEqual(workflow.count("SPARKLES_ARTIFACT_BUILDER_IMAGE: *builder-image"), 2)
         self.assertNotIn("contents: write", workflow)
         self.assertNotIn("packages: write", workflow)
         self.assertNotIn("CARGO_TARGET_DIR", workflow)

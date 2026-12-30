@@ -58,8 +58,12 @@ on:
     paths: *paths
   workflow_dispatch:
     inputs:
+      use_namespace_runners:
+        description: Use configured Linux runners
+        type: boolean
+        default: false
       github-hosted:
-        description: Use GitHub's runners even when the runner variables are set
+        description: Force GitHub runners even when Namespace or a Windows runner is selected
         type: boolean
         default: false
 
@@ -102,10 +106,7 @@ jobs:
       CARGO_HOME: ${{ github.workspace }}/.cache/cargo
       MBX_CACHE_DIR: ${{ github.workspace }}/.cache/mbx
       COMPAT: ${{ matrix.libc == 'manylinux' && '2_28' || 'musllinux_1_2' }}
-    # Linux x86_64 uses SPARKLES_RUNNER_LARGE and Linux aarch64 uses
-    # SPARKLES_RUNNER_ARM_LARGE for same-repository events, including tags.
-    # Fork pull requests use GitHub's runners.
-    runs-on: ${{ matrix.target == 'aarch64' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm') || !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.target == 'aarch64' && (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm') || github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     steps:
       - name: Detect Namespace caches
         id: namespace
@@ -259,9 +260,7 @@ jobs:
     name: Source distribution
     # tags and manual runs only
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-    # SPARKLES_RUNNER for same-repository events, including tags. Fork pull requests use
-    # GitHub's runner.
-    runs-on: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:

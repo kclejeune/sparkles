@@ -48,8 +48,12 @@ on:
     paths: *paths
   workflow_dispatch:
     inputs:
+      use_namespace_runners:
+        description: Use configured Linux runners and remote Docker builders
+        type: boolean
+        default: false
       github-hosted:
-        description: Use GitHub runners and local Docker builders
+        description: Force GitHub runners even when Namespace or a Windows runner is selected
         type: boolean
         default: false
       nix-image:
@@ -66,45 +70,24 @@ concurrency:
 
 jobs:
   production-ui:
-    # Set SPARKLES_RUNNER_LARGE to a 32 GiB runner for parallel builds on same-repository events.
-    runs-on: &builder-runner ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
       digest: ${{ steps.ui.outputs.digest }}
       tools: ${{ steps.ui.outputs.tools }}
-    # On GitHub's runner the container is held to 4 CPUs and 14 GiB. Even with one
-    # Cargo job, emitting debug info for the engine can exhaust that budget.
-    # The 32 GiB runner leaves 2 GiB of memory for the host.
-    container: &builder-container
-      image: quay.io/pypa/manylinux_2_28_x86_64@sha256:e0adf18521ad35192df733a6c62d35df7801957d24e0470238aacecfab2188a3
-      env:
-        NSC_GIT_MIRROR: ${{ env.NSC_GIT_MIRROR }}
-      options: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048' || '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }} ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-') && '--volume /cache:/cache --volume /gitmirror:/gitmirror' || '' }}
+    container:
+      image: &builder-image quay.io/pypa/manylinux_2_28_x86_64@sha256:e0adf18521ad35192df733a6c62d35df7801957d24e0470238aacecfab2188a3
+      options: --cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048
     defaults: &builder-defaults
       run:
         shell: bash
-    env: &builder-env
-      # Keep mise tasks on the CI action version of Boxington.
+    env:
       MISE_DISABLE_TOOLS: mr-boxington
-      # The packaging script retains line tables for the server crate.
       CARGO_PROFILE_RELEASE_DEBUG: '0'
-      CARGO_BUILD_JOBS: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}
-      SPARKLES_ARTIFACT_BUILDER_IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:e0adf18521ad35192df733a6c62d35df7801957d24e0470238aacecfab2188a3
+      CARGO_BUILD_JOBS: '1'
+      SPARKLES_ARTIFACT_BUILDER_IMAGE: *builder-image
     steps:
-      - &namespace-large
-        name: Detect Namespace caches
-        id: namespace
-        if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
-        shell: bash
-        run: |
-          if [[ -d "${NSC_GIT_MIRROR:-}" ]]; then echo 'mirror=true' >> "$GITHUB_OUTPUT"; fi
-      - &mirror-checkout
-        if: steps.namespace.outputs.mirror == 'true'
-        uses: namespacelabs/nscloud-checkout-action@c79409f8642d7fca9c1169a97f84d7ada5de1f9e # v9.0.2
-        with: {persist-credentials: false, dissociate: true}
-      - &github-checkout
-        if: steps.namespace.outputs.mirror != 'true'
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
       - &builder-trust
         name: Trust and check the container workspace before setup
@@ -120,10 +103,6 @@ jobs:
       - &builder-python
         name: Use the builder's Python 3.13
         run: echo /opt/python/cp313-cp313/bin >> "$GITHUB_PATH"
-      - &builder-volume
-        name: Configure Namespace Rust cache
-        if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
-        run: scripts/ci-rust-volume.sh server-gnu
       - &builder-rust
         uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with: {cache: false, rustflags: ''}
@@ -162,20 +141,46 @@ jobs:
 
   build:
     needs: production-ui
-    runs-on: *builder-runner
+    runs-on: &builder-runner ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     # A cold single-job release build can still be linking after 75 minutes.
     timeout-minutes: 120
-    container: *builder-container
+    # On GitHub's runner the container is held to 4 CPUs and 14 GiB. Even with one
+    # Cargo job, emitting debug info for the engine can exhaust that budget.
+    # The 32 GiB runner leaves 2 GiB of memory for the host.
+    container:
+      image: *builder-image
+      env:
+        NSC_GIT_MIRROR: ${{ env.NSC_GIT_MIRROR }}
+      options: ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048' || '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }} ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-') && '--volume /cache:/cache --volume /gitmirror:/gitmirror' || '' }}
     defaults: *builder-defaults
-    env: *builder-env
+    env:
+      # Keep mise tasks on the CI action version of Boxington.
+      MISE_DISABLE_TOOLS: mr-boxington
+      # The packaging script retains line tables for the server crate.
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_BUILD_JOBS: ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}
+      SPARKLES_ARTIFACT_BUILDER_IMAGE: *builder-image
     steps:
-      - *namespace-large
-      - *mirror-checkout
-      - *github-checkout
+      - name: Detect Namespace caches
+        id: namespace
+        if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
+        shell: bash
+        run: |
+          if [[ -d "${NSC_GIT_MIRROR:-}" ]]; then echo 'mirror=true' >> "$GITHUB_OUTPUT"; fi
+      - &mirror-checkout
+        if: steps.namespace.outputs.mirror == 'true'
+        uses: namespacelabs/nscloud-checkout-action@c79409f8642d7fca9c1169a97f84d7ada5de1f9e # v9.0.2
+        with: {persist-credentials: false, dissociate: true}
+      - &github-checkout
+        if: steps.namespace.outputs.mirror != 'true'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: {persist-credentials: false}
       - *builder-trust
       - *builder-capacity
       - *builder-python
-      - *builder-volume
+      - name: Configure Namespace Rust cache
+        if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
+        run: scripts/ci-rust-volume.sh server-gnu
       - *builder-rust
       - *builder-mise
       - *builder-boxington
@@ -221,7 +226,6 @@ jobs:
           if-no-files-found: error
 
   # Give each installed check and image build a single producer to wait for.
-  # Set SPARKLES_RUNNER_ARM_LARGE to a 32 GiB ARM64 runner for parallel builds on same-repository events.
   linux:
     needs: production-ui
     strategy:
@@ -229,7 +233,7 @@ jobs:
       matrix:
         include:
           - {arch: aarch64, abi: gnu}
-    runs-on: &arm-builder-runner ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm' }}
+    runs-on: &arm-builder-runner ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm' }}
     timeout-minutes: 180
     steps: &linux-steps
       - name: Detect Namespace caches
@@ -471,7 +475,7 @@ jobs:
   # builder jobs can request an OIDC token. Release calls select local builds.
   images:
     needs: build
-    if: &remote-images ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-') }}
+    if: &remote-images ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-') }}
     permissions: &builder-oidc
       contents: read
       id-token: write
@@ -548,7 +552,7 @@ jobs:
 
   images-local:
     needs: build
-    if: &local-images ${{ inputs.github-hosted || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || !startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-') }}
+    if: &local-images ${{ !(github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')) }}
     strategy: *images-amd64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
