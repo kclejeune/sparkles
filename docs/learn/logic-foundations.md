@@ -2,11 +2,11 @@
 description: Learn the formal logic behind RDF and OWL 2, covering model theory, interpretations, entailment vs. derivation, soundness, completeness, satisfiability, monotonicity, Description Logic syntax, and complexity regimes.
 ---
 
-# 5. Logic foundations
+# Logic foundations
 
-Engineers who write their first OWL 2 ontology often hit three surprises in quick succession. Omitting a required `ops:runbook` triple raises no error, asserting one conflicting `ops:AutoDeployEligible` tag causes every logical check to collapse, and adding a handful of disjunctions and counting rules slows classification from milliseconds to a timeout.
+Formal ontologies behave differently from relational schemas and object-oriented type systems in ways that seem counterintuitive without their underlying logic. Missing assertions raise no error, a single contradiction between disjoint classes causes every logical statement to become entailed, and combining disjunctions, inverse roles, and cardinality restrictions can push classification from milliseconds into intractable search.
 
-Formal logic explains all three behaviors from first principles. Separating **syntax** (the triples written in a file) from **semantics** (the mathematical worlds in which those triples hold true) fixes what a **reasoner** (software that computes implied facts, class hierarchies, and contradictions from data and ontology rules) is allowed to conclude, why open-world ontologies tolerate missing data, and why certain combinations of axioms cross into intractable search.
+Model-theoretic logic explains those behaviors from first principles. Separating **syntax** (the axioms and triples written in a knowledge base) from **semantics** (the mathematical interpretations in which those axioms hold true) defines what a **reasoner** (software that computes implied facts, class hierarchies, and contradictions from data and ontology rules) may validly conclude, why open-world entailment stays monotonic under incomplete data, and where decidability and complexity boundaries sit.
 
 ## Syntax, interpretations, and models
 
@@ -57,7 +57,7 @@ Model theory separates mathematical consequence from mechanical computation usin
 
 Entailment quantifies over all possible interpretations (often infinitely many), independent of any algorithm. Derivation executes a concrete finite procedure that emits an inspectable proof.
 
-This definition explains both open-world principles from [Chapter 4](vocabularies-and-ontologies.md) directly:
+This definition explains both open-world principles from [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) directly:
 
 - **Open-World Assumption (OWA):** because `ops-catalog.trig` omits any `ops:runbook` triple for `ops:refund-worker`, $\mathcal{K}$ admits models where $\text{refund-worker}^{\mathcal{I}}$ has an outgoing `ops:runbook` pair and models where it has none. Neither presence nor absence holds in every model, so $\mathcal{K}$ entails neither statement.
 - **No Unique-Name Assumption (No-UNA):** before `ops:telemetry-feed` enters the graph, $\mathcal{K}$ admits models where $\text{payments-gateway}^{\mathcal{I}} = \text{billing-api}^{\mathcal{I}}$ and models where they map to distinct elements. Asserting `owl:sameAs` eliminates all models where they differ; asserting `owl:differentFrom` eliminates all models where they coincide.
@@ -105,9 +105,9 @@ Every model of the enlarged knowledge base $\mathcal{K}'$ also satisfies the sma
 
 Open-world RDFS and OWL 2 entailment are strictly monotonic, which lets independent teams merge graphs without invalidating existing proofs.
 
-Closed-world checks are **non-monotonic** because adding one triple can reverse a prior result. In SHACL and ShEx ([Chapter 7](validation-and-shapes.md)), adding a missing `ops:runbook` triple on `ops:refund-worker` flips a validation violation into a pass.
+Closed-world checks are **non-monotonic** because adding one triple can reverse a prior result. In SHACL and ShEx ([Validation with SHACL and ShEx](validation-and-shapes.md)), adding a missing `ops:runbook` triple on `ops:refund-worker` flips a validation violation into a pass.
 
-SQL `NOT EXISTS`, SPARQL `FILTER NOT EXISTS`, and SPARQL `MINUS` are also non-monotonic (while differing on disjoint variables, as [Chapter 3](sparql.md) explains).
+SQL `NOT EXISTS`, SPARQL `FILTER NOT EXISTS`, and SPARQL `MINUS` are also non-monotonic (while differing on disjoint variables, as [Querying and updating with SPARQL](sparql.md) explains).
 
 ## Soundness, completeness, and decidability
 
@@ -130,7 +130,7 @@ OWL 2 DL enforces two global structural constraints to preserve decidability:
 
 [A Description Logic Primer](https://arxiv.org/abs/1201.4089) introduces a compact mathematical notation for OWL 2 axioms. Reading this shorthand makes ontology specifications, reasoner logs, and profile rules much easier to follow.
 
-On the operations dataset from [Chapter 4](vocabularies-and-ontologies.md), the core policy axioms read directly in Description Logic notation:
+On the operations dataset from [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md), the core policy axioms read directly in Description Logic notation:
 
 - **Class inclusion:** $\text{PiiStore} \sqsubseteq \text{SensitiveStore}$ states that every PII store is a sensitive store.
 - **Existential approval rule:** $\exists \text{dependsOn}.\text{SensitiveStore} \sqsubseteq \text{RequiresHumanApproval}$ classifies any component with at least one sensitive dependency.
@@ -183,10 +183,10 @@ Because $\text{N2ExpTime}$ is intractable on adversarial inputs, W3C standardize
 
 ![Expressivity lattice showing RDFS branching into OWL 2 QL, RL, and EL before converging into OWL 2 DL below the decidability ceiling of OWL 2 Full](../images/learn-owl-complexity-lattice.svg)
 
-These foundations resolve all three surprises from the opening operations catalog. Missing `ops:runbook` triples raise no contradiction because models exist both with and without them under OWA. Tagging `ops:refund-worker` as `ops:AutoDeployEligible` beside `ops:RequiresHumanApproval` eliminates every model and triggers logical explosion. Keeping operational policies inside tractable Horn or rule fragments avoids exponential tableaux branching.
+Applied to the running operations catalog, model theory explains each concrete outcome. Missing `ops:runbook` triples raise no contradiction because models exist both with and without them under OWA. Tagging `ops:refund-worker` as `ops:AutoDeployEligible` beside `ops:RequiresHumanApproval` eliminates every model and triggers logical explosion. Keeping operational policies inside tractable Horn or rule fragments avoids exponential tableaux branching.
 
 ## In Sparkles
 
 Sparkles enforces soundness across its rule engine and native Rust OWL 2 classifier, surfacing outside-profile warnings and completeness flags (`complete` and `completeForTaken`) whenever an axiom falls outside the selected profile or a bounded DL run hits a resource limit. Pass `--strict` to `graph reason classify` when incomplete runs must fail closed instead of returning partial taxonomies. See [Reasoning and rules](../features/reasoning-and-rules.md) and [OWL 2 classification](../features/owl-classification.md).
 
-Continue to [Chapter 6: Inference, profiles, and proofs](reasoning-and-proofs.md) to see how RDFS, OWL 2 EL, QL, RL, and DL reasoners execute these logic foundations on real ontologies and datasets, how modern classifiers beat worst-case complexity, and how derivation trees and minimal justifications audit every conclusion.
+Continue to [Inference, profiles, and proofs](reasoning-and-proofs.md) to see how RDFS, OWL 2 EL, QL, RL, and DL reasoners execute these logic foundations on real ontologies and datasets, how modern classifiers beat worst-case complexity, and how derivation trees and minimal justifications audit every conclusion.

@@ -57,8 +57,8 @@ previews the workbench, and highlights benchmark charts without repeating guide 
 
 ### Learn
 
-- Owns `docs/learn/` (an eight-chapter sequential Semantic Web book) and
-  `docs/learn/use-cases/` (Chapter 9 applied architectures), plus
+- Owns `docs/learn/` (a bottom-up Semantic Web book) and
+  `docs/learn/use-cases/` (applied architectures), plus
   `docs/examples/resource-catalog/`.
 
 ## Moving or retiring pages

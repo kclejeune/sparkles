@@ -2,15 +2,15 @@
 description: Learn how semantic reasoners execute RDFS, OWL 2 profiles (EL, QL, and RL), and full OWL 2 DL using Horn completion rules, query rewriting, forward chaining, tableaux, optimizations, and minimal justifications.
 ---
 
-# 6. Inference, profiles, and proofs
+# Inference, profiles, and proofs
 
-Writing ontology rules into a graph changes nothing by itself: querying raw triples still misses indirect dependencies, alias matches, and conflicting class tags until a **reasoner** (software that computes entailed facts, class hierarchies, and contradictions from data and ontology rules) executes them. Like a static type checker that deduces implicit types and rejects impossible definitions before deployment, a deterministic reasoner derives implied facts ($\mathcal{K} \vdash \alpha$), catches contradictions, and emits step-by-step proofs.
+Declaring ontology axioms inside an RDF graph does not compute their consequences automatically: querying raw asserted triples still misses implied subclass memberships, property-chain links, entity equivalences, and logical contradictions until a **reasoner** (software that computes entailed facts, class hierarchies, and contradictions from data and ontology rules) evaluates them. Like a static type checker that deduces implicit types and rejects impossible definitions, a deterministic reasoner derives implied facts ($\mathcal{K} \vdash \alpha$), detects unsatisfiable classes or inconsistent datasets, and produces inspectable proofs.
 
-[Chapter 5](logic-foundations.md) established model-theoretic entailment ($\mathcal{K} \models \alpha$), soundness, completeness, and the four complexity regimes spanning $\text{AC}^0$ to $\text{N2ExpTime}$. Because richer logic carries higher worst-case cost, W3C standardized three tractable [OWL 2 profiles](https://www.w3.org/TR/owl2-profiles/) (restricted subsets named EL, QL, and RL) beside RDFS and full OWL 2 DL ([W3C OWL 2 Overview](https://www.w3.org/TR/owl2-overview/)). OWL 2 EL classifies large schemas via Horn completion rules, OWL 2 QL rewrites queries without materialization, and OWL 2 RL derives a five-rule proof over `ops-catalog.trig` and `ops:telemetry-feed` that `ops:refund-worker` requires human approval.
+[Logic foundations](logic-foundations.md) established model-theoretic entailment ($\mathcal{K} \models \alpha$), soundness, completeness, and the four complexity regimes spanning $\text{AC}^0$ to $\text{N2ExpTime}$. Because richer logic carries higher worst-case cost, W3C standardized three tractable [OWL 2 profiles](https://www.w3.org/TR/owl2-profiles/) (restricted subsets named EL, QL, and RL) beside RDFS and full OWL 2 DL ([W3C OWL 2 Overview](https://www.w3.org/TR/owl2-overview/)). OWL 2 EL classifies large schemas via Horn completion rules, OWL 2 QL rewrites queries without materialization, and OWL 2 RL derives a five-rule proof over `ops-catalog.trig` and `ops:telemetry-feed` that `ops:refund-worker` requires human approval.
 
 ## RDFS and OWL 2 profiles
 
-Each profile below solves a distinct modeling problem, executes a dedicated derivation strategy, and omits specific constructs to preserve its complexity guarantee from [Chapter 5](logic-foundations.md#reasoning-tasks-and-complexity-regimes).
+Each profile below solves a distinct modeling problem, executes a dedicated derivation strategy, and omits specific constructs to preserve its complexity guarantee from [Logic foundations](logic-foundations.md#reasoning-tasks-and-complexity-regimes).
 
 ### RDFS
 
@@ -127,7 +127,7 @@ An inverse property unfolds in one fixed step (`{ ?x q ?y } UNION { ?y p ?x }`),
 
 W3C standardizes the OWL 2 RL/RDF ruleset, a partial axiomatization of the OWL 2 RDF-Based Semantics expressed as first-order Datalog rules. Those rules cover `owl:sameAs`, transitivity, inverses, symmetry, property chains, functional properties, existential restrictions on the left-hand side of subclass axioms, and disjointness contradiction checks.
 
-Applying OWL 2 RL to `ops-catalog.trig` (default graph plus `ops:telemetry-feed`) and the operations ontology from [Chapter 4](vocabularies-and-ontologies.md) derives `ops:refund-worker a ops:RequiresHumanApproval` in five deterministic rule applications, linking the worker to `ops:ledger-db` through the blank-node restriction `_:r1`:
+Applying OWL 2 RL to `ops-catalog.trig` (default graph plus `ops:telemetry-feed`) and the operations ontology from [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) derives `ops:refund-worker a ops:RequiresHumanApproval` in five deterministic rule applications, linking the worker to `ops:ledger-db` through the blank-node restriction `_:r1`:
 
 ```mermaid
 flowchart TD
@@ -164,7 +164,7 @@ To guarantee termination in forward chaining, OWL 2 RL forbids **right-hand exis
 
 Forward chaining materializes concrete triples, so a right-hand existential forces the engine to mint a fresh blank node ("some anonymous team"). When two existential rules form a cycle (every team has a lead who belongs to a team), forward chaining mints blank nodes forever.
 
-Forbidding right-hand existentials and disjunctions guarantees a finite fixpoint in $\text{PTIME}$ data complexity. That is why [Chapter 4](vocabularies-and-ontologies.md) writes $\exists \text{dependsOn}.\text{SensitiveStore} \sqsubseteq \text{RequiresHumanApproval}$ as a one-way `rdfs:subClassOf` axiom instead of `owl:equivalentClass`, which would add a forbidden right-hand existential in reverse.
+Forbidding right-hand existentials and disjunctions guarantees a finite fixpoint in $\text{PTIME}$ data complexity. That is why [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) writes $\exists \text{dependsOn}.\text{SensitiveStore} \sqsubseteq \text{RequiresHumanApproval}$ as a one-way `rdfs:subClassOf` axiom instead of `owl:equivalentClass`, which would add a forbidden right-hand existential in reverse.
 
 Choose OWL 2 RL for operational knowledge graphs, entity resolution with `owl:sameAs`, transitive impact chains, and rule-based policy checks over instance data.
 
@@ -179,7 +179,7 @@ Forward chaining materializes concrete triples in the ABox. Materializing a righ
 
 ### OWL 2 DL
 
-**OWL 2 DL** implements the decidable Description Logic [$\mathcal{SROIQ}(\mathcal{D})$](https://www.cs.ox.ac.uk/ian.horrocks/Publications/download/2006/HoKS06a.pdf) (Horrocks, Kutz, and Sattler, 2006). It allows arbitrary combinations of disjunctions ($A \sqcup B$), complements ($\neg A$), universal restrictions ($\forall P.C$), qualified cardinalities (${\ge}\,n\,P.C$, ${\le}\,n\,P.C$), nominals, inverses, and property chains, subject to the chain-regularity and simple-role rules from [Chapter 5](logic-foundations.md#soundness-completeness-and-decidability).
+**OWL 2 DL** implements the decidable Description Logic [$\mathcal{SROIQ}(\mathcal{D})$](https://www.cs.ox.ac.uk/ian.horrocks/Publications/download/2006/HoKS06a.pdf) (Horrocks, Kutz, and Sattler, 2006). It allows arbitrary combinations of disjunctions ($A \sqcup B$), complements ($\neg A$), universal restrictions ($\forall P.C$), qualified cardinalities (${\ge}\,n\,P.C$, ${\le}\,n\,P.C$), nominals, inverses, and property chains, subject to the chain-regularity and simple-role rules from [Logic foundations](logic-foundations.md#soundness-completeness-and-decidability).
 
 Consider a high-assurance deployment policy that none of the three tractable profiles can express completely. Every component is either an approved or a legacy component (both tracked), and a hardened service must depend only on approved components while running at least two replicas in distinct regions via a separate simple property `ops:hasReplicaIn` (because `ops:dependsOn` is transitive):
 
@@ -247,7 +247,7 @@ Worst-case complexity measures adversarial inputs. Real engineering and biomedic
   Konclude couples adapted saturation with tableau reasoning, while Sparkles selects the lowest consequence-based tier the axioms require (polynomial-time OWL 2 EL saturation, then Horn-$\mathcal{SHIQ}$ saturation, before invoking bounded disjunctive DL rules on non-Horn axioms).
 - **General Concept Inclusion (GCI) absorption:** rewrite general axioms ($C \sqsubseteq D$, where the left-hand side $C$ is a complex class expression instead of a simple named class) into definitions attached directly to named classes whenever possible. Without absorption, every GCI behaves like a global disjunction ($\neg C \sqcup D$) that forces a tableaux reasoner to branch on every single node in the model.
 - **Hypertableaux and anywhere blocking (HermiT, Konclude):** hypertableaux replace blind binary disjunction splitting with hyperresolution rules that prune redundant branches, while anywhere blocking stops existential node expansion as soon as an identical label pattern appears anywhere in the candidate model.
-- **Locality-based module extraction:** before running expensive checks for a target class or query, extract a compact syntactic locality module of axioms that preserves every OWL 2 DL entailment over that signature ([Chapter 8](ontology-alignment.md#syntactic-locality-module-extraction)), discarding unrelated parts of a huge ontology.
+- **Locality-based module extraction:** before running expensive checks for a target class or query, extract a compact syntactic locality module of axioms that preserves every OWL 2 DL entailment over that signature ([Ontology alignment](ontology-alignment.md#syntactic-locality-module-extraction)), discarding unrelated parts of a huge ontology.
 - **Told-subsumer and known-non-subsumption pruning:** classifying $n$ classes naively tests $O(n^2)$ pairs. Reasoners harvest asserted superclasses and cache counter-models found during satisfiability checks to eliminate almost all pairwise tests before invoking search.
 - **Parallel saturation (ELK, Konclude, Sparkles):** consequence-based EL and Horn saturation partitions class contexts across CPU cores so independent subsumption derivations run concurrently.
 - **Incremental maintenance:** tracking axiom dependencies lets small ontology or ABox edits update only affected contexts or derived triples instead of reclassifying the entire graph from scratch.
@@ -324,4 +324,4 @@ The Ontology Workbench displays the classified inferred class tree beside assert
 
 ![Ontology workbench displaying the asserted class tree beside the classified inferred hierarchy](../images/ontology-inferred.png)
 
-Continue to [Chapter 7: Validation with SHACL and ShEx](validation-and-shapes.md) to pair open-world inference with closed-world structural contracts that catch missing runbooks and malformed writes.
+Continue to [Validation with SHACL and ShEx](validation-and-shapes.md) to pair open-world inference with closed-world structural contracts that catch missing required properties and malformed writes.

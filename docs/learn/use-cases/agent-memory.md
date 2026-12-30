@@ -4,7 +4,7 @@ description: Store cited agent memory in per-source graphs with RDF 1.2 provenan
 
 # Cited agent memory
 
-Assistants reading flat Markdown notes repeat stale instructions as soon as infrastructure moves. Sparkles stores every agent claim in a per-source named graph with an [RDF 1.2](https://www.w3.org/TR/rdf12-concepts/) provenance reifier (introduced in [Chapter 2](../statements-and-provenance.md)), letting teams verify, supersede, and audit facts without a large language model (LLM) on the memory path.
+Assistants reading flat Markdown notes repeat stale instructions as soon as infrastructure moves. Sparkles stores every agent claim in a per-source named graph with an [RDF 1.2](https://www.w3.org/TR/rdf12-concepts/) provenance reifier (introduced in [RDF 1.2, provenance, and time](../statements-and-provenance.md)), letting teams verify, supersede, and audit facts without a large language model (LLM) on the memory path.
 
 ## Problem and graph model
 

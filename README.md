@@ -183,7 +183,7 @@ before committing, or browse [applied use cases](docs/learn/use-cases/README.md)
 | [Deployment and configuration](docs/deploy/README.md) | Deployment options, configuration, access control, backups, replication, monitoring, and upgrades. |
 | [Reference](docs/reference/README.md) | [CLI](docs/reference/cli.md), [HTTP API](docs/reference/http-api.md), [configuration](docs/reference/configuration.md), [libraries](docs/reference/libraries/README.md), [architecture](docs/reference/architecture/overview.md), [standards](docs/CAPABILITIES.md), and [limits](docs/reference/limits.md). |
 | [Benchmarks](docs/BENCHMARKS.md) | Headline numbers, [engine comparison](docs/COMPARISON.md), per-workload suites, and [running benchmarks](docs/BENCHMARKING.md). |
-| [Learn](docs/learn/README.md) | Eight-chapter Semantic Web book covering RDF 1.2, SPARQL, OWL, logic foundations, proofs, SHACL, ShEx, alignment, and [use cases](docs/learn/use-cases/README.md). |
+| [Learn](docs/learn/README.md) | Bottom-up Semantic Web book covering RDF 1.2, SPARQL, OWL, logic foundations, proofs, SHACL, ShEx, alignment, and [use cases](docs/learn/use-cases/README.md). |
 | [Development & roadmap](docs/DEVELOPMENT.md) | Repository layout, builds, test suites, [roadmap](docs/ROADMAP.md), and [design specs](docs/specs/README.md). |
 
 Browse [the full documentation index](docs/README.md) or read the published site at <https://sparkles.kclj.io>.

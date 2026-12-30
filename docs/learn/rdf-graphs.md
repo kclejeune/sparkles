@@ -1,12 +1,12 @@
 ---
-description: Learn how RDF merges facts across separate systems using web-style global identifiers, subject-predicate-object triples, typed values, unnamed blank nodes, Turtle syntax, and named graphs.
+description: Learn how RDF merges facts across independent sources using global IRI identifiers, subject-predicate-object triples, typed literals, blank nodes, Turtle syntax, and named graphs.
 ---
 
-# 1. Graphs, IRIs, and triples
+# Graphs, IRIs, and triples
 
-Software systems scatter facts about the same entities across separate stores. A service catalog records ownership, an architecture registry tracks database dependencies, and a telemetry pipeline streams incidents and host aliases. Merging those feeds in SQL or JSON requires mapping local numeric keys (`service_id = 42` in one store means something else in another) and running schema migrations whenever a new field appears.
+Merging facts from independently authored datasets fails when each source relies on local keys (`id = 42` means one entity in one store and a different entity in another) and fixed table schemas that require migrations whenever a new attribute or relationship appears. Without shared global identifiers and a uniform statement model, integrating two vocabularies turns into brittle key-translation tables and ad-hoc merge scripts.
 
-The **Resource Description Framework (RDF)** ([W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/)) merges facts across teams without a central schema or shared ID table, using web-style global identifiers, three-part edges, typed values, and named graphs. Those pieces connect a checkout service, billing API, and customer ledger into one dataset while isolating live telemetry in its own graph.
+The **Resource Description Framework (RDF)** ([W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/)) solves cross-source graph integration by representing every fact as a directed, labeled edge built from globally scoped identifiers, typed literals, existential blank nodes, and named graphs. Merging two RDF graphs that share identifiers reduces to set union, while named graphs keep distinct sources isolated inside one dataset. Throughout these guides, those primitives model an operations knowledge graph linking services, data stores, and an isolated telemetry feed.
 
 ## Global identity and IRIs
 
@@ -62,7 +62,7 @@ RDF graphs identify named entities and relationships with global IRIs and allow 
 
 ### Application object models vs. formal ontologies
 
-Some enterprise platforms call an application object layer an *ontology* when it maps relational tables to typed objects, links, and actions. Those layers enforce closed-world schemas tied to one platform's tables. A formal Semantic Web ontology written in [RDF Schema](https://www.w3.org/TR/rdf12-schema/) (RDFS) or the [Web Ontology Language](https://www.w3.org/TR/owl2-overview/) (OWL 2) is a portable logical theory whose implied facts (entailments) and consistency rules any compliant reasoner can check. That reasoning holds even when data is incomplete under the open-world assumption, which treats unstated facts as unknown instead of false ([Chapter 4](vocabularies-and-ontologies.md)).
+Some enterprise platforms call an application object layer an *ontology* when it maps relational tables to typed objects, links, and actions. Those layers enforce closed-world schemas tied to one platform's tables. A formal Semantic Web ontology written in [RDF Schema](https://www.w3.org/TR/rdf12-schema/) (RDFS) or the [Web Ontology Language](https://www.w3.org/TR/owl2-overview/) (OWL 2) is a portable logical theory whose implied facts (entailments) and consistency rules any compliant reasoner can check. That reasoning holds even when data is incomplete under the open-world assumption, which treats unstated facts as unknown instead of false ([Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md)).
 
 ## RDF 1.2 term kinds
 
@@ -127,7 +127,7 @@ No. Blank-node labels are existential placeholders scoped to one parsed document
 
 ### Triple terms
 
-RDF 1.2 introduces a fourth term kind, the **triple term** `<<( s p o )>>`, which encapsulates an entire triple as an atomic value in object position. Triple terms allow a graph to attach provenance, citations, and timestamps to individual edges, which [Chapter 2](statements-and-provenance.md) develops in full.
+RDF 1.2 introduces a fourth term kind, the **triple term** `<<( s p o )>>`, which encapsulates an entire triple as an atomic value in object position. Triple terms allow a graph to attach provenance, citations, and timestamps to individual edges, which [RDF 1.2, provenance, and time](statements-and-provenance.md) develops in full.
 
 ## Turtle syntax
 
@@ -208,10 +208,10 @@ flowchart TD
 
 **[TriG](https://www.w3.org/TR/rdf12-trig/)** extends Turtle with `GRAPH` blocks so one file populates both the default graph and named graphs.
 
-The operations dataset (`ops-catalog.trig`) below is the running example for Chapters 1 through 7:
+The operations dataset (`ops-catalog.trig`) below is the shared running example across the foundational guides:
 
 - **Default graph:** records four services (checkout, billing API, refund worker, and status page) with owners, service-level objective (SLO) targets, and runbooks, plus a customer ledger PII store and a session cache. `ops:refund-worker` depends on `ops:payments-gateway` and intentionally omits a runbook.
-- **Named graph (`ops:telemetry-feed`):** equates `ops:payments-gateway` to `ops:billing-api` as two names for the same service using OWL's `owl:sameAs` ([Chapter 4](vocabularies-and-ontologies.md)) and records an incident affecting the billing API.
+- **Named graph (`ops:telemetry-feed`):** equates `ops:payments-gateway` to `ops:billing-api` as two names for the same service using OWL's `owl:sameAs` ([Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md)) and records an incident affecting the billing API.
 
 ```trig
 PREFIX ops:  <https://ops.example/>
@@ -261,7 +261,7 @@ GRAPH ops:telemetry-feed {
 }
 ```
 
-Save this file as `ops-catalog.trig` to follow along with the examples in subsequent chapters.
+Save this file as `ops-catalog.trig` to follow along with the examples in the remaining guides.
 
 ## Standard vocabularies
 
@@ -282,7 +282,7 @@ Each data model makes different structural tradeoffs:
 
 - **Global identity:** relational tables and labeled property graphs rely on database-local keys, whereas RDF assigns global IRIs so separate stores merge by set union without key translation.
 - **Schema evolution:** adding a new edge kind in SQL requires Data Definition Language (DDL) migrations and join tables, whereas RDF adds triples with a new predicate IRI immediately.
-- **Edge metadata:** relational schemas isolate edge attributes in bridge tables and property graphs attach flat key-value maps to edges, whereas RDF 1.2 attaches arbitrary nested graphs to statements through reifiers (nodes representing individual statements, covered in [Chapter 2](statements-and-provenance.md)).
+- **Edge metadata:** relational schemas isolate edge attributes in bridge tables and property graphs attach flat key-value maps to edges, whereas RDF 1.2 attaches arbitrary nested graphs to statements through reifiers (nodes representing individual statements, covered in [RDF 1.2, provenance, and time](statements-and-provenance.md)).
 - **Co-located definitions:** RDF represents vocabularies, ontology axioms, and validation shapes in the same triple model as instance data, so queries inspect schemas and data together.
 
 Relational tables fit uniform transactional records under one application schema. Property graphs fit single-database traversals that never merge across organizations. RDF fits knowledge that crosses team or vendor boundaries, carries provenance, or depends on shared formal definitions.
@@ -291,7 +291,7 @@ Together, these primitives build the base operations dataset (`ops-catalog.trig`
 
 ## In Sparkles
 
-Sparkles stores RDF 1.2 quads in compressed sorted permutation indexes and parses Turtle, TriG, N-Triples, N-Quads, [RDF/XML](https://www.w3.org/TR/rdf12-xml/) (XML syntax for RDF), and [JSON-LD](https://www.w3.org/TR/json-ld11/) (JSON Linked Data syntax) directly. Load `ops-catalog.trig` into a local store directory to run the examples across Chapters 1 through 7:
+Sparkles stores RDF 1.2 quads in compressed sorted permutation indexes and parses Turtle, TriG, N-Triples, N-Quads, [RDF/XML](https://www.w3.org/TR/rdf12-xml/) (XML syntax for RDF), and [JSON-LD](https://www.w3.org/TR/json-ld11/) (JSON Linked Data syntax) directly. Load `ops-catalog.trig` into a local store directory to run the examples across the foundational guides:
 
 ```sh
 sparkles load --create --store ./ops-book ops-catalog.trig
@@ -299,4 +299,4 @@ sparkles load --create --store ./ops-book ops-catalog.trig
 
 For bulk loading, tabular mappings from CSV, JSON, and Parquet, and serialization formats, see [Storage, loading, and mappings](../features/storage-and-loading.md).
 
-Continue to [Chapter 2: RDF 1.2, provenance, and time](statements-and-provenance.md) to attach sources, audit reviews, and validity intervals directly to individual triples.
+Continue to [RDF 1.2, provenance, and time](statements-and-provenance.md) to attach sources, audit reviews, and validity intervals directly to individual triples.

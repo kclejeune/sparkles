@@ -4,7 +4,7 @@ description: Curate OWL 2 biomedical ontologies with tiered classification, Manc
 
 # Biomedical ontologies
 
-A single misplaced logical axiom in a disease or anatomy ontology silently drops conditions from clinical cohorts and drug-safety queries. Sparkles combines native [OWL 2](https://www.w3.org/TR/owl2-overview/) classification ([Chapter 6](../reasoning-and-proofs.md)), [SHACL](https://www.w3.org/TR/shacl/) metadata validation ([Chapter 7](../validation-and-shapes.md)), and class-expression queries written in human-readable [OWL 2 Manchester Syntax](https://www.w3.org/TR/owl2-manchester-syntax/) (Manchester DL Query). It also runs [ROBOT](https://robot.obolibrary.org/)-compatible release chains, matching the [OBO Foundry](https://obofoundry.org/) automation tool, inside one versioned store.
+A single misplaced logical axiom in a disease or anatomy ontology silently drops conditions from clinical cohorts and drug-safety queries. Sparkles combines native [OWL 2](https://www.w3.org/TR/owl2-overview/) classification ([Inference, profiles, and proofs](../reasoning-and-proofs.md)), [SHACL](https://www.w3.org/TR/shacl/) metadata validation ([Validation with SHACL and ShEx](../validation-and-shapes.md)), and class-expression queries written in human-readable [OWL 2 Manchester Syntax](https://www.w3.org/TR/owl2-manchester-syntax/) (Manchester DL Query). It also runs [ROBOT](https://robot.obolibrary.org/)-compatible release chains, matching the [OBO Foundry](https://obofoundry.org/) automation tool, inside one versioned store.
 
 ## Problem and graph model
 

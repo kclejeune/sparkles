@@ -67,7 +67,7 @@ test("each docs section opens with a landing page that links to its focused page
   }
 });
 
-test("the Learn chapter guide links to every chapter and use cases in sidebar order", () => {
+test("the Learn reading guide links to every guide and use cases in sidebar order", () => {
   const learn = DOC_SECTIONS.find((section) => section.label === "Learn")!;
   assert.deepEqual(learn.pages.map((p) => p.id), [
     "learn/rdf-graphs",
@@ -81,12 +81,13 @@ test("the Learn chapter guide links to every chapter and use cases in sidebar or
   ]);
   const groups = learn.groups ?? [];
   assert.deepEqual(groups.map((group) => group.overview?.id), ["learn/use-cases/index"]);
-  const guide = docsSite.preparePage(learn.overview).render.split("## Chapters")[1]!;
+  const readingOrder = docsSite.preparePage(learn.overview).render.split("## Reading order")[1]!.split("## Stack overview")[0]!;
+  const table = readingOrder.split("| Guide | Topics |")[1]!;
   let previous = -1;
   for (const doc of [...learn.pages, groups[0]!.overview!]) {
     const link = `](${routeOf(doc.id)})`;
-    const position = guide.indexOf(link);
-    assert.ok(position > previous, `Missing or misplaced chapter guide link ${link}`);
+    const position = table.indexOf(link);
+    assert.ok(position > previous, `Missing or misplaced Learn guide link ${link}`);
     previous = position;
   }
 });

@@ -4,7 +4,7 @@ description: Trace vulnerability blast radius across service dependencies and pa
 
 # Software operations
 
-Security incidents stall when teams cannot tell which services depend on a vulnerable package (its blast radius across downstream components), which team owns each service, and how exposure changed after patching. Expanding on the operations catalog from [Chapters 1 through 7](../README.md), Sparkles stores services, dependencies, aliases, and [CVE](https://www.cve.org/) (Common Vulnerabilities and Exposures) advisories in one versioned graph for exact blast-radius queries and pre-patch audits.
+Security incidents stall when teams cannot tell which services depend on a vulnerable package (its blast radius across downstream components), which team owns each service, and how exposure changed after patching. Expanding on the shared operations catalog from [the Semantic Web book](../README.md), Sparkles stores services, dependencies, aliases, and [CVE](https://www.cve.org/) (Common Vulnerabilities and Exposures) advisories in one versioned graph for exact blast-radius queries and pre-patch audits.
 
 ## Problem and graph model
 

@@ -114,8 +114,9 @@ const summaries = new Map([
   ["Upper and Bridge<br/>Alignments", "Semantic Web architecture connecting RDF 1.2 graphs, OWL 2 ontologies, and alignment bridges through open-world reasoning into SPARQL queries and closed-world SHACL or ShEx validation."],
   ["Active Default Graph", "SPARQL dataset routing showing FROM merging stored graphs into the active default graph for plain triple patterns and FROM NAMED exposing named graph slots to GRAPH clauses."],
   ["SHACL (targets inside shapes)", "Comparison of SHACL, where target declarations live inside the shapes graph, against ShEx, where one reusable schema pairs with separate ingest and export shape maps."],
-  ["Facts and provenance (Ch. 1-2)", "Four Semantic Web layers connect facts and provenance to SPARQL queries, logic and inference rules, and SHACL or ShEx validation shapes."],
+  ["Facts and provenance (RDF 1.2)", "Four Semantic Web layers connect facts and provenance to SPARQL queries, logic and inference rules, and SHACL or ShEx validation shapes."],
   ["Same upper-ontology<br/>category?", "Decision tree for choosing an ontology mapping relation from domain predicates and SSSOM metadata up to one-way subclass bridges and vetted OWL equivalence axioms."],
+  ["Redaction (redact / refuse / off)", "Uploaded documents pass through sandboxed conversion, configurable redaction, and span-verified extraction before landing on a review branch or a pending preview awaiting approval into the target branch."],
 ]);
 
 // Captions change the rendered HTML even when the Markdown is unchanged.

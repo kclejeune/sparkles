@@ -2,15 +2,15 @@
 description: Learn how to connect independent vocabularies without breaking reasoning, covering category collisions, upper ontologies like BFO, soft mappings with SKOS and SSSOM, modular imports, clash debugging, and vocabulary governance.
 ---
 
-# 8. Ontology alignment
+# Ontology alignment
 
-Independent teams rarely coordinate schemas before building knowledge graphs: platform models outages, finance models support tickets, and compliance publishes audit categories. Merging those RDF graphs succeeds syntactically, yet reasoning breaks once matching labels hide conflicting categories, such as equating an outage event with a support-ticket document because both carry the label `"Incident"`.
+Domain ontologies authored independently rarely share class hierarchies or modeling commitments, even when they describe overlapping concepts with identical labels. Merging two RDF graphs succeeds syntactically, yet logical reasoning breaks as soon as a bridge axiom equates classes from incompatible ontological categories, such as a temporal process and an information artifact that happen to share the label `"Incident"`.
 
-**Ontology alignment** connects independent vocabularies without corrupting their logical consequences. Safe alignment grounds domain classes under a shared set of high-level categories (an upper ontology), picks the weakest sufficient mapping relation, imports small logically complete slices instead of full upstream files, isolates clashes with minimal explanations, and governs shared identifiers across versions.
+**Ontology alignment** connects overlapping vocabularies without breaking entailments or introducing unsatisfiable classes. Safe alignment grounds domain classes beneath a shared upper ontology, selects the weakest sufficient mapping relation, imports logically preserving locality modules instead of full upstream files, isolates clashes with minimal justifications, and governs persistent identifiers across versions.
 
-The examples below align the operations, vendor billing, and compliance vocabularies:
+The worked examples below align three domain vocabularies that illustrate these clashes:
 
-- **Operations ontology (`ops:`, `https://ops.example/`):** carried forward from Chapters 1 through 7, where `ops:Service` denotes a deployed software component and `ops:Incident` denotes an active outage process.
+- **Operations ontology (`ops:`, `https://ops.example/`):** carried forward from the earlier guides, where `ops:Service` denotes a deployed software component and `ops:Incident` denotes an active outage process.
 - **Vendor billing ontology (`fin:`, `https://finance.example/`):** models commercial contracts (`fin:Service`) and customer support ticket records (`fin:Incident`).
 - **Compliance vocabulary (`reg:`, `https://compliance.example/`):** defines regulated data repositories (`reg:PersonalDataRepository` and `reg:RegulatedDataRepository`) used in audit reporting.
 
@@ -164,8 +164,8 @@ Model `clin:PatientRole` under `bfo:Role`, or define a patient as a `clin:Human`
 BFO represents a realist, scientific upper ontology designed for strict OWL classification. Other widely deployed standard vocabularies make different ontological commitments to fit different workloads:
 
 - **[DOLCE](https://www.loa.istc.cnr.it/dolce/overview.html) (Descriptive Ontology for Linguistic and Cognitive Engineering):** organizes categories around human cognition and language, distinguishing **endurants** (continuants), **perdurants** (occurrents), qualities, and social constructs such as legal organizations and contracts. Teams modeling cultural heritage, legal norms, or social artifacts often prefer DOLCE when social context matters as much as physical reality.
-- **[PROV-O](https://www.w3.org/TR/prov-o/) (W3C Provenance Ontology):** provides a compact three-class provenance spine (`prov:Entity`, `prov:Activity`, `prov:Agent`) introduced in [Chapter 2](statements-and-provenance.md). PROV-O uses OWL 2 RL as its design baseline (with [W3C PROV-O Appendix A](https://www.w3.org/TR/prov-o/#owl-profile) identifying five union-domain and union-range axioms outside strict OWL 2 RL), letting teams track lineage, derivation, and revision history without committing to a full philosophical upper ontology.
-- **[SKOS](https://www.w3.org/TR/skos-reference/) (Simple Knowledge Organization System):** organizes controlled vocabularies as concept schemes (`skos:ConceptScheme`) containing concepts (`skos:Concept`) linked by `skos:broader` and `skos:narrower` for search facets and thesauri, avoiding strict set-theoretic subclass entailments as covered in [Chapter 4](vocabularies-and-ontologies.md).
+- **[PROV-O](https://www.w3.org/TR/prov-o/) (W3C Provenance Ontology):** provides a compact three-class provenance spine (`prov:Entity`, `prov:Activity`, `prov:Agent`) introduced in [RDF 1.2, provenance, and time](statements-and-provenance.md). PROV-O uses OWL 2 RL as its design baseline (with [W3C PROV-O Appendix A](https://www.w3.org/TR/prov-o/#owl-profile) identifying five union-domain and union-range axioms outside strict OWL 2 RL), letting teams track lineage, derivation, and revision history without committing to a full philosophical upper ontology.
+- **[SKOS](https://www.w3.org/TR/skos-reference/) (Simple Knowledge Organization System):** organizes controlled vocabularies as concept schemes (`skos:ConceptScheme`) containing concepts (`skos:Concept`) linked by `skos:broader` and `skos:narrower` for search facets and thesauri, avoiding strict set-theoretic subclass entailments as covered in [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md).
 - **[Schema.org](https://schema.org/):** serves web publishing and heterogeneous search markup by replacing `rdfs:domain` and `rdfs:range` with advisory `schema:domainIncludes` and `schema:rangeIncludes` annotations. Those annotations carry no formal RDFS or OWL entailment, preventing unintended type inference when thousands of publishers reuse properties loosely across domains.
 
 | Standard | Focus | Entailment | Target domain |
@@ -426,4 +426,4 @@ In the browser Ontology Workbench, the **Diff** tab marks newly inferred supercl
 
 See [OWL 2 classification](../features/owl-classification.md), [Ontology and schema workbench](../features/ui-ontology-workbench.md), [SHACL, ShEx, and write guards](../features/validation-and-guards.md), and [Versions and branches](../features/versions-and-branches.md) for full CLI, HTTP, and workbench workflows.
 
-Continue to [Chapter 9: Applied use cases](use-cases/README.md) to see how RDF 1.2, SPARQL, OWL 2 reasoning, SHACL/ShEx validation, and ontology alignment combine across five end-to-end engineering architectures.
+Continue to [Applied use cases](use-cases/README.md) to see how RDF 1.2, SPARQL, OWL 2 reasoning, SHACL/ShEx validation, and ontology alignment combine across five end-to-end engineering architectures.

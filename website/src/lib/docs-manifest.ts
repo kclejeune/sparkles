@@ -303,21 +303,21 @@ const BENCHMARKS: TopSection = {
 const LEARN: TopSection = {
   label: "Learn",
   icon: "ph:graduation-cap",
-  summary: "Read the sequential Semantic Web book and applied knowledge graph designs.",
+  summary: "Read the bottom-up Semantic Web book and applied knowledge graph designs.",
   overview: page("learn/index", "The Semantic Web book", "learn/README.md"),
   pages: [
-    page("learn/rdf-graphs", "1. Graphs, IRIs, and triples", "learn/rdf-graphs.md"),
-    page("learn/statements-and-provenance", "2. RDF 1.2, provenance, and time", "learn/statements-and-provenance.md"),
-    page("learn/sparql", "3. Querying and updating with SPARQL", "learn/sparql.md"),
-    page("learn/vocabularies-and-ontologies", "4. Vocabularies, RDFS, and OWL", "learn/vocabularies-and-ontologies.md"),
-    page("learn/logic-foundations", "5. Logic foundations", "learn/logic-foundations.md"),
-    page("learn/reasoning-and-proofs", "6. Inference, profiles, and proofs", "learn/reasoning-and-proofs.md"),
-    page("learn/validation-and-shapes", "7. Validation with SHACL and ShEx", "learn/validation-and-shapes.md"),
-    page("learn/ontology-alignment", "8. Ontology alignment", "learn/ontology-alignment.md"),
+    page("learn/rdf-graphs", "Graphs, IRIs, and triples", "learn/rdf-graphs.md"),
+    page("learn/statements-and-provenance", "RDF 1.2, provenance, and time", "learn/statements-and-provenance.md"),
+    page("learn/sparql", "Querying and updating with SPARQL", "learn/sparql.md"),
+    page("learn/vocabularies-and-ontologies", "Vocabularies, RDFS, and OWL", "learn/vocabularies-and-ontologies.md"),
+    page("learn/logic-foundations", "Logic foundations", "learn/logic-foundations.md"),
+    page("learn/reasoning-and-proofs", "Inference, profiles, and proofs", "learn/reasoning-and-proofs.md"),
+    page("learn/validation-and-shapes", "Validation with SHACL and ShEx", "learn/validation-and-shapes.md"),
+    page("learn/ontology-alignment", "Ontology alignment", "learn/ontology-alignment.md"),
   ],
   groups: [
     {
-      label: "9. Applied use cases",
+      label: "Applied use cases",
       collapsed: true,
       overview: page("learn/use-cases/index", "Applied use cases", "learn/use-cases/README.md"),
       pages: [

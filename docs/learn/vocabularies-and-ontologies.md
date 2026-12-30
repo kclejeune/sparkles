@@ -2,11 +2,11 @@
 description: Learn how RDFS, SKOS, and OWL 2 encode shared domain rules directly inside an RDF graph, covering open-world semantics, schema vs. instance layers, taxonomies, and logical class definitions.
 ---
 
-# 4. Vocabularies, RDFS, and OWL
+# Vocabularies, RDFS, and OWL
 
-When dashboards, audit scripts, and agents each hard-code which services touch sensitive data, one new storage type or host alias breaks half of them silently. SQL table definitions and JSON Schema validate fixed record templates, whereas an **ontology** stores shared logical definitions inside the graph so every query derives the same classification ([Chapter 1](rdf-graphs.md#graph-databases-ontologies-and-knowledge-graphs)).
+An RDF graph stores assertions about individual entities, while the meaning of its classes and relationships stays implicit unless a shared vocabulary defines them formally. Without a machine-readable terminology layer, every downstream query duplicates domain classifications, subclass chains, and equivalence rules in application code, drifting out of sync as the taxonomy grows.
 
-In [Chapter 3](sparql.md), checking whether the refund worker reaches the customer ledger across `ops-catalog.trig` and `ops:telemetry-feed` required a hand-written path alternating dependency and `owl:sameAs` edges. Encoding those class hierarchies and alias rules once in an OWL 2 ontology (its schema layer, called a **TBox**) classifies both `ops:refund-worker` and `ops:checkout` for human approval directly from the graph.
+A Semantic Web **ontology** separates shared domain terminology (its schema layer, called a **TBox**) from instance data (**ABox**) while storing both inside the RDF graph ([Graphs, IRIs, and triples](rdf-graphs.md#graph-databases-ontologies-and-knowledge-graphs)). In [Querying and updating with SPARQL](sparql.md), tracing whether `ops:refund-worker` reaches `ops:ledger-db` across `ops-catalog.trig` and `ops:telemetry-feed` required a hand-written path alternating dependency and `owl:sameAs` edges. Encoding those class hierarchies, transitive properties, and classification rules once in RDFS and OWL 2 lets any compliant reasoner derive the same memberships directly from the graph.
 
 ## Schemas vs. ontologies
 
@@ -49,7 +49,7 @@ OWL 2 makes **no Unique-Name Assumption (No-UNA)**. Two different IRIs such as `
 
 No-UNA turns cross-system entity resolution into a native logical operation. When `ops:telemetry-feed` asserts `ops:payments-gateway owl:sameAs ops:billing-api`, every fact about one IRI applies to the other without rewriting historical records or mutating upstream feeds.
 
-See [Chapter 5: Logic foundations](logic-foundations.md) for the formal definitions of interpretations, models, entailment, monotonicity, soundness, completeness, and decidability.
+See [Logic foundations](logic-foundations.md) for the formal definitions of interpretations, models, entailment, monotonicity, soundness, completeness, and decidability.
 
 ## TBox, RBox, and ABox
 
@@ -138,7 +138,7 @@ ops:topic-pci a skos:Concept ;
 
 Use SKOS for editorial thesauri, facets, and synonym lists. Use OWL classes when every member of a subclass must strictly satisfy every logical axiom declared on its superclass.
 
-Both layers coexist in one graph. [Chapter 8: Ontology alignment](ontology-alignment.md) shows how SKOS mapping predicates, SSSOM records, and one-way OWL bridges connect independent vocabularies without triggering unintended equivalence entailments.
+Both layers coexist in one graph. [Ontology alignment](ontology-alignment.md) shows how SKOS mapping predicates, SSSOM records, and one-way OWL bridges connect independent vocabularies without triggering unintended equivalence entailments.
 
 ## OWL 2 and Description Logic
 
@@ -256,12 +256,12 @@ flowchart TD
     sensC -->|"fills"| restr
 ```
 
-Writing the approval rule as a one-way subclass inclusion ($\exists \text{dependsOn}.\text{SensitiveStore} \sqsubseteq \text{RequiresHumanApproval}$) keeps the TBox inside the tractable OWL 2 RL profile (a restricted subset with polynomial-time data complexity for fixed rules and queries, covered in [Chapter 6](reasoning-and-proofs.md)). OWL 2 RL allows existential restrictions on the left-hand side of subclass axioms and forbids them on the right-hand side or inside `owl:equivalentClass`.
+Writing the approval rule as a one-way subclass inclusion ($\exists \text{dependsOn}.\text{SensitiveStore} \sqsubseteq \text{RequiresHumanApproval}$) keeps the TBox inside the tractable OWL 2 RL profile (a restricted subset with polynomial-time data complexity for fixed rules and queries, covered in [Inference, profiles, and proofs](reasoning-and-proofs.md)). OWL 2 RL allows existential restrictions on the left-hand side of subclass axioms and forbids them on the right-hand side or inside `owl:equivalentClass`.
 
-Nothing in these triples mentions `ops:refund-worker` or `ops:checkout` by name, yet together with `ops-catalog.trig` they entail every indirect exposure and flag conflicting auto-deploy tags. Combining this TBox with the Chapter 1 catalog forms the input for Chapter 5's model theory and Chapter 6's reasoner.
+Nothing in these triples mentions `ops:refund-worker` or `ops:checkout` by name, yet together with `ops-catalog.trig` they entail every indirect exposure and flag conflicting auto-deploy tags. Combining this TBox with the catalog from [Graphs, IRIs, and triples](rdf-graphs.md) forms the input for model-theoretic entailment in [Logic foundations](logic-foundations.md) and automated derivation in [Inference, profiles, and proofs](reasoning-and-proofs.md).
 
 ## In Sparkles
 
 Sparkles loads OWL 2 ontologies authored in Turtle, Functional-Style Syntax, Manchester Syntax, RDF/XML, and OBO alongside instance quads in the same dataset. Its browser [Ontology and schema workbench](../features/ui-ontology-workbench.md) edits OWL classes, Manchester class expressions, property chains, and SKOS concept schemes directly on live commits.
 
-Continue to [Chapter 5: Logic foundations](logic-foundations.md) to ground these axioms in model theory, entailment, soundness, completeness, and Description Logic complexity before exploring reasoner algorithms in [Chapter 6](reasoning-and-proofs.md).
+Continue to [Logic foundations](logic-foundations.md) to ground these axioms in model theory, entailment, soundness, completeness, and Description Logic complexity before turning to reasoner algorithms in [Inference, profiles, and proofs](reasoning-and-proofs.md).

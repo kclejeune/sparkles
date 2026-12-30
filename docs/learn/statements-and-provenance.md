@@ -1,12 +1,12 @@
 ---
-description: Learn how to attach sources, audit reviews, and effective dates to individual RDF statements using RDF 1.2 triple terms, reifiers, annotation syntax, PROV-O lineage, and bitemporal timelines.
+description: Learn how to attach sources, citations, revision history, and validity windows to individual RDF statements using RDF 1.2 triple terms, reifiers, annotation syntax, PROV-O lineage, and bitemporal timelines.
 ---
 
-# 2. RDF 1.2, provenance, and time
+# RDF 1.2, provenance, and time
 
-When an auditor asks which design review approved a database dependency, or which team owned a service last Monday, a plain RDF triple has no slot for the answer. Relational databases push that metadata into separate audit tables, and property graphs attach flat key-value maps to edges. RDF 1.2 instead keeps statement metadata inside the graph itself, turning statements into values that other triples can cite and timestamp.
+A plain RDF triple records a single subject-predicate-object fact and has no fourth slot for its source citation, confidence, revision history, or validity window. Knowledge graphs built from evolving documents, scientific assertions, or multiple feeds need to qualify individual statements, retain superseded claims without asserting them as current truth, and distinguish when a fact held in the world from when it entered the store.
 
-Applied to `ops-catalog.trig` from [Chapter 1](rdf-graphs.md), RDF 1.2 statement annotations, standard **provenance** links (tracking the origin, authorship, and revision history of each claim), and separate real-world and commit timelines attach architecture reviews to `ops:billing-api` dependencies and preserve ownership history without altering live queries.
+**RDF 1.2** solves statement-level annotation inside the triple model itself by turning statements into immutable values (**triple terms**) that named or anonymous **reifiers** can cite, link with standard **provenance** vocabularies (tracking origin, authorship, and revision lineage), and bound on separate valid-time and transaction-time axes. Applied to `ops-catalog.trig` from [Graphs, IRIs, and triples](rdf-graphs.md), those mechanisms attach source citations to `ops:billing-api` dependencies and track ownership transitions without altering live queries.
 
 ## Per-edge metadata limits
 
@@ -223,4 +223,4 @@ Sparkles indexes RDF 1.2 triple terms natively in its dictionary and parses Turt
 
 See [Versions and branches](../features/versions-and-branches.md) for transaction-time snapshots, diffs, and branch isolation, and [Agent memory, GraphRAG, and ingestion](../features/agent-memory-and-graphrag.md) for PROV-O claim pipelines and valid-time projections.
 
-Continue to [Chapter 3: Querying and updating with SPARQL](sparql.md) to match graph patterns, traverse variable-depth paths, query RDF 1.2 annotations, and apply atomic updates.
+Continue to [Querying and updating with SPARQL](sparql.md) to match graph patterns, traverse variable-depth paths, query RDF 1.2 annotations, and apply atomic updates.

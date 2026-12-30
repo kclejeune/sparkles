@@ -2,11 +2,11 @@
 description: Learn SPARQL 1.2 from first principles, covering graph pattern matching, joins, missing fields, variable-depth paths, named graphs, aggregates, all four query forms, and atomic updates.
 ---
 
-# 3. Querying and updating with SPARQL
+# Querying and updating with SPARQL
 
-Answering a routine operations question, such as which services reach a sensitive database three hops away or lack a runbook, quickly turns into brittle recursive SQL when records are incomplete and spread across feeds. **SPARQL** (SPARQL Protocol and RDF Query Language, specified in [SPARQL 1.2 Query](https://www.w3.org/TR/sparql12-query/) and [SPARQL 1.2 Update](https://www.w3.org/TR/sparql12-update/)) matches declarative graph patterns directly against an RDF dataset, handling multi-hop paths, optional fields, named graphs, and atomic edits in one language.
+Querying a knowledge graph means traversing variable-depth class hierarchies and relationships, matching incomplete entities without rigid table joins, inspecting statement provenance, and scoping lookups across named graphs. Relational SQL requires recursive common table expressions, explicit foreign-key join chains, and `NULL`-padded outer joins to express patterns that graphs represent directly as connected edges.
 
-Against `ops-catalog.trig` from [Chapter 1](rdf-graphs.md), the `ops:billing-api` review annotation from [Chapter 2](statements-and-provenance.md), and `ops:telemetry-feed`, SPARQL queries trace multi-hop dependencies, read provenance annotations, count exposed services, and replace edges atomically.
+**SPARQL** (SPARQL Protocol and RDF Query Language, specified in [SPARQL 1.2 Query](https://www.w3.org/TR/sparql12-query/) and [SPARQL 1.2 Update](https://www.w3.org/TR/sparql12-update/)) matches declarative graph patterns against an RDF dataset, combining multi-hop property paths, optional matching, named-graph selection, RDF 1.2 annotation queries, aggregation, and atomic graph updates in one language. Against `ops-catalog.trig` from [Graphs, IRIs, and triples](rdf-graphs.md), the `ops:billing-api` provenance annotations from [RDF 1.2, provenance, and time](statements-and-provenance.md), and `ops:telemetry-feed`, the queries below trace transitive dependencies, read statement annotations, count exposed services, and rewrite edges atomically.
 
 ## Basic graph patterns and homomorphisms
 
@@ -191,7 +191,7 @@ Every SPARQL query runs against an **RDF dataset** containing one active default
 
 Even after merging `ops:telemetry-feed` into the active default graph, `ops:dependsOn+` still misses `ops:refund-worker` because SPARQL treats `owl:sameAs` as an ordinary predicate.
 
-Under W3C [SPARQL 1.1 Entailment Regimes](https://www.w3.org/TR/sparql11-entailment/#PropertyPathsLimitations), arbitrary-length property paths run directly on the active graph, so crossing aliases needs either path alternation or a materialized OWL closure (precomputed implied facts, covered in [Chapter 6](reasoning-and-proofs.md)).
+Under W3C [SPARQL 1.1 Entailment Regimes](https://www.w3.org/TR/sparql11-entailment/#PropertyPathsLimitations), arbitrary-length property paths run directly on the active graph, so crossing aliases needs either path alternation or a materialized OWL closure (precomputed implied facts, covered in [Inference, profiles, and proofs](reasoning-and-proofs.md)).
 
 ### Querying named graphs
 
@@ -231,7 +231,7 @@ SELECT ?dep ?doc ?verified WHERE {
 }
 ```
 
-To inspect unasserted historical claims (such as retired ownership records from [Chapter 2](statements-and-provenance.md)), match `rdf:reifies` directly against a triple-term pattern without asserting the base triple pattern:
+To inspect unasserted historical claims (such as retired ownership records from [RDF 1.2, provenance, and time](statements-and-provenance.md)), match `rdf:reifies` directly against a triple-term pattern without asserting the base triple pattern:
 
 ```sparql
 PREFIX ops:  <https://ops.example/>
@@ -399,4 +399,4 @@ WHERE {
 
 For execution options, [Apache Jena ARQ](https://jena.apache.org/documentation/query/) (Apache Jena's SPARQL engine) extensions, [federated `SERVICE` calls](https://www.w3.org/TR/sparql12-federated-query/) (dispatching subqueries to remote SPARQL endpoints over HTTP), and query plans, see [SPARQL, protocols, and execution](../features/sparql-and-execution.md).
 
-Hand-coding `(ops:dependsOn|owl:sameAs|^owl:sameAs)+` inside every query duplicates domain policy across every caller. Continue to [Chapter 4: Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) to encode class hierarchies, equivalence rules, and formal definitions directly in the graph.
+Hand-coding `(ops:dependsOn|owl:sameAs|^owl:sameAs)+` inside every query duplicates domain policy across every caller. Continue to [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) to encode class hierarchies, equivalence rules, and formal definitions directly in the graph.

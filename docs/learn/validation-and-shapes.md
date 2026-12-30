@@ -2,11 +2,11 @@
 description: Learn how to enforce required fields, datatypes, and cardinality contracts on RDF graphs using SHACL and ShEx shapes, combining open-world inference with closed-world write guards.
 ---
 
-# 7. Validation with SHACL and ShEx
+# Validation with SHACL and ShEx
 
-A production service catalog breaks quickly if an automated pipeline publishes a service with no runbook, a misspelled numeric target, or two conflicting owners. RDFS and OWL 2 do not reject those writes: under the **Open-World Assumption (OWA)** a missing triple is merely unknown, and under **No Unique-Name Assumption (No-UNA)** two distinct IRIs might still name the same entity.
+Knowledge graphs built from external imports, curated ontologies, and automated pipelines must verify that incoming RDF graphs satisfy structural contracts: required properties must be present, literals must carry expected datatypes and ranges, and cardinalities must stay within bounds. RDFS and OWL 2 cannot enforce those checks because they operate under the **Open-World Assumption (OWA)**, where a missing triple is unknown, and **No Unique-Name Assumption (No-UNA)**, where two distinct IRIs may denote the same entity.
 
-Enforcing required fields, datatypes, and counts (like SQL `NOT NULL` or [JSON Schema](https://json-schema.org/)) requires a separate **closed-world validation** layer. In [Chapter 6](reasoning-and-proofs.md), OWL 2 RL inferred that `ops:refund-worker` needs human approval yet left its missing `ops:runbook` unreported. Two shape languages, **[SHACL](https://www.w3.org/TR/shacl/)** (Shapes Constraint Language) and **[ShEx](https://shex.io/shex-semantics/)** (Shape Expressions), close that gap by checking asserted and inferred triples before commit.
+Checking required fields, datatypes, and counts (analogous to SQL `NOT NULL` or [JSON Schema](https://json-schema.org/)) requires a dedicated **closed-world validation** layer. In [Inference, profiles, and proofs](reasoning-and-proofs.md), OWL 2 RL inferred that `ops:refund-worker` requires human approval while leaving its missing `ops:runbook` triple unreported. Two RDF shape languages, **[SHACL](https://www.w3.org/TR/shacl/)** (Shapes Constraint Language) and **[ShEx](https://shex.io/shex-semantics/)** (Shape Expressions), check both asserted and inferred triples against explicit structural shapes before commit.
 
 ## Inference vs. validation
 
@@ -95,7 +95,7 @@ ops:ApprovalGatedShape a sh:NodeShape ;
 
 When evaluated against `ops-catalog.trig`, `ops:ServiceShape` fails with one `MinCountConstraintComponent` violation on `ops:refund-worker` for the missing runbook path.
 
-When evaluated against the entailed graph from Chapter 6, `ops:ApprovalGatedShape` also catches all four inferred approval-gated service IRIs (three equivalence classes under the known `owl:sameAs` relationships) until each records an `ops:approverGroup`.
+When evaluated against the entailed graph from [Inference, profiles, and proofs](reasoning-and-proofs.md), `ops:ApprovalGatedShape` also catches all four inferred approval-gated service IRIs (three equivalence classes under the known `owl:sameAs` relationships) until each records an `ops:approverGroup`.
 
 > **Check your intuition:** `ops:ApprovalGatedShape` targets `ops:RequiresHumanApproval` and requires an `ops:approverGroup`. If that shape runs strictly against raw `ops-catalog.trig` without reasoning, does it flag `ops:refund-worker`?
 
@@ -244,7 +244,7 @@ Across the full operations pipeline, RDF 1.2 stores the service catalog, telemet
 
 ## In Sparkles
 
-Sparkles validates local stores and live HTTP datasets against SHACL Turtle, SHACL Compact Syntax (`.shaclc`), and ShEx schemas with shape maps. Validate the local `./ops-book` store created in Chapter 1:
+Sparkles validates local stores and live HTTP datasets against SHACL Turtle, SHACL Compact Syntax (`.shaclc`), and ShEx schemas with shape maps. Validate the local `./ops-book` store created in [Graphs, IRIs, and triples](rdf-graphs.md):
 
 ```sh
 sparkles graph validate shacl --store ./ops-book --shapes ops-shapes.ttl --format text
@@ -277,4 +277,4 @@ The Explore validation overlay highlights SHACL violations directly on graph nod
 
 ![Explore graph validation overlay showing SHACL violation badges, severity legend, and a guard-checked fix preview](../images/validation-overlay.png)
 
-Continue to [Chapter 8: Ontology alignment](ontology-alignment.md) to connect independently authored vocabularies with upper ontologies, mapping standards, locality modules, and governed release workflows, or jump ahead to [Chapter 9: Applied use cases](use-cases/README.md).
+Continue to [Ontology alignment](ontology-alignment.md) to connect independently authored vocabularies with upper ontologies, mapping standards, locality modules, and governed release workflows, or jump ahead to [Applied use cases](use-cases/README.md).
