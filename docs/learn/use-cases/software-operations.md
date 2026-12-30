@@ -4,11 +4,11 @@ description: Trace vulnerability blast radius across service dependencies and pa
 
 # Software operations
 
-Security incidents stall when teams cannot tell which services depend on a vulnerable package, which team owns each service, and how exposure changed after patching. Expanding on the operations catalog from [Chapters 1 through 7](../README.md), Sparkles stores services, dependencies, aliases, and advisories in one versioned graph for exact blast-radius queries and pre-patch audits.
+Security incidents stall when teams cannot tell which services depend on a vulnerable package (its blast radius across downstream components), which team owns each service, and how exposure changed after patching. Expanding on the operations catalog from [Chapters 1 through 7](../README.md), Sparkles stores services, dependencies, aliases, and [CVE](https://www.cve.org/) (Common Vulnerabilities and Exposures) advisories in one versioned graph for exact blast-radius queries and pre-patch audits.
 
 ## Problem and graph model
 
-Splitting service catalogs, SBOMs, and tickets across separate relational tables turns multi-hop dependency walks into brittle recursive joins while hiding scanner package aliases. Updating a live CMDB overwrites pre-patch exposure, and letting automation write straight to production mixes unreviewed changes with verified inventory.
+Splitting service catalogs, Software Bills of Materials (SBOMs), and tickets across separate relational tables turns multi-hop dependency walks into brittle recursive joins while hiding scanner package aliases. SBOM formats such as [SPDX](https://spdx.dev/) and [CycloneDX](https://cyclonedx.org/) inventory software packages and their dependencies, while a Configuration Management Database (CMDB) tracks deployed services and hosts. Updating a live CMDB overwrites pre-patch exposure, and letting automation write straight to production mixes unreviewed changes with verified inventory.
 
 ```mermaid
 flowchart TD
@@ -22,8 +22,8 @@ flowchart TD
 ```
 
 - **Unified inventory:** `ops:Service`, `ops:owner`, canonical libraries, `ops:aliasOf`, and `ops:Advisory` live in one typed graph.
-- **Transitive and alias walks:** SPARQL property paths (or OWL transitivity) and `SERVICE path:search` traverse dependencies and scanner aliases without denormalized closure tables.
-- **Zero-copy staging:** patch upgrades stage on isolated branches with conflict-checked three-way merges and named pre-patch snapshots for compliance audits.
+- **Transitive and alias walks:** [SPARQL property paths](../sparql.md) (or [OWL transitivity](../vocabularies-and-ontologies.md)) and `SERVICE path:search` traverse dependencies and scanner aliases without denormalized closure tables (precomputed ancestor-descendant tables maintained on every write).
+- **Zero-copy staging:** patch upgrades stage on isolated branches (created without duplicating unchanged data) with conflict-checked three-way merges (reconciling two divergent branches against their common ancestor commit) and named pre-patch snapshots for compliance audits.
 
 ## Queries and branch workflow
 
@@ -67,7 +67,7 @@ In the browser, `/ui/datasets/{name}/merge` groups conflicting changes by subjec
 
 - **Explicit predicate filters:** when calling `SERVICE path:search`, always specify `path:predicate` so path traversal skips metadata triples.
 - **Snapshot retention:** point-in-time queries return `HistoryGone` once commits age past retention unless pinned by a named snapshot.
-- **Multi-scanner identity:** `ops:aliasOf` handles direct alias hops; reconciling conflicting scanner identities without collapsing nodes via `owl:sameAs` uses the evidence profile.
+- **Multi-scanner identity:** `ops:aliasOf` handles direct alias hops; entity resolution (reconciling conflicting scanner identifiers that refer to the same underlying package without collapsing nodes via `owl:sameAs`) uses the evidence profile.
 
 ## Demo preset and related guides
 

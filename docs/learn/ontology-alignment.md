@@ -22,7 +22,7 @@ Combining independent ontologies fails when matching labels hide incompatible ca
 
 Lexical matching aligns terms by string similarity on `rdfs:label` or local names, which fails on homonyms and synonyms:
 
-- **Homonyms (same label, different category):** both `ops:Service` and `fin:Service` carry the label "Service", yet one denotes a running software process while the other denotes a commercial product offering (SKU). Similarly, `ops:Incident` denotes an outage unfolding over time while `fin:Incident` denotes a structured ticket document stored in a tracker.
+- **Homonyms (same label, different category):** both `ops:Service` and `fin:Service` carry the label "Service", yet one denotes a running software process while the other denotes a commercial product offering (stock-keeping unit, SKU). Similarly, `ops:Incident` denotes an outage unfolding over time while `fin:Incident` denotes a structured ticket document stored in a tracker.
 - **Synonyms (different identifiers, same domain concept):** one catalog names a storage tier `ops:PiiStore` while a compliance vocabulary names the same set of databases `reg:PersonalDataRepository`, hiding an overlap that lexical matching misses when labels diverge.
 
 Deeper collisions stem from **ontological category mismatches**, where two teams model the same real-world phenomenon as different kinds of entities (illustrated below with clinical directory `clin:` and clinical trial `trial:` vocabularies alongside `ops:` and `fin:`):
@@ -33,7 +33,7 @@ Deeper collisions stem from **ontological category mismatches**, where two teams
 
 ### Equivalence and property clashes
 
-Faced with matching labels, a hasty integration links the two vocabularies directly using `owl:equivalentClass` (for classes) or `owl:sameAs` (for individuals). Both axioms are bidirectional equivalence relations: class equivalence asserts both $A \sqsubseteq B$ and $B \sqsubseteq A$, while individual equality merges every asserted and inferred property of two individuals in both directions.
+Faced with matching labels, a hasty integration links the two vocabularies directly using `owl:equivalentClass` (for classes) or `owl:sameAs` (for individuals). Both axioms are bidirectional equivalence relations: class equivalence asserts mutual subclassing ($A \sqsubseteq B$ and $B \sqsubseteq A$), while individual equality merges every asserted and inferred property of two individuals in both directions.
 
 Suppose `ops:` declares outages as events disjoint from documents, `fin:` declares support tickets as documents, and a naive alignment bridge equates the two `"Incident"` classes:
 
@@ -56,7 +56,7 @@ ops:Incident owl:equivalentClass fin:Incident .
 
 The bidirectional equivalence forces every `ops:Incident` to be a `fin:Incident`, hence an `ops:Document`, while also remaining an `ops:Event`. Because events and documents are mutually disjoint, no individual can satisfy both constraints simultaneously.
 
-An OWL 2 classifier immediately marks both incident classes **unsatisfiable** (equivalent to `owl:Nothing`, written $\bot$). If the ABox contains even one asserted incident such as `ops:inc-77 a ops:Incident`, the entire merged knowledge base becomes **inconsistent** and entails every statement by logical explosion.
+An OWL 2 classifier immediately marks both incident classes **unsatisfiable** (equivalent to `owl:Nothing`, written $\bot$). If the ABox (the set of asserted instance facts) contains even one asserted incident such as `ops:inc-77 a ops:Incident`, the entire merged knowledge base becomes **inconsistent** and entails every statement by logical explosion.
 
 Even without explicit disjointness, careless `owl:sameAs` links trigger cascading merges across datasets. Equating a running database cluster with its billing line item merges server CPU metrics with invoice approval dates, and transitivity spreads that conflation to every third dataset linked to either IRI.
 
@@ -146,7 +146,7 @@ ops:Incident rdfs:subClassOf bfo:BFO_0000015 .
 fin:Incident rdfs:subClassOf bfo:BFO_0000031 .
 ```
 
-Now suppose an integration script mistakenly asserts `ops:Incident owl:equivalentClass fin:Incident`. The OWL 2 classifier detects the disjointness clash automatically at the TBox level before any instance data enters production, flagging both classes unsatisfiable.
+Now suppose an integration script mistakenly asserts `ops:Incident owl:equivalentClass fin:Incident`. The OWL 2 classifier detects the disjointness clash automatically at the TBox (schema of classes and properties) level before any instance data enters production, flagging both classes unsatisfiable.
 
 Instead of equating the two classes, the teams relate them through an explicit domain predicate such as `fin:documentsOutage` (linking a ticket artifact to the outage process it describes).
 
@@ -164,8 +164,8 @@ Model `clin:PatientRole` under `bfo:Role`, or define a patient as a `clin:Human`
 BFO represents a realist, scientific upper ontology designed for strict OWL classification. Other widely deployed standard vocabularies make different ontological commitments to fit different workloads:
 
 - **[DOLCE](https://www.loa.istc.cnr.it/dolce/overview.html) (Descriptive Ontology for Linguistic and Cognitive Engineering):** organizes categories around human cognition and language, distinguishing **endurants** (continuants), **perdurants** (occurrents), qualities, and social constructs such as legal organizations and contracts. Teams modeling cultural heritage, legal norms, or social artifacts often prefer DOLCE when social context matters as much as physical reality.
-- **PROV-O (W3C Provenance Ontology):** provides a compact three-class provenance spine (`prov:Entity`, `prov:Activity`, `prov:Agent`) introduced in [Chapter 2](statements-and-provenance.md). PROV-O uses OWL 2 RL as its design baseline (with W3C PROV-O Appendix A identifying five union-domain and union-range axioms outside strict OWL 2 RL), letting teams track lineage, derivation, and revision history without committing to a full philosophical upper ontology.
-- **SKOS (Simple Knowledge Organization System):** organizes controlled vocabularies as concept schemes (`skos:ConceptScheme`) containing concepts (`skos:Concept`) linked by `skos:broader` and `skos:narrower` for search facets and thesauri, avoiding strict set-theoretic subclass entailments as covered in [Chapter 4](vocabularies-and-ontologies.md).
+- **[PROV-O](https://www.w3.org/TR/prov-o/) (W3C Provenance Ontology):** provides a compact three-class provenance spine (`prov:Entity`, `prov:Activity`, `prov:Agent`) introduced in [Chapter 2](statements-and-provenance.md). PROV-O uses OWL 2 RL as its design baseline (with [W3C PROV-O Appendix A](https://www.w3.org/TR/prov-o/#owl-profile) identifying five union-domain and union-range axioms outside strict OWL 2 RL), letting teams track lineage, derivation, and revision history without committing to a full philosophical upper ontology.
+- **[SKOS](https://www.w3.org/TR/skos-reference/) (Simple Knowledge Organization System):** organizes controlled vocabularies as concept schemes (`skos:ConceptScheme`) containing concepts (`skos:Concept`) linked by `skos:broader` and `skos:narrower` for search facets and thesauri, avoiding strict set-theoretic subclass entailments as covered in [Chapter 4](vocabularies-and-ontologies.md).
 - **[Schema.org](https://schema.org/):** serves web publishing and heterogeneous search markup by replacing `rdfs:domain` and `rdfs:range` with advisory `schema:domainIncludes` and `schema:rangeIncludes` annotations. Those annotations carry no formal RDFS or OWL entailment, preventing unintended type inference when thousands of publishers reuse properties loosely across domains.
 
 | Standard | Focus | Entailment | Target domain |
@@ -197,11 +197,11 @@ flowchart TD
 
 When teams first map two vocabularies, many correspondences are approximate, generated by lexical heuristics, or still awaiting domain review. Recording those links directly as OWL equivalence axioms pollutes reasoning immediately. Two W3C and community standards keep soft mappings safe:
 
-- **SKOS exact and close matches:** SKOS mapping predicates are OWL object properties under `skos:mappingRelation` that carry symmetry, transitivity, or disjointness rules without asserting OWL class equivalence or `owl:sameAs`. `skos:exactMatch` is symmetric and transitive for high-confidence interchangeability, whereas `skos:closeMatch` is symmetric and non-transitive so approximate matches do not chain.
+- **SKOS exact and close matches:** [SKOS mapping predicates](https://www.w3.org/TR/skos-reference/#mapping) are OWL object properties under `skos:mappingRelation` that carry symmetry, transitivity, or disjointness rules without asserting OWL class equivalence or `owl:sameAs`. `skos:exactMatch` is symmetric and transitive for high-confidence interchangeability, whereas `skos:closeMatch` is symmetric and non-transitive so approximate matches do not chain.
 - **SKOS hierarchical and associative matches:** `skos:broadMatch` and `skos:narrowMatch` are mutual OWL inverses for cross-scheme hierarchy, while `skos:relatedMatch` is symmetric and disjoint from transitive hierarchical relations, keeping editorial links separate from class subsumption.
-- **[SSSOM](https://mapping-commons.github.io/sssom/) (Simple Standard for Sharing Ontological Mappings):** stores mappings as governed metadata records in a portable TSV format (with JSON and RDF serializations) paired with a YAML header declaring metadata and custom CURIE prefixes (short `prefix:name` identifiers like `ops:Incident`).
+- **[SSSOM](https://mapping-commons.github.io/sssom/) (Simple Standard for Sharing Ontological Mappings):** stores mappings as governed metadata records in a portable tab-separated values (TSV) format, with JSON and RDF serializations, paired with a YAML header declaring metadata and custom [CURIE](https://www.w3.org/TR/curie/) prefixes (Compact URIs written as `prefix:name` identifiers like `ops:Incident`).
 
-Every SSSOM row requires four slots: `subject_id`, `predicate_id`, `object_id`, and `mapping_justification` (using standardized terms from the SEMAPV Semantic Mapping Vocabulary to record how a link was created, such as manual curation or lexical matching).
+Every SSSOM row requires four slots: `subject_id`, `predicate_id`, `object_id`, and `mapping_justification` (using standardized terms from the [SEMAPV](https://mapping-commons.github.io/semantic-mapping-vocabulary/) Semantic Mapping Vocabulary to record how a link was created, such as manual curation or lexical matching).
 
 Optional metadata slots such as `confidence` (from 0.0 to 1.0), `author_id`, and `mapping_date` record provenance and review strength. The SSSOM TSV excerpt below omits the YAML mapping-set header, custom CURIE prefix declarations, and optional trailing columns to show the four required slots for two candidate mappings without asserting any OWL logical axiom:
 
@@ -258,7 +258,7 @@ Large external ontologies complicate imports and debugging: pulling an entire up
 
 ### Syntactic locality module extraction
 
-Mature reference ontologies such as ChEBI or SNOMED CT contain hundreds of thousands of classes and axioms. Pulling an entire upstream file via `owl:imports` when a local application references only twenty terms bloats classification latency, clutters user interfaces, and exposes local releases to unrelated upstream edits.
+Mature reference ontologies such as [ChEBI](https://www.ebi.ac.uk/chebi/) (Chemical Entities of Biological Interest) or [SNOMED CT](https://www.snomed.org/) (Systematized Nomenclature of Medicine Clinical Terms) contain hundreds of thousands of classes and axioms. Pulling an entire upstream file via `owl:imports` when a local application references only twenty terms bloats classification latency, clutters user interfaces, and exposes local releases to unrelated upstream edits.
 
 A naive shortcut extracts a 1-hop or 2-hop graph neighborhood around the twenty target IRIs. That heuristic is **logically unsound**: omitting an intermediate property chain, an equivalence definition, or a disjointness axiom three hops away silently drops valid entailments or hides contradictions.
 
@@ -291,7 +291,7 @@ When two aligned ontologies clash, the classifier reports unsatisfiable classes 
 - **Root versus derived unsatisfiability:** if `ops:Incident` becomes unsatisfiable, every subclass such as `ops:OutageIncident` collapses to $\bot$, along with any class constrained by an existential restriction such as $\exists \text{triggeredBy}.\text{Incident}$, because an existential restriction requires at least one filler.
 
   A universal restriction alone ($\forall \text{triggeredBy}.\text{Incident}$) remains satisfiable because an individual with no matching edges satisfies it vacuously. Always repair **root unsatisfiable classes** first, because fixing one root often restores dozens of derived classes at once.
-- **Justifications and MUPS:** a **minimal justification**, also called a **Minimal Unsatisfiability-Preserving Subset (MUPS)** for an unsatisfiable class $C$, is an inclusion-minimal subset of axioms $\mathcal{J} \subseteq \mathcal{O}$ such that $\mathcal{J} \models C \sqsubseteq \bot$ and removing any single axiom from $\mathcal{J}$ makes $C$ satisfiable again.
+- **Justifications and MUPS:** a **justification**, also called a **Minimal Unsatisfiability-Preserving Subset (MUPS)** for an unsatisfiable class $C$ ([Horridge, Parsia, and Sattler, 2008](https://doi.org/10.1007/978-3-540-88564-1_21)), is an inclusion-minimal subset of axioms $\mathcal{J} \subseteq \mathcal{O}$ such that $\mathcal{J} \models C \sqsubseteq \bot$ and removing any single axiom from $\mathcal{J}$ makes $C$ satisfiable again.
 
 For the colliding `ops:Incident` and `fin:Incident` example aligned to BFO above, a classifier extracts one six-axiom justification pinning down the conflict:
 
@@ -313,9 +313,9 @@ An alignment that passes classification today will drift as upstream vocabularie
 
 ### Versioned imports and persistent IRIs
 
-OWL 2 headers separate an ontology's ongoing identity (**ontology IRI**) from a specific release (**`owl:versionIRI`**). A version IRI alone does not guarantee immutability, because a remote server can overwrite the file at that URL.
+OWL 2 headers separate an ontology's ongoing identity (**ontology IRI**) from a specific release (**[`owl:versionIRI`](https://www.w3.org/TR/owl2-syntax/#Ontology_IRI_and_Version_IRI)**). A version IRI alone does not guarantee immutability, because a remote server can overwrite the file at that URL.
 
-Reproducible builds therefore pin `owl:imports` to version IRIs, mirror the import closure locally, resolve imports through an **OASIS XML catalog** (`catalog-v001.xml`, a standard lookup file mapping remote ontology IRIs to local copies) or explicit import map, and verify stored artifact checksums:
+Reproducible builds therefore pin `owl:imports` to version IRIs, mirror the import closure locally, resolve imports through an **[OASIS XML catalog](https://www.oasis-open.org/committees/download.php/14809/xml-catalogs.html)** (`catalog-v001.xml`, a standard lookup file mapping remote ontology IRIs to local copies) or explicit import map, and verify stored artifact checksums:
 
 ```turtle
 PREFIX owl:  <http://www.w3.org/2002/07/owl#>
@@ -331,7 +331,7 @@ PREFIX dcterms: <http://purl.org/dc/terms/>
 
 Long-lived vocabularies also depend on identifier stability. Human-readable IRIs (`ops:BillingApiService`) create pressure to rename terms when teams rebrand concepts, or leave misleading names behind when kept frozen.
 
-Consortia such as the [OBO Foundry](https://obofoundry.org/) mint **opaque persistent IRIs** (`ops:OPS_0001042`) and put display names in `rdfs:label` and synonym annotations so wording edits never break identifier-based queries, though queries matching an exact `rdfs:label` string can still break.
+Consortia such as the [Open Biological and Biomedical Ontology (OBO) Foundry](https://obofoundry.org/) mint **opaque persistent IRIs** (`ops:OPS_0001042`) and put display names in `rdfs:label` and synonym annotations so wording edits never break identifier-based queries, though queries matching an exact `rdfs:label` string can still break.
 
 ### Deprecation and replacement
 
@@ -354,7 +354,7 @@ ops:LegacyGateway a owl:Class ;
 
 Setting `owl:deprecated true` signals tools and search indexes to demote the term, while stripping its logical `rdfs:subClassOf` and `owl:equivalentClass` axioms prevents it from polluting inferred trees.
 
-Linking the retired class to its successor with `obo:IAO_0100001` ("term replaced by", or `dcterms:isReplacedBy` outside OBO) gives downstream migrations a machine-readable upgrade path. In Sparkles, the deprecation refactor adds `owl:deprecated` and `obo:IAO_0100001` while retaining existing logical triples, so removing subclass or equivalence axioms requires a separate axiom edit.
+Linking the retired class to its successor with `obo:IAO_0100001` ("term replaced by" from the [Information Artifact Ontology](https://obofoundry.org/ontology/iao.html), or `dcterms:isReplacedBy` from [Dublin Core Terms](https://www.dublincore.org/specifications/dublin-core/dcmi-terms/) outside OBO) gives downstream migrations a machine-readable upgrade path. In Sparkles, the deprecation refactor adds `owl:deprecated` and `obo:IAO_0100001` while retaining existing logical triples, so removing subclass or equivalence axioms requires a separate axiom edit.
 
 > **Check your intuition:** An ontology maintainer deletes `ops:LegacyGateway` from the next release and immediately mints the same IRI for a new hardware appliance class. Local classification passes with no errors. What breaks downstream?
 
@@ -384,7 +384,7 @@ A production alignment workflow combines five practices:
 
 Sparkles supports ontology imports, locality module extraction, unsatisfiability justifications, semantic diffs, safe deprecation refactors, and governed vocabulary releases in one engine:
 
-- **Formats, import maps, and OASIS catalogs:** load OWL 2 ontologies in Turtle, Functional-Style Syntax, Manchester Syntax, OWL/XML, OBO 1.4, and OBO Graphs JSON. Datasets maintain a shared import map, accept OASIS XML catalog uploads, and refresh remote imports under the server's outbound URL policy.
+- **Formats, import maps, and OASIS catalogs:** load OWL 2 ontologies in Turtle, [Functional-Style Syntax](https://www.w3.org/TR/owl2-syntax/), [Manchester Syntax](https://www.w3.org/TR/owl2-manchester-syntax/), [OWL/XML](https://www.w3.org/TR/owl2-xml-serialization/), [OBO 1.4](https://owlcollab.github.io/oboformat/doc/obo-syntax.html), and [OBO Graphs JSON](https://github.com/geneontology/obographs). Datasets maintain a shared import map, accept OASIS XML catalog uploads, and refresh remote imports under the server's outbound URL policy.
 - **SLME locality modules:** extract `star`, `bot`, or `top` locality modules over a seed signature from the CLI or HTTP API, or pass `--evaluate` to compare entailment recall against other slicing strategies.
 
 Against a standalone ontology file containing the alignment axioms (or against a local store's default graph with `--store`, using `--graph` when axioms live in named graphs), extract a bottom-locality module to keep the seed class and its upward superclass definitions:

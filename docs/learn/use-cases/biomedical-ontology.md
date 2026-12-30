@@ -4,11 +4,11 @@ description: Curate OWL 2 biomedical ontologies with tiered classification, Manc
 
 # Biomedical ontologies
 
-A single misplaced logical axiom in a disease or anatomy ontology silently drops conditions from clinical cohorts and drug-safety queries. Sparkles combines native OWL 2 classification ([Chapter 6](../reasoning-and-proofs.md)), Manchester DL Query, SHACL metadata validation ([Chapter 7](../validation-and-shapes.md)), and ROBOT-compatible release chains in one versioned store.
+A single misplaced logical axiom in a disease or anatomy ontology silently drops conditions from clinical cohorts and drug-safety queries. Sparkles combines native [OWL 2](https://www.w3.org/TR/owl2-overview/) classification ([Chapter 6](../reasoning-and-proofs.md)), [SHACL](https://www.w3.org/TR/shacl/) metadata validation ([Chapter 7](../validation-and-shapes.md)), and class-expression queries written in human-readable [OWL 2 Manchester Syntax](https://www.w3.org/TR/owl2-manchester-syntax/) (Manchester DL Query). It also runs [ROBOT](https://robot.obolibrary.org/)-compatible release chains, matching the [OBO Foundry](https://obofoundry.org/) automation tool, inside one versioned store.
 
 ## Problem and graph model
 
-Flat hierarchy tables miss existential definitions and property chains, while offline file pipelines catch unsatisfiable classes only in nightly CI runs. Pure OWL reasoning still overlooks missing human labels or definitions, and bouncing files across separate tools breaks branch-level commit history.
+Flat hierarchy tables miss existential definitions, which require class members to link to at least one instance of another class, and property chains, which compose sequential relationships into one inferred edge. Offline file pipelines catch unsatisfiable classes (classes whose axioms contradict so no individual can belong to them) only in nightly continuous integration (CI) runs. Pure OWL reasoning still overlooks missing human labels or definitions, and bouncing files across separate tools breaks branch-level commit history.
 
 ```mermaid
 flowchart TD
@@ -20,9 +20,9 @@ flowchart TD
     meta --> shacl
 ```
 
-- **Anatomy and disorder axioms:** transitive `partOf`, a property chain linking `locatedIn` over `partOf`, disjoint cells and organs, and equivalence definitions live in RDF or Functional-Style Syntax.
-- **Kept OWL 2 taxonomies:** tiered EL, Horn-SHIQ, and bounded DL classification persist inferred hierarchies per commit for instant Workbench trees and DL queries.
-- **Combined release gates:** SHACL shapes enforce required `rdfs:label` annotations alongside `chk:UnsatisfiableClassesCheck` and `chk:ConservativityCheck` on protected branches.
+- **Anatomy and disorder axioms:** transitive `partOf`, a property chain linking `locatedIn` over `partOf`, disjoint cells and organs, and equivalence definitions live in RDF or [OWL 2 Functional-Style Syntax](https://www.w3.org/TR/owl2-syntax/).
+- **Kept OWL 2 taxonomies:** tiered [OWL 2 EL](https://www.w3.org/TR/owl2-profiles/#OWL_2_EL) (a polynomial-time profile for large biomedical taxonomies), Horn-SHIQ (a Description Logic fragment adding inverse roles and cardinality constraints without arbitrary disjunction), and bounded Description Logic (DL) classification persist inferred hierarchies per commit for instant Workbench trees and DL queries.
+- **Combined release gates:** SHACL shapes enforce required `rdfs:label` annotations alongside `chk:UnsatisfiableClassesCheck` and `chk:ConservativityCheck` (verifying that edits introduce no unintended inferences over existing terms) on protected branches.
 
 ```text
 TransitiveObjectProperty(:partOf)
@@ -48,7 +48,9 @@ GET  /api/v1/datasets/{ds}/ontology/diff
 PUT  /api/v1/datasets/{ds}/branches/{name}/gate
 ```
 
-From the axioms above, classification infers `Myocarditis` as a subclass of `CardiacDisorder` without manual parent edges. For release artifacts, chain ROBOT-compatible operations in memory without temporary files using `sparkles robot` or `sparkles graph ontology`:
+From the axioms above, classification infers `Myocarditis` as a subclass of `CardiacDisorder` without manual parent edges.
+
+For release artifacts, chain ROBOT-compatible operations in memory without temporary files using `sparkles robot` or `sparkles graph ontology` (invoking [ELK](https://github.com/liveontologies/elk-reasoner)-style OWL 2 EL reasoning, then `relax` to weaken equivalence axioms to plain subclass edges and `reduce` to prune redundant subclass links):
 
 ```sh
 sparkles robot reason --reasoner ELK --input bio.owl relax reduce --output release.ofn
@@ -64,7 +66,7 @@ The browser Ontology Workbench compares stated and inferred trees side by side a
 
 - **Completeness boundaries:** strict classification returns HTTP 422 if an ontology exceeds covered DL tiers or budgets; partial mode returns proven subsumptions alongside unresolved classes.
 - **Branch classification:** local CLI classification targets a file or `main`; session branches classify through HTTP, gate suites, or the Ontology Workbench.
-- **Metadata enforcement:** OWL checks logical consistency under the open-world assumption; always pair it with SHACL or ShEx gates for labels, identifiers, and required annotations.
+- **Metadata enforcement:** OWL checks logical consistency under the open-world assumption (treating missing triples as unknown instead of false); always pair it with SHACL or ShEx gates for labels, identifiers, and required annotations.
 
 ## Demo preset and related guides
 

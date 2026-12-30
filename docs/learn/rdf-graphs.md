@@ -12,7 +12,7 @@ The **Resource Description Framework (RDF)** ([W3C RDF 1.2 Concepts](https://www
 
 Local primary keys fail across system boundaries because two independent databases assign the same integer or short string to different entities. Calling a service `"billing"` in a catalog and `"billing-api"` in telemetry leaves no mechanical way to tell whether two records describe one system or two.
 
-RDF replaces local keys with **IRIs** (Internationalized Resource Identifiers), a Unicode generalization of URLs defined by RFC 3987. Because DNS domains and Uniform Resource Name (URN) namespaces are already delegated globally, two teams minting identifiers under their own domains avoid accidental collisions without central coordination.
+RDF replaces local keys with **IRIs** (Internationalized Resource Identifiers), a Unicode generalization of URLs defined by [RFC 3987](https://www.rfc-editor.org/rfc/rfc3987). Because DNS domains and Uniform Resource Name (URN) namespaces, standardized as persistent location-independent identifiers in [RFC 8141](https://www.rfc-editor.org/rfc/rfc8141), are already delegated globally, two teams minting identifiers under their own domains avoid accidental collisions without central coordination.
 
 - **Opaque names:** an RDF processor treats `<https://ops.example/billing-api>` as an identifier string for equality comparison. Loading or querying RDF never performs an HTTP request to fetch a web page for an IRI (dereference it).
 - **IRIs as edge labels:** relationships carry IRIs in the same way entities do. Because `<https://ops.example/dependsOn>` is an IRI, another graph can attach human labels, documentation, or logical rules directly to the relationship itself.
@@ -47,7 +47,7 @@ Engineering teams frequently use the terms *graph database*, *ontology*, and *kn
 | Concept | Role | Contents |
 |---|---|---|
 | Graph database | Storage and query engine handling indexes, transactions, and path traversal. | Stores and traverses edges efficiently without knowing what domain concepts mean. |
-| Ontology | Formal, reusable, machine-readable model of a domain. | Defines classes, properties, and optional logical axioms (such as OWL disjointness) independently of any single dataset. |
+| Ontology | Formal, reusable, machine-readable model of a domain. | Defines classes, properties, and optional logical axioms (such as Web Ontology Language disjointness) independently of any single dataset. |
 | Knowledge graph | Graph of real-world facts linking entities and relationships across sources. | Holds instances, relationships, and optional provenance or schema terms; often paired with ontologies and hosted in a graph database. |
 
 A knowledge graph does not require a formal ontology or a dedicated graph database, though production systems often combine all three. A **graph database** stores triples and runs queries, **ontologies** define shared meaning, and a **knowledge graph** holds domain facts. When a **reasoner** (software that computes implied facts, class hierarchies, and contradictions from data and ontology rules) is enabled, queries read asserted and inferred edges together.
@@ -62,7 +62,7 @@ RDF graphs identify named entities and relationships with global IRIs and allow 
 
 ### Application object models vs. formal ontologies
 
-Some enterprise platforms call an application object layer an *ontology* when it maps relational tables to typed objects, links, and actions. Those layers enforce closed-world schemas tied to one platform's tables. A formal Semantic Web ontology (RDFS or OWL 2) is a portable logical theory whose implied facts (entailments) and consistency rules any compliant reasoner can check, even when data is incomplete (open-world, covered in [Chapter 4](vocabularies-and-ontologies.md)).
+Some enterprise platforms call an application object layer an *ontology* when it maps relational tables to typed objects, links, and actions. Those layers enforce closed-world schemas tied to one platform's tables. A formal Semantic Web ontology written in [RDF Schema](https://www.w3.org/TR/rdf12-schema/) (RDFS) or the [Web Ontology Language](https://www.w3.org/TR/owl2-overview/) (OWL 2) is a portable logical theory whose implied facts (entailments) and consistency rules any compliant reasoner can check. That reasoning holds even when data is incomplete under the open-world assumption, which treats unstated facts as unknown instead of false ([Chapter 4](vocabularies-and-ontologies.md)).
 
 ## RDF 1.2 term kinds
 
@@ -78,10 +78,10 @@ An IRI names a persistent resource that other graphs, queries, or external syste
 
 ### Typed and language-tagged literals
 
-A **literal** represents a scalar value such as text, a number, a boolean, or a calendar date. Every literal consists of a **lexical form** (a Unicode string) paired with a **datatype IRI** (commonly from XML Schema Datatypes `xsd:` or RDF core, though any IRI may identify a datatype):
+A **literal** represents a scalar value such as text, a number, a boolean, or a calendar date. Every literal consists of a **lexical form** (a Unicode string) paired with a **datatype IRI** (commonly from [XML Schema Datatypes](https://www.w3.org/TR/xmlschema11-2/) `xsd:` or RDF core, though any IRI may identify a datatype):
 
 - **Plain strings:** `"Sunday"` has datatype `xsd:string`.
-- **Language-tagged strings:** `"Checkout API"@en` carries a BCP 47 language tag (a standard language code like en for English) with datatype `rdf:langString`. RDF 1.2 adds directional language strings (such as right-to-left Arabic tags with datatype `rdf:dirLangString`) for bidirectional text.
+- **Language-tagged strings:** `"Checkout API"@en` carries a [BCP 47](https://www.rfc-editor.org/info/bcp47) language tag (a standard language code like en for English) with datatype `rdf:langString`. RDF 1.2 adds directional language strings (such as right-to-left Arabic tags with datatype `rdf:dirLangString`) for bidirectional text.
 - **Explicit typed literals:** `"2026-09-15"^^xsd:date` and `"2026-09-15T12:00:00Z"^^xsd:dateTime` bind a lexical string to a formal value space (the actual typed values those strings represent, such as calendar dates or numbers).
 
 Separating lexical form from value space explains a subtle property of RDF literals: distinct lexical strings can denote the same typed value during query comparisons while remaining distinct RDF terms inside a graph.
@@ -109,7 +109,7 @@ _:win1 ops:weekday "Sunday" .
 _:win1 ops:durationMinutes 30 .
 ```
 
-The label `_:win1` is a serialization handle scoped to one parsed document or dataset (inside a single TriG dataset file, the same label can span graphs within that dataset, whereas separate files never share blank nodes). Existential semantics govern how blank nodes behave across files:
+The label `_:win1` is a serialization handle scoped to one parsed document or dataset (inside a single TriG multi-graph dataset file, introduced below, the same label can span graphs within that dataset, whereas separate files never share blank nodes). Existential semantics govern how blank nodes behave across files:
 
 - **No cross-file identity:** if two separate files both use the label `_:win1`, parsing and merging them renames their labels apart (standardizing them apart) so they denote two distinct nodes. Re-loading the same file twice mints fresh blank nodes each time instead of updating the original node.
 - **No external references:** another system cannot point to a blank node from outside the dataset, because it has no global IRI.
@@ -269,19 +269,19 @@ Global IRIs prevent accidental collisions, while shared **vocabularies** create 
 
 | Prefix | Standard | Purpose |
 |---|---|---|
-| `rdf:` | RDF core | Type membership, triple reification, and language-string datatypes. |
-| `rdfs:` | RDF Schema | Human labels, comments, class hierarchies, and predicate domains and ranges. |
-| `xsd:` | XML Schema Datatypes | Numeric, boolean, string, date, and timestamp value spaces. |
-| `skos:` | SKOS | Editorial taxonomies, preferred terms, synonyms, and concept schemes. |
-| `dcterms:` | Dublin Core Terms | Document titles, creators, creation dates, and source references. |
-| `prov:` | PROV-O | Provenance links between claims, source documents, activities, and agents. |
+| `rdf:` | [RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/) | Type membership, triple reification, and language-string datatypes. |
+| `rdfs:` | [RDF 1.2 Schema](https://www.w3.org/TR/rdf12-schema/) | Human labels, comments, class hierarchies, and predicate domains and ranges. |
+| `xsd:` | [XML Schema Datatypes](https://www.w3.org/TR/xmlschema11-2/) | Numeric, boolean, string, date, and timestamp value spaces. |
+| `skos:` | [SKOS](https://www.w3.org/TR/skos-reference/) (Simple Knowledge Organization System) | Editorial taxonomies, preferred terms, synonyms, and concept schemes. |
+| `dcterms:` | [DCMI Metadata Terms](https://www.dublincore.org/specifications/dublin-core/dcmi-terms/) | Document titles, creators, creation dates, and source references. |
+| `prov:` | [PROV-O](https://www.w3.org/TR/prov-o/) (Provenance Ontology) | Provenance links between claims, source documents, activities, and agents. |
 
 ## Relational tables, property graphs, and RDF
 
 Each data model makes different structural tradeoffs:
 
 - **Global identity:** relational tables and labeled property graphs rely on database-local keys, whereas RDF assigns global IRIs so separate stores merge by set union without key translation.
-- **Schema evolution:** adding a new edge kind in SQL requires schema (DDL) migrations and join tables, whereas RDF adds triples with a new predicate IRI immediately.
+- **Schema evolution:** adding a new edge kind in SQL requires Data Definition Language (DDL) migrations and join tables, whereas RDF adds triples with a new predicate IRI immediately.
 - **Edge metadata:** relational schemas isolate edge attributes in bridge tables and property graphs attach flat key-value maps to edges, whereas RDF 1.2 attaches arbitrary nested graphs to statements through reifiers (nodes representing individual statements, covered in [Chapter 2](statements-and-provenance.md)).
 - **Co-located definitions:** RDF represents vocabularies, ontology axioms, and validation shapes in the same triple model as instance data, so queries inspect schemas and data together.
 
@@ -291,7 +291,7 @@ Together, these primitives build the base operations dataset (`ops-catalog.trig`
 
 ## In Sparkles
 
-Sparkles stores RDF 1.2 quads in compressed sorted permutation indexes and parses Turtle, TriG, N-Triples, N-Quads, RDF/XML, and JSON-LD directly. Load `ops-catalog.trig` into a local store directory to run the examples across Chapters 1 through 7:
+Sparkles stores RDF 1.2 quads in compressed sorted permutation indexes and parses Turtle, TriG, N-Triples, N-Quads, [RDF/XML](https://www.w3.org/TR/rdf12-xml/) (XML syntax for RDF), and [JSON-LD](https://www.w3.org/TR/json-ld11/) (JSON Linked Data syntax) directly. Load `ops-catalog.trig` into a local store directory to run the examples across Chapters 1 through 7:
 
 ```sh
 sparkles load --create --store ./ops-book ops-catalog.trig

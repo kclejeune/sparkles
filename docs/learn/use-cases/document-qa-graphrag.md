@@ -4,11 +4,11 @@ description: Answer document questions with span-verified RDF 1.2 claims, BM25 a
 
 # Document QA and GraphRAG
 
-Document question answering needs verbatim citations for specific facts alongside corpus-wide synthesis without leaking restricted sources. Sparkles converts and redacts uploads into span-verified RDF 1.2 claims inside audience-scoped named graphs, indexed for BM25, dense vectors, and Leiden GraphRAG community reports.
+Document question answering needs verbatim citations for specific facts alongside corpus-wide synthesis without leaking restricted sources. Sparkles converts and redacts uploads into span-verified [RDF 1.2](../statements-and-provenance.md) claims inside audience-scoped named graphs. Those graphs are indexed for BM25 (Best Matching 25, a probabilistic lexical ranking function), dense semantic vectors, and [Leiden](https://doi.org/10.1038/s41598-019-41695-z) community reports for [GraphRAG](https://arxiv.org/abs/2404.16130), a graph-structured Retrieval-Augmented Generation architecture pairing entity graphs with hierarchical cluster summaries.
 
 ## Problem and graph model
 
-Chunk-only vector RAG retrieves isolated paragraphs, misses themes spanning dozens of documents, and breaks citations when source files change. Post-retrieval access filtering leaks restricted rows into shared summaries or counts, and sending raw uploads straight to model APIs risks exposing secrets before redaction.
+Chunk-only vector Retrieval-Augmented Generation (RAG) retrieves isolated paragraphs by embedding similarity alone, misses themes spanning dozens of documents, and breaks citations when source files change. Post-retrieval access filtering leaks restricted rows into shared summaries or counts, and sending raw uploads straight to model APIs risks exposing secrets before redaction.
 
 ```mermaid
 flowchart TD
@@ -21,10 +21,10 @@ flowchart TD
     acl --> answer["Cited local or<br/>global answer"]
 ```
 
-- **Conversion and redaction:** Markdown, HTML, PDF, and Office files convert in an isolated Linux child process and run secret or PII redaction before storage or model calls.
+- **Conversion and redaction:** Markdown, HTML, PDF, and Office files convert in an isolated Linux child process and run secret or personally identifiable information (PII) redaction before storage or model calls.
 - **Audience named graphs:** public and internal documents occupy distinct graphs governed by engine-enforced read grants.
-- **Span-cited RDF 1.2 claims:** each triple links via a reifier to `prov:wasDerivedFrom` and `spk:quote`, indexed for BM25 full-text and HNSW vector search.
-- **Leiden community reports:** GraphRAG clusters accepted entities and generates hierarchical summaries once review branches merge to `main`.
+- **Span-cited RDF 1.2 claims:** each triple links via a reifier to [W3C PROV-O](https://www.w3.org/TR/prov-o/) `prov:wasDerivedFrom` and `spk:quote`. Claims are indexed for BM25 full-text search and [HNSW](https://arxiv.org/abs/1603.09320) vector lookup, using a Hierarchical Navigable Small World proximity graph for fast approximate nearest-neighbor search.
+- **Leiden community reports:** GraphRAG clusters accepted entities (after entity resolution links mentions across documents that refer to the same real-world entity) using the Leiden graph-clustering algorithm and generates hierarchical summaries once review branches merge to `main`.
 
 ```trig
 PREFIX ex:   <https://docs.example/>
@@ -50,7 +50,7 @@ POST /api/v1/datasets/{ds}/ai/graphrag/build
 POST /api/v1/datasets/{ds}/ai/asks
 ```
 
-Exact entity and quote lookups join BM25 full-text hits on `spk:quote` directly to typed RDF triples inside one SPARQL query:
+Exact entity and quote lookups join BM25 full-text hits on `spk:quote` (via [Apache Jena `text:query`](https://jena.apache.org/documentation/query/text-query.html)) directly to typed RDF triples inside one SPARQL query:
 
 ```sparql
 PREFIX spk:  <urn:x-sparkles:>
@@ -62,7 +62,7 @@ SELECT ?claim ?quote ?score WHERE {
 ORDER BY DESC(?score)
 ```
 
-In `auto` Ask mode, thematic questions route to map-reduce over Leiden community reports while specific lookups stay on local SPARQL. Explore's Communities view maps clusters beside their cited summaries.
+In `auto` Ask mode, thematic questions route to map-reduce over Leiden community reports (synthesizing partial answers from each relevant cluster summary and combining them into one final response) while specific lookups stay on local SPARQL. Explore's Communities view maps clusters beside their cited summaries.
 
 ![Explore overview showing seven GraphRAG communities with the selected report](../../images/explore-communities.png)
 

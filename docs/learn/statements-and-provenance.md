@@ -6,7 +6,7 @@ description: Learn how to attach sources, audit reviews, and effective dates to 
 
 When an auditor asks which design review approved a database dependency, or which team owned a service last Monday, a plain RDF triple has no slot for the answer. Relational databases push that metadata into separate audit tables, and property graphs attach flat key-value maps to edges. RDF 1.2 instead keeps statement metadata inside the graph itself, turning statements into values that other triples can cite and timestamp.
 
-Applied to `ops-catalog.trig` from [Chapter 1](rdf-graphs.md), RDF 1.2 statement annotations, standard provenance links, and separate real-world and commit timelines attach architecture reviews to `ops:billing-api` dependencies and preserve ownership history without altering live queries.
+Applied to `ops-catalog.trig` from [Chapter 1](rdf-graphs.md), RDF 1.2 statement annotations, standard **provenance** links (tracking the origin, authorship, and revision history of each claim), and separate real-world and commit timelines attach architecture reviews to `ops:billing-api` dependencies and preserve ownership history without altering live queries.
 
 ## Per-edge metadata limits
 
@@ -33,7 +33,7 @@ Every outgoing edge shares the same subject node, so a query cannot determine wh
 
 ## Classic RDF reification
 
-In RDF, **reification** means turning a triple into a resource of its own so other triples can make statements about it. RDF 1.0 **standard reification** models a statement as an intermediate `rdf:Statement` resource with three structural edges pointing to its subject, predicate, and object.
+In RDF, **reification** means turning a triple into a resource of its own so other triples can make statements about it. RDF 1.0 **standard reification** (defined in [W3C RDF 1.2 Schema](https://www.w3.org/TR/rdf12-schema/#ch_reificationvocab)) models a statement as an intermediate `rdf:Statement` resource with three structural edges pointing to its subject, predicate, and object.
 
 Recording that architecture review `ops:review-42` verified the billing API's dependency on the ledger database from a design document (via `prov:wasDerivedFrom` from W3C PROV-O, the Provenance Ontology introduced below) takes seven triples:
 
@@ -117,7 +117,7 @@ Attaching attributes directly to the triple term would merge both sources and da
 
 ### Asserted vs. unasserted claims
 
-An `rdf:reifies` triple does **not** assert its embedded triple in the graph. The asserted edge `ops:billing-api ops:dependsOn ops:ledger-db .` and the reification triple `ops:review-42 rdf:reifies <<( ... )>> .` are logically independent.
+Under [W3C RDF 1.2 Semantics](https://www.w3.org/TR/rdf12-semantics/), an `rdf:reifies` triple does **not** assert its embedded triple in the graph. The asserted edge `ops:billing-api ops:dependsOn ops:ledger-db .` and the reification triple `ops:review-42 rdf:reifies <<( ... )>> .` are logically independent.
 
 That separation lets a graph store disputed, proposed, or retired claims without polluting live queries. When `ops:billing-api` migrates off `ops:ledger-db`, deleting the asserted triple excludes the dependency from active queries while preserving `ops:review-42` as audit history.
 
@@ -200,7 +200,7 @@ Suppose an ownership transfer takes effect Monday morning (`2026-09-07T00:00:00Z
 
 ![Two-dimensional bitemporal plane plotting valid time against transaction time, showing Monday noon queries returning team-core at Commit 1 and team-payments after Commit 2 backdates the change](../images/learn-bitemporal-plane.svg)
 
-Valid-time modeling attaches start and end timestamps to claim reifiers as a **half-open interval** `[validFrom, validUntil)` (including its start timestamp and excluding its end timestamp) with explicit UTC offsets. Half-open bounds avoid transition overlap: `2026-09-07T00:00:00Z` belongs solely to the new interval.
+Valid-time modeling attaches start and end timestamps to claim reifiers as a **half-open interval** `[validFrom, validUntil)` (including its start timestamp and excluding its end timestamp) using [XML Schema Datatypes](https://www.w3.org/TR/xmlschema11-2/) `xsd:dateTime` literals with explicit Coordinated Universal Time (UTC) offsets. Half-open bounds avoid transition overlap: `2026-09-07T00:00:00Z` belongs solely to the new interval.
 
 When a domain needs structured temporal entities or interval relations such as overlap or containment, W3C [OWL-Time](https://www.w3.org/TR/owl-time/) supplies standard classes and properties.
 
@@ -219,7 +219,7 @@ With these additions, `ops-catalog.trig` stays auditable without changing live o
 
 ## In Sparkles
 
-Sparkles indexes RDF 1.2 triple terms natively in its dictionary and parses Turtle 1.2, TriG 1.2, N-Triples 1.2, and N-Quads 1.2 alongside SPARQL 1.2 annotations. Each mutating write creates an immutable transaction-time commit (no-op writes create no commit), so queries replay retained history by revision or branch while PROV-O reifiers and valid-time intervals live in the graph.
+Sparkles indexes RDF 1.2 triple terms natively in its dictionary and parses Turtle 1.2, TriG 1.2, N-Triples 1.2, and N-Quads 1.2 alongside [SPARQL 1.2](https://www.w3.org/TR/sparql12-query/) annotations. Each mutating write creates an immutable transaction-time commit (no-op writes create no commit), so queries replay retained history by revision or branch while PROV-O reifiers and valid-time intervals live in the graph.
 
 See [Versions and branches](../features/versions-and-branches.md) for transaction-time snapshots, diffs, and branch isolation, and [Agent memory, GraphRAG, and ingestion](../features/agent-memory-and-graphrag.md) for PROV-O claim pipelines and valid-time projections.
 

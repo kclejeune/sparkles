@@ -4,7 +4,7 @@ description: Learn SPARQL 1.2 from first principles, covering graph pattern matc
 
 # 3. Querying and updating with SPARQL
 
-Answering a routine operations question, such as which services reach a sensitive database three hops away or lack a runbook, quickly turns into brittle recursive SQL when records are incomplete and spread across feeds. **SPARQL** ([SPARQL 1.2 Query](https://www.w3.org/TR/sparql12-query/) and [SPARQL 1.2 Update](https://www.w3.org/TR/sparql12-update/)) matches declarative graph patterns directly against an RDF dataset, handling multi-hop paths, optional fields, named graphs, and atomic edits in one language.
+Answering a routine operations question, such as which services reach a sensitive database three hops away or lack a runbook, quickly turns into brittle recursive SQL when records are incomplete and spread across feeds. **SPARQL** (SPARQL Protocol and RDF Query Language, specified in [SPARQL 1.2 Query](https://www.w3.org/TR/sparql12-query/) and [SPARQL 1.2 Update](https://www.w3.org/TR/sparql12-update/)) matches declarative graph patterns directly against an RDF dataset, handling multi-hop paths, optional fields, named graphs, and atomic edits in one language.
 
 Against `ops-catalog.trig` from [Chapter 1](rdf-graphs.md), the `ops:billing-api` review annotation from [Chapter 2](statements-and-provenance.md), and `ops:telemetry-feed`, SPARQL queries trace multi-hop dependencies, read provenance annotations, count exposed services, and replace edges atomically.
 
@@ -62,7 +62,7 @@ SELECT ?service ?label ?slo WHERE {
 ORDER BY DESC(?slo)
 ```
 
-SPARQL filters evaluate under **three-valued logic**: every filter expression produces **true**, **false**, or **error**. Errors arise when an operator receives an unbound variable or incompatible datatypes, such as comparing an `xsd:date` literal with `99.95`.
+SPARQL filters evaluate under **three-valued logic** ([SPARQL 1.2 expression evaluation](https://www.w3.org/TR/sparql12-query/#expressions)): every filter expression produces **true**, **false**, or **error**. Errors arise when an operator receives an unbound variable or incompatible datatypes, such as comparing an `xsd:date` literal with `99.95`.
 
 Three-valued logic prevents a single unexpected literal in an open, schema-free graph from aborting an entire query:
 
@@ -152,7 +152,7 @@ ORDER BY ?kind
 
 Fixed-hop triple patterns break whenever a service topology grows deeper. Writing `?s ops:dependsOn ?m . ?m ops:dependsOn ?db` misses both one-hop and three-hop dependencies.
 
-A **property path** generalizes a predicate into a regular expression over directed graph edges:
+A **[property path](https://www.w3.org/TR/sparql12-query/#propertypaths)** generalizes a predicate into a regular expression over directed graph edges:
 
 | Operator | Semantics |
 |---|---|
@@ -183,7 +183,7 @@ Path semantics control runtime cost. Fixed operators (`/` and `|`) expand into j
 
 Query cost scales differently along two axes: **data complexity** holds the query fixed as the graph grows, whereas **combined complexity** lets both the query and the graph grow together.
 
-Evaluating a fixed BGP join has polynomial data complexity in the graph size. Combined complexity is $\text{NP}$-complete for conjunctive BGPs and $\text{PSPACE}$-complete when `OPTIONAL` blocks nest deeply, meaning worst-case runtime can grow exponentially with query size. Query planners avoid blowups by running selective patterns first and grouping star joins on shared subjects.
+Evaluating a fixed BGP join has polynomial data complexity in the graph size. Combined complexity is **$\text{NP}$-complete** (verifiable in polynomial time, with no known polynomial worst-case algorithm) for conjunctive BGPs and **$\text{PSPACE}$-complete** (solvable in polynomial memory, believed harder than NP) when `OPTIONAL` blocks nest deeply, meaning worst-case runtime can grow exponentially with query size (see [Pérez, Arenas, and Gutierrez, *Semantics and Complexity of SPARQL*](https://arxiv.org/abs/cs/0605124)). Query planners avoid blowups by running selective patterns first and grouping star joins on shared subjects.
 
 ## Named graphs and RDF 1.2 annotations
 
@@ -269,10 +269,10 @@ LIMIT 10
 
 SPARQL defines four query forms producing tabular bindings, a boolean answer, or an RDF graph:
 
-- **`SELECT`:** projects chosen variables and computed expressions into a tabular result set (serialized as JSON, XML, CSV, or TSV).
+- **`SELECT`:** projects chosen variables and computed expressions into a tabular result set (serialized as [JSON](https://www.w3.org/TR/sparql12-results-json/), XML, or [CSV and TSV](https://www.w3.org/TR/sparql12-results-csv-tsv/)).
 - **`ASK`:** returns a single boolean (`true` or `false`) testing whether at least one solution matches, stopping as soon as the first witness is found.
 - **`CONSTRUCT`:** instantiates an RDF triple template once per solution mapping and returns the resulting **RDF graph** (a set of deduplicated triples). Because `CONSTRUCT` outputs valid RDF, queries compose into multi-stage data pipelines.
-- **`DESCRIBE`:** returns an RDF graph describing one or more named or bound resources. The W3C standard deliberately leaves the exact subgraph boundary to the server, most commonly a **Concise Bounded Description** (all outgoing triples of the resource, recursively expanding blank nodes).
+- **`DESCRIBE`:** returns an RDF graph describing one or more named or bound resources. The W3C standard deliberately leaves the exact subgraph boundary to the server, most commonly a **[Concise Bounded Description](https://www.w3.org/Submission/CBD/)** (all outgoing triples of the resource, recursively expanding blank nodes).
 
 The following `CONSTRUCT` query derives a compact summary graph classifying which store kinds each service reaches:
 
@@ -305,7 +305,7 @@ SELECT ?s ?p ?o {
 }
 ```
 
-The same structure fetches the direct outgoing triples of every subclass of cellular component (`GO:0005575`) in the Gene Ontology without recursively extracting blank-node restrictions or full ontology subgraphs:
+The same structure fetches the direct outgoing triples of every subclass of cellular component (`GO:0005575`) in the [Gene Ontology](https://geneontology.org/) (a standard biomedical vocabulary of biological processes, molecular functions, and cellular components) without recursively extracting blank-node restrictions or full ontology subgraphs:
 
 ```sparql
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
@@ -343,7 +343,7 @@ Some query shapes create work that join reordering cannot remove:
 - **Disconnected Cartesian products:** two patterns sharing no variable multiply their row counts ($|A| \times |B|$), often caused by a misspelled variable name.
 - **Leading-wildcard regular expressions:** patterns such as `REGEX(?label, ".*vault")` defeat prefix scans and inspect every candidate literal.
 - **Deep `OPTIONAL` chains:** stacking optional blocks over multi-valued predicates multiplies rows and blocks reordering because left outer joins are non-associative (reordering them can change which rows keep unbound variables).
-- **Fully open transitive closures:** unbounded paths like `?x :p* ?y` with both endpoints free can enumerate quadratic pairs (up to every pair of nodes in a dense component).
+- **Fully open transitive closures:** unbounded paths like `?x :p* ?y` with both endpoints free compute the full transitive closure (all node pairs reachable across zero or more hops) and can enumerate quadratic pairs (up to every pair of nodes in a dense component).
 
 ### Query design practices
 
@@ -357,7 +357,7 @@ Consistent query structure keeps plans predictable across engines:
 
 ## SPARQL Update
 
-Reading a graph and writing changes in two steps risks race conditions and partial updates. **SPARQL Update** expresses graph mutations on the server. W3C SPARQL 1.1 Update recommends request-level atomicity and leaves concurrency semantics to implementations.
+Reading a graph and writing changes in two steps risks race conditions and partial updates. **SPARQL Update** expresses graph mutations on the server. W3C [SPARQL 1.1 Update](https://www.w3.org/TR/sparql11-update/) recommends request-level atomicity and leaves concurrency semantics to implementations.
 
 - **Ground mutations (`INSERT DATA` and `DELETE DATA`):** add or remove explicit triples or quads without evaluating a `WHERE` clause.
 - **Conditional rewrites (`DELETE ... INSERT ... WHERE`):** evaluate `WHERE` against the pre-update graph state, apply all matched deletions, and apply all insertions as one atomic operation.
@@ -397,6 +397,6 @@ WHERE {
 }
 ```
 
-For execution options, Jena ARQ extensions, federated `SERVICE` calls, and query plans, see [SPARQL, protocols, and execution](../features/sparql-and-execution.md).
+For execution options, [Apache Jena ARQ](https://jena.apache.org/documentation/query/) (Apache Jena's SPARQL engine) extensions, [federated `SERVICE` calls](https://www.w3.org/TR/sparql12-federated-query/) (dispatching subqueries to remote SPARQL endpoints over HTTP), and query plans, see [SPARQL, protocols, and execution](../features/sparql-and-execution.md).
 
 Hand-coding `(ops:dependsOn|owl:sameAs|^owl:sameAs)+` inside every query duplicates domain policy across every caller. Continue to [Chapter 4: Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) to encode class hierarchies, equivalence rules, and formal definitions directly in the graph.

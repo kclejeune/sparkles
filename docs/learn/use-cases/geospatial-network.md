@@ -4,11 +4,11 @@ description: Combine GeoSPARQL proximity queries with weighted RDF 1.2 path sear
 
 # Geospatial networks
 
-During a power outage or fiber cut, dispatching crews to the closest substation by straight-line distance delays restoration if that station sits on an isolated feeder. Sparkles indexes geometries beside weighted RDF 1.2 network edges in one versioned graph, running spatial proximity lookups and shortest weighted routes on the same commit.
+During a power outage or fiber cut, dispatching crews to the closest substation by straight-line distance delays restoration if that station sits on an isolated feeder. Sparkles indexes [OGC GeoSPARQL](https://docs.ogc.org/is/22-047r1/22-047r1.html) geometries (the Open Geospatial Consortium standard extending RDF and SPARQL with spatial vocabularies, geometry literals, and distance or topological functions) beside weighted RDF 1.2 network edges in one versioned graph, running spatial proximity lookups and shortest weighted routes on the same commit.
 
 ## Problem and graph model
 
-Splitting spatial coordinates in a GIS database and feeder topology in a separate graph store breaks single-snapshot consistency when a line switches state, adds cross-system round trips, and leaves plain SPARQL property paths counting hops instead of cable kilometers or latency.
+Splitting spatial coordinates in a geographic information system (GIS) database and feeder topology in a separate graph store breaks single-snapshot consistency when a line switches state, adds cross-system round trips, and leaves plain SPARQL property paths counting hops instead of cable kilometers or latency.
 
 ```mermaid
 flowchart TD
@@ -19,9 +19,9 @@ flowchart TD
     route --> answer["Shortest feeder path<br/>+ total km"]
 ```
 
-- **Spatial assets:** `grid:Substation` nodes carry WGS 84 `geo:wktLiteral` geometries (or GeoJSON, GML, KML) indexed in a Hilbert R-tree for k-NN, bounding-box, and topological filters.
+- **Spatial assets:** `grid:Substation` nodes store geometry literals in Well-Known Text (WKT, the plain-text notation from [OGC Simple Feature Access](https://www.ogc.org/standards/sfa/)) via `geo:wktLiteral`, or in [GeoJSON](https://www.rfc-editor.org/rfc/rfc7946), [GML](https://www.ogc.org/standards/gml/), and [KML](https://www.ogc.org/standards/kml/). Coordinates use [WGS 84](https://epsg.io/4326), the World Geodetic System 1984 Coordinate Reference System (CRS) mapping longitude and latitude to positions on Earth. A Hilbert R-tree, a spatial index ordering bounding boxes along a space-filling curve for disk locality, accelerates k-nearest-neighbor (k-NN), bounding-box, and topological filters.
 - **Weighted RDF 1.2 edges:** directed `grid:feeds` edges store numeric `grid:km` lengths directly as RDF 1.2 annotations (introduced in [Chapter 2](../statements-and-provenance.md)), avoiding intermediate edge-wrapper nodes.
-- **Single-commit routing:** `SERVICE path:search` runs Dijkstra or Yen's k-shortest paths over edge weights against the same snapshot read by the GeoSPARQL subquery.
+- **Single-commit routing:** `SERVICE path:search` runs [Dijkstra's algorithm](https://doi.org/10.1007/BF01386390) (shortest weighted path over non-negative edge weights) or Yen's k-shortest paths (enumerating the *k* lowest-cost loopless routes) over edge weights against the same snapshot read by the GeoSPARQL subquery.
 
 ```turtle
 PREFIX geo:  <http://www.opengis.net/ont/geosparql#>
@@ -69,7 +69,7 @@ SELECT ?hop ?from ?to ?totalKm WHERE {
 ORDER BY ?hop
 ```
 
-Running weakly connected components and betweenness centrality over the same commit flags isolated islands and single-point feeder choke points. In Explore, the offline MapLibre GL JS view (`Shift+M`) plots located stations with predicate-colored great-circle arcs.
+Running weakly connected components (maximal subgraphs connected when ignoring edge direction) and betweenness centrality (how many shortest paths pass through a node, surfacing bottlenecks) over the same commit flags isolated islands and single-point feeder choke points. In Explore, the offline [MapLibre GL JS](https://maplibre.org/maplibre-gl-js/docs/) view (`Shift+M`) plots located stations with predicate-colored great-circle arcs (shortest paths across a sphere).
 
 ![Explore Map view rendering located links as predicate-colored great-circle arcs](../../images/map-arcs.png)
 

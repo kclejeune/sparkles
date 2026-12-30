@@ -4,11 +4,11 @@ description: Store cited agent memory in per-source graphs with RDF 1.2 provenan
 
 # Cited agent memory
 
-Assistants reading flat Markdown notes repeat stale instructions as soon as infrastructure moves. Sparkles stores every agent claim in a per-source named graph with an RDF 1.2 provenance reifier (introduced in [Chapter 2](../statements-and-provenance.md)), letting teams verify, supersede, and audit facts without an LLM on the memory path.
+Assistants reading flat Markdown notes repeat stale instructions as soon as infrastructure moves. Sparkles stores every agent claim in a per-source named graph with an [RDF 1.2](https://www.w3.org/TR/rdf12-concepts/) provenance reifier (introduced in [Chapter 2](../statements-and-provenance.md)), letting teams verify, supersede, and audit facts without a large language model (LLM) on the memory path.
 
 ## Problem and graph model
 
-Flat files, key-value stores, and chunk-only vector indexes mix outdated runbooks with newer tickets, overwrite prior quotes silently, and leak unreviewed extractions into live prompts. Separating each source into its own named graph and attaching PROV-O reifiers keeps every claim traceable:
+Flat files, key-value stores, and chunk-only vector indexes (which store text fragments as numeric embeddings) mix outdated runbooks with newer tickets, overwrite prior quotes silently, and leak unreviewed extractions into live prompts. Separating each source into its own named graph and attaching [W3C PROV-O](https://www.w3.org/TR/prov-o/) (Provenance Ontology) reifiers keeps every claim traceable:
 
 ```mermaid
 flowchart TD
@@ -20,9 +20,9 @@ flowchart TD
     supersede --> recall
 ```
 
-- **Vocabulary checks:** write-time guards reject undeclared predicates with HTTP 422 before commit.
+- **Vocabulary checks:** write-time guards reject undeclared predicates with [HTTP 422 Unprocessable Content](https://www.rfc-editor.org/rfc/rfc9110.html#status.422) before commit.
 - **Per-source named graphs:** each runbook, ticket, or agent session writes its own graph, isolating unreviewed drafts from reviewed knowledge.
-- **PROV-O reifiers:** each triple links to its source IRI, principal, timestamp, and verbatim quote (`spk:quote`).
+- **PROV-O reifiers:** each triple links to its source IRI, principal (authenticated user or service identity), timestamp, and verbatim quote (`spk:quote`).
 - **Supersession chains:** replacing a fact deletes the old asserted triple, stamps `prov:invalidatedAtTime` on the retired reifier, and links `prov:wasRevisionOf` to the replacement.
 
 ```trig
@@ -42,7 +42,7 @@ GRAPH <urn:ticket:ops-418> {
 
 ## Server workflow and workbench
 
-Agents and services write cited claims and run recency-weighted recall over HTTP (or the MCP `memory` profile):
+Agents and services write cited claims and run recency-weighted recall (retrieval scoring recent claims ahead of older ones) over HTTP or through the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) `memory` profile (an open protocol connecting AI assistants to external tools and data sources):
 
 ```http
 POST /api/v1/datasets/{ds}/memory/facts
@@ -65,7 +65,7 @@ The browser Memory tab displays live values beside retired supersession chains, 
 
 - **Cross-graph permissions:** replacing a claim leaves an older triple intact and reports `not-writable` if the caller lacks write grants on the original source graph.
 - **Draft isolation:** callers opt into `reviewedOnly` filtering to exclude unreviewed session and import graphs from answers.
-- **Scratch-branch retention:** MCP proposal branches persist until merged, deleted, or expired by a configured TTL.
+- **Scratch-branch retention:** MCP proposal branches persist until merged, deleted, or expired by a configured time-to-live (TTL).
 
 ## Demo preset and related guides
 

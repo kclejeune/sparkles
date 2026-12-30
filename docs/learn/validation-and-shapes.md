@@ -6,7 +6,7 @@ description: Learn how to enforce required fields, datatypes, and cardinality co
 
 A production service catalog breaks quickly if an automated pipeline publishes a service with no runbook, a misspelled numeric target, or two conflicting owners. RDFS and OWL 2 do not reject those writes: under the **Open-World Assumption (OWA)** a missing triple is merely unknown, and under **No Unique-Name Assumption (No-UNA)** two distinct IRIs might still name the same entity.
 
-Enforcing required fields, datatypes, and counts (like SQL `NOT NULL` or JSON Schema) requires a separate **closed-world validation** layer. In [Chapter 6](reasoning-and-proofs.md), OWL 2 RL inferred that `ops:refund-worker` needs human approval yet left its missing `ops:runbook` unreported. Two shape languages, **SHACL** (Shapes Constraint Language) and **ShEx** (Shape Expressions), close that gap by checking asserted and inferred triples before commit.
+Enforcing required fields, datatypes, and counts (like SQL `NOT NULL` or [JSON Schema](https://json-schema.org/)) requires a separate **closed-world validation** layer. In [Chapter 6](reasoning-and-proofs.md), OWL 2 RL inferred that `ops:refund-worker` needs human approval yet left its missing `ops:runbook` unreported. Two shape languages, **[SHACL](https://www.w3.org/TR/shacl/)** (Shapes Constraint Language) and **[ShEx](https://shex.io/shex-semantics/)** (Shape Expressions), close that gap by checking asserted and inferred triples before commit.
 
 ## Inference vs. validation
 
@@ -108,7 +108,7 @@ No. No asserted triple in `ops-catalog.trig` tags `ops:refund-worker` as `ops:Re
 
 ### SHACL Compact Syntax
 
-Authoring nested blank nodes in Turtle becomes verbose on large schemas. **SHACL Compact Syntax (SHACLC)** expresses the same SHACL core constraints in a concise grammar without manual blank nodes:
+Authoring nested blank nodes in Turtle becomes verbose on large schemas. **[SHACL Compact Syntax (SHACLC)](https://w3c.github.io/shacl/shacl-compact-syntax/)** expresses the same SHACL core constraints in a concise grammar without manual blank nodes:
 
 ```text
 PREFIX ops:  <https://ops.example/>
@@ -121,20 +121,20 @@ shape ops:ServiceShape -> ops:Service {
 }
 ```
 
-SHACL Core handles direct property-pair comparisons on the same node (such as `sh:lessThanOrEquals` between a creation date and a review date).
+**SHACL Core** (the built-in declarative vocabulary of constraint components in W3C SHACL) handles direct property-pair comparisons on the same node (such as `sh:lessThanOrEquals` between a creation date and a review date).
 
-For multi-hop or arithmetic business rules that core constraint components cannot express (such as verifying that a service's `ops:sloTarget` does not exceed the `ops:sloTarget` of its dependencies), **SHACL-SPARQL** embeds a SPARQL `SELECT` query directly inside a shape to flag matching violations.
+For multi-hop or arithmetic business rules that core constraint components cannot express (such as verifying that a service's `ops:sloTarget` does not exceed the `ops:sloTarget` of its dependencies), **[SHACL-SPARQL](https://www.w3.org/TR/shacl/#sparql-constraints)** embeds a SPARQL `SELECT` query directly inside a shape to flag matching violations.
 
 ## ShEx
 
-**[ShEx](https://shex.io/shex-semantics/)** (Shape Expressions, developed by the W3C ShEx Community Group) approaches RDF validation as a **graph grammar**, analogous to RelaxNG or TypeScript structural interfaces for graph neighborhoods.
+**[ShEx](https://shex.io/shex-semantics/)** (Shape Expressions, developed by the W3C ShEx Community Group) approaches RDF validation as a **graph grammar**, analogous to RelaxNG (an XML schema grammar) or TypeScript structural interfaces for graph neighborhoods.
 
 ### Schemas and shape maps
 
 SHACL embeds target selection inside the shapes graph (`sh:targetClass`), binding validation to global classes. ShEx separates shape structure from node selection:
 
 - **ShEx schema:** defines reusable structural blueprints describing the allowed outgoing (and inverse incoming) edges, value types, and cardinalities of a node, without hard-coding which graph nodes must match each shape.
-- **Shape map:** pairs concrete graph nodes (or query patterns such as `{FOCUS a ops:Service}`) with shape names at validation time.
+- **Shape map:** pairs concrete graph nodes (or query patterns such as `{FOCUS a ops:Service}`) with shape names at validation time, following the [ShapeMap](https://shexspec.github.io/shape-map/) specification.
 
 This separation fits data-exchange boundaries where one RDF graph serves multiple consumers with different structural expectations: an ingestion pipeline validates strict completeness against one shape map, while a lightweight export validates a minimal subset against another.
 
@@ -171,7 +171,7 @@ ShEx with external shape maps. Because a ShEx schema defines structural blueprin
 
 ### ShEx Compact Syntax
 
-Here is the operations service, dependency component, and approval contract (`ops:ServiceShape`, `ops:ComponentShape`, and `ops:ApprovalGatedShape`) written in **ShEx Compact Syntax** (`ops-schema.shex`):
+Here is the operations service, dependency component, and approval contract (`ops:ServiceShape`, `ops:ComponentShape`, and `ops:ApprovalGatedShape`) written in **[ShEx Compact Syntax](https://shex.io/shex-semantics/#shexc)** (`ops-schema.shex`):
 
 ```text
 PREFIX ops:  <https://ops.example/>
@@ -224,12 +224,12 @@ Choose **SHACL** when validation contracts live inside the RDF dataset beside th
 
 Validation cost depends on whether shapes reference each other cyclically and whether triple expressions require non-deterministic choice.
 
-- **Non-recursive SHACL Core shapes:** checking local property constraints and acyclic nested shapes runs in polynomial time ($\text{PTIME}$ data complexity), inspecting each focus node's reachable neighborhood deterministically.
+- **Non-recursive SHACL Core shapes:** checking local property constraints and acyclic nested shapes runs in polynomial time ($\text{PTIME}$ data complexity, scaling polynomially in graph size), inspecting each focus node's reachable neighborhood deterministically.
 - **Recursive shapes and cyclic negation:** suppose `ops:SafeServiceShape` requires every dependency target to satisfy that same shape, or combines cyclic references with negation (`sh:not` in SHACL or `NOT` in ShEx).
 
-  Under proposed recursive extensions to SHACL (such as stable-model or supported-model semantics, logic-programming rules for cyclic constraints), validating recursive shapes is **$\text{NP}$-complete** in data complexity, and unstratified cyclic negation (cycles that pass through negation) can yield zero consistent assignments or multiple conflicting ones.
+  Under proposed recursive extensions to SHACL, such as stable-model or supported-model semantics from logic programming ([Corman, Reutter, and Savković, 2018](https://doi.org/10.1007/978-3-030-00671-6_19)), validating recursive shapes is **$\text{NP}$-complete** in data complexity (with no known polynomial worst-case algorithm), and unstratified cyclic negation (cycles that pass through negation) can yield zero consistent assignments or multiple conflicting ones.
 
-W3C SHACL 1.0 Core leaves recursive shape semantics undefined. ShEx supports recursive validation only for **stratified** schemas (where shapes can be ordered into layers so no dependency cycle crosses a negation) and prohibits dependency cycles that contain a negated reference.
+W3C SHACL 1.0 Core leaves recursive shape semantics undefined. ShEx supports recursive validation only for **stratified** schemas, where shapes can be ordered into layers so no dependency cycle crosses a negation ([Boneva, Labra Gayo, and Prud'hommeaux, 2017](https://doi.org/10.1007/978-3-319-68288-4_7)), and prohibits dependency cycles that contain a negated reference.
 
 Stratification alone does not guarantee polynomial time for general ShEx schemas, because non-deterministic regular bag expressions (patterns over unordered multisets of edges) and disjunctions stay $\text{NP}$-complete unless restricted to deterministic fragments.
 
@@ -267,7 +267,7 @@ sparkles graph validate shex --store ./ops-book \
   --shape-map '{FOCUS a ops:Service}@ops:ServiceShape'
 ```
 
-Sparkles also enforces SHACL and ShEx schemas as incremental write-time guards (returning HTTP 422 on violation), compiles OWL-derived constraints into closed-world guards, and ships a multi-shape demo in `docs/demo/network.shex` and `docs/demo/network.smap`. See [SHACL, ShEx, and write guards](../features/validation-and-guards.md).
+Sparkles also enforces SHACL and ShEx schemas as incremental write-time guards (returning [HTTP 422 Unprocessable Content](https://www.rfc-editor.org/rfc/rfc9110.html#status.422) on violation), compiles OWL-derived constraints into closed-world guards, and ships a multi-shape demo in `docs/demo/network.shex` and `docs/demo/network.smap`. See [SHACL, ShEx, and write guards](../features/validation-and-guards.md).
 
 In the browser UI, the Dataset **Validate** panel runs SHACL and ShEx schemas alongside OWL 2 RL consistency checks:
 
