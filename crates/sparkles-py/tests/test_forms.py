@@ -371,6 +371,12 @@ def test_a_bad_timeout_and_cancel_are_refused(ds: Dataset) -> None:
             ds.forms.check(c, settings=SETTINGS, timeout=timeout)
         with pytest.raises(ValueError):
             ds.forms.save(c, settings=SETTINGS, timeout=timeout)
+    with pytest.raises(ValueError, match="timeout is too large"):
+        ds.forms.model(EX + "alice", settings=SETTINGS, timeout=float(2**63))
+    with pytest.raises(ValueError, match="timeout is too large"):
+        ds.forms.check(c, settings=SETTINGS, timeout=float(2**63))
+    with pytest.raises(ValueError, match="timeout is too large"):
+        ds.forms.save(c, settings=SETTINGS, timeout=float(2**63))
     # the request thread is still alive
     assert ds.forms.model(EX + "alice", settings=SETTINGS, timeout=60)["editable"] is True
     with pytest.raises(TypeError):

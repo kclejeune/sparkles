@@ -265,7 +265,8 @@ pub fn codec_from_py(py: Python<'_>, s: Option<&str>) -> PyResult<Option<Codec>>
 /// Keep the native path for I/O. Resolve relative IRIs against an escaped URL,
 /// including for verbatim drive and UNC paths returned by Windows canonicalization.
 fn file_url(path: &Path) -> sparkles::Result<String> {
-    let url = url::Url::from_file_path(path.canonicalize()?).map_err(|()| {
+    let abs = path.canonicalize().or_else(|_| std::path::absolute(path))?;
+    let url = url::Url::from_file_path(&abs).map_err(|()| {
         sparkles::Error::invalid(format!("cannot form a file URL for {}", path.display()))
     })?;
     // WHATWG URLs allow these characters in paths, but RDF IRIs do not.
@@ -279,6 +280,14 @@ fn file_url(path: &Path) -> sparkles::Result<String> {
         return Ok(format!("{}{path}", &url[..url::Position::BeforePath]));
     }
     Ok(url.into())
+}
+
+/// The base URL for a file path unless the caller supplied an explicit base.
+fn path_base_url(path: &Path, explicit: Option<&str>) -> sparkles::Result<Option<String>> {
+    if explicit.is_some() {
+        return Ok(None);
+    }
+    file_url(path).map(Some)
 }
 
 /// A source from `input` (str, bytes or a file object) or `path`. A file object is a
@@ -309,16 +318,17 @@ pub fn source_from_py(
                 )
                 .into());
             }
-            let syntax = format.or_else(|| RdfSyntax::from_path(&p)).ok_or_else(|| {
-                invalid(
-                    py,
-                    format!("cannot determine RDF format of {}", p.display()),
-                )
-            })?;
+            let syntax = format
+                .or_else(|| RdfSyntax::from_path(&p))
+                .ok_or_else(|| {
+                    sparkles::Error::invalid(format!(
+                        "cannot determine RDF format of {}",
+                        p.display()
+                    ))
+                })
+                .py(py)?;
             let mut src = Source::from_bytes(Vec::new(), syntax, graph);
-            if base_iri.is_none() {
-                src.base = Some(file_url(&p).py(py)?);
-            }
+            src.base = path_base_url(&p, base_iri.as_deref()).py(py)?;
             src.name = p.display().to_string();
             src.data = SourceData::File(p);
             src
@@ -351,12 +361,13 @@ pub fn source_from_py(
 }
 
 /// The decompressed bytes of an input in one of Jena's syntaxes, its name for errors, and
-/// the base its path gives.
+/// the base its path gives when `explicit_base` is `None`.
 fn jena_raw(
     py: Python<'_>,
     input: Option<&Bound<'_, PyAny>>,
     path: Option<PathBuf>,
     compression: Option<&str>,
+    explicit_base: Option<&str>,
 ) -> PyResult<(Box<dyn Read + Send>, String, Option<String>)> {
     let explicit = codec_from_py(py, compression)?;
     Ok(match (input, path) {
@@ -376,12 +387,13 @@ fn jena_raw(
             src.compression = explicit;
             let codec = src.codec().py(py)?;
             let f = std::fs::File::open(&p)?;
+            let base = path_base_url(&p, explicit_base).py(py)?;
             (
                 codec
                     .reader_send(std::io::BufReader::with_capacity(1 << 16, f), None)
                     .py(py)?,
                 p.display().to_string(),
-                Some(file_url(&p).py(py)?),
+                base,
             )
         }
         (Some(i), None) if is_file_object(i)? => {
@@ -723,7 +735,7 @@ fn jena_stream(
     compression: Option<&str>,
     lenient: bool,
 ) -> PyResult<QuadStream> {
-    let (raw, name, base) = jena_raw(py, input, path, compression)?;
+    let (raw, name, base) = jena_raw(py, input, path, compression, base_iri.as_deref())?;
     let r = Transcoded::start(fmt, raw, base_iri.or(base), name.clone())?;
     stream_of(
         py,
@@ -986,7 +998,13 @@ pub fn load_table(
             )
         }
         (Some(i), None) => {
-            let (r, _, _) = jena_raw(py, Some(i), None, args.compression.map(Codec::name))?;
+            let (r, _, _) = jena_raw(
+                py,
+                Some(i),
+                None,
+                args.compression.map(Codec::name),
+                args.base.as_deref(),
+            )?;
             (
                 TableInput::Reader(r),
                 None,
@@ -1402,4 +1420,62 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(parse, m)?)?;
     m.add_function(wrap_pyfunction!(serialize, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_url_falls_back_to_absolute_path_and_escapes() {
+        let rel = Path::new("missing-[dir]/file|name.ttl");
+        assert!(rel.canonicalize().is_err());
+        let expected_path = std::path::absolute(rel).unwrap();
+        let url = file_url(rel).unwrap();
+        assert!(url.starts_with("file:///"), "{url}");
+        assert!(url.ends_with("missing-%5Bdir%5D/file%7Cname.ttl"), "{url}");
+        assert!(expected_path.is_absolute());
+    }
+
+    #[test]
+    fn path_base_url_skips_derivation_when_explicit_base_given() {
+        let rel = Path::new("missing.ttl");
+        assert_eq!(
+            path_base_url(rel, Some("https://example.org/")).unwrap(),
+            None
+        );
+        assert!(path_base_url(rel, None).unwrap().is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_url_handles_unlinked_proc_fd() {
+        use std::os::unix::io::AsRawFd;
+        let file = tempfile::tempfile().unwrap();
+        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        assert!(fd_path.canonicalize().is_err());
+        assert_eq!(
+            file_url(&fd_path).unwrap(),
+            format!("file:///proc/self/fd/{}", file.as_raw_fd())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn file_url_handles_verbatim_and_rejects_device_namespace() {
+        assert_eq!(
+            file_url(Path::new(r"\\?\C:\RDF [1]\a|b.ttl")).unwrap(),
+            "file:///C:/RDF%20%5B1%5D/a%7Cb.ttl"
+        );
+        assert_eq!(
+            file_url(Path::new(r"\\?\UNC\server\share\a [b].ttl")).unwrap(),
+            "file://server/share/a%20%5Bb%5D.ttl"
+        );
+        let device = Path::new(r"\\.\COM1");
+        assert!(file_url(device).is_err());
+        assert_eq!(
+            path_base_url(device, Some("https://example.org/")).unwrap(),
+            None
+        );
+    }
 }

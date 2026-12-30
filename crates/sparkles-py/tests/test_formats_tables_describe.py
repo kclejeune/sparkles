@@ -221,6 +221,69 @@ def test_file_iris_resolve_relative_references(tmp_path: Path) -> None:
     assert ds.load(path=csv, template=rq) == 1
     assert ds.ask(f'ASK {{ <{rq.resolve().as_uri()}> ?p "7" }}')
 
+    trix = folder / "a b.trix"
+    trix.write_text(
+        '<trix xmlns="http://www.w3.org/2004/03/trix/trix-1/">'
+        "<graph><triple><uri></uri><uri>p</uri><uri>o</uri></triple></graph>"
+        "</trix>"
+    )
+    trix_base = trix.resolve().as_uri()
+    trix_ds = Dataset()
+    assert trix_ds.load(path=trix) == 1
+    assert trix_ds.ask(
+        f"ASK {{ <{trix_base}> <{folder.resolve().as_uri()}/p> <{folder.resolve().as_uri()}/o> }}"
+    )
+    assert list(sparkles.parse(path=trix, format="trix")) == list(trix_ds)
+    assert trix_ds.load(path=trix, base_iri="https://example.org/") == 1
+    assert trix_ds.ask("ASK { <https://example.org/> <https://example.org/p> <https://example.org/o> }")
+
+
+def test_unknown_rdf_extension_preserves_error_code(tmp_path: Path) -> None:
+    bad = tmp_path / "data.unknown"
+    bad.write_text("<> <p> <o> .")
+    with pytest.raises(sparkles.InvalidInputError, match="cannot determine RDF format") as exc:
+        Dataset().load(path=bad)
+    assert exc.value.code == "invalid"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses /proc/self/fd for an unlinked file")
+def test_unlinked_proc_fd_uses_absolute_file_url() -> None:
+    import tempfile
+
+    with tempfile.TemporaryFile() as fh:
+        fh.write(b"<> <p> <o> .")
+        fh.flush()
+        fd_path = Path(f"/proc/self/fd/{fh.fileno()}")
+        assert fd_path.exists()
+        with pytest.raises(FileNotFoundError):
+            fd_path.resolve(strict=True)
+        ds = Dataset()
+        assert ds.load(path=fd_path, format="ttl") == 1
+        base = f"file:///proc/self/fd/{fh.fileno()}"
+        assert ds.ask(f"ASK {{ <{base}> <file:///proc/self/fd/p> <file:///proc/self/fd/o> }}")
+        assert list(sparkles.parse(path=fd_path, format="ttl")) == list(ds)
+        assert ds.load(path=fd_path, format="ttl", base_iri="https://example.org/") == 1
+        assert ds.ask("ASK { <https://example.org/> <https://example.org/p> <https://example.org/o> }")
+
+    with tempfile.TemporaryFile() as fh:
+        fh.write(
+            b'<trix xmlns="http://www.w3.org/2004/03/trix/trix-1/">'
+            b"<graph><triple><uri></uri><uri>p</uri><uri>o</uri></triple></graph>"
+            b"</trix>"
+        )
+        fh.flush()
+        fd_path = Path(f"/proc/self/fd/{fh.fileno()}")
+        assert fd_path.exists()
+        with pytest.raises(FileNotFoundError):
+            fd_path.resolve(strict=True)
+        ds = Dataset()
+        assert ds.load(path=fd_path, format="trix") == 1
+        base = f"file:///proc/self/fd/{fh.fileno()}"
+        assert ds.ask(f"ASK {{ <{base}> <file:///proc/self/fd/p> <file:///proc/self/fd/o> }}")
+        assert list(sparkles.parse(path=fd_path, format="trix")) == list(ds)
+        assert ds.load(path=fd_path, format="trix", base_iri="https://example.org/") == 1
+        assert ds.ask("ASK { <https://example.org/> <https://example.org/p> <https://example.org/o> }")
+
 
 def test_csv_and_tsv_tables(tmp_path: Path) -> None:
     ds = Dataset()
