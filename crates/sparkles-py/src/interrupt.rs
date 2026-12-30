@@ -446,6 +446,7 @@ impl StreamSignals {
     /// Whether a signal waits for its handlers. The reader then makes a checkpoint
     /// before it calls into Python again, which would otherwise keep the GIL from the
     /// main thread in a tight loop.
+    #[cfg(unix)]
     pub fn pending(&self) -> bool {
         self.signalled.load(Ordering::Acquire)
     }
@@ -489,7 +490,7 @@ impl StreamSignals {
 /// Run a request that reads a Python stream, without the GIL, on a thread of its own. On
 /// Python's main thread, this thread waits for it and runs the signal handlers whenever
 /// the stream's reader makes a checkpoint (see [`StreamSignals`]), and every
-/// [`POLL`] otherwise. A signal also sets the pending flag at once through the watcher of
+/// [`POLL`] otherwise. On Unix a signal sets the pending flag through the watcher of
 /// Python's wakeup descriptor, unless the descriptor is taken, as under asyncio. When a
 /// handler raises, `cancel` is set, the request is awaited, and the handler's exception
 /// propagates. When none raises, the request goes on.

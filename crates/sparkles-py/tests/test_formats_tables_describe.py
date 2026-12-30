@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from conftest import temp_env
 
 import sparkles
 from sparkles import Dataset, RdfFormat, aio
@@ -73,6 +74,7 @@ def test_files_by_extension_and_compression(tmp_path: Path) -> None:
         back = Dataset()
         assert back.load(path=path) == 3, name
         assert back.load_files([path]) == 0, name
+        assert set(sparkles.parse(path=path)) == set(ds), name
     raw = gzip.decompress((tmp_path / "d.rt.gz").read_bytes())
     assert raw == ds.dump(format=RdfFormat.RDF_THRIFT)
 
@@ -148,10 +150,13 @@ def test_large_jena_inputs_are_not_held_in_memory(tmp_path: Path) -> None:
     spool.mkdir()
     script = textwrap.dedent(
         f"""
-        import resource, sys
+        import sys
         import sparkles
 
         def peak():
+            if sys.platform == "win32":
+                return 0
+            import resource
             r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             return r if sys.platform == "darwin" else r * 1024
 
@@ -164,14 +169,15 @@ def test_large_jena_inputs_are_not_held_in_memory(tmp_path: Path) -> None:
         print(count, grew, loaded, len(ds))
         """
     )
-    env = dict(os.environ, TMPDIR=str(spool), PYTHONPATH=os.pathsep.join(sys.path))
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), **temp_env(spool))
     out = subprocess.run(
         [sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True
     ).stdout.split()
     count, grew, loaded, size = map(int, out)
     assert count == n and loaded == n and size == n
     # the old reading held the whole input and its N-Quads; a stream holds a pipe's worth
-    assert grew < nquads // 4, (grew, nquads)
+    if sys.platform != "win32":
+        assert grew < nquads // 4, (grew, nquads)
     assert list(spool.iterdir()) == []
 
 
@@ -183,6 +189,37 @@ def test_a_broken_document_names_the_syntax() -> None:
 def test_shapes_are_not_read_in_jena_syntaxes() -> None:
     with pytest.raises(ValueError, match="shapes"):
         sample().validation.shacl("", format="trix")
+
+
+def test_file_iris_resolve_relative_references(tmp_path: Path) -> None:
+    folder = tmp_path / "RDF [#100%] café"
+    folder.mkdir()
+    ttl = folder / "a b.ttl"
+    ttl.write_text("<> <p> <o> .")
+    base = ttl.resolve().as_uri()
+    ds = Dataset()
+    assert ds.load_files([ttl]) == 1
+    assert ds.ask(f"ASK {{ <{base}> <{folder.resolve().as_uri()}/p> ?o }}")
+    assert list(sparkles.parse(path=ttl, format="ttl")) == list(ds)
+    assert ds.load(path=ttl, base_iri="https://example.org/") == 1
+    assert ds.ask("ASK { <https://example.org/> <https://example.org/p> ?o }")
+
+    csv = folder / "a b.csv"
+    csv.write_text("id\n7\n")
+    assert ds.load(path=csv) == 1
+    assert ds.ask(f'ASK {{ ?s <{csv.resolve().as_uri()}#id> "7" }}')
+    meta = folder / "a b.csv-metadata.json"
+    meta.write_text(
+        '{"@context":"http://www.w3.org/ns/csvw","url":"a%20b.csv",'
+        '"tableSchema":{"aboutUrl":"#person{id}","columns":[{"name":"id","propertyUrl":"#code"}]}}'
+    )
+    assert ds.load(path=csv) == 1
+    assert ds.ask(f'ASK {{ <{csv.resolve().as_uri()}#person7> ?p "7" }}')
+
+    rq = folder / "a b.rq"
+    rq.write_text("CONSTRUCT { <> <p> ?id } WHERE {}")
+    assert ds.load(path=csv, template=rq) == 1
+    assert ds.ask(f'ASK {{ <{rq.resolve().as_uri()}> ?p "7" }}')
 
 
 def test_csv_and_tsv_tables(tmp_path: Path) -> None:

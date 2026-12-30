@@ -3389,6 +3389,7 @@ dependencies = [
  "sparkles-shacl",
  "sparkles-shex",
  "tempfile",
+ "url",
 ]
 
 [[package]]

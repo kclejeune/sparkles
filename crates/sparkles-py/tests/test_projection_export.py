@@ -134,7 +134,9 @@ def test_named_projection_at_a_past_commit(graph: Dataset) -> None:
 def test_a_past_commit_counts_against_the_memory(tmp_path: Any) -> None:
     ds = Dataset(tmp_path / "db")
     ds.update("INSERT DATA { <urn:a> <urn:p> <urn:b> }")
-    noise = " . ".join(f'<urn:s{i}> <urn:noise> "{i:0100}"' for i in range(40_000))
+    # Replay must exceed 2 MiB but fit the 35 MiB history cache on hosts where
+    # Sparkles cannot detect RAM, even with a larger per-query budget.
+    noise = " . ".join(f'<urn:s{i}> <urn:noise> "{i:0100}"' for i in range(8_000))
     ds.update(f"INSERT DATA {{ {noise} }}")
     past = ds.head_commit.seq
     ds.update("INSERT DATA { <urn:b> <urn:p> <urn:c> }")
@@ -142,7 +144,7 @@ def test_a_past_commit_counts_against_the_memory(tmp_path: Any) -> None:
     with pytest.raises(BudgetExceededError):
         ds.algorithms.export_projection(LINKS, at=past, max_memory_bytes=limit)
     assert ds.algorithms.export_projection(LINKS, max_memory_bytes=limit).info["edges"] == 2
-    export = ds.algorithms.export_projection(LINKS, at=past, max_memory_bytes=256 << 20, timeout=60)
+    export = ds.algorithms.export_projection(LINKS, at=past, max_memory_bytes=32 << 20, timeout=60)
     assert export.info["edges"] == 1
     export.close()
     ds.close()

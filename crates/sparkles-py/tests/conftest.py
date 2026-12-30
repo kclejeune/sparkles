@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import os
+from pathlib import Path
 from types import ModuleType
 
 import pytest
@@ -20,6 +21,11 @@ ex:alice a ex:Person ; foaf:name "Alice" ; foaf:age 42 ; foaf:knows ex:bob .
 ex:bob a ex:Person ; foaf:name "Bob" ; foaf:age 17 .
 ex:carol a ex:Person ; foaf:name "Carol"@en .
 """
+
+
+def temp_env(path: Path) -> dict[str, str]:
+    """Point Rust's temp_dir at the same directory on Unix and Windows."""
+    return {key: str(path) for key in ("TMPDIR", "TMP", "TEMP")}
 
 
 def optional_dependency(name: str) -> ModuleType:

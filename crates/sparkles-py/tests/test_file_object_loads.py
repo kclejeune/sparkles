@@ -14,6 +14,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
+from conftest import temp_env
 
 import sparkles
 from sparkles import Dataset, RdfFormat, RdfSyntaxError
@@ -229,7 +230,7 @@ def test_ctrl_c_stops_the_reading_of_a_file_object(fmt) -> None:
 
 
 def test_a_file_object_writes_no_temporary_copy(tmp_path: Path) -> None:
-    """With TMPDIR at a directory that does not exist, a load from a file object succeeds
+    """With a nonexistent temporary directory, a load from a file object succeeds
     in every syntax, in automatic and streaming mode and in buffered mode within its
     allowance, so it wrote no temporary file."""
     names = {RdfFormat.RDF_THRIFT: "rt", RdfFormat.RDF_PROTOBUF: "rpb"}
@@ -251,7 +252,7 @@ def test_a_file_object_writes_no_temporary_copy(tmp_path: Path) -> None:
         """
     )
     missing = tmp_path / "no-such-dir"
-    env = dict(os.environ, TMPDIR=str(missing), PYTHONPATH=os.pathsep.join(sys.path))
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), **temp_env(missing))
     out = subprocess.run(
         [sys.executable, "-c", script, str(tmp_path / "db")],
         env=env,
@@ -290,7 +291,9 @@ def run_child(script: str, *args: str, env: dict | None = None, timeout: float =
     """Run `script` in a child Python with this package, failing instead of hanging."""
     full = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), **(env or {}))
     return subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(script), *args],
+        # Scripts with compressed fixtures can exceed the Windows command-line limit.
+        [sys.executable, "-", *args],
+        input=textwrap.dedent(script),
         env=full,
         capture_output=True,
         text=True,
@@ -412,6 +415,7 @@ def test_ctrl_c_and_a_token_stop_a_replacement_from_a_file_object() -> None:
     assert out.stdout.splitlines() == ["interrupted True 1", "cancelled True 1"] * 2
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="peak RSS requires the Unix resource module")
 def test_a_tiny_file_object_allocates_no_block() -> None:
     out = run_child(
         """
@@ -445,13 +449,13 @@ def test_a_large_buffered_stream_spills_beyond_its_allowance(tmp_path: Path) -> 
     spool = tmp_path / "spool"
     spool.mkdir()
     # within the allowance, nothing touches the temporary directory
-    out = run_child(script, str(1 << 20), str(tmp_path / "a"), env={"TMPDIR": str(tmp_path / "missing")})
+    out = run_child(script, str(1 << 20), str(tmp_path / "a"), env=temp_env(tmp_path / "missing"))
     assert out.returncode == 0, out.stderr
     assert out.stdout.split() == ["5000"]
     # past it, the stream goes to an unnamed temporary file
-    out = run_child(script, "1024", str(tmp_path / "b"), env={"TMPDIR": str(tmp_path / "missing")})
+    out = run_child(script, "1024", str(tmp_path / "b"), env=temp_env(tmp_path / "missing"))
     assert out.returncode != 0
-    out = run_child(script, "1024", str(tmp_path / "c"), env={"TMPDIR": str(spool)})
+    out = run_child(script, "1024", str(tmp_path / "c"), env=temp_env(spool))
     assert out.returncode == 0, out.stderr
     assert out.stdout.split() == ["5000"]
     assert list(spool.iterdir()) == []

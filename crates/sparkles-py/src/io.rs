@@ -262,6 +262,25 @@ pub fn codec_from_py(py: Python<'_>, s: Option<&str>) -> PyResult<Option<Codec>>
 
 // ------------------------------------------------------------------------ inputs ----
 
+/// Keep the native path for I/O. Resolve relative IRIs against an escaped URL,
+/// including for verbatim drive and UNC paths returned by Windows canonicalization.
+fn file_url(path: &Path) -> sparkles::Result<String> {
+    let url = url::Url::from_file_path(path.canonicalize()?).map_err(|()| {
+        sparkles::Error::invalid(format!("cannot form a file URL for {}", path.display()))
+    })?;
+    // WHATWG URLs allow these characters in paths, but RDF IRIs do not.
+    // Escape only the path so an IPv6 authority keeps its brackets.
+    if url.path().contains(['[', ']', '|']) {
+        let path = url
+            .path()
+            .replace('[', "%5B")
+            .replace(']', "%5D")
+            .replace('|', "%7C");
+        return Ok(format!("{}{path}", &url[..url::Position::BeforePath]));
+    }
+    Ok(url.into())
+}
+
 /// A source from `input` (str, bytes or a file object) or `path`. A file object is a
 /// stream the loader reads once, as it arrives.
 #[allow(clippy::too_many_arguments)]
@@ -290,18 +309,18 @@ pub fn source_from_py(
                 )
                 .into());
             }
-            let mut src = match format {
-                Some(f) => {
-                    let mut s = Source::from_bytes(Vec::new(), f, graph.clone());
-                    let abs = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-                    s.data = SourceData::File(p.clone());
-                    s.base = Some(format!("file://{}", abs.display()));
-                    s.name = p.display().to_string();
-                    s
-                }
-                None => Source::from_path(&p, graph.clone()).py(py)?,
-            };
-            src.graph = graph;
+            let syntax = format.or_else(|| RdfSyntax::from_path(&p)).ok_or_else(|| {
+                invalid(
+                    py,
+                    format!("cannot determine RDF format of {}", p.display()),
+                )
+            })?;
+            let mut src = Source::from_bytes(Vec::new(), syntax, graph);
+            if base_iri.is_none() {
+                src.base = Some(file_url(&p).py(py)?);
+            }
+            src.name = p.display().to_string();
+            src.data = SourceData::File(p);
             src
         }
         (Some(i), None) if is_file_object(i)? => {
@@ -357,13 +376,12 @@ fn jena_raw(
             src.compression = explicit;
             let codec = src.codec().py(py)?;
             let f = std::fs::File::open(&p)?;
-            let abs = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
             (
                 codec
                     .reader_send(std::io::BufReader::with_capacity(1 << 16, f), None)
                     .py(py)?,
                 p.display().to_string(),
-                Some(format!("file://{}", abs.display())),
+                Some(file_url(&p).py(py)?),
             )
         }
         (Some(i), None) if is_file_object(i)? => {
@@ -477,6 +495,8 @@ pub struct PyFileReader {
     pending: Vec<u8>,
     pos: usize,
     signals: Option<Arc<crate::interrupt::StreamSignals>>,
+    #[cfg(not(unix))]
+    reads: u8,
 }
 
 impl PyFileReader {
@@ -486,6 +506,8 @@ impl PyFileReader {
             pending: Vec::new(),
             pos: 0,
             signals: None,
+            #[cfg(not(unix))]
+            reads: 0,
         }
     }
 
@@ -517,7 +539,16 @@ impl Read for PyFileReader {
         if let Some(signals) = &self.signals {
             // A read in a tight loop could keep the GIL from the main thread, which must
             // run the handlers of a pending signal.
-            if (signals.pending() && signals.checkpoint()) || signals.cancelled() {
+            #[cfg(unix)]
+            let check = signals.pending();
+            // Without the Unix wakeup descriptor, fast streams can make many
+            // calls between main-thread polls. Bound the gap to 16 reads.
+            #[cfg(not(unix))]
+            let check = {
+                self.reads = self.reads.wrapping_add(1);
+                self.reads.is_multiple_of(16)
+            };
+            if signals.cancelled() || (check && signals.checkpoint()) {
                 return Err(Self::cancelled());
             }
             if signals.timed_out() {
@@ -823,6 +854,34 @@ impl Read for ControlledReader {
     }
 }
 
+/// Supply the document URL to the CSVW and template parsers directly. The
+/// engine's path helpers construct their own base from native path separators.
+fn read_mapping<T>(
+    path: &Path,
+    parse: impl FnOnce(&str, Option<&str>) -> sparkles::Result<T>,
+) -> sparkles::Result<Arc<T>> {
+    use sparkles::Error;
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        Error::Io(std::io::Error::new(
+            e.kind(),
+            format!("{}: {e}", path.display()),
+        ))
+    })?;
+    parse(&text, Some(&file_url(path)?))
+        .map(Arc::new)
+        .map_err(|e| match e {
+            Error::Invalid(m) => Error::invalid(format!("{}: {m}", path.display())),
+            Error::SparqlSyntax(s) => Error::invalid(format!("{}: {s}", path.display())),
+            e => e,
+        })
+}
+
+fn read_metadata(path: &Path) -> sparkles::Result<Arc<sparkles::tabular::Metadata>> {
+    read_mapping(path, |text, base| {
+        sparkles::tabular::csvw::parse(text, base).map_err(sparkles::Error::invalid)
+    })
+}
+
 /// Convert a table from `input` (str, bytes or a file object) or `path` into a
 /// temporary N-Triples file, and hand it to `load` as a source into `graph`. Warnings of
 /// the conversion become Python warnings.
@@ -857,12 +916,12 @@ pub fn load_table(
     let metadata = args
         .mapping
         .as_deref()
-        .map(|m| tabular::read_metadata(m).map(Arc::new))
+        .map(read_metadata)
         .transpose()
         .py(py)?;
     let mapping = match (&args.template, metadata) {
         (Some(t), metadata) => Mapping::Template {
-            template: Arc::new(tabular::read_template(t).py(py)?),
+            template: read_mapping(t, tabular::Template::parse).py(py)?,
             metadata,
         },
         (None, Some(m)) => Mapping::Csvw(m),
@@ -874,7 +933,7 @@ pub fn load_table(
                 PathBuf::from(s)
             });
             match beside.filter(|b| b.is_file() && args.key.is_none()) {
-                Some(b) => Mapping::Csvw(Arc::new(tabular::read_metadata(&b).py(py)?)),
+                Some(b) => Mapping::Csvw(read_metadata(&b).py(py)?),
                 None => Mapping::Default {
                     key: args.key.clone(),
                 },
@@ -909,7 +968,9 @@ pub fn load_table(
             let r = codec
                 .reader_send(std::io::BufReader::with_capacity(1 << 16, f), None)
                 .py(py)?;
-            (TableInput::Reader(r), None, Options::for_file(mapping, p))
+            let mut opts = Options::new(mapping, src.name);
+            opts.file_url = Some(file_url(p).py(py)?);
+            (TableInput::Reader(r), None, opts)
         }
         (Some(i), None) if is_file_object(i)? => {
             let signals =

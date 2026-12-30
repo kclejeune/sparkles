@@ -58,7 +58,13 @@ mod imp {
             let d = Duration::try_from_secs_f64(t).map_err(|_| {
                 pyo3::exceptions::PyValueError::new_err("timeout must be finite and nonnegative")
             })?;
-            // the engine adds the timeout to the current time, so one that overflows is refused here
+            // Windows Instant accepts unsigned seconds beyond the range of
+            // Unix clocks. Reject those durations consistently on every host.
+            if d.as_secs() > i64::MAX as u64 {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "timeout is too large",
+                ));
+            }
             let deadline = Instant::now()
                 .checked_add(d)
                 .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("timeout is too large"))?;
