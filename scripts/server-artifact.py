@@ -42,7 +42,7 @@ BUILDERS = {
     "x86_64-unknown-linux-musl": IMAGES["builders"]["musl"],
     "aarch64-unknown-linux-musl": IMAGES["builders"]["musl"],
     "aarch64-apple-darwin": "macos-15",
-    WINDOWS: "windows-2025",
+    WINDOWS: os.environ.get("SPARKLES_WINDOWS_BUILDER", "windows-2025"),
 }
 
 

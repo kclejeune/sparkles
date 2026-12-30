@@ -12,6 +12,11 @@ on:
   schedule:
     - cron: '43 4 * * *'
   workflow_dispatch:
+    inputs:
+      github-hosted:
+        description: Use GitHub's runners even when SPARKLES_RUNNER_WINDOWS is set
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -40,7 +45,7 @@ env:
 jobs:
   windows-storage:
     name: Build Windows storage tests
-    runs-on: windows-2025
+    runs-on: &windows-runner ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_WINDOWS || 'windows-2025' }}
     timeout-minutes: 90
     defaults:
       run:
@@ -104,7 +109,7 @@ jobs:
 
   test-storage:
     needs: windows-storage
-    runs-on: windows-2025
+    runs-on: *windows-runner
     timeout-minutes: 60
     strategy:
       fail-fast: false

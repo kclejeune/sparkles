@@ -122,7 +122,7 @@ jobs:
     # Linux x64 uses SPARKLES_RUNNER_LARGE and Linux arm64 uses
     # SPARKLES_RUNNER_ARM_LARGE for same-repository events, including tags.
     # Fork pull requests use GitHub's runners.
-    runs-on: ${{ matrix.platform == 'darwin-x64' && 'macos-15-intel' || matrix.platform == 'win32-x64-msvc' && 'windows-2025' || matrix.platform == 'win32-arm64-msvc' && 'windows-11-arm' || matrix.platform == 'darwin-arm64' && 'macos-15' || matrix.platform == 'linux-arm64' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm') || !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.platform == 'darwin-x64' && 'macos-15-intel' || matrix.platform == 'win32-x64-msvc' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_WINDOWS || 'windows-2025') || matrix.platform == 'win32-arm64-msvc' && 'windows-11-arm' || matrix.platform == 'darwin-arm64' && 'macos-15' || matrix.platform == 'linux-arm64' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm') || !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     defaults:

@@ -34,6 +34,32 @@ class RunnerPolicy(unittest.TestCase):
                       "!inputs.github-hosted && github.event_name != 'merge_group' && "
                       + ARM_GUARD + " }}", other_platforms)
 
+    def test_windows_routing_is_opt_in_for_x64_and_keeps_the_hosted_override(self):
+        guard = ("!inputs.github-hosted && (github.event_name != 'pull_request' || "
+                 "github.event.pull_request.head.repo.full_name == github.repository) && "
+                 "vars.SPARKLES_RUNNER_WINDOWS || 'windows-2025'")
+        for name, condition, arm in [
+            ("jvm-bindings", "matrix.platform == 'windows-x86_64'", "'windows-aarch64' && 'windows-11-arm'"),
+            ("node-packages", "matrix.platform == 'win32-x64-msvc'", "'win32-arm64-msvc' && 'windows-11-arm'"),
+            ("python-wheels", "matrix.runner == 'windows-2025'", "windows-2025, windows-11-arm]"),
+            ("desktop", "matrix.os == 'windows-latest'", None),
+        ]:
+            text = (WORKFLOWS / f"{name}.yml").read_text()
+            line, = [line for line in text.splitlines() if "runs-on:" in line and "SPARKLES_RUNNER_WINDOWS" in line]
+            self.assertIn(f"{condition} && ({guard})", line, name)
+            self.assertNotIn("github.ref_type", line)
+            if arm:
+                self.assertIn(arm, text)
+        storage = (WORKFLOWS / "windows-storage.yml").read_text()
+        self.assertIn("workflow_dispatch:\n    inputs:\n      github-hosted:", storage)
+        self.assertIn("runs-on: &windows-runner ${{ " + guard + " }}", storage)
+        self.assertIn("runs-on: *windows-runner", storage.split("  test-storage:")[1])
+        server = (WORKFLOWS / "server-artifacts.yml").read_text()
+        self.assertIn("target: x86_64-pc-windows-msvc\n            runner: &windows-runner ${{ " + guard + " }}", server)
+        self.assertIn("windows-validation:\n    runs-on: *windows-runner", server)
+        self.assertEqual(server.count("SPARKLES_WINDOWS_BUILDER: *windows-runner"), 2)
+        self.assertIn("github-hosted: true", (WORKFLOWS / "release.yml").read_text())
+
     def test_large_runners_and_rust_cache_actions_are_mutually_exclusive(self):
         for name, expected in (("ci", 2), ("server-artifacts", 1), ("jvm-bindings", 1),
                                ("node-packages", 3), ("python-wheels", 1), ("desktop", 1)):

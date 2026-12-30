@@ -1157,7 +1157,7 @@ that API's test, and the Jena 5 run keeps it. The remaining small-query tests ru
 versions. Substitution tests remain separate because their semantics differ.
 
 `windows-storage.yml` runs the store, disk, catalog and backup library tests on
-`windows-2025` daily at 04:43 UTC and on manual `workflow_dispatch`. It excludes the
+Windows x64 daily at 04:43 UTC and on manual `workflow_dispatch`. It excludes the
 workspace and temp directories from Windows Defender when available, disables dev LTO,
 and overrides `sparkles-core` to `opt-level = 0` without test debug info to shorten
 Windows build times. Two runners split the tests in one nextest archive by count.
@@ -1303,9 +1303,16 @@ Removing `SPARKLES_RUNNER_LARGE` restores `ubuntu-24.04`, and removing
 use GitHub runners even after approval. Merge groups run the Linux Rust CI jobs
 on GitHub because their events omit the head repositories of individual pull
 requests. Same-repository binding release tags, desktop tags and desktop
-releases use the configured Namespace runners on Linux. Changes, Checks, the
-optional feature matrix, macOS and Windows builds, CI result, cache pruning,
-collection and publishing all use GitHub runners.
+releases use the configured Namespace runners on Linux.
+
+`SPARKLES_RUNNER_WINDOWS` selects the Windows x64 runner for storage tests,
+desktop bundles, Python wheels, Node addons, JVM natives and server candidate
+builds and validation. The default is `windows-2025`. Binding and desktop tags
+and published desktop releases use the configured label. Fork pull requests
+and dispatches with **github-hosted** use the default. The server release
+workflow always requests GitHub-hosted candidates. Windows ARM64 stays on
+`windows-11-arm`. Changes, Checks, the optional feature matrix, macOS builds,
+CI result, cache pruning, collection and publishing all use GitHub runners.
 
 The builders use [Namespace checkout](https://namespace.so/docs/actions/nscloud-checkout-action)
 only when the profile provides a Git mirror directory. Otherwise they use

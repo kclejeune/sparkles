@@ -718,6 +718,17 @@ class ReleasePreflight(unittest.TestCase):
             self.assertIn(setting, desktop)
         self.assertIn("CARGO_PROFILE_TEST_DEBUG: '0'", validation)
 
+    def test_windows_candidates_require_the_selected_runner_label(self):
+        label = "namespace-profile-windows"
+        with patch.dict(os.environ, SPARKLES_WINDOWS_BUILDER=label):
+            custom = module("custom_windows", "server-artifact.py")
+        self.assertEqual(custom.BUILDERS, {**artifact.BUILDERS, artifact.WINDOWS: label})
+        with patch.object(preflight, "artifact", custom), patch.dict(artifact.BUILDERS, {artifact.WINDOWS: label}):
+            self.pack(artifact.WINDOWS)
+            self.check(artifact.WINDOWS)
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            self.check(artifact.WINDOWS)
+
     def test_zip_pe_and_untrusted_provenance(self):
         self.pack(artifact.WINDOWS)
         archive, debug = self.check(artifact.WINDOWS)
