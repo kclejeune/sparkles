@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## [0.1.0-rc.2] - 2026-12-30
+
+### Fixed
+
+- Server releases and release smoke checks support GHCR-only publication when `DOCKERHUB_IMAGE` is unset, and validate `DOCKERHUB_IMAGE` when it is configured across release preflight, promotion, and smoke jobs.
+- Desktop bundle workflows run `scripts/build-fmt-wasm.sh` through `mise exec` so `wasm-bindgen` 0.2.130 is available on macOS, Linux, and Windows.
+- The desktop lockfile updates `zbus` and `zbus_macros` to `5.19.2`, `zvariant` to `5.15.2`, and `zvariant_utils` to `4.2.1` to address `RUSTSEC-2026-0740` and `RUSTSEC-2026-0741`, with `THIRD_PARTY_LICENSES-DESKTOP.md` refreshed accordingly.
+
+### Format
+
+No on-disk format changes since `0.1.0-rc.1`.
+
+### Compatibility
+
+There are no compatibility changes since `0.1.0-rc.1`. Compared with the `0.1.0` bootstrap baseline, the npm scope changed from `@sparkles-rdf` to `@sparkles-db`, updating the inline `import('@sparkles-rdf/common').QueryOptions` type annotation on `Dataset.queries.run` in the Node.js bindings to `import('@sparkles-db/common').QueryOptions` without changing runtime behavior.
+
 ## [0.1.0-rc.1] - 2026-12-29
 
 ### Readable values, memory and proofs

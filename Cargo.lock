@@ -5717,7 +5717,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5769,14 +5769,14 @@ dependencies = [
 
 [[package]]
 name = "sparkles-alloc"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "libmimalloc-sys",
 ]
 
 [[package]]
 name = "sparkles-assist"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5821,7 +5821,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-backup"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "argon2",
  "async-trait",
@@ -5856,7 +5856,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-binding-support"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "nix",
  "oxrdf",
@@ -5869,7 +5869,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-bolt"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "oxsdatatypes",
  "parking_lot",
@@ -5881,11 +5881,11 @@ dependencies = [
 
 [[package]]
 name = "sparkles-budget"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 
 [[package]]
 name = "sparkles-cli"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -5939,7 +5939,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-client"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "axum",
  "bytes",
@@ -5963,7 +5963,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-core"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -6031,7 +6031,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-cypher"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "oxrdf",
  "parking_lot",
@@ -6045,7 +6045,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-embed"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "candle-core",
  "candle-nn",
@@ -6066,7 +6066,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-evidence"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "base64 0.23.1",
  "oxiri",
@@ -6083,7 +6083,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-fmt"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "json-event-parser",
  "lz4_flex",
@@ -6106,7 +6106,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-fmt-wasm"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.3",
@@ -6118,7 +6118,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-geometry"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "crs-definitions",
  "geo",
@@ -6138,7 +6138,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-graph"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "bytemuck",
  "parking_lot",
@@ -6153,7 +6153,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-graphql"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "apollo-compiler",
  "oxrdf",
@@ -6174,7 +6174,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-http"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -6235,7 +6235,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-incremental"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "hashbrown 0.16.1",
  "oxiri",
@@ -6261,7 +6261,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-io"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "brotli",
  "bzip2",
@@ -6294,7 +6294,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-lsp"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -6316,7 +6316,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-mapping"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -6348,7 +6348,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-mcp"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -6397,7 +6397,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-memory-import"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "aho-corasick",
  "chrono",
@@ -6411,7 +6411,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-modelstore"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "percent-encoding",
  "serde",
@@ -6424,7 +6424,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-office"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "flate2",
  "quick-xml 0.42.0",
@@ -6433,7 +6433,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-ontology"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "oxilangtag",
  "oxiri",
@@ -6444,7 +6444,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-openapi"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "http",
  "serde_json",
@@ -6452,7 +6452,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-owl"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "hashbrown 0.16.1",
  "num-bigint 0.4.8",
@@ -6474,7 +6474,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-reasoner"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "anyhow",
  "hashbrown 0.16.1",
@@ -6506,7 +6506,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-runtime"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -6582,7 +6582,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-schema"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "chrono",
  "oxrdf",
@@ -6601,7 +6601,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-server"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -6658,7 +6658,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-shacl"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "anyhow",
  "oxiri",
@@ -6685,7 +6685,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-shaclc"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "oxiri",
  "oxrdf",
@@ -6695,7 +6695,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-shex"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "anyhow",
  "oxilangtag",
@@ -6725,7 +6725,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-text"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "encoding_rs",
  "icu_segmenter",
@@ -6745,7 +6745,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-tls"
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 dependencies = [
  "libloading 0.9.0",
  "reqwest",
