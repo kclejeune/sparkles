@@ -4,9 +4,9 @@ description: Learn closed-world RDF validation from first principles, covering w
 
 # 6. Validation with SHACL and ShEx
 
-Production systems need hard data contracts: every published record must carry required fields, valid datatypes, and bounded cardinalities, and malformed writes must fail before they enter the store. RDFS and OWL 2 do not enforce those contracts, because the **Open-World Assumption (OWA)** treats a missing triple as unknown information and **No Unique-Name Assumption (No-UNA)** leaves distinct IRIs open to merging. Validating a concrete graph snapshot against structural rules (the role SQL `NOT NULL` constraints and JSON Schema fill in application systems) requires a separate **closed-world validation** layer.
+Production systems need hard data contracts: every published record must have required fields, valid datatypes, and bounded counts, and malformed writes must fail before commit. RDFS and OWL 2 do not enforce those contracts because the **Open-World Assumption (OWA)** treats missing triples as unknown and **No Unique-Name Assumption (No-UNA)** leaves distinct IRIs open to merging.
 
-In [Chapter 5](reasoning-and-proofs.md), OWL 2 RL reasoning over `ops-catalog.trig` and `ops:telemetry-feed` derived that `ops:refund-worker` requires human approval and flagged an auto-deployment contradiction, while leaving the missing `ops:runbook` triple unreported. SHACL and ShEx contracts close that gap, validating both asserted service records and OWL-inferred approval-gated classes before non-conforming commits enter the store.
+Checking a concrete graph snapshot against structural rules (the role SQL `NOT NULL` and JSON Schema fill) requires a separate **closed-world validation** layer. In [Chapter 5](reasoning-and-proofs.md), OWL 2 RL inferred that `ops:refund-worker` requires human approval while leaving its missing `ops:runbook` unreported. SHACL and ShEx close that gap, checking both asserted records and OWL-inferred classes before non-conforming writes enter the store.
 
 ## Inference vs. validation
 
@@ -183,15 +183,15 @@ ops:ApprovalGatedShape {
 }
 ```
 
-Each triple constraint takes regular-expression cardinality markers: omitted means exactly one, `?` means zero or one, `+` means one or more, and `*` means zero or more.
+Each triple constraint uses regular-expression cardinality markers: omitted means exactly one, `?` means zero or one, `+` means one or more, and `*` means zero or more.
 
-The modifier `EXTRA a` permits a service to hold additional `rdf:type` values (such as inferred `ops:RequiresHumanApproval`) while still matching the shape.
+The modifier `EXTRA a` lets a service hold additional `rdf:type` values (such as inferred `ops:RequiresHumanApproval`) while still matching the shape.
 
-The nested reference `@ops:ComponentShape` is **acyclic** (pointing from `ops:ServiceShape` to the component shape, not back) and checks any labels present on dependency targets as language-tagged strings. Using zero-or-more (`*`) allows unlabelled aliases such as `ops:payments-gateway` before alias reasoning merges them.
+The nested `@ops:ComponentShape` reference is **acyclic** (pointing from services to components, not back) and checks dependency labels as language-tagged strings. Zero-or-more cardinality allows unlabelled aliases such as `ops:payments-gateway` before alias reasoning merges them.
 
-Compared with `ops-shapes.ttl`, both schemas reject `ops:refund-worker` on raw `ops-catalog.trig` solely for its missing `ops:runbook` and reject inferred `ops:RequiresHumanApproval` services lacking `ops:approverGroup`.
+Like `ops-shapes.ttl`, this schema rejects `ops:refund-worker` on raw `ops-catalog.trig` for its missing `ops:runbook` and rejects inferred `ops:RequiresHumanApproval` services lacking `ops:approverGroup`.
 
-The ShEx schema additionally checks `rdf:langString` datatypes, optional `xsd:decimal` SLO targets, and nested dependency labels, while omitting SHACL's `sh:uniqueLang true` check (which core ShEx does not express natively).
+It also checks `rdf:langString` datatypes, optional `xsd:decimal` SLO targets, and nested dependency labels, while omitting SHACL's `sh:uniqueLang true` (which core ShEx does not express natively).
 
 ## SHACL vs. ShEx
 
@@ -213,16 +213,16 @@ Validation cost depends on whether shapes reference each other cyclically and wh
 - **Non-recursive SHACL Core shapes:** checking local property constraints and acyclic nested shapes runs in polynomial time (`PTIME` data complexity), inspecting each focus node's reachable neighborhood deterministically.
 - **Recursive shapes and cyclic negation:** suppose `ops:SafeServiceShape` requires every dependency target to satisfy that same shape, or combines cyclic references with negation (`sh:not` in SHACL or `NOT` in ShEx). Under proposed recursive extensions to SHACL (such as stable-model or supported-model semantics), validating recursive shapes is **NP-complete** in data complexity, and unstratified cyclic negation can yield zero consistent assignments or multiple conflicting ones.
 
-W3C SHACL 1.0 Core intentionally leaves recursive shape semantics undefined. ShEx defines recursive validation by restricting negation across cycles to **stratified recursion**, which ensures well-defined semantics; stratified negation alone does not guarantee polynomial-time validation for unrestricted ShEx schemas, because non-deterministic regular bag expressions and disjunctions remain NP-complete unless restricted to deterministic fragments.
+W3C SHACL 1.0 Core leaves recursive shape semantics undefined. ShEx supports recursive validation by restricting cyclic negation to **stratified recursion** for well-defined semantics. Stratification alone does not guarantee polynomial time for general ShEx schemas, because non-deterministic regular bag expressions and disjunctions stay NP-complete unless restricted to deterministic fragments.
 
 ## Write-time guards and release gates
 
-Running SHACL or ShEx as an occasional batch audit catches broken triples only after downstream dashboards and agents have already consumed them. Running validation earlier in the write path stops invalid triples before downstream consumers read them:
+Batch SHACL or ShEx audits catch broken triples only after dashboards and agents have already read them. Running validation on the write path stops invalid triples before they land:
 
-- **Write-time guards:** evaluate shapes incrementally against the affected neighborhood of every incoming update before the transaction commits, rejecting non-conforming writes immediately while optionally grandfathering pre-existing violations during migrations.
-- **Protected branch gates:** combine SHACL or ShEx shape suites, OWL consistency and unsatisfiability checks, and regression SPARQL queries on staging branches so ontology updates, shape edits, and instance data merge together only when every check passes.
+- **Write-time guards:** check shapes incrementally on the affected neighborhood of each update before commit, rejecting invalid writes immediately while optionally grandfathering existing violations during migrations.
+- **Protected branch gates:** combine SHACL or ShEx suites, OWL consistency and unsatisfiability checks, and regression SPARQL queries on staging branches so ontology edits, shapes, and data merge together only when all checks pass.
 
-Across the full operations pipeline, RDF 1.2 stores the service catalog, telemetry feed, and provenance reviews; SPARQL queries and updates them atomically; OWL 2 RL entails `ops:RequiresHumanApproval` across graphs with inspectable proofs; and SHACL or ShEx write guards reject missing runbooks and approver groups on both asserted and inferred classes.
+Across the full operations pipeline, RDF 1.2 stores the service catalog, telemetry feed, and provenance reviews; SPARQL queries and updates them atomically; OWL 2 RL derives `ops:RequiresHumanApproval` with inspectable proofs; and SHACL or ShEx write guards block missing runbooks and approver groups on asserted and inferred classes.
 
 ## In Sparkles
 

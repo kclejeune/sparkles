@@ -6,7 +6,9 @@ description: Learn semantic reasoning from first principles, covering logic foun
 
 Ontological axioms from [Chapter 4](vocabularies-and-ontologies.md) carry no operational effect as passive triples until a **reasoner** computes their logical consequences. Like a static type checker that deduces implicit types and rejects impossible definitions before deployment, a deterministic reasoner derives entailed facts under a chosen profile, detects contradictions, and emits inspectable proof trees.
 
-Expressive power trades directly against worst-case complexity, which is why W3C standardized three tractable [OWL 2 profiles](https://www.w3.org/TR/owl2-profiles/) (EL, QL, and RL) alongside RDFS and full OWL 2 DL, summarized in the [OWL 2 Overview](https://www.w3.org/TR/owl2-overview/). Each profile addresses a distinct modeling problem that grounds its algorithmic tradeoff: OWL 2 EL covers schema classification, OWL 2 QL covers query rewriting over constructs without transitivity or equality, and OWL 2 RL over the operations TBox, `ops-catalog.trig`, and `ops:telemetry-feed` produces a five-rule proof that `ops:refund-worker` requires human approval.
+Expressive power trades against worst-case complexity, so W3C standardized three tractable [OWL 2 profiles](https://www.w3.org/TR/owl2-profiles/) (EL, QL, and RL) alongside RDFS and full OWL 2 DL ([OWL 2 Overview](https://www.w3.org/TR/owl2-overview/)).
+
+Each profile targets a different workload. OWL 2 EL classifies large schemas, OWL 2 QL rewrites queries without transitivity or equality, and OWL 2 RL derives a five-rule proof over `ops-catalog.trig` and `ops:telemetry-feed` that `ops:refund-worker` requires human approval.
 
 ## Logic foundations
 
@@ -26,7 +28,11 @@ RDF 1.2 Semantics follows the same structure over a non-empty universe of resour
 
 An interpretation *I* **satisfies** an axiom α (written *I* ⊨ α) when its sets and relations obey the axiom's condition: *C* ⊑ *D* holds when *C*ᴵ ⊆ *D*ᴵ, a type assertion `a rdf:type C` holds when *a*ᴵ ∈ *C*ᴵ, and a property assertion `a P b` holds when (*a*ᴵ, *b*ᴵ) ∈ *P*ᴵ. An interpretation that satisfies every axiom in *K* is a **model** of *K* (*I* ⊨ *K*).
 
-Consider a minimal knowledge base *K* containing two statements: `ops:PiiStore rdfs:subClassOf ops:SensitiveStore` and `ops:ledger-db a ops:PiiStore`. One model *I*₁ maps the ledger database to *d*₁ with *PiiStore*ᴵ¹ = {*d*₁} and *SensitiveStore*ᴵ¹ = {*d*₁}. A second model *I*₂ keeps those assignments while extending the domain with an extra element *d*₂ in *SensitiveStore*ᴵ² = {*d*₁, *d*₂}. An interpretation *I*₃ with *ledger-db*ᴵ³ = *d*₁, *PiiStore*ᴵ³ = {*d*₁}, and *SensitiveStore*ᴵ³ = ∅ violates the subclass inclusion and is not a model of *K*.
+Consider a minimal knowledge base *K* with two statements: `ops:PiiStore rdfs:subClassOf ops:SensitiveStore` and `ops:ledger-db a ops:PiiStore`. Three candidate interpretations show how satisfaction works:
+
+- **Model *I*₁:** maps `ops:ledger-db` to *d*₁ with *PiiStore*ᴵ¹ = {*d*₁} and *SensitiveStore*ᴵ¹ = {*d*₁}. Both axioms hold.
+- **Model *I*₂:** keeps those assignments and adds an extra element *d*₂ in *SensitiveStore*ᴵ² = {*d*₁, *d*₂}. Both axioms still hold.
+- **Non-model *I*₃:** sets *ledger-db*ᴵ³ = *d*₁, *PiiStore*ᴵ³ = {*d*₁}, and *SensitiveStore*ᴵ³ = ∅. This violates the subclass inclusion.
 
 ![Two-panel diagram showing interpretations I1, I2, and I3 of K beside concentric interpretation sets illustrating entailment, monotonic model shrinking, and zero-model inconsistency](../images/learn-model-entailment.svg)
 
@@ -43,24 +49,32 @@ Entailment quantifies over all possible models (often infinitely many), while de
 
 Model existence defines two distinct health checks over an ontology:
 
-- **Class satisfiability:** a class *C* is **satisfiable** under *K* when some model *I* of *K* has *C*ᴵ ≠ ∅. When *C*ᴵ = ∅ in every model of *K*, *C* is **unsatisfiable** (*C* ≡ ⊥, equivalent to `owl:Nothing`). An unsatisfiable class can coexist with an otherwise consistent ontology as long as no axiom forces an instance into *C* (absence of explicit named instances alone is not enough, because an axiom such as `⊤ ⊑ ∃R.C` forces an instance, possibly unnamed, into *C* and makes *K* inconsistent). Defining a class as a subclass of both disjoint classes `ops:AutoDeployEligible` and `ops:RequiresHumanApproval` makes that class unsatisfiable while leaving *K* consistent when no assertion or axiom forces an element into it.
-- **Consistency and logical explosion:** a knowledge base *K* is **consistent** when it has at least one model and **inconsistent** when it has **zero** models (such as asserting `ops:refund-worker a ops:AutoDeployEligible` once it also belongs to `ops:RequiresHumanApproval`). Because entailment asks whether α holds in every model of *K*, an empty set of models makes *K* ⊨ α hold vacuously for **every** statement α. Logicians call this collapse **logical explosion** (*ex falso quodlibet*: from falsehood, anything follows).
+- **Class satisfiability:** a class *C* is **satisfiable** under *K* when some model *I* has *C*ᴵ ≠ ∅, and **unsatisfiable** (*C* ≡ ⊥, equivalent to `owl:Nothing`) when *C*ᴵ = ∅ in every model. An unsatisfiable class leaves *K* consistent as long as no assertion or axiom (such as `⊤ ⊑ ∃R.C`) forces an instance into *C*.
+- **Consistency and logical explosion:** a knowledge base *K* is **consistent** when it has at least one model and **inconsistent** when it has zero models. With zero models, *K* ⊨ α holds vacuously for **every** statement α, a collapse called **logical explosion** (*ex falso quodlibet*).
+
+For example, making a class a subclass of both disjoint classes `ops:AutoDeployEligible` and `ops:RequiresHumanApproval` renders that class unsatisfiable without making *K* inconsistent on its own. Asserting `ops:refund-worker a ops:AutoDeployEligible` once it also requires human approval eliminates all models and makes *K* inconsistent.
 
 ### Monotonicity vs. non-monotonicity
 
-An entailment relation is **monotonic** when adding axioms can never retract a previously valid entailment: if *K* ⊨ α and *K* ⊆ *K*′, then *K*′ ⊨ α. Every model of the larger set *K*′ also satisfies *K*, so adding axioms can only shrink the set of models (adding new entailments or reducing the model set to zero and causing inconsistency), never introduce a counter-model that falsifies α. Open-world RDFS and OWL 2 entailment are strictly monotonic, which allows teams to merge independent graphs without breaking prior proofs.
+An entailment relation is **monotonic** when adding axioms never retracts an earlier conclusion: if *K* ⊨ α and *K* ⊆ *K*′, then *K*′ ⊨ α. Every model of *K*′ also satisfies *K*, so new axioms only shrink the set of models (adding entailments or reaching zero models) and never introduce a counter-model.
 
-Closed-world checks are **non-monotonic**: adding a new triple can invalidate an earlier conclusion. In SHACL and ShEx, omitting `ops:runbook` on `ops:refund-worker` triggers a violation, and inserting that runbook triple flips the check from failing to passing.
+Open-world RDFS and OWL 2 entailment are strictly monotonic, so teams can merge independent graphs without breaking prior proofs.
 
-SQL `NOT EXISTS`, SPARQL `FILTER NOT EXISTS`, and SPARQL `MINUS` are also non-monotonic (even though the two SPARQL operators differ semantically on disjoint variables, as [Chapter 3](sparql.md) explains): inserting a matching triple can remove a previously returned row.
+Closed-world checks are **non-monotonic** because adding a triple can flip an earlier result. In SHACL and ShEx, inserting a missing `ops:runbook` triple on `ops:refund-worker` turns a violation into a pass.
+
+SQL `NOT EXISTS`, SPARQL `FILTER NOT EXISTS`, and SPARQL `MINUS` are also non-monotonic (while differing on disjoint variables, as [Chapter 3](sparql.md) explains).
 
 ### Soundness, completeness, and decidability
 
-Reasoning algorithms are evaluated against model-theoretic entailment by soundness, completeness, and decidability:
+Reasoning algorithms are judged against model-theoretic entailment by three properties:
 
-- **Soundness (*K* ⊢ α ⇒ *K* ⊨ α):** every derived statement is genuinely entailed by *K*, guaranteeing no false positives. Production reasoners treat soundness as mandatory.
-- **Completeness (*K* ⊨ α ⇒ *K* ⊢ α):** every entailed statement is derived by the algorithm, guaranteeing no missed answers. Profile-restricted rule engines (such as OWL 2 RL encountering an outside-profile right-hand existential) or bounded OWL 2 DL classifiers hitting a time, width, or memory cap preserve soundness while trading completeness for predictable latency. Rule routers surface outside-profile warnings and counts, while bounded classifiers report partial classification runs with `complete: false` (and `completeForTaken`) so callers know an incomplete run cannot certify non-entailment or consistency.
-- **Decidability:** a decision problem is decidable when an algorithm terminates with a correct yes or no answer on every valid input in finite time. Unrestricted First-Order Logic is undecidable: valid entailments are semi-decidable (proof search eventually succeeds when *K* ⊨ α holds), whereas non-entailments can run forever. OWL 2 DL (`SROIQ(D)`) restricts full First-Order Logic to stay decidable by enforcing **regularity** on property chains (ordering properties so chains avoid cyclic non-regular recursion) and **simple-role restrictions** (requiring cardinality axioms, functional and inverse-functional object properties, self-restrictions, irreflexivity, asymmetry, and property disjointness to reference only simple properties, excluding transitive properties and the superproperties implied by property chains, even though a property appearing inside a chain's body can itself remain simple). By contrast, OWL 2 Full interprets arbitrary RDF graphs under RDF-Based Semantics without DL syntactic or global restrictions, making entailment undecidable.
+- **Soundness (*K* ⊢ α ⇒ *K* ⊨ α):** every derived statement is entailed by *K*, with no false positives. Production reasoners treat soundness as mandatory.
+- **Completeness (*K* ⊨ α ⇒ *K* ⊢ α):** every entailed statement is derived, with no missed answers. Rule engines outside their profile and bounded DL classifiers hitting a time, width, or memory cap keep soundness while trading completeness for predictable latency.
+- **Decidability:** an algorithm finishes with the right yes or no answer on every valid input in finite time. Unrestricted First-Order Logic and OWL 2 Full (RDF-Based Semantics) are undecidable, whereas OWL 2 DL (`SROIQ(D)`) stays decidable.
+
+To make partial results visible, rule routers report outside-profile warnings and counts, and bounded classifiers return `complete: false` (and `completeForTaken`) so callers never treat an incomplete run as proof of non-entailment or consistency.
+
+OWL 2 DL preserves decidability with two global syntax rules: **regularity** on property chains (ordering properties to prevent cyclic non-regular recursion) and **simple-role restrictions** (forbidding transitive properties and chain superproperties in cardinality, functional, inverse-functional, self, irreflexive, asymmetric, and property-disjointness axioms; a property inside a chain's body may still be simple).
 
 ## Reasoning tasks
 
@@ -223,9 +237,11 @@ ORDER BY ?service
 
 If a stale automation script later asserts `ops:refund-worker a ops:AutoDeployEligible`, OWL 2 RL's disjointness rule (`cax-dw`) fires immediately and flags a contradiction against `ops:RequiresHumanApproval`.
 
-To guarantee termination in forward chaining, OWL 2 RL forbids **right-hand existential restrictions** (*Service* ⊑ ∃*owner*.*Team*) and **right-hand disjunctions** (*A* ⊑ *B* ⊔ *C*). That restriction is why Chapter 4 expresses `∃ops:dependsOn.ops:SensitiveStore ⊑ ops:RequiresHumanApproval` as a one-way `rdfs:subClassOf` axiom instead of `owl:equivalentClass`, which would introduce a forbidden right-hand existential in the reverse direction. Forward chaining materializes concrete triples, so a right-hand existential forces the rule engine to invent fresh blank nodes ("there exists some anonymous team"). Whenever two existential rules form a cycle (every team has a lead who belongs to a team), forward chaining generates blank nodes forever without terminating. Forbidding right-hand existentials and disjunctions guarantees a finite fixpoint in `PTIME` data complexity.
+To guarantee termination in forward chaining, OWL 2 RL forbids **right-hand existential restrictions** (*Service* ⊑ ∃*owner*.*Team*) and **right-hand disjunctions** (*A* ⊑ *B* ⊔ *C*). Forward chaining materializes concrete triples, so a right-hand existential forces the engine to mint a fresh blank node ("some anonymous team"). When two existential rules form a cycle (every team has a lead who belongs to a team), forward chaining mints blank nodes forever.
 
-Choose OWL 2 RL for operational knowledge graphs, entity resolution with `owl:sameAs`, transitive impact chains, and rule-based policy enforcement over instance data.
+Forbidding right-hand existentials and disjunctions guarantees a finite fixpoint in `PTIME` data complexity. That is why Chapter 4 writes `∃ops:dependsOn.ops:SensitiveStore ⊑ ops:RequiresHumanApproval` as a one-way `rdfs:subClassOf` axiom instead of `owl:equivalentClass`, which would add a forbidden right-hand existential in reverse.
+
+Choose OWL 2 RL for operational knowledge graphs, entity resolution with `owl:sameAs`, transitive impact chains, and rule-based policy checks over instance data.
 
 > **Check your intuition:** Why does OWL 2 RL forbid right-hand existential restrictions such as stating that every service has some owner team?
 >
@@ -233,7 +249,9 @@ Choose OWL 2 RL for operational knowledge graphs, entity resolution with `owl:sa
 
 ### OWL 2 DL
 
-**OWL 2 DL** provides the full decidable expressivity of the Description Logic [`SROIQ`](https://www.cs.ox.ac.uk/ian.horrocks/Publications/download/2006/HoKS06a.pdf) (Horrocks, Kutz, and Sattler, 2006) extended with concrete datatypes `(D)` (`SROIQ(D)`). It supports arbitrary combinations of disjunctions (*A* ⊔ *B*), complements (¬*A*), universal restrictions (∀*P*.*C*), qualified cardinality restrictions (≥ *n P*.*C*, ≤ *n P*.*C*), nominals, inverses, and property chains, subject to global regularity constraints and the **simple-role restriction** (cardinality axioms, self-restrictions, and certain property characteristics may reference only simple object properties, never transitive properties or properties implied by chains).
+**OWL 2 DL** implements the decidable Description Logic [`SROIQ`](https://www.cs.ox.ac.uk/ian.horrocks/Publications/download/2006/HoKS06a.pdf) (Horrocks, Kutz, and Sattler, 2006) with concrete datatypes `(D)`. It allows arbitrary combinations of disjunctions (*A* ⊔ *B*), complements (¬*A*), universal restrictions (∀*P*.*C*), qualified cardinalities (≥ *n P*.*C*, ≤ *n P*.*C*), nominals, inverses, and property chains.
+
+Decidability requires global chain regularity and the **simple-role restriction**: cardinality, self-restriction, and certain property characteristics may reference only simple properties, never transitive properties or chain superproperties.
 
 Consider a high-assurance deployment policy that none of the three tractable profiles can express completely. Every component is either an approved or a legacy component (both tracked), and a hardened service must depend only on approved components while running at least two replicas in distinct regions via a separate simple property `ops:hasReplicaIn` (because `ops:dependsOn` is transitive):
 
@@ -306,10 +324,12 @@ Worst-case complexity measures adversarial inputs. Real engineering and biomedic
 
 ## Remaining complexity limits
 
-These optimizations handle most domain ontologies, though two structural bottlenecks remain inherent to Description Logic:
+These optimizations handle most domain ontologies, though two bottlenecks remain inherent to Description Logic:
 
-- **Dense non-Horn combinations:** ontologies containing deeply nested disjunctions, large numerical cardinality bounds (such as `≥ 50` distinct fillers), or cyclic combinations of inverses, nominals, and universal restrictions still trigger exponential branching and state explosion. Engines with bounded DL modes protect availability through explicit time, work, width, or memory caps and report completeness flags on every run.
-- **Full DL realization over massive ABoxes:** running full tableaux consistency and instance realization over tens of millions of instance triples can quickly exceed practical memory and latency limits. That mathematical boundary explains the standard multi-layer architecture used in production knowledge graphs: apply **OWL 2 EL or DL** to classify and audit the TBox, apply **OWL 2 RL, QL, or RDFS** to reason over large operational ABoxes, and apply **SHACL or ShEx** to validate closed-world data contracts.
+- **Dense non-Horn combinations:** deeply nested disjunctions, large cardinality bounds (such as `≥ 50` distinct fillers), or cyclic mixes of inverses, nominals, and universals still trigger exponential branching. Bounded DL modes protect availability with time, work, width, or memory caps and report completeness flags on every run.
+- **Full DL realization over massive ABoxes:** running full tableaux consistency and instance realization over tens of millions of triples can exceed practical memory and latency limits.
+
+That boundary explains the standard multi-layer architecture in production knowledge graphs: run **OWL 2 EL or DL** to classify and audit the TBox, run **OWL 2 RL, QL, or RDFS** over large operational ABoxes, and run **SHACL or ShEx** to enforce closed-world data contracts.
 
 ## Materialization vs. query-time reasoning
 

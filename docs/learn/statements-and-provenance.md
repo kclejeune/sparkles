@@ -4,7 +4,9 @@ description: Learn RDF 1.2 statement metadata from first principles, covering ed
 
 # 2. RDF 1.2, provenance, and time
 
-Graph assertions do not carry individual or entity provenance, nor do they include temporal specificity. Conversely, relational audit tables or property-graph edge maps separate metadata from the core model, whereas RDF 1.2 embeds provenance directly within the graph. Applied to the operations catalog (`ops-catalog.trig`) from [Chapter 1](rdf-graphs.md), RDF 1.2 triple terms, PROV-O reifiers, and bitemporal intervals attach auditable architecture reviews to `ops:billing-api` dependencies and preserve ownership history without altering live queries.
+Plain RDF triples state facts without saying who asserted them, which source backed them, or when they held. Relational audit tables and property-graph edge maps store that metadata outside the main data model, whereas RDF 1.2 embeds provenance directly inside the graph.
+
+Applied to `ops-catalog.trig` from [Chapter 1](rdf-graphs.md), RDF 1.2 triple terms, PROV-O reifiers, and bitemporal intervals attach architecture reviews to `ops:billing-api` dependencies and keep ownership history without changing live queries.
 
 ## Per-edge metadata limits
 
@@ -62,11 +64,11 @@ flowchart TD
     end
 ```
 
-Classic reification imposes structural and query penalties:
+Classic reification imposes three structural and query penalties:
 
-- **Four-triple overhead:** reifying one statement adds four structural triples (`rdf:type`, `rdf:subject`, `rdf:predicate`, `rdf:object`) beside the asserted edge (five triples when asserted, four for the reification quad alone) before storing any provenance attribute.
-- **No structural integrity:** standard RDF does not guarantee that an `rdf:Statement` node carries exactly one subject, predicate, and object. Malformed graphs can omit a component or attach conflicting `rdf:object` edges to one statement node.
-- **Four-way query joins:** retrieving metadata for an edge requires joining the statement node's type and three component edges alongside the base triple.
+- **Four-triple overhead:** reifying one statement adds four structural triples (`rdf:type`, `rdf:subject`, `rdf:predicate`, `rdf:object`) before storing any provenance attribute.
+- **No structural integrity:** RDF does not guarantee that an `rdf:Statement` node has exactly one subject, predicate, and object. A malformed graph can omit a component or attach conflicting `rdf:object` edges.
+- **Four-way query joins:** reading metadata for an edge requires joining the statement node's type and three component edges beside the base triple.
 
 ## RDF 1.2 triple terms and reifiers
 
@@ -191,19 +193,19 @@ Suppose an ownership transfer takes effect Monday morning (`2026-09-07T00:00:00Z
 
 ![Two-dimensional bitemporal plane plotting valid time against transaction time, showing Monday noon queries returning team-core at Commit 1 and team-payments after Commit 2 backdates the change](../images/learn-bitemporal-plane.svg)
 
-Valid-time modeling attaches start and end timestamps to claim reifiers as **half-open intervals** `[validFrom, validUntil)` with explicit UTC offsets. Half-open bounds eliminate transition ambiguity: `2026-09-07T00:00:00Z` belongs solely to the new interval. When a domain requires structured temporal entities or Allen interval relations such as overlap or containment, W3C [OWL-Time](https://www.w3.org/TR/owl-time/) supplies standard classes and properties for instants, intervals, and durations.
+Valid-time modeling attaches start and end timestamps to claim reifiers as **half-open intervals** `[validFrom, validUntil)` with explicit UTC offsets. Half-open bounds avoid transition overlap: `2026-09-07T00:00:00Z` belongs solely to the new interval. When a domain needs structured temporal entities or interval relations such as overlap or containment, W3C [OWL-Time](https://www.w3.org/TR/owl-time/) supplies standard classes and properties.
 
-Separating an omitted `validUntil` (open-ended) from an explicit unknown marker keeps queries from treating incomplete historical records as active indefinitely.
+Keep an omitted `validUntil` (still open-ended) distinct from an explicit unknown marker so queries never treat incomplete historical records as active forever.
 
 > **Check your intuition:** Service ownership changes on Monday, and an engineer commits the update on Tuesday. Which timeline changes for Monday noon once the Tuesday commit lands, and which timeline still returns the prior owner observed by Monday's deployment gate?
 >
 > **Answer:** Valid time updates retroactively so queries over Monday's real-world interval return the new owner. Transaction time remains append-only, so replaying Monday's store commit returns the prior owner seen by the deployment gate.
 
-With this chapter's additions applied to `ops-catalog.trig`, these mechanisms make the catalog auditable without altering operational reads: active edges answer live queries, `ops:review-42` cites `ops:arch-doc-42` on the ledger dependency, retired ownership claims remain queryable through `rdf:reifies`, and separate timelines isolate store commits from real-world effective dates.
+With these additions, `ops-catalog.trig` stays auditable without changing live operational reads. Active edges answer live queries, `ops:review-42` cites `ops:arch-doc-42` on the ledger dependency, retired ownership claims remain queryable via `rdf:reifies`, and separate timelines isolate store commits from real-world effective dates.
 
 ## In Sparkles
 
-Sparkles indexes RDF 1.2 triple terms natively in its dictionary and supports Turtle 1.2, TriG 1.2, N-Triples 1.2, and N-Quads 1.2 alongside SPARQL 1.2 annotation queries. Each mutating write creates an immutable transaction-time commit (no-op writes create no commit), allowing queries to replay retained history by revision or branch while PROV-O reifiers and valid-time intervals live inside the graph.
+Sparkles indexes RDF 1.2 triple terms natively in its dictionary and parses Turtle 1.2, TriG 1.2, N-Triples 1.2, and N-Quads 1.2 alongside SPARQL 1.2 annotations. Each mutating write creates an immutable transaction-time commit (no-op writes create no commit), so queries replay retained history by revision or branch while PROV-O reifiers and valid-time intervals live in the graph.
 
 See [Versions and branches](../features/versions-and-branches.md) for transaction-time snapshots, diffs, and branch isolation, and [Agent memory, GraphRAG, and ingestion](../features/agent-memory-and-graphrag.md) for PROV-O claim pipelines and valid-time projections.
 

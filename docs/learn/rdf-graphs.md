@@ -4,9 +4,9 @@ description: Learn RDF from first principles, covering global IRIs, triples as d
 
 # 1. Graphs, IRIs, and triples
 
-Software systems scatter facts about the same entities across separate stores: a service catalog records team ownership, an architecture registry tracks database dependencies, and a telemetry pipeline streams incidents and host aliases. Merging those feeds in relational tables or JSON documents requires reconciling local numeric keys (`service_id = 42` in one database means something unrelated in another) and running schema migrations whenever a new attribute arrives.
+Software systems scatter facts about the same entities across separate stores. A service catalog records ownership, an architecture registry tracks database dependencies, and a telemetry pipeline streams incidents and host aliases. Merging those feeds in SQL or JSON requires mapping local numeric keys (`service_id = 42` in one store means something else in another) and running migrations whenever a new field appears.
 
-The **Resource Description Framework (RDF)**, defined in [W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/), merges facts across organizational boundaries without a central schema or key registry. Global IRIs, triple sets, typed literals, blank nodes, and named graphs join the checkout service, billing API, and customer ledger database into one connected dataset while isolating live telemetry in its own named graph.
+The **Resource Description Framework (RDF)**, defined in [W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/), merges facts across teams without a central schema or key registry. Global IRIs, triple sets, typed literals, blank nodes, and named graphs connect the checkout service, billing API, and customer ledger into one dataset while isolating live telemetry in its own named graph.
 
 ## Global identity and IRIs
 
@@ -50,15 +50,19 @@ Engineering teams frequently use the terms *graph database*, *ontology*, and *kn
 | Ontology | Formal, reusable, machine-readable model of a domain. | Defines classes, properties, and optional logical axioms (such as OWL disjointness) independently of any single dataset. |
 | Knowledge graph | Graph of real-world facts linking entities and relationships across sources. | Holds instances, relationships, and optional provenance or schema terms; often paired with ontologies and hosted in a graph database. |
 
-A knowledge graph does not strictly require a formal ontology or a dedicated graph database, though production deployments often combine all three. In that pattern, a **graph database** stores the triples and executes queries, one or more **ontologies** define shared meaning, and a **knowledge graph** populates the domain facts; when a reasoner or entailment regime is enabled, queries can read asserted and inferred edges together. In the operations catalog, the triples linking the checkout service, billing API, and customer ledger database form a knowledge graph that, once paired with an ontology and an enabled reasoner inside a graph database, derives policy classifications. For a broader survey of knowledge graph data models, deductive and inductive methods, and system architectures, see [Hogan et al., *Knowledge Graphs*](https://arxiv.org/abs/2003.02320).
+A knowledge graph does not require a formal ontology or a dedicated graph database, though production systems often combine all three. A **graph database** stores triples and runs queries, **ontologies** define shared meaning, and a **knowledge graph** holds domain facts. When a reasoner is enabled, queries read asserted and inferred edges together.
+
+In the operations catalog, the triples linking checkout, billing API, and the customer ledger form a knowledge graph. Paired with an ontology and a reasoner inside a graph database, they derive policy classifications. For a full survey of knowledge graph models, reasoning, and architectures, see [Hogan et al., *Knowledge Graphs*](https://arxiv.org/abs/2003.02320).
 
 ### Labeled property graphs vs. RDF graphs
 
-Many graph databases implement a **labeled property graph (LPG)** model, attaching key-value maps directly to nodes and edges. That layout makes local traversal and per-edge attributes ergonomic, and LPG deployments scope node identifiers, edge labels, and property keys to one store unless teams establish external naming conventions. RDF graphs instead identify named entities and relationships with global IRIs (while allowing unnamed resources through blank nodes), providing standard merge semantics across independent sources (standardizing blank nodes apart before taking the union) alongside formal logical semantics.
+Many graph databases use a **labeled property graph (LPG)** model, attaching key-value maps directly to nodes and edges. That layout makes local traversals and edge attributes concise, while scoping IDs, labels, and property keys to one store unless teams agree on external naming conventions.
+
+RDF graphs identify named entities and relationships with global IRIs and allow unnamed nodes via blank nodes. This gives RDF standard merge semantics across independent sources (renaming blank nodes apart before union) alongside formal logical semantics.
 
 ### Application object models vs. formal ontologies
 
-Some enterprise data platforms use the term *ontology* for an application object layer that maps relational tables into typed business objects, links between records, and operational actions. Implementations of that pattern commonly enforce closed-world schemas and bind workflows to one platform's tables, whereas a formal Semantic Web ontology (RDFS or OWL 2) is a portable, open-world logical theory that specifies formal entailments and consistency conditions that compliant reasoners and justification tools can evaluate across systems.
+Some enterprise platforms call an application object layer an *ontology* when it maps relational tables to typed objects, links, and actions. Those layers enforce closed-world schemas tied to one platform's tables. A formal Semantic Web ontology (RDFS or OWL 2) is a portable, open-world logical theory whose entailments and consistency rules any compliant reasoner can check.
 
 ## RDF 1.2 term kinds
 
@@ -194,7 +198,10 @@ flowchart TD
 
 **[TriG](https://www.w3.org/TR/rdf12-trig/)** extends Turtle with `GRAPH` blocks so one file populates both the default graph and named graphs.
 
-The operations dataset (`ops-catalog.trig`) below is the shared running example across Chapters 1 through 6. The default graph records four services (checkout, billing API, refund worker, and status page) with their owning teams, SLO targets, and runbooks, alongside two data stores (a customer ledger PII store and a session cache). The refund worker (`ops:refund-worker`) depends on a payments gateway and intentionally omits a runbook; inside the `ops:telemetry-feed` named graph, telemetry equates that gateway to the billing API via OWL's `owl:sameAs` predicate (developed in [Chapter 4](vocabularies-and-ontologies.md)) and logs an incident affecting the billing API:
+The operations dataset (`ops-catalog.trig`) below is the running example for Chapters 1 through 6:
+
+- **Default graph:** records four services (checkout, billing API, refund worker, and status page) with owners, SLO targets, and runbooks, plus a customer ledger PII store and a session cache. `ops:refund-worker` depends on `ops:payments-gateway` and intentionally omits a runbook.
+- **Named graph (`ops:telemetry-feed`):** equates `ops:payments-gateway` to `ops:billing-api` using OWL's `owl:sameAs` ([Chapter 4](vocabularies-and-ontologies.md)) and records an incident affecting the billing API.
 
 ```trig
 PREFIX ops:  <https://ops.example/>
@@ -268,9 +275,9 @@ Each data model makes different structural tradeoffs:
 - **Edge metadata:** relational schemas isolate edge attributes in bridge tables and property graphs attach flat key-value maps to edges, whereas RDF 1.2 attaches arbitrary nested graphs to statements through reifiers.
 - **Co-located definitions:** RDF represents vocabularies, ontology axioms, and validation shapes in the same triple model as instance data, so queries inspect schemas and data together.
 
-Relational tables fit uniform transactional records governed by a single application schema, and property graphs fit single-database traversals with no cross-organization merging. RDF fits domains where knowledge crosses team or vendor boundaries, accumulates provenance, or depends on shared formal definitions.
+Relational tables fit uniform transactional records under one application schema. Property graphs fit single-database traversals that never merge across organizations. RDF fits knowledge that crosses team or vendor boundaries, carries provenance, or depends on shared formal definitions.
 
-These primitives complete the base operations dataset (`ops-catalog.trig`): global IRIs link services to databases without join keys, typed literals preserve dates and SLO numbers, a blank node groups the maintenance window, and `ops:telemetry-feed` isolates runtime aliases and incidents from the curated catalog.
+Together, these primitives build the base operations dataset (`ops-catalog.trig`). Global IRIs connect services to databases without join keys, typed literals preserve dates and SLO numbers, a blank node groups the maintenance window, and `ops:telemetry-feed` separates runtime aliases and incidents from the curated catalog.
 
 ## In Sparkles
 

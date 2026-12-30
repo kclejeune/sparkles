@@ -4,11 +4,11 @@ description: Load a Turtle dataset, start the Sparkles server, run SPARQL over H
 
 # Quick start
 
-Load a service-dependency graph into a local dataset, start the Sparkles HTTP server, query the graph with SPARQL, preview a change before committing, and open a demo preset in the browser workbench. Complete [Installation](install.md) first so `sparkles` is available on `PATH`, or start the server with `nix run` or `docker compose`.
+Load a service-dependency graph into a local store, start the HTTP server, run a SPARQL query, and preview an update before committing. Then open a demo dataset in the browser workbench. Complete [Installation](install.md) first so `sparkles` is on `PATH`, or start the server with `nix run` or `docker compose`.
 
 ## Dataset load and server startup
 
-Write a short Turtle file describing three services, their dependency chain, and a regulated database, then bulk-load it into a fresh database directory at `./ops`.
+Write a short Turtle file describing three services, their dependency chain, and a regulated database. Bulk-load it into a fresh directory at `./ops`.
 
 ```sh
 cat > services.ttl <<'TTL'
@@ -30,7 +30,7 @@ TTL
 sparkles load --create --store ./ops services.ttl
 ```
 
-Start the server against that database directory. By default `sparkles serve` binds loopback (`127.0.0.1:3030`) so only local clients can reach it.
+Start the server against that directory. By default `sparkles serve` binds loopback (`127.0.0.1:3030`) so only local clients can connect.
 
 ```sh
 sparkles serve --mount ops=./ops
@@ -42,7 +42,7 @@ In a second terminal, confirm that the `ops` dataset reports ready.
 curl -fsS http://localhost:3030/api/v1/datasets/ops/ready
 ```
 
-The following requests call these HTTP endpoints on the running server:
+The requests below call these HTTP endpoints:
 
 ```http
 GET  /api/v1/datasets/{dataset}/ready
@@ -53,7 +53,7 @@ POST /{dataset}/update
 
 ## Querying over HTTP
 
-Ask the server which services reach any `ops:PiiStore` through one or more `ops:dependsOn` hops. Request CSV output with an `Accept` header.
+Ask which services reach any `ops:PiiStore` across one or more `ops:dependsOn` hops, requesting CSV output with an `Accept` header.
 
 ```sh
 curl -fsS http://localhost:3030/ops/sparql \
@@ -69,7 +69,7 @@ curl -fsS http://localhost:3030/ops/sparql \
     } ORDER BY ?label'
 ```
 
-Sparkles walks the transitive path and returns both upstream services (output shown verbatim):
+Sparkles walks the transitive path and returns both upstream services (verbatim output):
 
 ```text
 label,owner
@@ -77,11 +77,11 @@ Billing API,Billing
 Checkout,Commerce
 ```
 
-The same `/ops/sparql` endpoint works with Apache Jena HTTP clients, `sparkles-client`, `@sparkles-db/client`, and any standard SPARQL client.
+The `/ops/sparql` endpoint works with Apache Jena HTTP clients, `sparkles-client`, `@sparkles-db/client`, and any standard SPARQL client.
 
 ## Write previews and commits
 
-Every committed write advances a gap-free commit number on the dataset. Before mutating live data, send a SPARQL Update with `dryRun=true` to check net quad changes, storage quotas, and active SHACL or ShEx write guards without advancing the head commit.
+Every committed write advances a gap-free commit number on the dataset. Send a SPARQL Update with `dryRun=true` first to check net quad changes, storage quotas, and active SHACL or ShEx write guards without advancing the head commit.
 
 ```sh
 curl -i -fsS -X POST 'http://localhost:3030/ops/update?dryRun=true' \
@@ -97,7 +97,7 @@ curl -i -fsS -X POST 'http://localhost:3030/ops/update?dryRun=true' \
     }'
 ```
 
-The response includes `Sparkles-Dry-Run: true` and `Sparkles-Dry-Run-Outcome: commit`, along with a JSON summary reporting four inserted quads and the current head commit. Because the preview does not write, re-running the query above still returns two rows.
+The response includes `Sparkles-Dry-Run: true`, `Sparkles-Dry-Run-Outcome: commit`, and a JSON summary reporting four inserted quads and the current head commit. Because nothing was written, re-running the query still returns two rows.
 
 Drop `dryRun=true` to commit the change:
 
@@ -115,17 +115,17 @@ curl -fsS -X POST http://localhost:3030/ops/update \
     }'
 ```
 
-Re-running the SPARQL query now returns three services: `Billing API`, `Checkout`, and `Refund Worker`. For larger edits, isolate work on a zero-copy branch and preview the merge before publishing to `main` ([Versions and branches](../features/versions-and-branches.md)).
+Re-running the SPARQL query now returns three services: `Billing API`, `Checkout`, and `Refund Worker`. For larger edits, isolate work on a zero-copy branch and preview the merge before updating `main` ([Versions and branches](../features/versions-and-branches.md)).
 
 ## Browser workbench demos
 
-When running a container image, a Nix build, or a source build with the UI bundle enabled, open `http://localhost:3030/ui/datasets?demo=ops-demo` in a browser. The link opens the **Load a demo dataset** dialog on the service-operations preset, which combines service dependencies, named monitoring graphs, an OWL deployment policy, and cited agent claims.
+When the UI bundle is enabled (container images, Nix builds, or source builds with the UI step), open `http://localhost:3030/ui/datasets?demo=ops-demo`. That URL opens **Load a demo dataset** on the service-operations preset, which combines service dependencies, named monitoring graphs, an OWL deployment policy, and cited agent claims.
 
-Click **Load demo data** to create the dataset, view starter queries, and follow a guided tour of the Query, Explore, and Ontology screens.
+Click **Load demo data** to create the dataset, view starter queries, and tour the Query, Explore, and Ontology screens.
 
 ![Load a demo dataset dialog showing starter queries and guided steps after loading ops-demo](../images/ui-demo-presets-loaded.png)
 
-Open any starter query to inspect execution phase timings, tabular results, and graph views directly in the browser.
+Open any starter query to inspect execution phase timings, tabular results, and graph views in the browser.
 
 ![SPARQL query editor showing a grouped SELECT query, execution phase timings, and tabular results](../images/query.png)
 

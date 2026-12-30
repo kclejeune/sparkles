@@ -4,9 +4,9 @@ description: Learn SPARQL 1.2 from first principles, covering graph homomorphism
 
 # 3. Querying and updating with SPARQL
 
-Querying a multi-source RDF dataset requires traversing variable-depth paths, matching optional attributes on incomplete records, scoping reads to named graphs, and inspecting statement annotations. Relational queries over fixed schemas rely on hand-coded joins and recursive CTEs for those tasks, whereas **SPARQL** ([SPARQL 1.2 Query Language](https://www.w3.org/TR/sparql12-query/) and [SPARQL 1.2 Update](https://www.w3.org/TR/sparql12-update/), extending SPARQL 1.1 with RDF 1.2 triple terms and annotations) evaluates declarative graph patterns directly against the dataset.
+Querying a multi-source RDF dataset means walking variable-depth paths, matching optional fields on incomplete records, scoping reads to named graphs, and inspecting statement annotations. **SPARQL** ([SPARQL 1.2 Query Language](https://www.w3.org/TR/sparql12-query/) and [SPARQL 1.2 Update](https://www.w3.org/TR/sparql12-update/)) evaluates declarative graph patterns directly against the dataset without hand-coded SQL joins or recursive CTEs.
 
-Against `ops-catalog.trig` from [Chapter 1](rdf-graphs.md), the `ops:billing-api` review annotation from [Chapter 2](statements-and-provenance.md), and `ops:telemetry-feed`, SPARQL queries traverse transitive dependencies, read provenance metadata, aggregate exposure counts, and migrate edges atomically.
+Against `ops-catalog.trig` from [Chapter 1](rdf-graphs.md), the `ops:billing-api` review annotation from [Chapter 2](statements-and-provenance.md), and `ops:telemetry-feed`, SPARQL queries walk transitive dependencies, read provenance metadata, aggregate exposure counts, and migrate edges atomically.
 
 ## Basic graph patterns and homomorphisms
 
@@ -167,15 +167,15 @@ ORDER BY ?service
 
 Both `ops:billing-api` (one hop) and `ops:checkout` (two hops) match `ops:ledger-db`.
 
-Path semantics directly control runtime cost. Fixed operators (`/` and `|`) expand into joins and unions that preserve path multiplicity. Arbitrary-length operators (`+` and `*`) evaluate **reachability** (returning each reachable pair once) specifically because counting every distinct walk across a graph with cycles would be infinite or exponential, whereas reachability completes in polynomial time (`O(|V| + |E|)` per start node via breadth-first search).
+Path semantics control runtime cost. Fixed operators (`/` and `|`) expand into joins and unions that keep path multiplicity. Arbitrary-length operators (`+` and `*`) compute **reachability** (each reachable pair once) in polynomial time (`O(|V| + |E|)` per start node), because counting every walk across a cycle would be infinite or exponential.
 
-More broadly, evaluating a fixed BGP join has polynomial **data complexity** (proportional to graph size raised to the pattern's join width), while combined complexity (varying both query and graph) is NP-complete for conjunctive BGPs and PSPACE-complete once deeply nested `OPTIONAL` blocks enter. Query planners avoid intermediate blowups by ordering selective triple patterns first and keeping star joins localized around shared subject variables.
+Evaluating a fixed BGP join has polynomial **data complexity** in the graph size. Combined complexity (varying both query and graph) is NP-complete for conjunctive BGPs and PSPACE-complete with deeply nested `OPTIONAL` blocks. Query planners avoid blowups by running selective patterns first and grouping star joins on shared subjects.
 
 ## Named graphs and RDF 1.2 annotations
 
 Every SPARQL query runs against an **RDF dataset** containing one active default graph and zero or more named graphs. Plain triple patterns inspect only the default graph, so the query above cannot see `ops:telemetry-feed`.
 
-Even after merging that telemetry graph into the active default graph, a plain `ops:dependsOn+` path still misses `ops:refund-worker`, because standard SPARQL treats `owl:sameAs` as an ordinary predicate instead of an equality rule. Because W3C [SPARQL 1.1 Entailment Regimes](https://www.w3.org/TR/sparql11-entailment/#PropertyPathsLimitations) evaluate arbitrary-length property paths directly over the active graph, following aliases across `ops:dependsOn+` requires either an explicit path alternation or querying a materialized OWL closure ([Chapter 5](reasoning-and-proofs.md)).
+Even after merging `ops:telemetry-feed` into the active default graph, `ops:dependsOn+` still misses `ops:refund-worker` because SPARQL treats `owl:sameAs` as an ordinary predicate. Under W3C [SPARQL 1.1 Entailment Regimes](https://www.w3.org/TR/sparql11-entailment/#PropertyPathsLimitations), arbitrary-length property paths run directly on the active graph, so crossing aliases needs either path alternation or a materialized OWL closure ([Chapter 5](reasoning-and-proofs.md)).
 
 ### Querying named graphs
 
@@ -301,45 +301,46 @@ SELECT ?s ?p ?o {
 }
 ```
 
-This pattern combines variable predicates, shared-subject punctuation, and optional `WHERE` syntax, while its physical plan depends on how an engine schedules property paths against triple patterns:
+This pattern combines three SPARQL features:
 
 - **Variable predicate (`?p`):** matches every outgoing predicate of `?s` without listing property IRIs individually.
 - **Shared-subject semicolon (`;`):** joins both patterns on `?s` without repeating the subject variable.
-- **Optional `WHERE`:** SPARQL grammar allows omitting the `WHERE` keyword immediately before the outer `{ ... }` block.
-- **Path scheduling and wide scans:** planners that reorder property paths ahead of wide triple patterns evaluate the selective path first and probe outgoing triples by subject. When an engine plans triple-pattern leaves before attaching property paths (as Sparkles does in a single basic graph pattern), an unrestricted `?s ?p ?o` leaf can drive a full scan. Isolating the selective path in a `SELECT DISTINCT` subquery or adding another selective triple pattern can make an index join attractive; check the resulting plan with `EXPLAIN`.
+- **Optional `WHERE`:** SPARQL grammar allows omitting `WHERE` immediately before the outer `{ ... }` block.
+
+Physical execution depends on how the planner schedules property paths against triple patterns. Planners that run selective paths first probe outgoing triples by subject; engines that plan triple-pattern leaves before paths (such as Sparkles within one BGP) can scan `?s ?p ?o` first. Wrap the selective path in a `SELECT DISTINCT` subquery or add a selective triple pattern when needed, and verify the plan with `EXPLAIN`.
 
 ### Planner optimizations
 
-Cost-based SPARQL planners apply several optimizations without manual hints:
+Cost-based SPARQL planners apply several optimizations automatically:
 
-- **Join reordering:** statistics on predicate cardinality and distinct values let the planner evaluate selective triple patterns first regardless of written order.
-- **Filter pushdown, range scans, and ID masks:** eligible `FILTER` conditions push down toward base scans. Numeric range pushdown turns bounds on a scan's leading sorted column into index range scans, anchored string prefixes narrow vocabulary lookups, and numeric or calendar (`xsd:date` and `xsd:dateTime`) comparisons can evaluate via encoded ID masks and column filters without decoding every term.
-- **Directed paths and early stopping:** eligible property paths traverse from the more selective endpoint (or meet from both ends when both are constrained), while `ASK` and bounded `LIMIT` pipelines stop as soon as enough answers arrive.
-- **Correlated `EXISTS` and subquery decorrelation:** eligible `FILTER [NOT] EXISTS` blocks and subqueries rewrite into semi-joins, anti-joins, or batched probes instead of nested per-row loops.
-- **Top-k execution:** eligible `ORDER BY ... LIMIT k` queries can read an ordered index or maintain a bounded heap instead of sorting the full intermediate multiset; `OFFSET` increases the required prefix (`OFFSET + LIMIT`), and Sparkles falls back to external sort under spill pressure or spilling `DISTINCT`.
+- **Join reordering:** predicate cardinality and distinct-value statistics run selective patterns first regardless of written order.
+- **Filter pushdown and ID masks:** eligible `FILTER` bounds become sorted index range scans, anchored string prefixes narrow vocabulary lookups, and numeric or date comparisons evaluate directly on encoded IDs.
+- **Directed paths and early stopping:** property paths start from the more selective endpoint (or meet from both ends), while `ASK` and bounded `LIMIT` stop as soon as enough answers arrive.
+- **Subquery and `EXISTS` decorrelation:** eligible `FILTER [NOT] EXISTS` blocks and subqueries rewrite into semi-joins, anti-joins, or batched probes instead of nested per-row loops.
+- **Top-k execution:** eligible `ORDER BY ... LIMIT k` queries read an ordered index or keep a bounded heap (`OFFSET + LIMIT` entries), falling back to external sort under spill pressure or spilling `DISTINCT`.
 
 ### Optimizer limits
 
-Some query shapes create structural work that join reordering cannot eliminate:
+Some query shapes create work that join reordering cannot remove:
 
-- **Disconnected Cartesian products:** two graph patterns sharing no variable multiply their row counts (`|A| × |B|`), most often triggered accidentally by a misspelled variable name.
-- **Leading-wildcard regular expressions:** expressions such as `REGEX(?label, ".*vault")` defeat sorted vocabulary prefix scans and force inspecting every candidate literal.
-- **Deep `OPTIONAL` chains:** stacking many optional patterns over multi-valued predicates multiplies intermediate rows and restricts reordering because left-outer joins are non-associative.
-- **Fully open transitive closures:** unbounded paths such as `?x :p* ?y` with both endpoints free can enumerate quadratic reachability pairs across dense connected components.
+- **Disconnected Cartesian products:** two patterns sharing no variable multiply their row counts (`|A| × |B|`), often caused by a misspelled variable name.
+- **Leading-wildcard regular expressions:** patterns such as `REGEX(?label, ".*vault")` defeat prefix scans and inspect every candidate literal.
+- **Deep `OPTIONAL` chains:** stacking optional blocks over multi-valued predicates multiplies rows and blocks reordering because left outer joins are non-associative.
+- **Fully open transitive closures:** unbounded paths like `?x :p* ?y` with both endpoints free can enumerate quadratic pairs across dense components.
 
 ### Query design practices
 
-Consistent query structure keeps execution predictable across engines:
+Consistent query structure keeps plans predictable across engines:
 
-- **Anchor with constants or classes:** supply concrete IRIs, literals, or `rdf:type` constraints so the planner starts from tight cardinality estimates.
-- **Bind at least one path endpoint:** constrain either the subject or object of `+` and `*` paths whenever the question targets a specific subtree or neighborhood.
-- **Prefer explicit negation:** use `FILTER NOT EXISTS` or `MINUS` for exclusion instead of an `OPTIONAL` block paired with `!BOUND`, which obscures anti-join intent and risks extra outer-join rows. They are not interchangeable when variables are disjoint or when inner filters reference outer bindings.
-- **Use `VALUES` for finite lists:** replace long equality disjunctions inside `FILTER` with an inline values table when exact term matching fits the query. Inline values join on RDF term identity and preserve duplicate rows, whereas `=` compares numerically equal literals even across distinct lexical forms or datatypes.
-- **Inspect planned and observed execution:** read `EXPLAIN` output before rewriting syntax by intuition to check join order, index selection, and planner estimates. Sparkles `EXPLAIN` returns estimated cardinalities without running the query; observing actual row counts requires executing the query or reading progress reporting.
+- **Anchor with constants or classes:** supply concrete IRIs, literals, or `rdf:type` patterns so cardinality estimates stay tight.
+- **Bind at least one path endpoint:** constrain the subject or object of `+` and `*` paths whenever targeting a specific subtree.
+- **Prefer explicit negation:** use `FILTER NOT EXISTS` or `MINUS` instead of `OPTIONAL` with `!BOUND`. They differ when variables are disjoint or when inner filters reference outer bindings.
+- **Use `VALUES` for finite lists:** replace long equality disjunctions in `FILTER` with an inline values table when exact RDF term matching fits. Inline tables join by term identity and keep duplicates, whereas `=` compares numeric values across lexical forms.
+- **Check execution plans:** inspect `EXPLAIN` output before rewriting queries by guess. Sparkles `EXPLAIN` prints estimated cardinalities without running the query; run the query or read progress reports for observed row counts.
 
 ## SPARQL Update
 
-Reading a graph and writing back changes in two separate steps creates race conditions and half-migrated states. **SPARQL Update** expresses graph mutations declaratively on the server. The W3C specification mandates atomicity for individual operations such as `DELETE ... INSERT ... WHERE` and leaves request-wide atomicity and isolation to each engine; transactional stores such as Sparkles execute an entire update request atomically under snapshot isolation.
+Reading a graph and writing changes in two steps risks race conditions and partial updates. **SPARQL Update** expresses graph mutations on the server. W3C requires atomicity per operation (such as `DELETE ... INSERT ... WHERE`), and transactional stores such as Sparkles run each update request atomically under snapshot isolation.
 
 - **Ground mutations (`INSERT DATA` and `DELETE DATA`):** add or remove explicit triples or quads without evaluating a `WHERE` clause.
 - **Conditional rewrites (`DELETE ... INSERT ... WHERE`):** evaluate `WHERE` against the pre-update graph state, apply all matched deletions, and apply all insertions as one atomic operation.

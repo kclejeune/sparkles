@@ -4,9 +4,9 @@ description: Learn vocabularies and ontologies from first principles, covering s
 
 # 4. Vocabularies, RDFS, and OWL
 
-Domain rules duplicated across dashboards, audit scripts, and agents drift silently as teams omit reverse aliases or newly added store subclasses. SQL DDL and JSON Schema enforce closed record templates, whereas an **ontology** stores shared logical definitions inside the graph itself so every query and consumer derives the same classification (see [Graph databases, ontologies, and knowledge graphs](rdf-graphs.md#graph-databases-ontologies-and-knowledge-graphs) in Chapter 1 for how ontologies relate to graph databases, knowledge graphs, and application object layers).
+Domain rules duplicated across dashboards, audit scripts, and agents drift silently whenever teams miss an alias or a new store subclass. SQL DDL and JSON Schema enforce closed record templates, whereas an **ontology** stores shared logical definitions inside the graph so every query derives the same classification (see [Graph databases, ontologies, and knowledge graphs](rdf-graphs.md#graph-databases-ontologies-and-knowledge-graphs) in Chapter 1).
 
-In [Chapter 3](sparql.md), tracing whether the refund worker reaches the customer ledger across `ops-catalog.trig` and `ops:telemetry-feed` required a hand-written property path alternating dependency and `owl:sameAs` edges in both directions. Encoding those definitions once in an OWL 2 TBox classifies both `ops:refund-worker` and `ops:checkout` for human approval directly from the graph.
+In [Chapter 3](sparql.md), checking whether the refund worker reaches the customer ledger across `ops-catalog.trig` and `ops:telemetry-feed` required a hand-written path alternating dependency and `owl:sameAs` edges. Encoding those definitions once in an OWL 2 TBox classifies both `ops:refund-worker` and `ops:checkout` for human approval directly from the graph.
 
 ## Schemas vs. ontologies
 
@@ -40,7 +40,7 @@ OWA guarantees **monotonicity**: adding new triples to a graph can produce addit
 
 Relational tables enforce the **Unique-Name Assumption (UNA)**: two distinct primary keys (`service_id = 12` and `service_id = 19`) always denote two distinct entities.
 
-OWL 2 makes **no Unique-Name Assumption (No-UNA)**: two different IRIs (such as `ops:payments-gateway` and `ops:billing-api` from the operations catalog and telemetry feed) might denote two separate services, or they might be two names for the same service minted by different systems. Until explicit assertions (`owl:sameAs`, `owl:differentFrom`) or logical consequences (such as functional or inverse-functional properties, keys, or disjoint classes) prove them equal or distinct, a reasoner leaves their identity open.
+OWL 2 makes **no Unique-Name Assumption (No-UNA)**. Two different IRIs such as `ops:payments-gateway` and `ops:billing-api` might name two separate services or the same service from different systems. Until explicit assertions (`owl:sameAs`, `owl:differentFrom`) or logical axioms prove them equal or distinct, a reasoner leaves their identity open.
 
 | Case | Closed-world (SQL) | Open-world (OWL 2) |
 |---|---|---|
@@ -69,7 +69,7 @@ Separating terminology from instance assertions allows ontology authors to verif
 - **Domain (`rdfs:domain`):** whenever a triple uses predicate `P`, its subject is inferred to belong to the declared domain class.
 - **Range (`rdfs:range`):** whenever a triple uses predicate `P`, its object is inferred to belong to the declared range class (or datatype).
 
-To group the catalog's storage classes under shared parent classes, treat narrower data-access edges (`ops:readsFrom`) as dependencies, and classify endpoints of `ops:dependsOn` as architectural components, the following RDFS TBox entails that the ledger database is both an `ops:SensitiveStore` and an `ops:DataStore` without changing the asserted catalog:
+The RDFS TBox below groups storage classes under shared parents, treats `ops:readsFrom` edges as dependencies, and classifies endpoints of `ops:dependsOn` as components. Together with `ops-catalog.trig`, it entails that the ledger database is both an `ops:SensitiveStore` and an `ops:DataStore` without editing the catalog:
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -103,7 +103,7 @@ RDFS keeps its rule set small so closure computation stays fast, leaving several
 1. **Transitivity and inverse edges:** RDFS cannot state that `ops:dependsOn` chains across multiple hops (connecting `ops:checkout` to `ops:ledger-db`), nor that `ops:dependedOnBy` is its exact reverse.
 2. **Multi-predicate property chains:** RDFS cannot compose two distinct predicates into one relationship, such as inferring that a service depending on a component affected by an incident is `ops:impactedBy` that incident.
 3. **Entity identity:** RDFS has no equality primitive (`owl:sameAs`) and no inequality primitive (`owl:differentFrom`), so `ops:payments-gateway` and `ops:billing-api` remain disconnected nodes.
-4. **Mutually exclusive classes and contradictions:** RDFS has no class negation or disjointness. It can never state that two deployment-policy classes, `ops:AutoDeployEligible` and `ops:RequiresHumanApproval`, cannot overlap; outside recognized datatype clashes under D-entailment (such as an ill-typed literal), an RDFS graph cannot express logical contradictions.
+4. **Mutually exclusive classes and contradictions:** RDFS has no class negation or disjointness, so it cannot forbid overlap between `ops:AutoDeployEligible` and `ops:RequiresHumanApproval`. Outside datatype clashes under D-entailment (such as an ill-typed literal), RDFS cannot express contradictions.
 5. **Intensional class definitions:** RDFS supports only **extensional** membership (explicitly asserting instance types or inheriting up `rdfs:subClassOf`). It cannot define a class by logical conditions on its outgoing edges, such as "every component that depends on at least one sensitive store."
 
 ## SKOS taxonomies vs. OWL classes
@@ -134,7 +134,7 @@ Use SKOS for editorial thesauri, facets, and synonym lists. Use OWL classes when
 
 ## OWL 2 and Description Logic
 
-**OWL 2** (Web Ontology Language), defined in the W3C [OWL 2 Structural Specification](https://www.w3.org/TR/owl2-syntax/) and [OWL 2 Direct Semantics](https://www.w3.org/TR/owl2-direct-semantics/), addresses every limit of RDFS by grounding RDF vocabularies in **Description Logic (DL)**, a family of decidable fragments of first-order logic. Description Logic organizes knowledge into three primitives: **classes** (unary predicates denoting sets of individuals, called *concepts* in DL literature), **properties** (binary relations between individuals or between individuals and literals, called *roles*), and **individuals** (named entities).
+**OWL 2** (Web Ontology Language), defined in the W3C [OWL 2 Structural Specification](https://www.w3.org/TR/owl2-syntax/) and [OWL 2 Direct Semantics](https://www.w3.org/TR/owl2-direct-semantics/), removes those RDFS limits by grounding vocabularies in **Description Logic (DL)**, a family of decidable fragments of first-order logic. Description Logic uses three primitives: **classes** (unary predicates denoting sets of individuals, called *concepts*), **properties** (binary relations, called *roles*), and **individuals** (named entities).
 
 ### Extensional vs. intensional definitions
 
@@ -152,8 +152,8 @@ OWL 2 enriches predicates (distinguishing **object properties** linking individu
 - **Transitivity (`owl:TransitiveProperty`):** if *x P y* and *y P z*, then *x P z*. Declaring `ops:dependsOn` transitive closes arbitrary dependency chains automatically.
 - **Inverse properties (`owl:inverseOf`, written *P*⁻):** *x P y* implies *y Q x*. Exposing `ops:dependedOnBy` as the inverse of `ops:dependsOn` answers reverse-impact lookups without storing duplicate edges.
 - **Symmetry (`owl:SymmetricProperty`):** *x P y* implies *y P x* (useful for peer peering links or co-location).
-- **Functionality (`owl:FunctionalProperty`):** each subject has at most one value for *P*. Because of No-UNA, if a functional object property links *x* to both *a* and *b*, OWL 2 infers `a owl:sameAs b` instead of throwing an error, contradicting only when *a* and *b* are proven distinct (via `owl:differentFrom`, disjoint classes, or distinct literal values on a functional datatype property).
-- **Property chains (`owl:propertyChainAxiom`, written *P*₁ ∘ *P*₂ ⊑ *R*):** composes a sequence of distinct predicates into one target predicate. Declaring the chain `ops:dependsOn` followed by `ops:affectedBy` (the inverse of incident-affect edges) as a sub-property of `ops:impactedBy` propagates incidents upstream across every transitive dependency.
+- **Functionality (`owl:FunctionalProperty`):** each subject has at most one value for *P*. Under No-UNA, linking *x* to both *a* and *b* via a functional object property infers `a owl:sameAs b`. A contradiction arises only when axioms prove *a* and *b* distinct (via `owl:differentFrom`, disjoint classes, or distinct literal values on a functional datatype property).
+- **Property chains (`owl:propertyChainAxiom`, written *P*₁ ∘ *P*₂ ⊑ *R*):** composes distinct predicates into one relation. Chaining `ops:dependsOn` with `ops:affectedBy` into `ops:impactedBy` propagates incidents upstream across every dependency.
 
 ### Existential vs. universal restrictions
 
@@ -166,8 +166,8 @@ Description Logic builds anonymous class expressions by restricting what an indi
 
 Under the Open-World Assumption, universal and existential restrictions diverge on missing edges:
 
-1. **Vacuous truth versus missing triples:** within a specific mathematical interpretation where an individual has *zero* `ops:dependsOn` successors, that individual satisfies ∀*dependsOn*.*ApprovedService* vacuously (no counterexample successor exists) and fails ∃*dependsOn*.*ApprovedService* (no witness successor exists). However, merely having no *asserted* triples in an OWL graph entails neither universal satisfaction nor existential failure under OWA, because the ontology still admits models with additional unasserted dependencies. An OWL reasoner entails `∀ops:dependsOn.ops:ApprovedService` when axioms guarantee every possible target belongs to `ops:ApprovedService`, for example via a range axiom (`ops:dependsOn rdfs:range ops:ApprovedService`), or via a closure axiom or max-0 cardinality on a simple (non-transitive) property.
-2. **Propagation versus recognition:** asserting that *x* belongs to ∀*P*.*C* alongside an edge *x P y* forces the reasoner to infer that *y* belongs to *C* (propagating types onto targets). Conversely, seeing three edges from *x* along *P* whose targets all belong to *C* still does *not* prove *x* satisfies ∀*P*.*C* under OWA, because an unknown fourth edge might exist outside the graph.
+1. **Vacuous truth versus missing triples:** inside an interpretation where an individual has zero `ops:dependsOn` edges, it satisfies ∀*dependsOn*.*ApprovedService* vacuously and fails ∃*dependsOn*.*ApprovedService*. In an OWL graph, however, omitting `ops:dependsOn` triples entails neither one, because other models can add unasserted dependencies. Entailing ∀*dependsOn*.*ApprovedService* requires axioms guaranteeing every target is approved, such as `rdfs:range`, a closure axiom, or max-0 cardinality on a simple (non-transitive) property.
+2. **Propagation versus recognition:** asserting that *x* belongs to ∀*P*.*C* beside an edge *x P y* forces the reasoner to infer that *y* belongs to *C*. Seeing three edges from *x* along *P* whose targets all belong to *C* still does *not* prove *x* satisfies ∀*P*.*C* under OWA, because an unknown fourth edge might exist.
 
 > **Check your intuition:** Consider a standalone service with no asserted `ops:dependsOn` triples in an OWL graph. Does the ontology entail membership in `∀ops:dependsOn.ops:ApprovedService`, membership in `∃ops:dependsOn.ops:ApprovedService`, both, or neither?
 >
@@ -237,7 +237,9 @@ flowchart TD
     sensC -->|"fills"| restr
 ```
 
-Writing the approval rule as a one-way subclass inclusion (`∃ops:dependsOn.ops:SensitiveStore ⊑ ops:RequiresHumanApproval`) instead of `owl:equivalentClass` keeps the TBox inside the tractable OWL 2 RL profile, which allows existential restrictions on the left-hand side of subclass axioms and forbids them on the right-hand side or inside equivalence axioms. Nothing in those triples mentions `ops:refund-worker` or `ops:checkout` by name, yet together with `ops-catalog.trig` they logically entail every indirect exposure and flag any conflicting auto-deploy tag. Combining the TBox above with the ABox catalog from Chapter 1 completes the formal model that Chapter 5 feeds into a reasoner.
+Writing the approval rule as a one-way subclass inclusion (`∃ops:dependsOn.ops:SensitiveStore ⊑ ops:RequiresHumanApproval`) keeps the TBox inside the tractable OWL 2 RL profile. OWL 2 RL allows existential restrictions on the left-hand side of subclass axioms and forbids them on the right-hand side or inside `owl:equivalentClass`.
+
+Nothing in these triples mentions `ops:refund-worker` or `ops:checkout` by name, yet together with `ops-catalog.trig` they entail every indirect exposure and flag conflicting auto-deploy tags. Combining this TBox with the Chapter 1 catalog forms the input for Chapter 5's reasoner.
 
 ## In Sparkles
 

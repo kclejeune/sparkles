@@ -4,17 +4,17 @@ description: A first-principles textbook covering RDF 1.2, provenance, SPARQL, R
 
 # The Semantic Web book
 
-Organizations scatter facts about the same entities across relational databases, JSON APIs, spreadsheets, taxonomies, and compliance rules buried in documents or service code. Glue scripts and ETL pipelines work until two systems name the same entity differently, schemas drift, someone asks where a fact came from and when it held, or a domain rule has to be re-implemented across five services.
+Organizations scatter facts about the same entities across databases, JSON APIs, spreadsheets, and service code. Glue scripts hold up until two systems name the same entity differently, schemas drift, provenance goes missing, or one policy rule must be rewritten across five services.
 
-W3C Recommendations and companion community specifications address those failures with a single graph model spanning global identity, statement provenance, graph queries, formal ontologies, and structural validation in one open format.
+W3C Recommendations and companion specifications solve those failures with one open graph model. It covers global identity, statement provenance, graph queries, formal ontologies, and structural validation.
 
 ## Core standards
 
-- **Global identifiers and RDF graphs:** named entities and relationships carry Internationalized Resource Identifiers (IRIs) while anonymous resources use blank nodes, and every fact is a triple `(subject, predicate, object)`. Independent datasets merge by preserving graph names and standardizing blank nodes apart, without central key registries or schema migrations.
-- **Provenance and time with named graphs and RDF 1.2:** named graphs separate ingestion feeds and trust boundaries, while RDF 1.2 triple terms and reifiers attach sources, citations, and validity intervals directly to individual statements.
-- **Graph queries and updates with SPARQL:** pattern matching traverses variable-depth paths, joins across named graphs, handles incomplete records without outer-join boilerplate, and applies updates atomically.
-- **Machine-readable meaning and inference with RDFS and OWL 2:** class hierarchies, transitive properties, aliases, and logical restrictions live as triples beside the data, letting a deterministic reasoner compute entailed facts and checkable proofs instead of duplicating policy logic across services.
-- **Data contracts and validation with SHACL and ShEx:** closed-world shape languages (W3C SHACL and the W3C ShEx Community Group specification) validate required fields, datatypes, and cardinalities; paired with write-time guards, they reject invalid commits.
+- **Global identifiers and RDF graphs:** named entities and relationships use Internationalized Resource Identifiers (IRIs), anonymous resources use blank nodes, and every fact is a triple `(subject, predicate, object)`. Independent datasets merge by keeping graph names and renaming blank nodes apart, with no central key registry or schema migration.
+- **Provenance and time with named graphs and RDF 1.2:** named graphs separate ingestion feeds and trust boundaries. RDF 1.2 triple terms and reifiers attach sources, citations, and validity intervals to individual statements.
+- **Graph queries and updates with SPARQL:** pattern matching walks variable-depth paths, joins across named graphs, handles incomplete records without outer-join boilerplate, and applies updates atomically.
+- **Machine-readable meaning and inference with RDFS and OWL 2:** class hierarchies, transitive properties, aliases, and logical restrictions live as triples beside the data. A deterministic reasoner derives entailed facts and checkable proofs instead of duplicating policy logic in application code.
+- **Data contracts and validation with SHACL and ShEx:** closed-world shape languages (W3C SHACL and the W3C ShEx Community Group specification) check required fields, datatypes, and cardinalities. Paired with write guards, they reject invalid commits.
 
 ```mermaid
 flowchart TD
@@ -29,7 +29,7 @@ flowchart TD
 
 ## Engineering analogies
 
-Each standard maps to a familiar database, type-system, or build construct, with specific points where graph and logic semantics diverge.
+Each standard maps to a familiar database, type-system, or build construct, with clear differences in graph and logic semantics.
 
 | Standard | Familiar equivalent | Shared behavior | Difference |
 |---|---|---|---|
@@ -43,9 +43,11 @@ Each standard maps to a familiar database, type-system, or build construct, with
 
 ## Scope and running example
 
-The seven chapters below form a vendor-neutral, first-principles guide to these specifications, from triples through OWL 2 profiles, SHACL or ShEx validation, and ontology alignment. Each closes with an **In Sparkles** section linking to its feature guide.
+The seven chapters below teach these standards from first principles, from triples through OWL 2 profiles, SHACL and ShEx validation, and ontology alignment. Each chapter ends with an **In Sparkles** section linking to its feature guide.
 
-Chapters 1 through 6 share one small operations scenario of services, data stores, runbooks, incidents, and a telemetry feed linking an external gateway alias to an internal billing API backed by a customer ledger. Snippets use standard W3C syntax; short fragments assume the chapter's prefixes, OWL declarations, loaded graphs, and explicit reasoning graph selection (Sparkles defaults reasoning to the default graph). See [Install](../get-started/install.md) to run examples locally.
+Chapters 1 through 6 share one operations dataset of services, data stores, runbooks, incidents, and a telemetry feed linking an external gateway alias to an internal billing API backed by a customer ledger.
+
+Examples use standard W3C syntax. Short snippets assume the chapter's prefixes, OWL declarations, loaded graphs, and explicit reasoning graph selection (Sparkles reasons over the default graph unless configured otherwise). See [Install](../get-started/install.md) to run examples locally.
 
 ## Chapters
 
@@ -60,4 +62,4 @@ Chapters 1 through 6 share one small operations scenario of services, data store
 | 7. [Ontology alignment](ontology-alignment.md) | Category collisions, BFO, SSSOM and SKOS mappings, locality modules, and version governance. |
 | 8. [Applied use cases](use-cases/README.md) | End-to-end architectures combining graphs, reasoning, validation, and snapshots across five domains. |
 
-[Applied use cases](use-cases/README.md) combines these standards for cited agent memory, document QA with GraphRAG, software operations, biomedical ontologies, and geospatial networks.
+[Applied use cases](use-cases/README.md) applies these standards to cited agent memory, document QA with GraphRAG, software operations, biomedical ontologies, and geospatial networks.
