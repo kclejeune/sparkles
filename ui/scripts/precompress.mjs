@@ -4,9 +4,10 @@
 // A sibling is kept only when it is at least 10% smaller than the asset.
 import { readdir, readFile, writeFile, stat, unlink } from 'node:fs/promises';
 import { join, extname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { brotliCompressSync, gzipSync, constants } from 'node:zlib';
 
-const root = new URL('../build/', import.meta.url).pathname;
+const root = fileURLToPath(new URL('../build/', import.meta.url));
 const COMPRESSIBLE = new Set(['.js', '.css', '.html', '.svg', '.json', '.map', '.txt', '.wasm']);
 const MIN = 1024;
 
