@@ -4,10 +4,18 @@
 set -euo pipefail
 
 volume=${NSC_CACHE_PATH:-/cache}
-if [[ $volume != /* || $volume -ef / ]] || ! mountpoint -q "$volume"; then
+# Only the simulated mount harness supplies an alternate expected path.
+# Require the literal canonical path even in tests, including every ancestor.
+if [[ $volume != "${SPARKLES_CI_TEST_VOLUME:-/cache}" || $volume != /* || $volume -ef / ||
+  ! -d $volume || -L $volume || $(realpath -e -- "$volume") != "$volume" ]] || ! mountpoint -q "$volume"; then
   echo "::notice::No Namespace Cache Volume mounted at $volume. Building locally."
   exit 0
 fi
+
+# Older revisions use sparkles-<scope> without registering. Start cold in
+# a separate generation for every scope. Neither CI trimming nor idle pruning
+# migrates or removes legacy data, even if an old job only reads warm files.
+prefix=$volume/sparkles-v2
 
 # Serialize registration with cleanup. Jobs use the cache across several
 # steps, long after the setup process has released this lock.
@@ -23,12 +31,12 @@ report_usage() {
   df -h "$volume"
 }
 
-# A directory's own mtime misses writes below it on pre-existing volumes.
-# All current jobs also refresh the scope under the lock before using it.
+# Check descendants as well as the scope mtime. All jobs in this generation
+# refresh their scope under the lock before using it.
 # The seven-day window exceeds the longest of these jobs (three hours).
 prune_inactive() {
   local dir parent recent
-  for dir in "$volume"/sparkles-{jvm,node,node-musl,client-server,desktop,python-manylinux,python-musllinux,server-gnu,server-musl}; do
+  for dir in "$prefix"-{jvm,node,node-musl,client-server,desktop,python-manylinux,python-musllinux,server-gnu,server-musl}; do
     [[ -d $dir && ! -L $dir ]] || continue
     recent=$(find "$dir" -xdev -newermt '7 days ago' -print -quit) || continue
     [[ -z $recent ]] || continue
@@ -89,9 +97,9 @@ finish_ci() {
 
 scope=${1:?expected a build scope}
 case "$scope" in
-  ci-cleanup) root=$volume/sparkles-ci ;;
+  ci-cleanup) root=$prefix-ci ;;
   ci | jvm | node | node-musl | client-server | desktop | python-manylinux | python-musllinux | server-gnu | server-musl)
-    root=$volume/sparkles-$scope
+    root=$prefix-$scope
     ;;
   *) exit 2 ;;
 esac
@@ -105,6 +113,15 @@ if [[ $scope == ci-cleanup ]]; then
   report_usage
   exit 0
 fi
+
+# Reject aliases before registering or mounting any part of a multi-mount
+# job. Another scope's cleanup cannot see this job's registration.
+for path in "$root"/{target,desktop-target,wheel,cargo,rustup,mbx,nextest}; do
+  if [[ -L $path ]]; then
+    echo "::warning::Skipping symlinked cache $path"
+    exit 0
+  fi
+done
 
 privileged=()
 if [[ $EUID == 0 ]]; then
@@ -125,8 +142,14 @@ report_usage
 
 # Docker sees bind mounts under the checkout at the same relative paths.
 bind_cache() {
-  mkdir -p "$root/$1" "$2"
-  sudo mount --bind "$root/$1" "$2"
+  local source=$root/$1
+  mkdir -p "$source" "$2"
+  # Every source must still resolve to its own path under the canonical volume.
+  if [[ -L $source || $(realpath -e -- "$source") != "$source" ]]; then
+    echo "::error::Refusing redirected cache bind source $source"
+    exit 1
+  fi
+  sudo mount --bind "$source" "$2"
 }
 
 case "$scope" in

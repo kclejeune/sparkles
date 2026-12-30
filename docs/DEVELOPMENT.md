@@ -1353,20 +1353,25 @@ The action's Rust preset covers Cargo dependencies and build outputs.
 Sparkles also needs separate Rustup and Boxington directories and fixed
 bind mounts for the container builds. Before Rust setup,
 `scripts/ci-rust-volume.sh` places Cargo downloads, Rustup toolchains and
-Boxington objects in separate directories for each build. The Linux CI job
-uses the following paths.
+Boxington objects in separate directories for each build. The script accepts
+only the canonical mount at `/cache` and skips symlinked cache directories.
+The Linux CI job uses the following paths.
 
 | Setting | Volume path |
 |---|---|
-| `CARGO_HOME` | `/cache/sparkles-ci/cargo` |
-| `RUSTUP_HOME` | `/cache/sparkles-ci/rustup` |
-| `MBX_CACHE_DIR` | `/cache/sparkles-ci/mbx` |
-| Checkout `target/` | `/cache/sparkles-ci/target` |
-| Pinned nextest | `/cache/sparkles-ci/nextest/` followed by the version |
+| `CARGO_HOME` | `/cache/sparkles-v2-ci/cargo` |
+| `RUSTUP_HOME` | `/cache/sparkles-v2-ci/rustup` |
+| `MBX_CACHE_DIR` | `/cache/sparkles-v2-ci/mbx` |
+| Checkout `target/` | `/cache/sparkles-v2-ci/target` |
+| Pinned nextest | `/cache/sparkles-v2-ci/nextest/` followed by the version |
 
 After checkout, the job bind-mounts the cached target at its normal path (desktop builds
-also bind `desktop/src-tauri/target` to `/cache/sparkles-desktop/desktop-target` and clear
+also bind `desktop/src-tauri/target` to `/cache/sparkles-v2-desktop/desktop-target` and clear
 old `release/bundle` outputs).
+
+The `sparkles-v2-*` directories start cold. Cleanup leaves the older directories
+intact because older revisions can use them without registering. Reclaim that
+space only when the volume is offline and no older job can still use it.
 
 Linux Rust CI reports volume usage before and after the build. At setup it removes
 plain build outputs, downloads and toolchains from other Rust jobs whose caches

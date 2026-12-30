@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -294,8 +295,10 @@ class RunnerPolicy(unittest.TestCase):
         esac"""
         # Exercise both sides of the real size checks without allocating GiBs.
         du = '''path=${!#}
-        if [[ $2 == -BG && ( -f $path/oversized || -f $path/debug/incremental/oversized ) ]]; then
-          printf '25G\\t%s\\n' "$path"
+        size=$path/size-gib
+        [[ -f $size ]] || size=$path/debug/incremental/size-gib
+        if [[ $2 == -BG && -f $size ]]; then
+          printf '%sG\\t%s\\n' "$(< "$size")" "$path"
         else
           exec "$REAL_DU" "$@"
         fi'''
@@ -306,7 +309,8 @@ class RunnerPolicy(unittest.TestCase):
             tool.chmod(0o755)
         for path in ("env", "path", "calls"):
             (root / path).write_text("")
-        env = dict(os.environ, NSC_CACHE_PATH=str(root), PATH=f"{root}:{os.environ['PATH']}",
+        env = dict(os.environ, NSC_CACHE_PATH=str(root), SPARKLES_CI_TEST_VOLUME=str(root),
+                   PATH=f"{root}:{os.environ['PATH']}",
                    REAL_DU=shutil.which("du"), GITHUB_ENV=str(root / "env"), GITHUB_PATH=str(root / "path"))
         result = subprocess.run(["bash", ROOT / "scripts/ci-rust-volume.sh", scope], cwd=root, env=env | extra,
                                 check=True, capture_output=True, text=True, timeout=10)
@@ -319,26 +323,108 @@ class RunnerPolicy(unittest.TestCase):
             return values, calls
 
     @staticmethod
-    def age_tree(root):
+    def age_tree(root, days=8):
+        timestamp = time.time() - days * 86400
         for path in [root, *root.rglob("*")]:
-            os.utime(path, (1, 1), follow_symlinks=False)
+            os.utime(path, (timestamp, timestamp), follow_symlinks=False)
+
+    def test_production_rejects_other_mounts_and_tests_reject_volume_aliases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            alias = root / "alias"
+            alias.symlink_to(root)
+            nested = alias / "volume"
+            nested.mkdir()
+            for volume, allowed in ((directory, ""), (str(alias), str(alias)), (str(nested), str(nested))):
+                with self.subTest(volume=volume):
+                    values, calls, _ = self.run_volume(root, "ci", NSC_CACHE_PATH=volume,
+                                                       SPARKLES_CI_TEST_VOLUME=allowed)
+                    self.assertEqual((values, calls), ({}, []))
+                    self.assertEqual(list(Path(volume).glob("sparkles-*")), [])
+
+    def test_refuses_bind_sources_linked_to_another_scope(self):
+        for scope, source in (("jvm", "target"), ("python-manylinux", "wheel"), ("desktop", "desktop-target")):
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                other = root / "sparkles-v2-node/target"
+                other.mkdir(parents=True)
+                cache = root / f"sparkles-v2-{scope}"
+                cache.mkdir()
+                (cache / source).symlink_to(other)
+                values, calls, _ = self.run_volume(root, scope)
+                self.assertEqual((values, calls), ({}, []))
+
+    def test_unregistered_legacy_jobs_keep_their_targets_and_downloads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # An old checkout may be reading a warm cache without changing its mtime.
+            legacy = ["sparkles-ci/target", "sparkles-ci/cargo/registry", "sparkles-ci/cargo/git",
+                      "sparkles-jvm/target", "sparkles-jvm/cargo"]
+            for name in legacy:
+                (root / name).mkdir(parents=True)
+                (root / name / "size-gib").write_text("25")
+            self.age_tree(root)
+            job, calls, _ = self.run_volume(root, "ci")
+            cache = Path(job["SPARKLES_NVME"])
+            self.assertEqual(calls, [f"mount --bind {cache}/target target"])
+            self.assertEqual(job["CARGO_HOME"], str(cache / "cargo"))
+            self.run_volume(root, "ci-cleanup", **job)
+            for name in legacy:
+                self.assertTrue((root / name / "size-gib").exists(), name)
+
+    def test_seven_day_retention(self):
+        for days in (6, 8):
+            with self.subTest(days=days), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                target = root / "sparkles-v2-jvm/target"
+                target.mkdir(parents=True)
+                self.age_tree(root, days)
+                self.run_volume(root, "ci")
+                self.assertEqual(target.exists(), days == 6)
+
+    def test_ci_size_limits_and_post_cleanup_usage(self):
+        for registry, git, target_size in ((4, 5, 24), (5, 4, 25)):
+            downloads = {"registry": registry, "git": git}
+            with self.subTest(downloads=downloads, target=target_size), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                job, _, _ = self.run_volume(root, "ci")
+                cache = Path(job["SPARKLES_NVME"])
+                target = cache / "target"
+                (target / "size-gib").write_text(str(target_size))
+                (target / "debug/incremental").mkdir(parents=True)
+                for name, size in downloads.items():
+                    path = cache / "cargo" / name
+                    path.mkdir()
+                    (path / "size-gib").write_text(str(size))
+                _, _, output = self.run_volume(root, "ci-cleanup", **job)
+                self.assertTrue(target.is_dir())
+                self.assertEqual((target / "size-gib").exists(), target_size == 24)
+                self.assertEqual((target / "debug/incremental").exists(), target_size == 24)
+                sizes, report = output.split("Namespace Rust cache volume usage\n")
+                self.assertIn(f"{target_size}G\t{target}\n", sizes)
+                for name, size in downloads.items():
+                    path = cache / "cargo" / name
+                    self.assertEqual(path.exists(), size == 4)
+                    self.assertEqual((path / "size-gib").exists(), size == 4)
+                    self.assertIn(f"{size}G\t{path}\n", sizes)
+                self.assertIn(f"\t{root}\n", report)
 
     def test_prunes_only_inactive_plain_caches_and_reports_usage(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            stale = ["sparkles-jvm/target", "sparkles-jvm/release-jvm-gnu-old/rustup",
-                     "sparkles-python-manylinux/wheel/cargo", "sparkles-desktop/desktop-target"]
-            keep = ["sparkles-ci/target", "sparkles-jvm/mbx/targets/lease",
-                    "sparkles-jvm/release-jvm-gnu-old/mbx/targets/lease",
-                    "sparkles-python-manylinux/wheel/mbx/targets/lease",
-                    "sparkles-node/target", "sparkles-unknown/target", "other/target"]
+            stale = ["sparkles-v2-jvm/target", "sparkles-v2-jvm/release-jvm-gnu-old/rustup",
+                     "sparkles-v2-python-manylinux/wheel/cargo", "sparkles-v2-desktop/desktop-target"]
+            keep = ["sparkles-v2-ci/target", "sparkles-v2-jvm/mbx/targets/lease",
+                    "sparkles-v2-jvm/release-jvm-gnu-old/mbx/targets/lease",
+                    "sparkles-v2-python-manylinux/wheel/mbx/targets/lease",
+                    "sparkles-v2-node/target", "sparkles-v2-unknown/target", "other/target"]
             for path in stale + keep:
                 (root / path).mkdir(parents=True)
-            (root / "sparkles-node-musl").symlink_to(root / "other")
-            (root / "sparkles-jvm/release-link").symlink_to(root / "other")
+            (root / "sparkles-v2-node-musl").symlink_to(root / "other")
+            (root / "sparkles-v2-jvm/release-link").symlink_to(root / "other")
             self.age_tree(root)
-            # Legacy jobs may have updated a descendant only.
-            (root / "sparkles-node/target").touch()
+            # A recent write below an old scope also counts as activity.
+            (root / "sparkles-v2-node/target").touch()
             _, _, output = self.run_volume(root, "ci")
             for path in stale:
                 self.assertFalse((root / path).exists(), path)
@@ -350,7 +436,7 @@ class RunnerPolicy(unittest.TestCase):
     def test_opt_in_registration_protects_a_warm_target_without_writes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            target = root / "sparkles-jvm/target"
+            target = root / "sparkles-v2-jvm/target"
             target.mkdir(parents=True)
             self.age_tree(root)
             self.run_volume(root, "jvm")
@@ -362,11 +448,11 @@ class RunnerPolicy(unittest.TestCase):
             root = Path(directory)
             first, _, _ = self.run_volume(root, "ci")
             second, _, _ = self.run_volume(root, "ci")
-            cache = root / "sparkles-ci"
+            cache = Path(first["SPARKLES_NVME"])
             for name in ("target/debug/incremental", "cargo/registry", "mbx/targets", "cargo/bin"):
                 path = cache / name
                 path.mkdir(parents=True, exist_ok=True)
-                (path / "oversized").touch()
+                (path / "size-gib").write_text("25")
             (cache / "target/debug/deps").mkdir()
             (cache / "cargo/git").mkdir()
             self.run_volume(root, "ci-cleanup", **first)
@@ -375,7 +461,7 @@ class RunnerPolicy(unittest.TestCase):
             self.run_volume(root, "ci-cleanup", **second)
             self.assertFalse((cache / "target/debug/incremental").exists())
             self.assertFalse((cache / "cargo/registry").exists())
-            for name in ("target/debug/deps", "cargo/git", "mbx/targets/oversized", "cargo/bin/oversized"):
+            for name in ("target/debug/deps", "cargo/git", "mbx/targets/size-gib", "cargo/bin/size-gib"):
                 self.assertTrue((cache / name).exists(), name)
 
     def test_cancelled_job_expires_and_cleanup_keeps_mount_and_symlink_destinations(self):
@@ -384,23 +470,23 @@ class RunnerPolicy(unittest.TestCase):
             cancelled, _, _ = self.run_volume(root, "ci")
             os.utime(cancelled["SPARKLES_CI_VOLUME_JOB"], (1, 1))
             active, _, _ = self.run_volume(root, "ci")
-            cache = root / "sparkles-ci"
-            (cache / "target/oversized").touch()
+            cache = Path(active["SPARKLES_NVME"])
+            (cache / "target/size-gib").write_text("25")
             (cache / "mbx/incremental").mkdir()
             (cache / "target/debug").symlink_to(cache / "mbx")
             (cache / "cargo/git").symlink_to(cache / "mbx")
-            (cache / "mbx/oversized").touch()
+            (cache / "mbx/size-gib").write_text("25")
             self.run_volume(root, "ci-cleanup", **active)
             self.assertEqual(list((cache / "target").iterdir()), [])
             self.assertTrue((cache / "mbx/incremental").is_dir())
-            self.assertTrue((cache / "mbx/oversized").exists())
+            self.assertTrue((cache / "mbx/size-gib").exists())
             self.assertTrue((cache / "cargo/git").is_symlink())
 
     def test_host_targets_and_toolchains_share_only_their_job_volume(self):
         for scope in ("ci", "jvm", "node", "client-server", "server-gnu", "desktop"):
             values, calls = self.setup_volume(scope)
             base = values["SPARKLES_NVME"]
-            self.assertTrue(base.endswith(f"/sparkles-{scope}"))
+            self.assertTrue(base.endswith(f"/sparkles-v2-{scope}"))
             for var, leaf in (("RUSTUP_HOME", "rustup"), ("CARGO_HOME", "cargo"), ("MBX_CACHE_DIR", "mbx")):
                 self.assertEqual(values[var], f"{base}/{leaf}")
             if scope == "server-gnu":
@@ -447,4 +533,4 @@ class RunnerPolicy(unittest.TestCase):
             target = re.search(r"--target-dir ([\w./-]+)", command).group(1)
             mounts = {Path(workdir, dest): src for _, _, src, dest in map(str.split, calls)}
             self.assertEqual(mounts[Path(workdir, target)], f"{values['SPARKLES_NVME']}/target")
-            self.assertTrue(values["SPARKLES_NVME"].endswith(f"/sparkles-{scope}"))
+            self.assertTrue(values["SPARKLES_NVME"].endswith(f"/sparkles-v2-{scope}"))
