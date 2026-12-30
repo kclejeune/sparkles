@@ -4,9 +4,16 @@
   "version": "0.1.0",
   "scripts": {
     "dev": "tauri dev --no-dev-server",
-    "build": "tauri build"
+    "build": "tauri build",
+    "test": "node --test tests/initialize.test.mjs tests/initialize.property.test.mjs"
   },
   "devDependencies": {
+    "@anomaly/tear": "0.4.0",
     "@tauri-apps/cli": "^2.10.0"
+  },
+  "pnpm": {
+    "ignoredOptionalDependencies": [
+      "@anomaly/tear-cli-*"
+    ]
   }
 }

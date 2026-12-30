@@ -53,7 +53,7 @@ jobs:
           cache-links: false
       - run: pnpm -C ui install --frozen-lockfile
       - run: pnpm -C desktop install --frozen-lockfile
-      - run: node --test desktop/tests/initialize.test.mjs
+      - run: node --test desktop/tests/initialize.test.mjs desktop/tests/initialize.property.test.mjs
       - name: Build the visual query builder and formatter
         # mise-action installs wasm-bindgen without activating it because it is
         # pinned on ui:wasm rather than in [tools].
@@ -151,7 +151,7 @@ jobs:
           empty-volume-fallback: false
       - run: pnpm -C ui install --frozen-lockfile
       - run: pnpm -C desktop install --frozen-lockfile
-      - run: node --test desktop/tests/initialize.test.mjs
+      - run: node --test desktop/tests/initialize.test.mjs desktop/tests/initialize.property.test.mjs
       - name: Build the visual query builder and formatter
         # mise-action installs wasm-bindgen without activating it because it is
         # pinned on ui:wasm rather than in [tools]. Git Bash runs the script on

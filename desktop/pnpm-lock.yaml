@@ -8,11 +8,42 @@ importers:
 
   .:
     devDependencies:
+      '@anomaly/tear':
+        specifier: 0.4.0
+        version: 0.4.0
       '@tauri-apps/cli':
         specifier: ^2.10.0
         version: 2.13.1
 
 packages:
+
+  '@anomaly/tear@0.4.0':
+    resolution: {integrity: sha512-qn9IZvQZnnf76S7FkC0sp9VvFrze9fDb5KbexRCrid4tB4SDkvkgB5yMZdxY9A6j3rLARLb2cJ0HBzCr3b2Y/w==}
+    engines: {node: '>=18'}
+    hasBin: true
+    peerDependencies:
+      '@jest/globals': '>=29.0.0'
+      effect: ^4.0.0
+      jest: '>=29.0.0'
+      jest-environment-node: '>=29.0.0'
+      jest-runner: '>=29.0.0'
+      typescript: '>=5.0.0'
+      vitest: '>=1.0.0'
+    peerDependenciesMeta:
+      '@jest/globals':
+        optional: true
+      effect:
+        optional: true
+      jest:
+        optional: true
+      jest-environment-node:
+        optional: true
+      jest-runner:
+        optional: true
+      typescript:
+        optional: true
+      vitest:
+        optional: true
 
   '@tauri-apps/cli-darwin-arm64@2.13.1':
     resolution: {integrity: sha512-tO1ccskWjKL93g2o4Qw6NxWQ8zV9EnVMzhjmGQ5neW/H7++sZxYIac3ZhHEVyMtxTrmWZVh+oH+m1xYFDrY7sg==}
@@ -90,7 +121,12 @@ packages:
     engines: {node: '>= 10'}
     hasBin: true
 
+ignoredOptionalDependencies:
+  - '@anomaly/tear-cli-*'
+
 snapshots:
+
+  '@anomaly/tear@0.4.0': {}
 
   '@tauri-apps/cli-darwin-arm64@2.13.1':
     optional: true
