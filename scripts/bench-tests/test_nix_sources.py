@@ -14,6 +14,19 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class NixWorkflowTests(unittest.TestCase):
+    def test_release_warmer_excludes_only_non_build_inputs(self):
+        workflow = (ROOT / ".github/workflows/nix.yml").read_text()
+        paths = workflow.split("    paths:", 1)[1].split("  workflow_dispatch:", 1)[0]
+        for root, exclusions in {
+            "crates": ["*/tests/**", "*/benches/**", "*/examples/**", "*/fuzz/**", "*/README.md"],
+            "ui": ["README.md", "tests/**", "**/*.test.ts", "**/playwright.config.ts",
+                   "**/playwright.*.config.ts", "src/lib/wasm/**"],
+        }.items():
+            included = paths.index(f"'{root}/**'")
+            for pattern in exclusions:
+                self.assertGreater(paths.index(f"'!{root}/{pattern}'"), included)
+        self.assertNotIn("!crates/*/src/", paths)
+
     def test_nimbus_token_requires_exact_repository_and_ref(self):
         workflow = (ROOT / ".github/workflows/nix.yml").read_text()
         self.assertEqual(workflow.count("secrets.NIMBUS_AUTH_TOKEN"), 1)

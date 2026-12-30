@@ -84,7 +84,7 @@ class BindingWorkflows(unittest.TestCase):
         self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'",
                       job.split("actions/cache/save")[1])
 
-    def test_server_key_reuses_js_edits_but_detects_renames_and_toolchain_changes(self):
+    def test_server_key_reuses_js_and_prose_edits_but_detects_inputs_and_renames(self):
         command = NODE.split("id: inputs\n", 1)[1].split("run: |\n", 1)[1].split("      - uses:", 1)[0]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -97,7 +97,7 @@ class BindingWorkflows(unittest.TestCase):
                 subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
 
             def key():
-                git("add", "crates", "js")
+                git("add", "crates", "js", "docs", "README.md")
                 git("commit", "--allow-empty", "-m", "fixture")
                 subprocess.run(["bash", "-euo", "pipefail", "-c", textwrap.dedent(command)],
                                cwd=root, env=env, check=True)
@@ -106,12 +106,20 @@ class BindingWorkflows(unittest.TestCase):
             git("init")
             (root / "crates").mkdir()
             (root / "js").mkdir()
+            (root / "docs").mkdir()
+            (root / "README.md").touch()
             (root / "crates/lib.rs").write_text("a")
             initial = key()
             (root / "js/client.ts").write_text("b")
             self.assertEqual(key(), initial)
+            (root / "docs/USAGE.md").write_text("usage")
+            (root / "README.md").write_text("readme")
+            self.assertEqual(key(), initial)
+            (root / "docs/openapi.json").write_text("{}")
+            api = key()
+            self.assertNotEqual(api, initial)
             (root / "crates/lib.rs").rename(root / "crates/main.rs")
             renamed = key()
-            self.assertNotEqual(renamed, initial)
+            self.assertNotEqual(renamed, api)
             (root / "rustc").write_text("#!/bin/sh\necho newer\n")
             self.assertNotEqual(key(), renamed)

@@ -294,11 +294,12 @@ jobs:
         id: inputs
         shell: bash
         run: |
-          # Exclude only the JavaScript workspace. Git tree IDs cover file names,
+          # Omit JS and prose but retain the API inputs. Git tree IDs cover names,
           # contents, modes and deletions. Include runner ABI and compiler identity.
           digest=$(
             {
-              git ls-tree HEAD | awk -F '\t' '$2 != "js"'
+              git ls-tree HEAD | awk -F '\t' '$2 !~ /^(js|docs|(README|CONTRIBUTING|AGENTS|CLAUDE|CHANGELOG)\.md)$/'
+              git ls-tree HEAD -- docs/API.md docs/openapi.json docs/api-compatibility.toml docs/api-breaks.toml docs/schemas
               rustc -vV
               ldd --version
               printf '%s\n' "${ImageOS:-}" "${RUSTFLAGS:-}" "${CARGO_ENCODED_RUSTFLAGS:-}"
@@ -328,7 +329,7 @@ jobs:
       - name: Build the standalone default-feature server on a cache miss
         if: steps.server.outputs.cache-hit != 'true'
         env:
-          # The test fixture can be shared across commits that only change js/.
+          # The test fixture can be shared across JS and documentation edits.
           SPARKLES_BUILD_COMMIT: unknown
         run: |
           mbx build --locked -p sparkles-server --bin sparkles

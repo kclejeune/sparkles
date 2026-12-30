@@ -1149,8 +1149,8 @@ file elsewhere. The job removes its own swap on exit.
 - **Binding workflows:** `python-wheels.yml`, `node-packages.yml`, and `jvm-bindings.yml`
   run dev-profile Linux x86_64 checks on pushes/PRs touching each binding or its crates
   (excluding tests/benches/examples), plus the JVM compatibility matrix on PRs. The Node
-  remote-client job reuses a cached `main` server binary when only `js/` changes; release
-  tags and manual runs build and test all platforms in release mode, with per-job timeouts.
+  remote-client job reuses a cached `main` server binary across JavaScript and prose edits.
+  Release tags and manual runs build and test all platforms in release mode, with per-job timeouts.
 
 Jena 6 removed the query builder's initial-binding API. Its compatibility run skips
 that API's test, and the Jena 5 run keeps it. The remaining small-query tests run on both

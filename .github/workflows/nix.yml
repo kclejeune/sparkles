@@ -14,9 +14,22 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
+      # The release layers in nix/sources.nix use manifests, src and runtime assets.
       - 'crates/**'
+      - '!crates/*/tests/**'
+      - '!crates/*/benches/**'
+      - '!crates/*/examples/**'
+      - '!crates/*/fuzz/**'
+      - '!crates/*/README.md'
       - 'vendor/**'
+      # Match nix/ui.nix. Manual builds still cover the broader check set.
       - 'ui/**'
+      - '!ui/README.md'
+      - '!ui/tests/**'
+      - '!ui/**/*.test.ts'
+      - '!ui/**/playwright.config.ts'
+      - '!ui/**/playwright.*.config.ts'
+      - '!ui/src/lib/wasm/**'
       - 'scripts/build-fmt-wasm.sh'
       - 'THIRD_PARTY_LICENSES.md'
   workflow_dispatch:
