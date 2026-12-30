@@ -95,9 +95,19 @@ class MergeServer extends SimServer {
 }
 
 let server = new MergeServer();
+let activeFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> = (
+  input,
+  init,
+) => server.fetch(input instanceof Request ? input.url : String(input), init);
+const bindFetch = (target: SimServer) => {
+  activeFetch = (input, init) =>
+    target.fetch(input instanceof Request ? input.url : String(input), init);
+};
 beforeAll(async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
-  vi.stubGlobal('fetch', (path: string, init?: RequestInit) => server.fetch(path, init));
+  vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+    activeFetch(input, init),
+  );
   const first = auth.ensure();
   await settle(server);
   server.answerRead();
@@ -121,6 +131,7 @@ async function reviewed() {
 }
 async function open() {
   server = new MergeServer();
+  bindFetch(server);
   toasts.items = [];
   visited.length = 0;
   location.url = compare('dev');
@@ -403,10 +414,58 @@ type ClickSnapshot = {
   onConflict: RuleChoice;
   cellTakes: Map<string, TakeChoice | null>;
   message: string;
+  mustRenew: boolean;
   renewShown: boolean;
   reviewed: boolean;
   openCount: number;
 };
+
+type PreviewRecord = {
+  id: number;
+  caller: string;
+  source: string;
+  target: string;
+  sSeq: number;
+  tSeq: number;
+  ok: boolean;
+};
+
+type DryRunRecord = {
+  id: number;
+  caller: string;
+  source: string;
+  target: string;
+  sSeq: number;
+  tSeq: number;
+  ok: boolean;
+  truncated: boolean;
+  hidden: number;
+};
+
+type PendingMerge = {
+  id: number;
+  source: string;
+  target: string;
+  caller: string;
+  expectedHref: string;
+  invalidated: boolean;
+  delivered: boolean;
+  redirected: boolean;
+};
+
+const datasetLevels = (grant: Grant) =>
+  grant === 'server-admin' || grant === 'admin'
+    ? 'read,write,admin'
+    : grant === 'write'
+      ? 'read,write'
+      : grant === 'read'
+        ? 'read'
+        : '';
+
+const expectedDatasetHref = (target: string) =>
+  target === 'main'
+    ? '/ui/datasets/wiki'
+    : `/ui/datasets/wiki?branch=${encodeURIComponent(target)}`;
 
 const resolveCellFromRequest = (
   cell: ConflictCell,
@@ -451,16 +510,21 @@ class LifecycleServer extends SimServer {
   staleRefusals = 0;
   /** Snapshot captured when the user clicked Merge, used to validate the submitted payload. */
   pendingClick: ClickSnapshot | null = null;
-  /** View identity while the last merge started; late completions may only redirect this view. */
-  mergeOrigin: { mounted: boolean; source: string; target: string; caller: string } | null = null;
-  /** Latest heads returned by a preview for each `(caller, source, target)`. */
-  publishedPreviews: {
-    caller: string;
-    source: string;
-    target: string;
-    sSeq: number;
-    tSeq: number;
-  }[] = [];
+  /** Individual merge requests submitted during the run, tracked independently across switches. */
+  mergeSeq = 0;
+  pendingMerges: PendingMerge[] = [];
+  private nextMergeMeta: PendingMerge | null = null;
+  /** Preview requests and delivered responses ordered by request generation. */
+  previewSeq = 0;
+  deliveredPreviews: PreviewRecord[] = [];
+  private nextPreviewMeta: Omit<PreviewRecord, 'ok'> | null = null;
+  reorderedSamePairPreviews = 0;
+  /** Dry-run requests and delivered responses used to verify unseen-change review requirements. */
+  dryRunSeq = 0;
+  deliveredDryRuns: DryRunRecord[] = [];
+  private nextDryMeta: Omit<DryRunRecord, 'ok'> | null = null;
+  /** Active non-aborted branch-grant reads in flight. */
+  private pendingBranchReads: { branch: string; signal: AbortSignal | null | undefined }[] = [];
 
   constructor() {
     super(['wiki']);
@@ -468,22 +532,93 @@ class LifecycleServer extends SimServer {
     this.fetch = async (path: string, init: RequestInit = {}): Promise<Response> => {
       const url = new URL(path, 'http://localhost');
       const branch = url.pathname === '/api/v1/auth/me' ? url.searchParams.get('branch') : null;
-      const res = await baseFetch(path, init);
-      if (branch && res.ok) {
-        const who = (await res.clone().json()) as {
-          principal?: { kind?: string; name?: string };
-          server?: string[];
-          datasets?: Record<string, Grant>;
-        };
-        const caller =
-          who.principal?.kind === 'user' ? (who.principal.name ?? 'anonymous') : 'anonymous';
-        const grant: Grant = who.server?.includes('server-admin')
-          ? 'server-admin'
-          : (who.datasets?.wiki ?? 'none');
-        this.deliveredBranches[branch] = { caller, grant };
+      const signal = init.signal;
+      const branchEntry = branch ? { branch, signal } : null;
+      if (branchEntry) this.pendingBranchReads.push(branchEntry);
+      // SimServer.fetch invokes answer() synchronously before its first await.
+      this.takeMeta();
+      const responsePromise = baseFetch(path, init);
+      const { preview: previewMeta, dry: dryMeta, merge: mergeMeta } = this.takeMeta();
+      try {
+        const res = await responsePromise;
+        if (branch && res.ok && !signal?.aborted) {
+          const who = (await res.clone().json()) as {
+            branch?: string;
+            principal?: { kind?: string; name?: string };
+            server?: string[];
+            datasets?: Record<string, Grant>;
+          };
+          if (!signal?.aborted && who.branch === branch) {
+            const caller =
+              who.principal?.kind === 'user' ? (who.principal.name ?? 'anonymous') : 'anonymous';
+            const grant: Grant = who.server?.includes('server-admin')
+              ? 'server-admin'
+              : (who.datasets?.wiki ?? 'none');
+            this.deliveredBranches[branch] = { caller, grant };
+          }
+        }
+        if (previewMeta) {
+          const hadNewer = this.deliveredPreviews.some(
+            (d) =>
+              d.caller === previewMeta.caller &&
+              d.source === previewMeta.source &&
+              d.target === previewMeta.target &&
+              d.id > previewMeta.id &&
+              (d.sSeq !== previewMeta.sSeq || d.tSeq !== previewMeta.tSeq || d.ok !== res.ok),
+          );
+          if (hadNewer) this.reorderedSamePairPreviews++;
+          this.deliveredPreviews.push({ ...previewMeta, ok: res.ok });
+        }
+        if (dryMeta) {
+          this.deliveredDryRuns.push({ ...dryMeta, ok: res.ok });
+        }
+        if (mergeMeta && res.ok) {
+          mergeMeta.delivered = true;
+        }
+        return res;
+      } finally {
+        if (branchEntry) {
+          const idx = this.pendingBranchReads.indexOf(branchEntry);
+          if (idx >= 0) this.pendingBranchReads.splice(idx, 1);
+        }
       }
-      return res;
     };
+  }
+
+  private takeMeta() {
+    const out = {
+      preview: this.nextPreviewMeta,
+      dry: this.nextDryMeta,
+      merge: this.nextMergeMeta,
+    };
+    this.nextPreviewMeta = null;
+    this.nextDryMeta = null;
+    this.nextMergeMeta = null;
+    return out;
+  }
+
+  invalidatePendingMerges() {
+    for (const m of this.pendingMerges) m.invalidated = true;
+  }
+
+  latestDryRun(
+    caller: string,
+    source: string,
+    target: string,
+    sSeq: number,
+    tSeq: number,
+  ): DryRunRecord | null {
+    return this.deliveredDryRuns
+      .filter(
+        (d) =>
+          d.ok &&
+          d.caller === caller &&
+          d.source === source &&
+          d.target === target &&
+          d.sSeq === sSeq &&
+          d.tSeq === tSeq,
+      )
+      .reduce<DryRunRecord | null>((best, cur) => (!best || cur.id > best.id ? cur : best), null);
   }
 
   private branchCaller(branch: string) {
@@ -502,10 +637,10 @@ class LifecycleServer extends SimServer {
     return { ...this.confirmed, grant };
   }
 
-  private branchReadPending(branch: string): boolean {
+  branchReadPending(branch: string): boolean {
     if (branch === 'main') return false;
-    return this.waiting.some(
-      (w) => w.path === '/api/v1/auth/me' && w.url.searchParams.get('branch') === branch,
+    return this.pendingBranchReads.some(
+      (entry) => entry.branch === branch && !entry.signal?.aborted,
     );
   }
 
@@ -579,6 +714,26 @@ class LifecycleServer extends SimServer {
         return reply({ error: 'head moved', code: 'head-moved' }, 409);
       }
       const totalChanges = mode === 'unseen' ? 4 : 1;
+      const truncated = mode === 'unseen';
+      const quads = [
+        {
+          op: '+',
+          graph: null,
+          subject: '<urn:diff>',
+          predicate: '<urn:p>',
+          object: JSON.stringify(`${by}:${source}@${sSeq}->${target}@${tSeq}`),
+        },
+      ];
+      this.nextDryMeta = {
+        id: ++this.dryRunSeq,
+        caller: by,
+        source,
+        target,
+        sSeq,
+        tSeq,
+        truncated,
+        hidden: Math.max(0, totalChanges - quads.length),
+      };
       return reply({
         dryRun: true,
         wouldCommit: true,
@@ -587,23 +742,22 @@ class LifecycleServer extends SimServer {
         changes: {
           total: totalChanges,
           limit: sent.changes,
-          truncated: mode === 'unseen',
-          quads: [
-            {
-              op: '+',
-              graph: null,
-              subject: '<urn:diff>',
-              predicate: '<urn:p>',
-              object: JSON.stringify(`${by}:${source}@${sSeq}->${target}@${tSeq}`),
-            },
-          ],
+          truncated,
+          quads,
         },
         merge: outcome,
       });
     }
 
     if (sent.dryRun) {
-      this.publishedPreviews.push({ caller: by, source, target, sSeq, tSeq });
+      this.nextPreviewMeta = {
+        id: ++this.previewSeq,
+        caller: by,
+        source,
+        target,
+        sSeq,
+        tSeq,
+      };
       return reply(outcome);
     }
 
@@ -641,7 +795,9 @@ class LifecycleServer extends SimServer {
         this.faults.push(
           `merge message ${JSON.stringify(sent.message)} != ${JSON.stringify(snap.message.trim())}`,
         );
-      if (snap.renewShown && !snap.reviewed)
+      if (snap.mustRenew && !snap.renewShown)
+        this.faults.push('merge sent without review confirmation checkbox when renewal required');
+      if ((snap.renewShown || snap.mustRenew) && !snap.reviewed)
         this.faults.push('merge sent while review confirmation checkbox was unchecked');
       if (snap.openCount > 0 && snap.onConflict === 'fail')
         this.faults.push('merge sent with open conflicts');
@@ -683,6 +839,18 @@ class LifecycleServer extends SimServer {
     }
 
     this.heads[target] = tSeq + 1;
+    const mergeEntry: PendingMerge = {
+      id: ++this.mergeSeq,
+      source,
+      target,
+      caller: by,
+      expectedHref: expectedDatasetHref(target),
+      invalidated: false,
+      delivered: false,
+      redirected: false,
+    };
+    this.pendingMerges.push(mergeEntry);
+    this.nextMergeMeta = mergeEntry;
     return reply({
       ...outcome,
       merged: true,
@@ -723,6 +891,11 @@ const onConflictSelect = () =>
 
 const messageInput = () => document.querySelector<HTMLInputElement>('.message input');
 
+const reasoningCheckbox = () =>
+  [...document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].find((i) =>
+    i.parentElement?.textContent?.includes('Include reasoning changes'),
+  );
+
 const readCellTakes = (source: string, target: string) => {
   const out = new Map<string, TakeChoice | null>();
   const cells = conflictCellsOf(source, target);
@@ -758,6 +931,7 @@ type MergeAction =
   | SimAction
   | { do: 'switch'; source: SourceBranch; target: TargetBranch }
   | { do: 'refresh' }
+  | { do: 'racePreview' }
   | { do: 'move'; branch: SourceBranch | TargetBranch }
   | { do: 'branchGrant'; branch: 'dev' | 'other' | 'live'; grant: Grant | null }
   | { do: 'cellTake'; cellIdx: number; takeIdx: number }
@@ -768,6 +942,7 @@ type MergeAction =
   | { do: 'message' }
   | { do: 'confirmReview' }
   | { do: 'completeReview'; takeIdx: number }
+  | { do: 'reviewAndMerge'; takeIdx: number; ruleNth: number }
   | { do: 'merge' }
   | { do: 'unmount' };
 
@@ -783,6 +958,7 @@ const mergeActions = gen.array(
       }),
     ],
     [2, gen.constant({ do: 'refresh' })],
+    [6, gen.constant({ do: 'racePreview' })],
     [
       3,
       gen.record({
@@ -820,15 +996,23 @@ const mergeActions = gen.array(
     [3, gen.constant({ do: 'message' })],
     [7, gen.constant({ do: 'confirmReview' })],
     [10, gen.record({ do: gen.constant('completeReview'), takeIdx: gen.int(0, 3) })],
+    [
+      8,
+      gen.record({
+        do: gen.constant('reviewAndMerge'),
+        takeIdx: gen.int(0, 3),
+        ruleNth: gen.int(1, 3),
+      }),
+    ],
     [10, gen.constant({ do: 'merge' })],
     [1, gen.record({ do: gen.constant('unmount') })],
   ] as [number, ReturnType<typeof gen.constant<MergeAction>>][]),
   { minLength: 1, maxLength: 48 },
 );
 
-async function openLifecycle() {
+async function openLifecycle(onCollected?: (label: string) => void) {
   const ls = new LifecycleServer();
-  server = ls;
+  bindFetch(ls);
   toasts.items = [];
   visited.length = 0;
   location.url = compare('dev', 'main');
@@ -840,25 +1024,55 @@ async function openLifecycle() {
   onGoto = (to: string) => {
     // a refused or signed-out session opens the sign-in page
     if (to.startsWith('/ui/login')) return;
-    const origin = ls.mergeOrigin;
     const src = location.url.searchParams.get('source') ?? '';
     const dst = location.url.searchParams.get('target') ?? 'main';
-    if (!mounted) ls.faults.push(`navigated to ${to} after unmount`);
-    else if (!origin) ls.faults.push(`navigated to ${to} with no merge origin`);
-    else if (origin.source !== src || origin.target !== dst)
-      ls.faults.push(`late merge for ${origin.source}->${origin.target} redirected ${src}->${dst}`);
-    else if (!ls.confirmed || ls.confirmed.name !== origin.caller)
+    if (!mounted) {
+      ls.faults.push(`navigated to ${to} after unmount`);
+      return;
+    }
+    const match = ls.pendingMerges.find(
+      (m) =>
+        m.delivered &&
+        !m.invalidated &&
+        !m.redirected &&
+        m.source === src &&
+        m.target === dst &&
+        ls.confirmed?.name === m.caller &&
+        to === m.expectedHref,
+    );
+    if (match) {
+      match.redirected = true;
+      onCollected?.('merge-redirected');
+      return;
+    }
+    const wrongDest = ls.pendingMerges.find(
+      (m) =>
+        m.delivered &&
+        !m.invalidated &&
+        !m.redirected &&
+        m.source === src &&
+        m.target === dst &&
+        ls.confirmed?.name === m.caller,
+    );
+    if (wrongDest) {
+      ls.faults.push(`navigated to ${to}, expected ${wrongDest.expectedHref}`);
+      return;
+    }
+    const stale = ls.pendingMerges.find((m) => m.delivered && m.invalidated);
+    if (stale) {
       ls.faults.push(
-        `merge by ${origin.caller} redirected caller ${ls.confirmed?.name ?? 'nobody'}`,
+        `invalidated merge ${stale.source}->${stale.target} by ${stale.caller} redirected ${src}->${dst} (${ls.confirmed?.name ?? 'nobody'}) to ${to}`,
       );
-    else if (!to.startsWith('/ui/datasets/wiki'))
-      ls.faults.push(`unexpected navigation target ${to}`);
+      return;
+    }
+    ls.faults.push(`navigated to ${to} with no valid delivered merge`);
   };
 
   await settle(ls);
   const close = async () => {
     if (mounted) {
       mounted = false;
+      ls.invalidatePendingMerges();
       await unmount(component);
     }
   };
@@ -879,6 +1093,7 @@ async function openLifecycle() {
       vi.advanceTimersByTime(60_000);
       await settle(ls);
       onGoto = null;
+      bindFetch(server);
       document.body.replaceChildren();
       return {
         requests: ls.requests - requests,
@@ -892,29 +1107,124 @@ async function openLifecycle() {
 propTest(
   'the merge review page publishes only the current comparison, invalidates confirmation on scope changes, and submits exact reviewed state',
   { ...simOptions, maxRuns: 48 },
-  property(mergeActions, gen.bool(0.7), async (sequence, honorsAbort, cx) => {
-    const page = await openLifecycle();
+  property(mergeActions, gen.bool(0.5), async (sequence, honorsAbort, cx) => {
+    const page = await openLifecycle((label) => cx.collect(label));
     const ls = page.server;
     ls.honorsAbort = honorsAbort;
-    let lastShown: { source: string; target: string; sSeq: number; tSeq: number } | null = null;
-    let prevConfirmedKey: string | null = ls.confirmed
-      ? `${ls.confirmed.name}:${ls.confirmed.grant}`
-      : null;
+    let previewMinId = 0;
+    let shownPreviewId = 0;
+    let reviewInvalidated = false;
+    let reviewConfirmedFor: {
+      caller: string;
+      source: string;
+      target: string;
+      sSeq: number;
+      tSeq: number;
+    } | null = null;
+    let expectHeadsMoved = false;
+    let lastSeenPairHeads: {
+      caller: string;
+      source: string;
+      target: string;
+      sSeq: number;
+      tSeq: number;
+    } | null = null;
+    let prevComparisonScope: string | null = null;
+    let prevGrantKey: string | null = null;
+    let draftResetPending = false;
+    let dirtyDraft = { message: false, rule: false, choices: false };
+    const assertDraftClean = (src: string, dst: string) => {
+      const msgEl = messageInput();
+      if (msgEl) expect(msgEl.value, 'draft message must reset on caller/pair change').toBe('');
+      const ruleEl = onConflictSelect();
+      if (ruleEl)
+        expect(ruleEl.value, 'fallback rule must reset on caller/pair change').toBe('fail');
+      const cellTakes = readCellTakes(src, dst);
+      for (const [key, take] of cellTakes) {
+        expect(take, `conflict choice for ${key} must reset on caller/pair change`).toBeNull();
+      }
+      const groupSelects = [
+        ...document.querySelectorAll<HTMLSelectElement>('tr.subject-row select'),
+      ];
+      for (const sel of groupSelects) {
+        expect(sel.value, 'group conflict choice must reset on caller/pair change').toBe('');
+      }
+      return { msgEl, ruleEl, cellTakes };
+    };
+    const isDirty = () => dirtyDraft.message || dirtyDraft.rule || dirtyDraft.choices;
+    const isMustRenew = (caller: string, src: string, dst: string, sSeq: number, tSeq: number) => {
+      const mode = ls.conflictModes[pairKey(src, dst)] ?? 'none';
+      const latestDry = ls.latestDryRun(caller, src, dst, sSeq, tSeq);
+      return (
+        expectHeadsMoved ||
+        mode === 'unseen' ||
+        !!latestDry?.truncated ||
+        (latestDry?.hidden ?? 0) > 0
+      );
+    };
+    const clickMerge = () => {
+      const btn = mergeButton();
+      const heads = shownSummaryHeads();
+      if (btn && !btn.disabled && heads && ls.confirmed) {
+        const src = curSrc();
+        const dst = curDst();
+        const cb = reviewCheckbox();
+        const mustRenew = isMustRenew(
+          ls.confirmed.name,
+          src,
+          dst,
+          heads.source.seq,
+          heads.target.seq,
+        );
+        ls.pendingClick = {
+          caller: ls.confirmed.name,
+          source: src,
+          target: dst,
+          expect: { source: heads.source.seq, target: heads.target.seq },
+          onConflict: (onConflictSelect()?.value as RuleChoice | undefined) ?? 'fail',
+          cellTakes: readCellTakes(src, dst),
+          message: messageInput()?.value ?? '',
+          mustRenew,
+          renewShown: !!cb,
+          reviewed: cb?.checked ?? false,
+          openCount: currentOpenCount(),
+        };
+        btn.click();
+      }
+    };
+    const curSrc = () => location.url.searchParams.get('source') ?? '';
+    const curDst = () => location.url.searchParams.get('target') ?? 'main';
     try {
       for (const action of sequence) {
         if (!page.isMounted()) break;
-        const curSrc = () => location.url.searchParams.get('source') ?? '';
-        const curDst = () => location.url.searchParams.get('target') ?? 'main';
         const mergesBefore = ls.merges.length;
         const staleBefore = ls.staleRefusals;
+        const reorderedBefore = ls.reorderedSamePairPreviews;
+        const beforePreviewSeq = ls.previewSeq;
         let scopeChanged = false;
+        let switchedPair = false;
+        const checkDraftBeforeEdit = () => {
+          if (auth.error === null && draftResetPending) {
+            assertDraftClean(curSrc(), curDst());
+            draftResetPending = false;
+          }
+        };
 
         switch (action.do) {
           case 'switch': {
             if (action.source !== curSrc() || action.target !== curDst()) {
+              if (isDirty()) cx.collect('pair-switched-with-draft');
               location.url = compare(action.source, action.target);
+              ls.invalidatePendingMerges();
               cx.collect('branch-switched');
               scopeChanged = true;
+              switchedPair = true;
+              previewMinId = Math.max(previewMinId, beforePreviewSeq);
+              shownPreviewId = 0;
+              expectHeadsMoved = false;
+              lastSeenPairHeads = null;
+              draftResetPending = true;
+              dirtyDraft = { message: false, rule: false, choices: false };
             }
             break;
           }
@@ -923,6 +1233,52 @@ propTest(
               b.getAttribute('aria-label')?.includes('Compare again'),
             );
             if (btn && !btn.disabled) btn.click();
+            break;
+          }
+          case 'racePreview': {
+            const toggle = reasoningCheckbox();
+            const src = curSrc();
+            const dst = curDst();
+            if (!ls.honorsAbort && toggle && ls.confirmed && src) {
+              const wasHolding = ls.holding;
+              ls.holding = true;
+              try {
+                const beforeWait = new Set(ls.waiting);
+                toggle.click();
+                await settle(ls);
+                const olderWaiting = ls.waiting.filter(
+                  (w) =>
+                    !beforeWait.has(w) &&
+                    w.path === '/api/v1/datasets/wiki/merge' &&
+                    (w.body as { dryRun?: boolean; changes?: number } | null)?.dryRun === true &&
+                    (w.body as { dryRun?: boolean; changes?: number } | null)?.changes == null,
+                );
+                ls.heads[src] = (ls.heads[src] ?? 1) + 1;
+                const beforeWait2 = new Set(ls.waiting);
+                toggle.click();
+                await settle(ls);
+                const newerWaiting = ls.waiting.filter(
+                  (w) =>
+                    !beforeWait2.has(w) &&
+                    w.path === '/api/v1/datasets/wiki/merge' &&
+                    (w.body as { dryRun?: boolean; changes?: number } | null)?.dryRun === true &&
+                    (w.body as { dryRun?: boolean; changes?: number } | null)?.changes == null,
+                );
+                // Deliver newer same-pair preview before older while abort is ignored.
+                for (const entry of newerWaiting) {
+                  const idx = ls.waiting.indexOf(entry);
+                  if (idx >= 0) ls.waiting.splice(idx, 1)[0].answer();
+                }
+                await settle(ls);
+                for (const entry of olderWaiting) {
+                  const idx = ls.waiting.indexOf(entry);
+                  if (idx >= 0) ls.waiting.splice(idx, 1)[0].answer();
+                }
+                scopeChanged = true;
+              } finally {
+                ls.holding = wasHolding;
+              }
+            }
             break;
           }
           case 'move': {
@@ -936,6 +1292,7 @@ propTest(
             break;
           }
           case 'cellTake': {
+            checkDraftBeforeEdit();
             const groups = [...document.querySelectorAll<HTMLElement>('[role="radiogroup"]')];
             const group = groups[action.cellIdx % (groups.length || 1)];
             const radios = group
@@ -946,11 +1303,13 @@ propTest(
               const before = target.getAttribute('aria-checked') === 'true';
               target.click();
               cx.collect('conflict-edited');
+              dirtyDraft.choices = true;
               if (!before) scopeChanged = true;
             }
             break;
           }
           case 'groupTake': {
+            checkDraftBeforeEdit();
             const selects = [
               ...document.querySelectorAll<HTMLSelectElement>('tr.subject-row select'),
             ];
@@ -959,11 +1318,13 @@ propTest(
               const before = sel.value;
               choose(sel, action.nth);
               cx.collect('conflict-edited');
+              if (sel.value) dirtyDraft.choices = true;
               if (sel.value !== before) scopeChanged = true;
             }
             break;
           }
           case 'allTake': {
+            checkDraftBeforeEdit();
             const btns = [
               ...document.querySelectorAll<HTMLButtonElement>('.conflicts .panel-head button'),
             ];
@@ -971,6 +1332,7 @@ propTest(
               const beforeTakes = [...readCellTakes(curSrc(), curDst()).values()].join(',');
               btns[action.takeIdx % btns.length].click();
               cx.collect('conflict-edited');
+              dirtyDraft.choices = true;
               await settle(ls);
               const afterTakes = [...readCellTakes(curSrc(), curDst()).values()].join(',');
               if (afterTakes !== beforeTakes) scopeChanged = true;
@@ -978,11 +1340,13 @@ propTest(
             break;
           }
           case 'rule': {
+            checkDraftBeforeEdit();
             const sel = onConflictSelect();
             if (sel) {
               const before = sel.value;
               choose(sel, action.nth);
               cx.collect('conflict-edited');
+              if (sel.value !== 'fail') dirtyDraft.rule = true;
               if (sel.value !== before) scopeChanged = true;
             }
             break;
@@ -992,66 +1356,99 @@ propTest(
             break;
           }
           case 'message': {
+            checkDraftBeforeEdit();
             const input = messageInput();
             if (input && ls.confirmed) {
               type(input, `msg of ${ls.confirmed.name} ${curSrc()}->${curDst()}`);
+              dirtyDraft.message = true;
             }
             break;
           }
           case 'confirmReview': {
             const cb = reviewCheckbox();
+            const heads = shownSummaryHeads();
+            if (cb && reviewInvalidated) {
+              expect(
+                cb.checked,
+                'review confirmation must be cleared before fresh confirmation',
+              ).toBe(false);
+            }
             if (cb && !cb.checked) {
               cb.click();
-              if (cb.checked) cx.collect('reviewed-confirmed');
+              if (cb.checked) {
+                cx.collect('reviewed-confirmed');
+                if (heads && ls.confirmed) {
+                  reviewInvalidated = false;
+                  reviewConfirmedFor = {
+                    caller: ls.confirmed.name,
+                    source: curSrc(),
+                    target: curDst(),
+                    sSeq: heads.source.seq,
+                    tSeq: heads.target.seq,
+                  };
+                }
+              }
             }
             break;
           }
-          case 'completeReview': {
+          case 'completeReview':
+          case 'reviewAndMerge': {
             // Resolve open conflicts, let the debounced dry run settle, and check the review box if shown.
             const btns = [
               ...document.querySelectorAll<HTMLButtonElement>('.conflicts .panel-head button'),
             ];
             if (currentOpenCount() > 0 && btns.length) {
+              checkDraftBeforeEdit();
               btns[action.takeIdx % btns.length].click();
               cx.collect('conflict-edited');
+              dirtyDraft.choices = true;
+              reviewInvalidated = true;
+              reviewConfirmedFor = null;
               await settle(ls);
+            }
+            if (action.do === 'reviewAndMerge' && currentOpenCount() > 0) {
+              const sel = onConflictSelect();
+              if (sel) {
+                checkDraftBeforeEdit();
+                choose(sel, action.ruleNth);
+                cx.collect('conflict-edited');
+                if (sel.value !== 'fail') dirtyDraft.rule = true;
+                reviewInvalidated = true;
+                reviewConfirmedFor = null;
+                await settle(ls);
+              }
             }
             vi.advanceTimersByTime(300);
             await settle(ls);
             const cb = reviewCheckbox();
+            const heads = shownSummaryHeads();
+            if (cb && reviewInvalidated) {
+              expect(
+                cb.checked,
+                'review confirmation must stay unchecked until freshly confirmed',
+              ).toBe(false);
+            }
             if (cb && !cb.checked) {
               cb.click();
-              if (cb.checked) cx.collect('reviewed-confirmed');
+              if (cb.checked) {
+                cx.collect('reviewed-confirmed');
+                if (heads && ls.confirmed) {
+                  reviewInvalidated = false;
+                  reviewConfirmedFor = {
+                    caller: ls.confirmed.name,
+                    source: curSrc(),
+                    target: curDst(),
+                    sSeq: heads.source.seq,
+                    tSeq: heads.target.seq,
+                  };
+                }
+              }
             }
+            if (action.do === 'reviewAndMerge') clickMerge();
             break;
           }
           case 'merge': {
-            const btn = mergeButton();
-            const heads = shownSummaryHeads();
-            if (btn && !btn.disabled && heads && ls.confirmed) {
-              const src = curSrc();
-              const dst = curDst();
-              const cb = reviewCheckbox();
-              ls.pendingClick = {
-                caller: ls.confirmed.name,
-                source: src,
-                target: dst,
-                expect: { source: heads.source.seq, target: heads.target.seq },
-                onConflict: (onConflictSelect()?.value as RuleChoice | undefined) ?? 'fail',
-                cellTakes: readCellTakes(src, dst),
-                message: messageInput()?.value ?? '',
-                renewShown: !!cb,
-                reviewed: cb?.checked ?? false,
-                openCount: currentOpenCount(),
-              };
-              ls.mergeOrigin = {
-                mounted: true,
-                source: src,
-                target: dst,
-                caller: ls.confirmed.name,
-              };
-              btn.click();
-            }
+            clickMerge();
             break;
           }
           case 'unmount': {
@@ -1070,6 +1467,9 @@ propTest(
 
         if (ls.merges.length > mergesBefore) cx.collect('merged');
         if (ls.staleRefusals > staleBefore) cx.collect('stale-head');
+        if (ls.reorderedSamePairPreviews > reorderedBefore) {
+          cx.collect('reordered-same-pair-preview');
+        }
 
         if (!page.isMounted()) continue;
 
@@ -1078,52 +1478,185 @@ propTest(
         const src = curSrc();
         const dst = curDst();
         const heads = shownSummaryHeads();
-        const nowConfirmedKey = ls.confirmed ? `${ls.confirmed.name}:${ls.confirmed.grant}` : null;
+        const srcDelivered = ls.deliveredBranches[src];
+        const dstDelivered = ls.deliveredBranches[dst];
+        const srcKnown =
+          !!ls.confirmed &&
+          (src === 'main' ||
+            (srcDelivered?.caller === ls.confirmed.name && !ls.branchReadPending(src)));
+        const dstKnown =
+          !!ls.confirmed &&
+          (dst === 'main' ||
+            (dstDelivered?.caller === ls.confirmed.name && !ls.branchReadPending(dst)));
+        const srcGrant = ls.confirmed
+          ? src === 'main'
+            ? ls.confirmed.grant
+            : (srcDelivered?.grant ?? ls.confirmed.grant)
+          : 'none';
+        const dstGrant = ls.confirmed
+          ? dst === 'main'
+            ? ls.confirmed.grant
+            : (dstDelivered?.grant ?? ls.confirmed.grant)
+          : 'none';
+        const unreadable =
+          (srcKnown && !may({ ...ls.confirmed!, grant: srcGrant }, 'read')) ||
+          (dstKnown && !may({ ...ls.confirmed!, grant: dstGrant }, 'read'));
+        const nowComparisonScope = ls.confirmed
+          ? `${ls.confirmed.name}:${src}->${dst}:${unreadable ? 1 : 0}`
+          : null;
+        const nowGrantKey = ls.confirmed
+          ? `${ls.confirmed.name}:${datasetLevels(ls.confirmed.grant)}:${datasetLevels(srcGrant)}:${datasetLevels(dstGrant)}`
+          : null;
+
         if (
-          prevConfirmedKey !== null &&
-          nowConfirmedKey !== null &&
-          nowConfirmedKey !== prevConfirmedKey
+          prevComparisonScope !== null &&
+          nowComparisonScope !== null &&
+          nowComparisonScope !== prevComparisonScope
         ) {
+          const prevCaller = prevComparisonScope.split(':')[0];
+          if (!switchedPair && ls.confirmed && prevCaller !== ls.confirmed.name && isDirty()) {
+            cx.collect('caller-switched-with-draft');
+          }
+          ls.invalidatePendingMerges();
           scopeChanged = true;
+          previewMinId = Math.max(previewMinId, beforePreviewSeq);
+          shownPreviewId = 0;
+          expectHeadsMoved = false;
+          lastSeenPairHeads = null;
+          draftResetPending = true;
+          dirtyDraft = { message: false, rule: false, choices: false };
         }
-        prevConfirmedKey = nowConfirmedKey;
+        if (nowComparisonScope !== null) prevComparisonScope = nowComparisonScope;
 
-        // Scope change invalidates review confirmation immediately.
+        if (prevGrantKey !== null && nowGrantKey !== null && nowGrantKey !== prevGrantKey) {
+          scopeChanged = true;
+          previewMinId = Math.max(previewMinId, beforePreviewSeq);
+          shownPreviewId = 0;
+        }
+        if (nowGrantKey !== null) prevGrantKey = nowGrantKey;
+
+        // Scope change invalidates review confirmation until freshly confirmed.
         if (scopeChanged) {
-          const cb = reviewCheckbox();
-          expect(cb?.checked ?? false, 'scope change must uncheck review confirmation').toBe(false);
+          reviewInvalidated = true;
+          reviewConfirmedFor = null;
         }
 
-        // Only the current comparison publishes.
+        // While `auth.error !== null`, merge/+page.svelte freezes its comparison effect and disables Merge.
+        if (auth.error !== null) {
+          expect(
+            mergeButton()?.disabled ?? true,
+            'merge must stay disabled while auth failed',
+          ).toBe(true);
+          continue;
+        }
+
+        // Only the current comparison publishes, and stale lower-generation previews cannot overwrite newer heads.
         if (heads) {
           expect(heads.source.branch, 'published source branch').toBe(src);
           expect(heads.target.branch, 'published target branch').toBe(dst);
           if (ls.confirmed) {
-            const matched = ls.publishedPreviews.some(
+            const eligible = ls.deliveredPreviews.filter(
               (p) =>
+                p.id > previewMinId &&
                 p.caller === ls.confirmed!.name &&
                 p.source === src &&
-                p.target === dst &&
-                p.sSeq === heads.source.seq &&
-                p.tSeq === heads.target.seq,
+                p.target === dst,
             );
-            expect(matched, 'published heads must belong to current caller and pair').toBe(true);
-            // If heads moved under the same pair since last observation, confirmation must be cleared.
+            const latestDelivered = eligible.reduce<PreviewRecord | null>(
+              (best, cur) => (!best || cur.id > best.id ? cur : best),
+              null,
+            );
+            expect(
+              latestDelivered,
+              'published heads require a delivered preview for the current comparison',
+            ).not.toBeNull();
+            expect(latestDelivered!.ok, 'latest delivered preview must have succeeded').toBe(true);
+            expect(
+              { source: heads.source.seq, target: heads.target.seq },
+              'published heads must match highest-generation delivered preview',
+            ).toEqual({ source: latestDelivered!.sSeq, target: latestDelivered!.tSeq });
+            expect(
+              latestDelivered!.id >= shownPreviewId,
+              'displayed preview generation must not regress',
+            ).toBe(true);
+            shownPreviewId = latestDelivered!.id;
+
+            // If heads moved under the same comparison, confirmation is invalidated and required again.
             if (
-              lastShown &&
-              lastShown.source === src &&
-              lastShown.target === dst &&
-              (lastShown.sSeq !== heads.source.seq || lastShown.tSeq !== heads.target.seq)
+              lastSeenPairHeads &&
+              lastSeenPairHeads.caller === ls.confirmed.name &&
+              lastSeenPairHeads.source === src &&
+              lastSeenPairHeads.target === dst &&
+              (lastSeenPairHeads.sSeq !== heads.source.seq ||
+                lastSeenPairHeads.tSeq !== heads.target.seq)
             ) {
-              expect(
-                reviewCheckbox()?.checked ?? false,
-                'head change must invalidate review confirmation',
-              ).toBe(false);
+              expectHeadsMoved = true;
+              reviewInvalidated = true;
+              reviewConfirmedFor = null;
+              cx.collect('heads-moved-in-place');
             }
+            lastSeenPairHeads = {
+              caller: ls.confirmed.name,
+              source: src,
+              target: dst,
+              sSeq: heads.source.seq,
+              tSeq: heads.target.seq,
+            };
           }
-          lastShown = { source: src, target: dst, sSeq: heads.source.seq, tSeq: heads.target.seq };
-        } else {
-          lastShown = null;
+        }
+
+        const cb = reviewCheckbox();
+        if (reviewInvalidated && cb) {
+          expect(
+            cb.checked,
+            'review confirmation must stay unchecked until freshly confirmed',
+          ).toBe(false);
+        }
+
+        // Independently require fresh review confirmation whenever changes are unseen or heads moved.
+        const btn = mergeButton();
+        if (btn && !btn.disabled && heads && ls.confirmed) {
+          if (isMustRenew(ls.confirmed.name, src, dst, heads.source.seq, heads.target.seq)) {
+            expect(
+              cb,
+              'review checkbox must be shown when changes are unseen or heads moved',
+            ).toBeDefined();
+            expect(cb!.checked, 'review checkbox must be checked before enabling merge').toBe(true);
+            expect(
+              reviewInvalidated,
+              'merge must not enable while review confirmation is invalidated',
+            ).toBe(false);
+            expect(
+              reviewConfirmedFor,
+              'fresh confirmation must match current caller, pair, and heads',
+            ).toEqual({
+              caller: ls.confirmed.name,
+              source: src,
+              target: dst,
+              sSeq: heads.source.seq,
+              tSeq: heads.target.seq,
+            });
+          }
+        }
+
+        // Check draft reset (message, fallback rule, conflict choices) after caller or pair switches.
+        if (draftResetPending) {
+          const { msgEl, ruleEl, cellTakes } = assertDraftClean(src, dst);
+          const hasConflicts = conflictCellsOf(src, dst).length > 0;
+          if (heads && msgEl && (!hasConflicts || (ruleEl && cellTakes.size > 0))) {
+            draftResetPending = false;
+          }
+        } else if (heads) {
+          if (messageInput()?.value) dirtyDraft.message = true;
+          if (onConflictSelect() && onConflictSelect()!.value !== 'fail') dirtyDraft.rule = true;
+          if (
+            [...readCellTakes(src, dst).values()].some((v) => v !== null) ||
+            [...document.querySelectorAll<HTMLSelectElement>('tr.subject-row select')].some(
+              (s) => s.value !== '',
+            )
+          ) {
+            dirtyDraft.choices = true;
+          }
         }
 
         // No cross-caller or cross-pair drafts leak into the message input.
@@ -1136,18 +1669,6 @@ propTest(
 
         // Confirmed callers lacking delivered read on source or write on target cannot trigger Merge.
         if (ls.confirmed) {
-          const srcDelivered = ls.deliveredBranches[src];
-          const dstDelivered = ls.deliveredBranches[dst];
-          const srcKnown =
-            src === 'main' ||
-            (srcDelivered?.caller === ls.confirmed.name && !ls.branchReadPending(src));
-          const dstKnown =
-            dst === 'main' ||
-            (dstDelivered?.caller === ls.confirmed.name && !ls.branchReadPending(dst));
-          const srcGrant =
-            src === 'main' ? ls.confirmed.grant : (srcDelivered?.grant ?? ls.confirmed.grant);
-          const dstGrant =
-            dst === 'main' ? ls.confirmed.grant : (dstDelivered?.grant ?? ls.confirmed.grant);
           const allowed =
             may({ ...ls.confirmed, grant: srcGrant }, 'read') &&
             may({ ...ls.confirmed, grant: dstGrant }, 'write');
@@ -1171,11 +1692,16 @@ propTest(
       await page.end();
     }
   })
-    .cover('merged', 0)
+    .cover('merged', 1)
+    .cover('merge-redirected', 1)
     .cover('conflict-edited', 1)
     .cover('stale-head', 0)
-    .cover('reviewed-confirmed', 0)
+    .cover('reviewed-confirmed', 1)
+    .cover('heads-moved-in-place', 1)
+    .cover('reordered-same-pair-preview', 1)
     .cover('branch-switched', 1)
     .cover('caller-switched', 1)
+    .cover('pair-switched-with-draft', 1)
+    .cover('caller-switched-with-draft', 1)
     .cover('unmounted', 0),
 );

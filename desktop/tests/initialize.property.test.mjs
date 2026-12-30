@@ -467,6 +467,7 @@ propTest(
         while (h.pendingOthers.length > 0) h.pendingOthers.shift().resolve(200);
         await Promise.all(otherOutcomes);
         await flushMicrotasks();
+        await new Promise((r) => setImmediate(r));
         checkInvariants();
       } finally {
         process.off('unhandledRejection', onUnhandled);
