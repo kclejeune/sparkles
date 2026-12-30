@@ -20,6 +20,11 @@ def jobs(changes="success", checks="success", api="success"):
             {"name": "Checks", "conclusion": checks, "steps": [{"name": base.API_STEP, "conclusion": api}]}]
 
 
+def rust_jobs(rust="success", clippy="success"):
+    return jobs() + [{"name": "Rust (linux-amd64)", "conclusion": rust},
+                     {"name": "Clippy (linux-amd64)", "conclusion": clippy}]
+
+
 def fake_api(runs, history=(), branch=()):
     """RUNS are (number, sha, conclusion, jobs), served newest first in pages as GitHub does.
     HISTORY lists the commits of main, oldest first, and BRANCH those of a branch from its tip."""
@@ -107,12 +112,33 @@ class FindBase(unittest.TestCase):
                 self.find(runs, accepted="feature", history=("a", "b"), head=head, branch=("feature",))
 
 
+class RustBase(unittest.TestCase):
+    def test_looks_past_skips_to_an_actual_build_but_never_uses_an_unrelated_head(self):
+        a, b, c = ("a" * 40, "b" * 40, "c" * 40)
+        runs = [(1, a, "success", rust_jobs()), (2, b, "success", rust_jobs("skipped", "skipped"))]
+        for history, expected in [([a, b, c], a), ([b, c], ""), ([c, a, b], "")]:
+            self.assertEqual(base.rust_base(fake_api(runs, history), "o/r", 3, c), expected)
+
+    def test_uncertain_results_never_authorize_a_skip(self):
+        a, b = "a" * 40, "b" * 40
+        for results in (jobs(), rust_jobs("failure"), rust_jobs(clippy="skipped"),
+                        rust_jobs("skipped", "skipped"), rust_jobs() + rust_jobs()):
+            with self.subTest(results=results):
+                api = fake_api([(1, a, "success", results)], [a, b])
+                self.assertEqual(base.rust_base(api, "o/r", 2, b), "")
+
+
 class Command(unittest.TestCase):
     def run_main(self, *args, answer='{"workflow_runs": [], "status": "ahead"}'):
         with tempfile.TemporaryDirectory() as tmp:
             gh = Path(tmp, "gh"); gh.write_text(f"#!/bin/sh\necho '{answer}'\n"); gh.chmod(0o755)
             return subprocess.run([sys.executable, str(ROOT / "scripts/ci-main-base.py"), "--repo", "o/r", "--run-number", "9", "--head", "b" * 40, *args],
                                   env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}"}, capture_output=True, text=True)
+
+    def test_missing_rust_baseline_leaves_full_build_enabled(self):
+        r = self.run_main("--rust")
+        self.assertEqual((r.returncode, r.stdout), (0, "rust_base=\n"))
+        self.assertNotEqual(self.run_main("--rust", "--accepted", "a" * 40).returncode, 0)
 
     def test_no_base_fails_closed(self):
         r = self.run_main("--accepted", "")
@@ -145,9 +171,28 @@ class ReplacedPush(unittest.TestCase):
 
         git("init", "-q")
         a = push("README.md")
+        green = (1, a, "success", rust_jobs())
+
+        def selected(runs, history):
+            sha = base.rust_base(fake_api(runs, history), "o/r", 3, history[-1])
+            env = dict(os.environ, GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main")
+            output = subprocess.check_output([sys.executable, ROOT / "scripts/ci-select.py", sha],
+                                             cwd=tmp.name, env=env, text=True)
+            return dict(line.split("=") for line in output.splitlines())
+
+        docs = push("docs/USAGE.md")
+        groups = ("tests", "doctests", "clippy")
+        self.assertEqual(selected([green], [a, docs]), dict.fromkeys(groups, "false"))
         b = push("crates/x/src/lib.rs", "docs/api-compatibility.toml")
         c = push("README.md")
-        found, _ = base.find_base(fake_api([(2, b, "cancelled", []), (1, a, "success", jobs())]), "o/r", 3, c)
+        for end, results in [("cancelled", []), ("failure", rust_jobs("failure")),
+                             ("failure", rust_jobs(clippy="failure"))]:
+            runs = [green, (2, b, end, results)]
+            self.assertEqual(selected(runs, [a, docs, b, c]), dict.fromkeys(groups, "true"))
+            found, _ = base.find_base(fake_api(runs), "o/r", 3, c)
+            self.assertEqual(found, a if end == "cancelled" else b)
+        found = base.rust_base(fake_api([green, (2, b, "cancelled", [])], [a, docs, b, c]), "o/r", 3, c)
+        self.assertEqual(found, a)
         changed = git("diff", "--name-only", found, c).splitlines()
         self.assertIn("crates/x/src/lib.rs", changed)
         self.assertIn("docs/api-compatibility.toml", changed)
@@ -165,7 +210,7 @@ class Workflow(unittest.TestCase):
         for event in ("pull_request", "merge_group", "workflow_dispatch"):
             self.assertIn(f"  {event}:\n", triggers)
 
-    def test_only_main_pushes_discover_the_api_base_and_only_prs_supply_a_filter_base(self):
+    def test_main_pushes_discover_independent_api_and_rust_bases(self):
         changes, checks = self.text.split("\n  changes:\n", 1)[1].split("\n  checks:\n", 1)
         checks = checks.split("\n  clippy:\n", 1)[0]
         self.assertIn("scripts/ci-main-base.py", changes)
@@ -173,7 +218,11 @@ class Workflow(unittest.TestCase):
         self.assertIn('--head "$GITHUB_SHA"', changes)
         self.assertIn("id: base\n        if: github.event_name == 'push' && github.ref == 'refs/heads/main'", changes)
         self.assertIn("base: ${{ steps.base.outputs.base }}", changes)
-        self.assertIn("BASE: ${{ github.event.pull_request.base.sha }}", changes)
+        self.assertIn("BASE: ${{ github.event.pull_request.base.sha || steps.rust-base.outputs.rust_base }}", changes)
+        self.assertIn("if: steps.base.outcome == 'success'", changes)
+        self.assertIn("scripts/ci-main-base.py --rust", changes)
+        self.assertIn('refs/heads/main && -z "$API_BASE_REF"', checks)
+        self.assertIn("Cited doc paths", checks)
         self.assertIn('python3 scripts/ci-select.py "$BASE"', changes)
         self.assertIn("ACCEPTED: ${{ vars.CI_MAIN_ACCEPTED_BASE }}", changes)
         self.assertIn("needs: changes", checks)

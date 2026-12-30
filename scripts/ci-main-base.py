@@ -2,7 +2,7 @@
 """Print the commit that a CI run of a push to main compares against, as `base=SHA`.
 
     GH_TOKEN=... python3 scripts/ci-main-base.py --repo OWNER/NAME --run-number N --head SHA
-        [--accepted SHA]
+        [--accepted SHA | --rust]
 
 A newer push to main replaces the CI run queued behind the running one, so the commit
 before a push may have had no run. Comparing with it would miss the API inventory
@@ -23,9 +23,13 @@ commit needs no run of its own, since a push can carry several commits. It is th
 is HEAD or an ancestor of it, and newer than the commit that the search found, so a newer
 passing run takes over from it. A commit of main that HEAD does not contain yet, as in a
 rerun of an older push, is ignored, and one that main does not contain is an error. The output then also
-holds `accepted=true`. Every push to main runs all ordinary Rust jobs.
+holds `accepted=true`.
+
+--rust instead prints `rust_base=SHA` only for a successful ancestor that actually
+ran Rust and Clippy. An empty result leaves all Rust checks enabled.
 """
 import argparse
+from itertools import islice
 import json
 import re
 import subprocess
@@ -85,6 +89,29 @@ def position(api, repo, base, head):
     return api(f"repos/{repo}/compare/{base}...{head}?per_page=1")["status"]
 
 
+def rust_base(api, repo, run_number, head):
+    """Look past coalesced pushes and prose skips, but retry a failed build immediately."""
+    # Bound the extra job lookups even after a long stretch of documentation edits.
+    for run in islice(earlier_runs(api, repo, run_number), 20):
+        if run["conclusion"] == "cancelled":
+            continue
+        if run["conclusion"] != "success":
+            return ""
+        jobs = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
+        results = {job["name"]: job["conclusion"] for job in jobs}
+        if len(results) != len(jobs) or results.get("Changes") != "success":
+            return ""
+        pair = (results.get("Rust (linux-amd64)"), results.get("Clippy (linux-amd64)"))
+        if pair == ("skipped", "skipped"):
+            continue
+        sha = run["head_sha"]
+        if (pair == ("success", "success") and re.fullmatch("[0-9a-f]{40}", sha)
+                and position(api, repo, sha, head) == "ahead"):
+            return sha
+        return ""
+    return ""
+
+
 def find_base(api, repo, run_number, head, accepted=""):
     """The base commit and whether it is only the accepted one. The commit is empty if none counts."""
     found = passing_base(api, repo, run_number)
@@ -106,8 +133,13 @@ def main():
     parser.add_argument("--repo", required=True)
     parser.add_argument("--run-number", required=True, type=int)
     parser.add_argument("--head", required=True, help="the commit that the run checks")
-    parser.add_argument("--accepted", default="", help="a commit accepted as a base without a passing run")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--rust", action="store_true", help="find a Rust and Clippy baseline")
+    mode.add_argument("--accepted", default="", help="a commit accepted as a base without a passing run")
     args = parser.parse_args()
+    if args.rust:
+        print(f"rust_base={rust_base(gh_api, args.repo, args.run_number, args.head)}")
+        return
     if args.accepted and not re.fullmatch(r"[0-9a-f]{40}", args.accepted):
         parser.error("CI_MAIN_ACCEPTED_BASE must be a full commit hash")
     base, accepted = find_base(gh_api, args.repo, args.run_number, args.head, args.accepted)

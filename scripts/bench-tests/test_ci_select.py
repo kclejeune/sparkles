@@ -60,11 +60,29 @@ class Selection(unittest.TestCase):
             self.assertEqual(self.select(path), {"tests"}, path)
             self.assertEqual(self.select(path, "crates/sparkles-node/src/lib.rs"), {"tests", "clippy"})
 
+    def test_main_accepts_only_prose_and_never_a_partial_rust_selection(self):
+        docs = ["README.md", "CONTRIBUTING.md", "docs/USAGE.md", "docs/specs/new/SPEC.md"]
+        guarded = [
+            "docs/API.md", "docs/openapi.json", "docs/api-compatibility.toml", "docs/api-breaks.toml",
+            "CHANGELOG.md", "LICENSE", "THIRD_PARTY_LICENSES-UI.md", "docs/LICENSE.md",
+            "docs/benchmarks/data.json", "docs/images/example.png", ".github/workflows/ci.yml",
+            "scripts/api-compat.py", "Cargo.lock", "Cargo.toml", "crates/sparkles-node/src/lib.rs",
+            "ui/README.md", "js/client/index.ts", "jvm/src/Test.java", "python/example.py", "unknown",
+        ]
+        with patch.object(ci.subprocess, "run") as run, patch.object(ci.subprocess, "check_output") as diff:
+            run.return_value.returncode = 0
+            for paths in [docs, [], *[docs + [path] for path in guarded]]:
+                with self.subTest(paths=paths):
+                    diff.return_value = b"".join(path.encode() + b"\0" for path in paths)
+                    self.assertEqual(ci.selection("a" * 40, main=True), set() if paths == docs else ci.ALL)
+
     def test_no_base_and_failures_run_everything(self):
         for value in ("", "main", "a" * 39):
             self.assertEqual(ci.selection(value), ci.ALL)
+            self.assertEqual(ci.selection(value, main=True), ci.ALL)
         with patch.object(ci.subprocess, "run", side_effect=OSError):
             self.assertEqual(ci.selection("a" * 40), ci.ALL)
+            self.assertEqual(ci.selection("a" * 40, main=True), ci.ALL)
         with patch.object(ci.subprocess, "run"), patch.object(ci.subprocess, "check_output", return_value=b"x\0"), \
                 patch.object(ci, "select", side_effect=RuntimeError("metadata unavailable")):
             self.assertEqual(ci.selection("a" * 40), ci.ALL)
@@ -92,14 +110,16 @@ class Selection(unittest.TestCase):
             git("add", "-A")
             git("commit", "-qm", "move")
             self.assertEqual(outputs(base), dict.fromkeys(ci.ALL, "true"))
+            self.assertEqual(outputs(base, "push", "refs/heads/main"), dict.fromkeys(ci.ALL, "true"))
             base = git("rev-parse", "HEAD")
             (root / "docs/line\nbreak.md").touch()
             git("add", ".")
             git("commit", "-qm", "docs")
             self.assertEqual(outputs(base), dict.fromkeys(ci.ALL, "false"))
+            self.assertEqual(outputs(base, "push", "refs/heads/main"), dict.fromkeys(ci.ALL, "false"))
             # A valid docs-only diff must never narrow any other event.
             for event, ref in (
-                ("push", "refs/heads/main"),
+                ("push", "refs/heads/feature"),
                 ("push", "refs/tags/v1.0.0"),
                 ("merge_group", "refs/heads/gh-readonly-queue/main/pr-1"),
                 ("workflow_dispatch", "refs/heads/main"),

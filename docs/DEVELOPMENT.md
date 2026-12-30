@@ -1081,7 +1081,7 @@ builds to Namespace. On both Namespace and GitHub-hosted runners, `Clippy (linux
 and `Rust (linux-amd64)` run in parallel when the change selects both jobs.
 
 The workflow in `.github/workflows/ci.yml` runs on pushes to `main`, tags matching
-`v*`, merge groups, pull requests and manual dispatches. Only pull requests can narrow the Rust checks.
+`v*`, merge groups, pull requests and manual dispatches. Tags, merge groups and manual runs select all Rust checks.
 
 | Job | What it runs |
 |---|---|
@@ -1101,6 +1101,19 @@ fixtures and binding sources read by Rust tests also select the workspace tests.
 Ordinary documentation, website, deployment or Nix changes alone skip both Linux Rust jobs.
 Shared inputs, manifests, workflows, unknown paths and selection errors select
 every check.
+
+On `main`, a running workflow finishes while the newest push replaces any queued
+push. `scripts/ci-main-base.py` looks back up to 20 completed pushes for a successful
+ancestor that ran both Rust and Clippy. It looks past cancelled runs and prose
+skips. A failed run or uncertain baseline selects all Rust checks. Only a cumulative
+diff confined to Markdown under `docs/` or the root README, CONTRIBUTING, AGENTS
+and CLAUDE files can skip both jobs. API documentation in `docs/API.md`, license
+notices and the compatibility changelog always select both jobs.
+
+The API inventory uses its own baseline, the latest completed push that passed
+Changes and the inventory step, even if Rust failed. `CI_MAIN_ACCEPTED_BASE` can
+supply a reviewed inventory baseline for an initial run or a release update. A
+missing inventory baseline fails Checks. CI result still verifies every job decision.
 
 Each Linux Rust job runs `scripts/ci-rust.sh` under its own Boxington target lease.
 In the test job, Cargo resolves features across the workspace. The first nextest
@@ -1129,11 +1142,6 @@ On runners with less than 24 GiB of RAM, `scripts/ci-swap.sh` requests 2 GiB
 of swap. It uses zram when the root filesystem is on device mapper and a swap
 file elsewhere. The job removes its own swap on exit.
 
-- **Concurrency and API baseline:** on `main`, a running CI job finishes while a newer
-  push replaces any queued run (PR updates cancel earlier runs; binding release tags never
-  cancel). `scripts/ci-main-base.py` selects the last passing push on `main` as the API
-  inventory comparison base, overridable via `CI_MAIN_ACCEPTED_BASE` for initial runs or
-  after a release baseline update.
 - **Platforms:** pushes run Linux x86_64 jobs while Windows storage tests run daily and
   on demand. Manual dispatches with **all-platforms** add Linux arm64 and macOS arm64
   Clippy and tests (macOS lowers core-dump limits to zero in test shells after running

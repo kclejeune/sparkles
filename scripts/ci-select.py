@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Only pull requests narrow the steps of the Rust job against the merge's base."""
+"""Select affected Rust checks on pull requests and detect cumulative prose edits on main."""
 import importlib.util
 import os
 from pathlib import Path
@@ -57,25 +57,38 @@ def select(files, cc):
     return jobs
 
 
-def selection(base):
+def prose(path):
+    """Keep API fixtures, the compatibility changelog and license notices in the build."""
+    if path in ("README.md", "CONTRIBUTING.md", "AGENTS.md", "CLAUDE.md"):
+        return True
+    return (path.startswith("docs/") and path.endswith(".md") and path != "docs/API.md"
+            and "license" not in path.lower())
+
+
+def selection(base, *, main=False):
     if not re.fullmatch("[0-9a-f]{40}", base):
         return ALL
     try:
         # Compare endpoints directly. HEAD is the merge tested on a pull request.
         # Shallow checkouts need only the two trees.
         if subprocess.run(["git", "cat-file", "-e", base + "^{commit}"], capture_output=True).returncode:
-            subprocess.run(["git", "fetch", "--no-tags", "--depth=1", "origin", base], check=True)
+            subprocess.run(["git", "fetch", "--no-tags", "--depth=1", "origin", base], check=True, timeout=45)
         diff = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", "-z", base, "HEAD"])
+        files = diff.decode().split("\0")[:-1]
+        if main:
+            return set() if files and all(map(prose, files)) else ALL
         spec = importlib.util.spec_from_file_location("changed_crates", Path(__file__).with_name("changed-crates.py"))
         cc = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cc)
-        return select(diff.decode().split("\0")[:-1], cc)
+        return select(files, cc)
     except Exception as error:  # Any failure to prove a narrower selection runs everything.
         print(f"ci-select: running all Rust checks ({error})", file=sys.stderr)
         return ALL
 
 
 if __name__ == "__main__":
-    chosen = selection(sys.argv[1]) if os.environ.get("GITHUB_EVENT_NAME") == "pull_request" else ALL
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    main = event == "push" and os.environ.get("GITHUB_REF") == "refs/heads/main"
+    chosen = selection(sys.argv[1], main=main) if main or event == "pull_request" else ALL
     for group in sorted(ALL):
         print(f"{group}={'true' if group in chosen else 'false'}")

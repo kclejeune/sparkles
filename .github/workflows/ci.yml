@@ -2,7 +2,6 @@
 # Both runner classes execute the same checks in one checkout and one Boxington lease per job.
 name: CI
 
-# Only pull requests use the diff to narrow the Rust checks.
 on:
   push:
     branches: [main]
@@ -28,9 +27,8 @@ permissions:
   contents: read
 
 # On main a running check finishes, and only the newest push waits behind it, so a burst of
-# pushes tests its last commit rather than every one. That run compares with the last push
-# whose run passed the API inventory check (scripts/ci-main-base.py), so it covers the
-# replaced ones. A manual run on main has a group of its own. Pull request updates
+# pushes tests its last commit rather than every one. Separate API and Rust baselines cover
+# replaced pushes. A manual run on main has a group of its own. Pull request updates
 # supersede earlier checks.
 concurrency:
   group: ci-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.run_id || 'latest' }}
@@ -53,7 +51,7 @@ env:
   NEXTEST_VERSION: "0.9.146"
 
 jobs:
-  # The API inventory uses a trusted base on main even though every Rust check runs.
+  # A passing API inventory alone cannot authorize skipping a Rust build.
   changes:
     name: Changes
     timeout-minutes: 5
@@ -71,14 +69,25 @@ jobs:
       - name: Base of a push to main
         id: base
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        # A missing API base must fail Checks without suppressing Rust and Clippy.
+        continue-on-error: true
+        timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
           ACCEPTED: ${{ vars.CI_MAIN_ACCEPTED_BASE }}
         run: python3 scripts/ci-main-base.py --repo "$GITHUB_REPOSITORY" --run-number "$GITHUB_RUN_NUMBER" --head "$GITHUB_SHA" --accepted "$ACCEPTED" >> "$GITHUB_OUTPUT"
+      - name: Last successful Rust and Clippy build on main
+        id: rust-base
+        if: steps.base.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-main-base.py --rust --repo "$GITHUB_REPOSITORY" --run-number "$GITHUB_RUN_NUMBER" --head "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
       - name: Select affected Rust checks
         id: filter
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE: ${{ github.event.pull_request.base.sha || steps.rust-base.outputs.rust_base }}
         run: python3 scripts/ci-select.py "$BASE" >> "$GITHUB_OUTPUT"
 
   # The checks that need no Rust build. Every step runs even after an earlier one fails,
@@ -127,6 +136,10 @@ jobs:
         env:
           API_BASE_REF: ${{ github.event.pull_request.base.sha || needs.changes.outputs.base }}
         run: |
+          if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF == refs/heads/main && -z "$API_BASE_REF" ]]; then
+            echo 'No trusted API base for main. See the Changes job.' >&2
+            exit 1
+          fi
           # BEGIN API EVENT BASE FETCH
           if [ -n "$API_BASE_REF" ]; then
             if [[ ! $API_BASE_REF =~ ^[0-9a-f]{40}$ ]]; then
