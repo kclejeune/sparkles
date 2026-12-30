@@ -442,6 +442,53 @@ class Packages(unittest.TestCase):
         jar.write_bytes(b"changed")
         self.assertNotEqual(check(), 0)
 
+    def test_package_smoke_accepts_rc_versions_and_normalizes_pypi_version(self):
+        workflow = (ROOT / ".github/workflows/package-smoke.yml").read_text()
+        select_job, install_job = workflow.split("\n  install:\n", 1)
+        step = next(s for s in select_job.split("\n      - ") if "id: select" in s)
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+
+        def run_select(version):
+            out = self.root / "github-output.txt"
+            out.write_text("")
+            result = subprocess.run(
+                ["bash", "-eo", "pipefail", "-c", script],
+                cwd=self.root,
+                capture_output=True,
+                text=True,
+                env=dict(
+                    os.environ,
+                    GITHUB_OUTPUT=str(out),
+                    VERSION=version,
+                    TAG="",
+                    STAGED="false",
+                ),
+            )
+            outputs = dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
+            return result.returncode, outputs
+
+        for version, expected_pypi in (
+            ("0.1.0", "0.1.0"),
+            ("0.1.0-rc.1", "0.1.0rc1"),
+            ("1.2.3-rc.12", "1.2.3rc12"),
+        ):
+            with self.subTest(valid=version):
+                rc, outputs = run_select(version)
+                self.assertEqual(rc, 0)
+                self.assertEqual(outputs, {"version": version, "pypi_version": expected_pypi})
+
+        for invalid in ("0.1.0-rc.0", "0.1.0-rc.01", "01.0.0", "0.1.0-alpha.1", "0.1.0rc1"):
+            with self.subTest(invalid=invalid):
+                rc, _ = run_select(invalid)
+                self.assertNotEqual(rc, 0)
+
+        self.assertIn("PYPI_VERSION: ${{ needs.select.outputs.pypi_version }}", install_job)
+        self.assertIn('"sparkles-db==$PYPI_VERSION"', install_job)
+        self.assertNotIn('"sparkles-db==$VERSION"', install_job)
+        self.assertIn('"@sparkles-db/engine@$VERSION"', install_job)
+        self.assertIn('sparkles-jena-all-$VERSION.$ext', install_job)
+        self.assertIn("bash verify.sh python-wheels ./*.whl", install_job)
+
     def test_workflow_publication_guards_and_smoke(self):
         workflows = ROOT / ".github/workflows"
         for registry, workflow in (

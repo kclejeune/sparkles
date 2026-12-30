@@ -14,7 +14,7 @@ on:
         type: choice
         options: [all, pypi, npm, maven]
       version:
-        description: Stable X.Y.Z version, or the latest public release when empty
+        description: X.Y.Z or X.Y.Z-rc.N version, or the latest public release when empty
         type: string
 
 permissions:
@@ -28,6 +28,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.select.outputs.version }}
+      pypi_version: ${{ steps.select.outputs.pypi_version }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
@@ -47,8 +48,10 @@ jobs:
             if [[ -z "$TAG" ]]; then exit 0; fi
             VERSION=${TAG#v}
           fi
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]]
+          PYPI_VERSION=${VERSION/-rc./rc}
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "pypi_version=$PYPI_VERSION" >> "$GITHUB_OUTPUT"
 
   install:
     needs: select
@@ -70,6 +73,7 @@ jobs:
         shell: bash
     env:
       VERSION: ${{ needs.select.outputs.version }}
+      PYPI_VERSION: ${{ needs.select.outputs.pypi_version }}
       TARGET: ${{ matrix.target }}
       PYPI: ${{ inputs.registry == 'pypi' || (inputs.registry == 'all' || !inputs.registry) && vars.PYPI_PUBLISH == 'true' }}
       NPM: ${{ inputs.registry == 'npm' || (inputs.registry == 'all' || !inputs.registry) && vars.NPM_PUBLISH == 'true' }}
@@ -97,10 +101,10 @@ jobs:
         run: |
           cd installed
           cp ../scripts/package-smoke.py .
-          python -m pip download --only-binary=:all: --no-deps "sparkles-db==$VERSION"
+          python -m pip download --only-binary=:all: --no-deps "sparkles-db==$PYPI_VERSION"
           if [[ $RUNNER_OS == Linux ]]; then
             docker run --rm -v "$PWD:/io" -w /io python:3.13-alpine \
-              python -m pip download --only-binary=:all: --no-deps "sparkles-db==$VERSION"
+              python -m pip download --only-binary=:all: --no-deps "sparkles-db==$PYPI_VERSION"
           fi
       - if: env.NPM == 'true'
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
@@ -163,7 +167,7 @@ jobs:
       - if: env.PYPI == 'true'
         working-directory: installed
         run: |
-          python -m pip install --no-index --find-links . "sparkles-db==$VERSION"
+          python -m pip install --no-index --find-links . "sparkles-db==$PYPI_VERSION"
           python -I package-smoke.py
           if [[ $RUNNER_OS == Linux ]]; then
             docker run --rm -v "$PWD:/io:ro" -w /io python:3.13-alpine \
@@ -175,7 +179,7 @@ jobs:
       - if: env.PYPI == 'true' && matrix.target != 'win32-arm64-msvc'
         run: |
           cd installed
-          python -m pip install --no-index --find-links . "sparkles-db==$VERSION"
+          python -m pip install --no-index --find-links . "sparkles-db==$PYPI_VERSION"
           python -I package-smoke.py
       - if: env.NPM == 'true'
         working-directory: installed

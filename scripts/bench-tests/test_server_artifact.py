@@ -946,6 +946,54 @@ class ReleasePreflight(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Gradle"):
             preflight.release_notes(self.work, tag)
 
+    def test_release_notes_bounds_oversized_changelog_for_github(self):
+        for relative in ("Cargo.toml", "deploy/helm/sparkles/Chart.yaml", "jvm/gradle.properties",
+                         "crates/sparkles-ffi/Cargo.toml", "crates/sparkles-py/Cargo.toml",
+                         "crates/sparkles-node/Cargo.toml", "js/engine/package.json"):
+            path = self.work / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / relative, path)
+        version = preflight.workspace_version(self.work)
+        tag = "v" + version
+        link = f"https://github.com/kclejeune/sparkles/blob/{tag}/CHANGELOG.md"
+        log = self.work / "CHANGELOG.md"
+        filler = ("- Detailed change entry line for size testing.\n" * 3000)
+        self.assertGreater(len(filler), 125_000)
+        log.write_text(
+            f"# Changelog\n\n## [{version}] - 2026-12-29\n\n"
+            f"Overview summary for {version}.\n\n"
+            f"### Added\n\n{filler}\n"
+            f"### Format\n\nFormat details part one.\n\n"
+            f"### Compatibility\n\nCompatibility details here.\n\n"
+            f"### Format\n\nFormat details part two.\n"
+        )
+        bounded = preflight.release_notes(self.work, tag)
+        self.assertLessEqual(len(bounded), preflight.MAX_RELEASE_NOTES_CHARS)
+        self.assertLess(len(bounded), 125_000)
+        self.assertIn(f"## [{version}] - 2026-12-29", bounded)
+        self.assertIn(f"Overview summary for {version}.", bounded)
+        self.assertIn("### Format", bounded)
+        self.assertIn("Format details part one.", bounded)
+        self.assertIn("Format details part two.", bounded)
+        self.assertIn("### Compatibility", bounded)
+        self.assertIn("Compatibility details here.", bounded)
+        self.assertIn(link, bounded)
+
+        # Even if Format and Compatibility themselves exceed the budget, output stays bounded.
+        huge_format = "Format line entry for truncation check.\n" * 3000
+        huge_compat = "Compatibility line entry for truncation check.\n" * 3000
+        log.write_text(
+            f"# Changelog\n\n## [{version}] - 2026-12-29\n\n"
+            f"### Format\n\n{huge_format}\n"
+            f"### Compatibility\n\n{huge_compat}\n"
+        )
+        truncated = preflight.release_notes(self.work, tag)
+        self.assertLessEqual(len(truncated), preflight.MAX_RELEASE_NOTES_CHARS)
+        self.assertLess(len(truncated), 125_000)
+        self.assertIn("### Format", truncated)
+        self.assertIn("### Compatibility", truncated)
+        self.assertIn(link, truncated)
+
     def test_rolling_image_tags_never_move_backwards(self):
         self.assertEqual(publish.tags("1.9.2", "-ocr", ["v1.10.0"]), ["1.9.2-ocr", "1.9-ocr"])
         self.assertEqual(publish.tags("1.9.2", "", ["v1.9.10"]), ["1.9.2"])

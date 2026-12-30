@@ -79,7 +79,104 @@ def versions(root, version):
         require(json.loads(manifest.read_text())["version"] == version, f"wrong version in {manifest}")
 
 
-def release_notes(root, tag):
+MAX_RELEASE_NOTES_CHARS = 100_000
+CHANGELOG_REPO = "kclejeune/sparkles"
+
+
+def _truncate_section(text, budget, note):
+    """Trim a Markdown section body to fit within budget characters."""
+    if len(text) <= budget:
+        return text
+    if budget <= 0:
+        return ""
+    suffix = f"\n\n{note}"
+    if budget <= len(suffix):
+        return note[:budget]
+    limit = budget - len(suffix)
+    cut = text[:limit]
+    newline = cut.rfind("\n")
+    if newline > 0:
+        cut = cut[:newline]
+    return cut.rstrip() + suffix
+
+
+def bound_release_notes(heading, notes, tag, max_chars=MAX_RELEASE_NOTES_CHARS):
+    """Bound extracted release notes under GitHub's 125,000-character release body limit."""
+    if len(notes) <= max_chars:
+        return notes
+
+    changelog_url = f"https://github.com/{CHANGELOG_REPO}/blob/{tag}/CHANGELOG.md"
+    notice = (
+        "The complete release entry exceeds GitHub's release notes size limit. "
+        f"The full changelog is in [CHANGELOG.md]({changelog_url})."
+    )
+    trunc_note = f"This section is truncated for GitHub release notes size limits. See [CHANGELOG.md]({changelog_url}) for the complete text."
+
+    parts = re.split(r"(?m)^(?=### )", notes)
+    overview = parts[0].strip()
+    format_bodies = []
+    compat_bodies = []
+    for part in parts[1:]:
+        header, _, body = part.partition("\n")
+        title = header.strip()
+        body = body.strip()
+        if title == "### Format" and body:
+            format_bodies.append(body)
+        elif title == "### Compatibility" and body:
+            compat_bodies.append(body)
+
+    format_body = "\n\n".join(format_bodies)
+    compat_body = "\n\n".join(compat_bodies)
+    header_block = f"## {heading}\n\n{notice}"
+
+    def render(ov, fmt, cmp):
+        blocks = [header_block]
+        if ov:
+            blocks.append(ov)
+        blocks.append(f"### Format\n\n{fmt}" if fmt else "### Format")
+        blocks.append(f"### Compatibility\n\n{cmp}" if cmp else "### Compatibility")
+        return "\n\n".join(blocks)
+
+    summary = render(overview, format_body, compat_body)
+    if len(summary) <= max_chars:
+        return summary
+
+    # Even the summary exceeds max_chars; budget the opening overview and required subsections.
+    structural_overhead = len(render("", "", ""))
+    if overview:
+        structural_overhead += 2  # "\n\n" separator for overview
+    if format_body:
+        structural_overhead += 2  # "\n\n" between "### Format" and body
+    if compat_body:
+        structural_overhead += 2  # "\n\n" between "### Compatibility" and body
+
+    available = max(0, max_chars - structural_overhead)
+    if overview:
+        overview_budget = min(len(overview), available // 5)
+        overview = _truncate_section(overview, overview_budget, trunc_note)
+        available = max(0, available - len(overview))
+
+    if len(format_body) + len(compat_body) > available:
+        half = available // 2
+        if len(format_body) <= half:
+            format_budget = len(format_body)
+            compat_budget = available - format_budget
+        elif len(compat_body) <= half:
+            compat_budget = len(compat_body)
+            format_budget = available - compat_budget
+        else:
+            format_budget = half
+            compat_budget = available - half
+        format_body = _truncate_section(format_body, format_budget, trunc_note)
+        compat_body = _truncate_section(compat_body, compat_budget, trunc_note)
+
+    summary = render(overview, format_body, compat_body)
+    if len(summary) > max_chars:
+        summary = summary[:max_chars]
+    return summary
+
+
+def release_notes(root, tag, max_chars=MAX_RELEASE_NOTES_CHARS):
     version = tag.removeprefix("v")
     require(tag == f"v{version}", "expected a vX.Y.Z or vX.Y.Z-rc.N tag")
     versions(root, version)
@@ -87,10 +184,10 @@ def release_notes(root, tag):
     matches = [s for s in sections[1:] if re.fullmatch(
         rf"\[?{re.escape(version)}\]?(?: - \d{{4}}-\d{{2}}-\d{{2}})?", s.splitlines()[0])]
     require(len(matches) == 1, "missing or duplicate changelog entry")
-    notes = matches[0].partition("\n")[2]
+    heading, _, notes = matches[0].partition("\n")
     for section in ("Format", "Compatibility"):
         require(f"### {section}" in notes.splitlines(), f"missing changelog {section}")
-    return notes
+    return bound_release_notes(heading, notes, tag, max_chars=max_chars)
 
 
 def verify_candidate(directory, target, version, commit, lock_digest, destination):
