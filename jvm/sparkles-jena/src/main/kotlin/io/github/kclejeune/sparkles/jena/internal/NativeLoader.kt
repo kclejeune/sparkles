@@ -91,7 +91,7 @@ internal object NativeLoader {
     }
 
     fun libraryName(platform: String): String = when {
-        platform.startsWith("windows") -> "sparkles_ffi.dll"
+        platform.startsWith("windows") -> WINDOWS_DLL
         platform.startsWith("macos") -> "libsparkles_ffi.dylib"
         else -> "libsparkles_ffi.so"
     }
@@ -151,11 +151,10 @@ internal object NativeLoader {
     internal fun extractTo(base: Path, name: String, input: InputStream, expected: String): Path {
         Files.createDirectories(base)
         val posix = isPosix(base)
-        if (!posix) cleanStale(base)
         val dir = if (posix) {
             Files.createTempDirectory(base, EXTRACT_PREFIX, PosixFilePermissions.asFileAttribute(PRIVATE))
         } else {
-            Files.createTempDirectory(base, EXTRACT_PREFIX)
+            createWindowsDirectory(base)
         }
         val target = dir.resolve(name)
         try {
@@ -175,22 +174,33 @@ internal object NativeLoader {
             throw e
         }
         // A loaded library can be unlinked on POSIX systems but not on Windows, where
-        // cleanStale removes copies that no running JVM holds open.
-        target.toFile().deleteOnExit()
+        // cleanStale removes copies after the extracting JVM exits.
         dir.toFile().deleteOnExit()
+        target.toFile().deleteOnExit()
         return target
     }
 
-    /** Delete earlier extractions of this user that no process still has loaded (Windows). */
+    // Windows protects a DLL from deletion only once loaded. Put the PID in the
+    // directory name at creation so cleanup also protects extraction and the gap
+    // before JNA opens the file. Older loaders sweep every sparkles-native-* directory.
+    internal fun createWindowsDirectory(base: Path): Path {
+        cleanStale(base)
+        return Files.createTempDirectory(base, "$WINDOWS_PREFIX${ProcessHandle.current().pid()}-")
+    }
+
+    /** A reused PID simply postpones cleanup until a later run. */
     private fun cleanStale(base: Path) {
         val me = System.getProperty("user.name")
         try {
-            Files.newDirectoryStream(base, "$EXTRACT_PREFIX*").use { dirs ->
+            Files.newDirectoryStream(base, "$WINDOWS_PREFIX*").use { dirs ->
                 for (d in dirs) {
                     try {
+                        val match = WINDOWS_DIRECTORY.matchEntire(d.fileName.toString()) ?: continue
+                        val pid = match.groupValues[1].toLongOrNull() ?: continue
                         if (!Files.isDirectory(d, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue
                         if (!Files.getOwner(d).name.substringAfterLast('\\').equals(me, ignoreCase = true)) continue
-                        Files.list(d).use { files -> files.forEach { Files.deleteIfExists(it) } }
+                        if (ProcessHandle.of(pid).isPresent) continue
+                        Files.deleteIfExists(d.resolve(WINDOWS_DLL))
                         Files.deleteIfExists(d)
                     } catch (_: IOException) {
                         // in use by another JVM, or not ours
@@ -203,6 +213,9 @@ internal object NativeLoader {
     }
 
     private const val EXTRACT_PREFIX = "sparkles-native-"
+    private const val WINDOWS_PREFIX = "sparkles-ffi-"
+    private const val WINDOWS_DLL = "sparkles_ffi.dll"
+    private val WINDOWS_DIRECTORY = Regex("${WINDOWS_PREFIX}([1-9][0-9]*)-[0-9]+")
     private val PRIVATE = PosixFilePermissions.fromString("rwx------")
 
     private fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
