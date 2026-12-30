@@ -43,10 +43,11 @@ The pinned distributions come from the vocabulary publishers. Some publishers up
 their namespace documents at the same URL. If one changes, verify the new bytes
 and register them under a new version before loading the updated distribution.
 
-The DCAT document declares
-CC BY 4.0, QUDT uses CC BY 4.0, and Schema.org uses CC BY-SA 3.0. The SKOS and PROV records
-leave the licence unspecified. [DCAT 3](https://www.w3.org/ns/dcat3),
+The DCAT document declares CC BY 4.0, QUDT uses CC BY 4.0, and Schema.org uses CC BY-SA 3.0.
+The SKOS and PROV records leave the license unspecified.
+
+Review the upstream specifications and terms for [DCAT 3](https://www.w3.org/ns/dcat3),
 [SKOS vocabularies](https://www.w3.org/2004/02/skos/vocabs),
 [PROV-O](https://www.w3.org/TR/prov-o/),
-[QUDT licence](https://github.com/qudt/qudt-public-repo/blob/main/LICENSE.md),
+[QUDT license](https://github.com/qudt/qudt-public-repo/blob/main/LICENSE.md), and
 [Schema.org terms](https://schema.org/docs/terms.html).

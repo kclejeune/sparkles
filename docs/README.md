@@ -12,32 +12,35 @@ HTTP, CLI, and language-binding interfaces.
 
 ### Get started
 
-[Overview](get-started/README.md), [why Sparkles](get-started/why-sparkles.md), [installation](get-started/install.md),
-[quick start](get-started/quick-start.md), and [migration guides](get-started/migration/README.md).
+Start with the [overview](get-started/README.md), [why Sparkles](get-started/why-sparkles.md),
+[installation](get-started/install.md), [quick start](get-started/quick-start.md), and
+[migration guides](get-started/migration/README.md).
 
 ### Features
 
-[Capability guides](features/README.md) covering the web workbench, storage, branches,
-SPARQL, search, graph algorithms, OWL 2 reasoning, validation, AI agents, CLI, and LSP.
+Browse the [capability guides](features/README.md) for the web workbench, storage,
+branches, SPARQL, search, graph algorithms, OWL 2 reasoning, validation, AI agents, CLI,
+and LSP.
 
 ### Deployment and configuration
 
-[Server operations](deploy/README.md) covering deployment options, configuration, access
-control, backups, replication, monitoring, and upgrades.
+Read the [server operations guides](deploy/README.md) for deployment options,
+configuration, access control, backups, replication, monitoring, and upgrades.
 
 ### Reference
 
-[Lookup manuals](reference/README.md) for the CLI, HTTP API, configuration, language
-libraries, system architecture, feature index, standards, and limits.
+Look up exact behavior in the [reference manuals](reference/README.md) for the CLI, HTTP
+API, configuration, language libraries, system architecture, feature index, standards, and
+limits.
 
 ### Benchmarks
 
-[Headline results](BENCHMARKS.md), [engine comparison](COMPARISON.md), and per-workload
-reports.
+Review [headline results](BENCHMARKS.md), the [engine comparison](COMPARISON.md), and
+per-workload reports.
 
 ### Learn
 
-[The Semantic Web book](learn/README.md) across six sequential chapters plus
+Work through [the Semantic Web book](learn/README.md) across six chapters and browse
 [applied use cases](learn/use-cases/README.md).
 
 ## Contributing

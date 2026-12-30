@@ -26,20 +26,21 @@ Start with the path that matches the task, or follow the [quick start](docs/get-
 
 Sparkles implements W3C Semantic Web standards on a single Rust engine:
 
-- **Shared core across CLI, server, and bindings:** storage, querying, reasoning,
-  validation, search, and versioning run in one Jena-inspired Rust core, giving the CLI,
+- **Shared core across CLI, server, and bindings:** storage, queries, reasoning,
+  validation, search, and versioning share one Rust core. The CLI,
   [Fuseki-compatible HTTP server](docs/get-started/migration/fuseki-and-jena.md), MCP
-  server, and [Apache Jena, rdflib, and RDF/JS libraries](docs/reference/libraries/README.md)
-  identical semantics.
+  server, and [Jena, rdflib, and RDF/JS libraries](docs/reference/libraries/README.md)
+  run the same engine with identical semantics.
 - **Columnar storage and streaming execution:** compressed quad indexes, streaming
   execution with disk spill, and native Rust classification keep queries, reasoning,
-  diffs, and search fast enough to run during interactive editing.
+  diffs, and search fast enough for interactive editing.
 - **Data and schemas versioned together:** named branches, pinned commits, and graph
-  diffs treat class axioms, validation shapes, and RDF data as one unit so teams inspect
-  inferred effects and test application queries before merging.
+  diffs version ontologies, validation shapes, and RDF data as one unit. Teams inspect
+  inferred effects and test queries before merging.
 - **Bundled developer and curator tools:** the formatter, linter,
-  [language server](docs/features/editor-integration.md), and browser workbench ship in the same binary as
-  the database, keeping ontology authors and application engineers on the same live graph.
+  [language server](docs/features/editor-integration.md), and browser workbench ship in
+  the same binary as the database, keeping ontology authors and application engineers on
+  the same live graph.
 
 ## Capabilities
 
@@ -59,12 +60,12 @@ Sparkles implements W3C Semantic Web standards on a single Rust engine:
   and GraphRAG community reports to their sources and commits, and marks stale answers
   and reports.
 - **Interactive browser workbench:** [the web UI](docs/features/ui-tour.md) combines a
-  synchronized visual Pattern pane (covering optional, union, named-graph, and negation
-  patterns), query plan overlays, ontology and SKOS editors, SHACL forms, and a
-  [release board](docs/features/ui-datasets-and-admin.md) for merge impact previews.
-- **Embedded and client bindings:** runs in-process from Rust, Python (sync,
-  `sparkles.aio`, and `rdflib`), Node.js (`RDF/JS` and Comunica), and the JVM
-  (`DatasetGraph` with ARQ fallback), or over standard SPARQL and Graph Store endpoints
+  synchronized visual Pattern pane, query plan overlays, ontology and SKOS editors, SHACL
+  forms, and a [release board](docs/features/ui-datasets-and-admin.md) for merge impact
+  previews.
+- **Embedded and client bindings:** runs in-process from Rust, Python (`sparkles.aio` and
+  `rdflib`), Node.js (`RDF/JS` and Comunica), and the JVM (`DatasetGraph`), or over
+  standard SPARQL and Graph Store endpoints
   ([libraries overview](docs/reference/libraries/README.md)).
 
 ## Architecture
@@ -79,23 +80,23 @@ layering, storage layout, and execution internals.
 
 ## Performance
 
-The results below come from [Forge](docs/benchmarks/reference/README.md) (Intel Core
-i5-13500, 16 GiB RAM). The [benchmark reports](docs/BENCHMARKS.md) label runs on other
+The results below come from [the reference Intel Core i5-13500 host](docs/benchmarks/reference/README.md)
+(16 GiB RAM, NVMe SSD). The [benchmark reports](docs/BENCHMARKS.md) label runs on other
 hosts.
 
 | Workload | Sparkles | Peer comparison (geomean or wall speedup) |
 |---|---|---|
 | [SPARQL over HTTP (WatDiv)](docs/benchmarks/watdiv/RESULTS.md#watdiv) | **4.63 ms** warm geomean (20 templates, 10.97M triples) | **1.5×** faster than Fluree, **2.9×** vs Jena Fuseki, **3.5×** vs Oxigraph, **3.9×** vs QLever (all 5 agreed on all 88 instances). |
-| [Bulk load (DBpedia & 10M–24M)](docs/benchmarks/loading/RESULTS.md#bulk-loading) | **480 s** on [1.24B lines](docs/benchmarks/dbpedia/RESULTS.md#dbpedia-at-124-billion-triples) (6,059 MiB RSS) | **3.5×** faster than QLever and **6.1×** vs Fluree on DBpedia (nearly half the RAM); **8–12×** faster than Jena `tdb2.tdbloader` on 10M–24M suites. |
-| [OWL 2 EL (GO, ChEBI, `ore_ont_868`)](docs/benchmarks/owl-el.md#biomedical-and-large-ore-ontologies) | **77 ms** GO, **393 ms** ChEBI, **599 ms** `ore_ont_868` (8T, post-parse) | **6.6–9.2×** faster than ELK and **10.6–20.4×** vs Konclude across the three ontologies, using a fraction of the peak RSS. |
-| [OWL 2 DL (ORE 2015, 591 ontologies)](docs/benchmarks/owl-dl.md#ore-2015-dl-corpus-on-forge) | **591/591** under 120 s at 4T (**590/591** at 1T) | **2.79×** geomean (**4.91×** total wall, 552/580 wins) vs Konclude at 4T on 580 common strict completions; **25.73×** geomean (458/458 wins) vs HermiT (30 s limit) at 1T on 458 common strict completions. |
+| [Bulk load (DBpedia & 10M–24M)](docs/benchmarks/loading/RESULTS.md#bulk-loading) | **480 s** on [1.24B lines](docs/benchmarks/dbpedia/RESULTS.md#dbpedia-at-124-billion-triples) (6,059 MiB RSS) | **3.5×** faster than QLever and **6.1×** faster than Fluree on DBpedia with nearly half the RAM. **8–12×** faster than Jena `tdb2.tdbloader` on 10M–24M suites. |
+| [OWL 2 EL (GO, ChEBI, `ore_ont_868`)](docs/benchmarks/owl-el.md#biomedical-and-large-ore-ontologies) | **77 ms** GO, **393 ms** ChEBI, **599 ms** `ore_ont_868` (8T, post-parse) | **6.6–9.2×** faster than ELK and **10.6–20.4×** faster than Konclude across the three ontologies, using a fraction of the peak RSS. |
+| [OWL 2 DL (ORE 2015, 591 ontologies)](docs/benchmarks/owl-dl.md#ore-2015-dl-corpus-on-forge) | **591/591** under 120 s at 4T (**590/591** at 1T) | **2.79×** geomean (**4.91×** wall, 552/580 wins) vs Konclude at 4T on 580 shared ontologies. **25.73×** geomean (458/458 wins) vs HermiT at 1T on 458 shared ontologies (30 s cap). |
 | [OWL 2 RL materialization](docs/benchmarks/owl-rl-ql.md#owl-2-rl-materialization-against-nemo-0101) | **0.83 s** OWL2Bench(1), **1.68 s** LUBM(10), **21.08 s** LUBM(100) (20T) | **14.5–23.6×** faster than single-threaded Nemo total wall (**9.7×** vs Nemo reasoning on LUBM(100), 27% less RAM) with identical closures. |
 | [OWL 2 QL query rewriting](docs/benchmarks/owl-rl-ql.md#owl-2-ql-query-answering-against-ontop-550) | **1.25 s** LUBM (14/14), **1.67 s** NPD (26/31 exact) | **25.6×** geomean faster than Ontop on LUBM, **71.4×** on NPD exact matches, and **20.2–39.2×** on OWL2Bench-1/-5. |
 
-Memory and cache sizing are [measured tradeoffs](docs/BENCHMARKS.md#known-tradeoffs);
-review [engine comparisons](docs/COMPARISON.md) and
-[limits and tradeoffs](docs/reference/limits.md) before
-migrating an existing Fuseki deployment.
+Memory and cache sizing are [measured tradeoffs](docs/BENCHMARKS.md#known-tradeoffs).
+Review [engine comparisons](docs/COMPARISON.md) and
+[limits and tradeoffs](docs/reference/limits.md) before migrating an existing Fuseki
+deployment.
 
 ## Web UI
 
@@ -118,10 +119,10 @@ See the full screenshot gallery in the
 ## Getting started
 
 Building from source requires Git, the [pinned Rust toolchain](rust-toolchain.toml), and
-system CA certificates on Linux. To bundle the optional [web UI](#web-ui), follow the
-Node.js and pnpm steps in [source build](docs/get-started/install.md#source-build) before
-building; [installation](docs/get-started/install.md) also covers Docker, Kubernetes,
-Nix, and language bindings.
+system CA certificates on Linux. To bundle the optional [web UI](#web-ui), run the Node.js
+and pnpm steps in [source build](docs/get-started/install.md#source-build) first.
+[Installation](docs/get-started/install.md) also covers Docker, Kubernetes, Nix, and
+language bindings.
 
 ```sh
 git clone https://github.com/kclejeune/sparkles

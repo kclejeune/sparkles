@@ -7,8 +7,8 @@ description: Concise capability index mapping every Sparkles feature area to its
 Sparkles is a single-writer RDF database built in Rust, preparing its `0.1.0` release. It
 combines SPARQL 1.0 to 1.2 querying, OWL 2 reasoning, SHACL and ShEx validation, hybrid
 search, versioned branches, AI agent memory, and a browser workbench over one core engine.
-For hands-on onboarding, see [Quick start](get-started/quick-start.md); for hard caps and
-unsupported modes, see [Limits and tradeoffs](reference/limits.md).
+Follow the [Quick start](get-started/quick-start.md) for a first run, or read
+[Limits and tradeoffs](reference/limits.md) for hard caps and unsupported modes.
 
 ## Web workbench
 
@@ -23,7 +23,7 @@ unsupported modes, see [Limits and tradeoffs](reference/limits.md).
 
 | Capability | Scope | Guide |
 |---|---|---|
-| Columnar storage and bulk loading | Seven compressed permutations, WAL v3 with group commit, online compaction, quotas, CSVW, and R2RML/RML/YARRRML imports. Function maps support RDF 1.2 directional literals. | [Storage, loading, and mappings](features/storage-and-loading.md) |
+| Columnar storage and bulk loading | Seven compressed quad indexes, WAL with group commit, online compaction, quotas, CSVW, and R2RML/RML/YARRRML imports with RDF 1.2 directional literals. | [Storage, loading, and mappings](features/storage-and-loading.md) |
 | Commits, snapshots, and time travel | Gap-free monotonic commits, read receipts, point-in-time queries, named snapshot pins, change feeds, and diffs. | [Versions and branches](features/versions-and-branches.md) |
 | Zero-copy branches, gates, and Git | Isolated branches sharing immutable base files, three-way merges, required gate suites, RDF Patch, `.spkx` archives, and Git sync. | [Versions and branches](features/versions-and-branches.md) |
 | Storage engine internals | 64-bit tagged term IDs, Format 5, 6, and 7 layouts, S3 segment tiering, and cold-read prefetching. | [Storage engine](reference/architecture/storage-engine.md) |
@@ -33,10 +33,10 @@ unsupported modes, see [Limits and tradeoffs](reference/limits.md).
 | Capability | Scope | Guide |
 |---|---|---|
 | SPARQL 1.0 to 1.2 and protocols | Full SPARQL query and update, Jena ARQ extensions, federated `SERVICE` caching, GraphQL, read-only openCypher, and Bolt. | [SPARQL, protocols, and execution](features/sparql-and-execution.md) |
-| Streaming execution and disk spill | Unified pull-cursor execution, cost-based DPccp join ordering, memory admission budgets, and optional encrypted disk spill. | [Query planner and executor](reference/architecture/query-engine.md) |
-| Incremental views and live queries | Z-set materialized table and graph views updated on commit with SSE and WebSocket delta streams. | [Incremental views and live queries](features/incremental-views.md) |
+| Streaming execution and disk spill | Streaming cursor execution, cost-based join ordering, memory budgets, and optional encrypted disk spill. | [Query planner and executor](reference/architecture/query-engine.md) |
+| Incremental views and live queries | Materialized table and graph views updated incrementally on commit with SSE and WebSocket change streams. | [Incremental views and live queries](features/incremental-views.md) |
 | Full-text, vector, entity, and spatial search | Tantivy BM25F with CJK and Thai analyzers, filtered quantized HNSW vectors, typo-tolerant typeahead, and GeoSPARQL 1.1. | [Text, vector, entity, and spatial search](features/search-and-spatial.md) |
-| Shortest paths and graph algorithms | Reifier-weighted `SERVICE path:search`, CSR algorithms (PageRank, Leiden, Louvain, betweenness, FastRP, node2vec), and Arrow export. | [Paths and graph algorithms](features/paths-and-graph-algorithms.md) |
+| Shortest paths and graph algorithms | Weighted shortest paths via `SERVICE path:search`, PageRank, community detection, centrality, node embeddings, and Arrow export. | [Paths and graph algorithms](features/paths-and-graph-algorithms.md) |
 
 ## Reasoning and validation
 
@@ -65,6 +65,6 @@ unsupported modes, see [Limits and tradeoffs](reference/limits.md).
 | Embedded libraries and HTTP clients | Native in-process bindings for Rust, Python (`sparkles.aio`, Arrow), Node.js (RDF/JS), and JVM (Apache Jena) plus HTTP clients. | [Libraries overview](reference/libraries/README.md) |
 | Server configuration | Versioned JSONC and YAML files compose disjoint sections. The CLI validates them and shows the source of each setting. | [Configuration](USAGE.md#deployment-limits) |
 | Packaging and deployment | Single binary, Debian and OCR Docker images, Compose, single-replica Kubernetes Helm chart, NixOS, and Home Manager modules. | [Choose a deployment](deploy/choose-a-deployment.md) |
-| Configuration, security, and TLS | Layered locked settings, [online sealing key rotation](USAGE.md#rotating-the-sealing-key-online), post-quantum hybrid TLS 1.3, mTLS/PKCS#11, OIDC, tokens, and engine-enforced grants. | [Access control and security](deploy/access-control.md) |
-| Backups, replication, and monitoring | Encrypted, deduplicated local or S3 backups preserve dataset settings and quarantine external actions. Sparkles supports asynchronous `main` read replicas, readiness probes, Prometheus, OpenTelemetry and webhooks. | [Backup, restore, and replication](deploy/backup-and-replication.md) |
+| Security, TLS, and access control | Layered pinned settings, [online sealing key rotation](USAGE.md#rotating-the-sealing-key-online), post-quantum hybrid TLS 1.3, mTLS/PKCS#11, OIDC, tokens, and engine-enforced grants. | [Access control and security](deploy/access-control.md) |
+| Backups, replication, and monitoring | Encrypted local or S3 backups, async `main` read replicas, readiness probes, Prometheus metrics, OpenTelemetry traces, and webhooks. | [Backup, restore, and replication](deploy/backup-and-replication.md) |
 | Reference lookup and benchmarks | Full CLI, HTTP API, configuration, standards, limits, architecture essays, and peer engine benchmarks. | [Reference overview](reference/README.md) |
