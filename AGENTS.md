@@ -34,10 +34,20 @@ adds to this file and does not override it.
 - Prefer available local implementation and build hosts. Use Boat sandboxes for overflow,
   isolation or additional parallel capacity, after checking the worker's tools, memory,
   disk and competing work. Reuse a warm worker for ordinary fix and test iterations.
-  Namespace is not used. A workflow that only Namespace supported waits for a Boat or
-  local equivalent, which gets a roadmap item. Provider-neutral commands accept an admitted `boat:bx_ID`
-  worker and never create or stop it. The tracked `boat:qualify`, `boat:job-env` and
-  `boat:finish` commands preserve explicit profile/release and verified closure. See [remote executors](docs/REMOTE-EXECUTORS.md).
+  Namespace dev sandboxes are retired. Use local hosts or Boat instead, and track any
+  workflow that previously depended on Namespace sandboxes with a roadmap item until a
+  Boat or local equivalent exists. Namespace GitHub Actions runners are separate and
+  remain in selective use through `SPARKLES_RUNNER_LARGE` for compile-heavy CI.
+  Provider-neutral commands accept an admitted `boat:bx_ID` worker and never create or stop
+  it. The tracked `boat:qualify`, `boat:job-env` and `boat:finish` commands preserve
+  explicit profile/release and verified closure. See
+  [remote executors](docs/REMOTE-EXECUTORS.md).
+- Reserve paid Namespace GitHub Actions runners, selected by `SPARKLES_RUNNER_LARGE`, for
+  compile-heavy interactive CI in `ci.yml` Rust jobs. Default non-critical-path workloads,
+  including Clippy, bindings, server candidates, Windows and macOS, to free GitHub-hosted
+  runners with explicit `workflow_dispatch` opt-in, and keep runner cache volumes
+  dedicated and bounded. Verify platform and release-pipeline fixes through branch
+  `workflow_dispatch` first, and never cut prerelease tags solely to test CI fixes.
 - The benchmark host, which `SPARKLES_BENCH_HOST` names, runs no builds or gates. Keep
   other designated benchmark workers available for comparisons, and start a benchmark
   only after other heavy work has left its host, so the engine under test runs alone.
@@ -135,9 +145,11 @@ adds to this file and does not override it.
   change. Update the affected feature guide too. A new known gap in feature documentation
   gets a roadmap item in the same commit.
 - Write documentation as plain technical prose in full sentences. Describe Sparkles and
-  its behaviour directly rather than using "You can ..." phrasing. Avoid fragment openers,
-  label-colon openers, chains of colons, parentheses or semicolons, "(yet)", marketing words
-  and filler. [docs/COMPARISON.md](docs/COMPARISON.md) is the reference voice.
+  its behaviour directly rather than using "You can ..." phrasing. Break complex sections
+  into short paragraphs, bulleted lists, tables or diagrams instead of dense walls of
+  text. Avoid fragment openers, label-colon openers, chains of colons, parentheses or
+  semicolons, "(yet)", marketing words and filler. [docs/COMPARISON.md](docs/COMPARISON.md)
+  is the reference voice.
 - Keep table cells across [FEATURES.md](docs/FEATURES.md),
   [COMPARISON.md](docs/COMPARISON.md), [BENCHMARKS.md](docs/BENCHMARKS.md) and other public
   docs concise: one to two short sentences (roughly 15 to 35 words) and never multi-paragraph
@@ -145,10 +157,13 @@ adds to this file and does not override it.
   instead of repeating them inline.
 - Avoid raw HTML in public Markdown (`<a id>`, `<table>`, `<img>`, `<details>`) so Markdown
   previews such as Zed render cleanly. Use native Markdown headings, links, tables and images.
-- Public docs describe the project as it is now. README, FEATURES, BENCHMARKS, ROADMAP
-  and the guides carry no progress dates, "Done (date)" notes, superseded measurements,
-  review history or mentions of agents and lanes. History belongs in CHANGELOG.md and in
-  the specs' Outcome sections. Remove a roadmap row after its remaining acceptance passes.
+- Public docs describe the project as it is now. Keep progress dates, validation dates,
+  commit hashes, "Done (date)" notes, superseded measurements, review history and
+  mentions of agents and lanes out of public prose across README, FEATURES, BENCHMARKS,
+  ROADMAP and the guides. Never name personal hostnames in public docs or tracked
+  guidance, and use relevant hardware specs or host roles instead. History belongs in
+  CHANGELOG.md and in the specs' Outcome sections. Remove a roadmap row after its
+  remaining acceptance passes.
 - `docs/plans/` holds private working notes. Never link to it from tracked files.
 
 ## Multi-agent workflow
@@ -328,28 +343,32 @@ instead, which runs Clippy and the tests only for the workspace packages its cha
 affect and falls back to the whole workspace when a shared root changes. Lanes do not run
 full gates of their own.
 
-Finished lanes merge into local `main` as they land, and several lanes may share one
-batch. One gate runs on the batch, with a query screen on a quiet Intel benchmark
-worker, which is the screen of record. Both arms and the reruns of flagged queries run on
-that one host with nothing beside them, and timings from different hosts are never
-compared. A Boat screen (`mise run bench:remote --executor boat:bx_ID A B`) is approximate
-and decides nothing.
-`scripts/gate/gate.sh <rev>` runs the gate on the configured gate hosts and selects its checks from the batch's diff against `origin/main`.
-It runs the `scripts/ci.sh` tasks, conformance suites and spill matrices that the changed
-files call for, with Clippy and the Rust tests for the packages they can affect, as the
-[batch gate section](docs/DEVELOPMENT.md#batch-gate) describes. Build configuration, the CI
-scripts and files that no rule covers run everything. Push when the tests pass and the
-screen shows no query 10% or more slower after the rerun of the flagged queries with more
-rounds, which the screen runs on the same host and reports beside the first pass.
-The screen is skipped when `gate.sh` prints `skip screen (reason)`, which it does only
-when every changed file is one that cannot reach the server's query path or the screen,
-such as documentation, the CI scripts, tests or the OWL and validation crates. Any change
-to the query path, the server, `Cargo.lock`, the toolchain, `mise.toml`, the build
-profiles or the screen's own scripts runs it, as the
-[batch query screen section](docs/DEVELOPMENT.md#batch-query-screen) describes.
-`scripts/premerge.sh` checks the generated clients, the binding lock files, the Python
-parity list, the doc paths and the script tests in minutes, and runs on the merged batch
-before the gate starts.
+Finished lanes merge into local `main` as they land, and several lanes share one batch.
+When multiple lanes finish close together, batch them into a single `origin/main` push
+instead of pushing every few minutes so GitHub Actions CI runs once per batch.
+
+- Run `scripts/premerge.sh` on the merged batch before the gate starts. It checks the
+  generated clients, the binding lock files, the Python parity list, the doc paths and
+  the script tests in minutes.
+- Run one gate on the batch with `scripts/gate/gate.sh <rev>` on the configured gate
+  hosts. The script selects checks from the batch's diff against `origin/main` and runs
+  the `scripts/ci.sh` tasks, conformance suites and spill matrices that the changed files
+  call for, together with Clippy and the Rust tests for the packages they can affect, as
+  the [batch gate section](docs/DEVELOPMENT.md#batch-gate) describes. Build
+  configuration, the CI scripts and files that no rule covers run everything.
+- Run the query screen of record on a quiet Intel benchmark worker with nothing beside
+  it. Both arms and the reruns of flagged queries run on that same host, and timings from
+  different hosts are never compared. A Boat screen
+  (`mise run bench:remote --executor boat:bx_ID A B`) is approximate and decides nothing.
+- Skip the query screen only when `gate.sh` prints `skip screen (reason)`, which happens
+  when every changed file cannot reach the server's query path or the screen, such as
+  documentation, the CI scripts, tests or the OWL and validation crates. Any change to
+  the query path, the server, `Cargo.lock`, the toolchain, `mise.toml`, the build
+  profiles or the screen's own scripts runs the screen, as the
+  [batch query screen section](docs/DEVELOPMENT.md#batch-query-screen) describes.
+- Push when the gate checks pass and the screen shows no query 10% or more slower after
+  the rerun of the flagged queries with more rounds, which the screen runs on the same
+  host and reports beside the first pass.
 
 Once `scripts/premerge.sh` passes on an assembled batch, the coordinator may run the
 independent merge audit and `scripts/gate/gate.sh` in parallel, and may assemble and audit
@@ -372,8 +391,8 @@ is performance measures on a designated benchmark worker with the benchmark host
 hardware before it reports, and every other lane reports once its review and tests pass.
 The benchmark host itself runs published measurements and the pinned checks of the
 screen's flags, including queries under 0.3 ms, after the push. A regression they confirm is
-bisected across the batch's merges and fixed forward in a follow-up commit. The forge
-matrix runs after every push that changes the query path, ahead of lane comparisons on
-forge. Confirmation cells that a lane's goal does not need, such as 12-thread cells and
-reverse-order checks, wait for that matrix. Compile-time comparisons run on a quiet build
-host, since forge builds nothing.
+bisected across the batch's merges and fixed forward in a follow-up commit. The benchmark
+host's matrix runs after every push that changes the query path, ahead of lane
+comparisons on the benchmark host. Confirmation cells that a lane's goal does not need,
+such as 12-thread cells and reverse-order checks, wait for that matrix. Compile-time
+comparisons run on a quiet build host, since the benchmark host builds nothing.
