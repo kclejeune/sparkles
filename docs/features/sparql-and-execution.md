@@ -4,7 +4,7 @@ description: SPARQL 1.0 to 1.2 queries and updates, Jena ARQ extensions, federat
 
 # SPARQL, protocols, and execution
 
-Sparkles compiles SPARQL 1.0 through 1.2 and Apache Jena ARQ queries through one planner to eager or streaming execution over compressed quad indexes. On an Intel Core i5-13500 workstation (12 GiB memory cap, 10.97M triples), Sparkles averages a 4.63 ms WatDiv geometric mean across 20 templates versus 6.97 ms for Fluree and 13.6 ms for Fuseki ([benchmarks](../BENCHMARKS.md)).
+Sparkles compiles SPARQL 1.0 through 1.2 and Apache Jena ARQ queries through one planner to eager or streaming execution over compressed quad indexes. On an Intel Core i5-13500 workstation (12 GiB memory cap, 10.97M triples), Sparkles averages a 4.46 ms WatDiv geometric mean across 20 templates versus 6.97 ms for Fluree and 13.6 ms for Fuseki ([benchmarks](../BENCHMARKS.md)).
 
 ![Query execution pipeline from one planner to collected or streaming results with disk spill](../images/querying-overview.svg)
 

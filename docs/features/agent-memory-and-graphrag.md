@@ -54,7 +54,7 @@ Memory views render recalled facts as structured cards:
 
 - **Fact cards:** display the predicate in words, value, confidence, author, source, time, and status (**active**, **disputed**, **superseded**, or **retracted**).
 - **Incoming facts:** place facts pointing at the current resource on separate cards marked **incoming**, each showing its own subject.
-- **Inspect RDF & provenance:** opens the RDF 1.2 reifier, derived source, and valid-time and store-time intervals. Because the Turtle comes from the recall payload, omitted properties are absent, shortened sources or quotations appear as comments, and facts with shortened terms omit copyable RDF.
+- **Inspect RDF & provenance:** opens the RDF 1.2 reifier, derived source, and valid-time and store-time intervals. Because the Turtle comes from the recall payload, properties it omits are absent, shortened sources or quotations are left out with explanatory comments, and facts with shortened terms omit copyable RDF.
 
 ### Entity matches
 
@@ -88,15 +88,19 @@ curl -X POST http://localhost:3030/api/v1/datasets/docs/ai/ingestions \
   -F 'title=Billing Failover Runbook'
 ```
 
-Document conversion runs in an address-space-limited Linux child process. Server-side redaction (`redact` by default, or `refuse` and `off`) strips PII and secrets before storage or model calls. The `extract` model role verifies quoted spans, links entities, and writes proposals onto a review branch, while spreadsheets generate draft CSVW mappings.
+Document conversion runs in an address-space-limited Linux child process. Server-side redaction checks configured secret patterns, exact known secrets (on by default), optional high-entropy detection, and opt-in personal-data categories (email, phone, payment card, IBAN, and IP address). In `redact` mode (the default), matches are masked before chunking, storage, or model calls; `refuse` rejects matching documents with `secret-detected` before writing or calling a model; `off` skips redaction and leaves text unchanged.
+
+The `extract` model role verifies quoted spans and links entities, while spreadsheets generate draft CSVW mappings. By default (`branch` mode), proposals land on a review branch for inspection and merge into the target branch; in `preview` mode, the task holds a pending preview until `POST .../approve` commits it.
 
 ```mermaid
-flowchart LR
+flowchart TD
     upload["Upload file"] --> convert["Sandboxed convert"]
-    convert --> redact["PII and secret redaction"]
+    convert --> redact["Redaction (redact / refuse / off)"]
     redact --> extract["Extract and verify spans"]
-    extract --> review["Review branch"]
-    review -->|"approve"| main["Target branch"]
+    extract -->|"branch mode (default)"| review["Review branch"]
+    extract -->|"preview mode"| preview["Pending preview"]
+    review -->|"review and merge"| target["Target branch"]
+    preview -->|"POST /approve"| target
 ```
 
 ## GraphRAG community reports

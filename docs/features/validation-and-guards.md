@@ -74,7 +74,7 @@ Add `dryRun=true` on SPARQL Updates, Graph Store writes, uploads, or patches to 
 
 ### Quality timelines and Explore overlays
 
-Every validated commit records which violations were introduced and resolved. The dataset Quality card plots violation counts over commit history and links each finding to its introducing commit, while `/api/v1/datasets/{ds}/validation/backfill` validates older commits retroactively.
+Every validated commit records which violations were introduced and resolved. The dataset Quality card plots violation counts over commit history and links each active finding to its introducing commit, except when results are truncated too heavily to track individually and introducing commits are unknown. The `/api/v1/datasets/{ds}/validation/backfill` route validates older commits retroactively.
 
 In Explore, the validation overlay badges violating nodes and lets curators preview fixes before committing.
 

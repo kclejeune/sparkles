@@ -6,7 +6,7 @@ description: BM25 full-text search, filtered HNSW vector search, hybrid reciproc
 
 Keyword search, vector similarity, ontology autocomplete, and spatial joins run inside SPARQL and HTTP over the same authorized snapshot and commit history as structured graph queries.
 
-On an Intel Core i5-13500 workstation, BM25 `text:query` beats Fuseki across all seven queries at 10.5M triples. Filtered HNSW cosine search over 100k 384-d vectors reaches 0.9994 recall@10 at `ef=32` in 0.72 ms versus 5.39 ms exact ([full-text results](../benchmarks/full-text/RESULTS.md), [vector results](../benchmarks/vector/RESULTS.md)).
+On an Intel Core i5-13500 workstation, BM25 `text:query` beats Fuseki across all seven queries at 10.5M triples. Filtered HNSW cosine search over 100k 384-d vectors reaches 0.9996 recall@10 at `ef=32` with 0.41 ms mean latency versus 6.23 ms exact mean; means below ~0.7 ms are dominated by client and CPU idle-state noise, so sub-0.7 ms rows do not rank `ef` settings ([full-text results](../benchmarks/full-text/RESULTS.md), [vector results](../benchmarks/vector/RESULTS.md)).
 
 To try full-text quotes or GeoSPARQL maps in the browser, start a server and open `/ui/datasets?demo=docqa-demo` or `/ui/datasets?demo=geo-demo`.
 

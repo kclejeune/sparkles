@@ -20,7 +20,7 @@ sparkles load --create --store ./catalog dataset.nq.zst
 
 Sparkles inspects input size and active write guards to route small writes through the transactional delta and large imports through a parallel bulk generation build. Bulk builds verify temporary runs and quad counts before atomically swapping `CURRENT`, leaving the previous head untouched if loading fails.
 
-On an Intel Core i5-13500 workstation (12 GiB memory cap), `sparkles load` ingests 10.5M synthetic triples in 3.67 s versus 9.35 s for QLever. It loads 1.24B DBpedia lines in 480 s at 6,059 MiB peak RSS versus 1,674 s for QLever ([loading results](../benchmarks/loading/RESULTS.md#bulk-loading)).
+On an Intel Core i5-13500 workstation (12 GiB memory cap), `sparkles load` ingests 10.5M synthetic triples in 3.00 s versus 9.35 s for QLever. Under a 14 GiB cap on pinned P-cores, it loads 1.24B DBpedia lines in 439 s at 5,723 MiB peak RSS versus 1,674 s for QLever ([loading results](../benchmarks/loading/RESULTS.md#bulk-loading)).
 
 On a running server, stream files into a dataset through the upload or Graph Store routes:
 
@@ -74,7 +74,7 @@ PUT  /api/v1/datasets/{dataset}/settings/quota
 POST /api/v1/datasets/{dataset}/clone
 ```
 
-Storage quotas enforce before commit, counting live WAL, delta vocabulary, annotation, change-log, and sealed-index bytes across a dataset and all branches. Offline verification (`sparkles dataset verify`) checks index checksums, vocabulary consistency, WAL framing, and derived indexes read-only on one directory (`--store`) or a full server data root (`--data-dir`).
+Storage quotas are enforced before commit, counting live WAL, delta vocabulary, annotation, change-log, and sealed-index bytes across a dataset and all branches. Offline verification (`sparkles dataset verify`) checks index checksums, vocabulary consistency, WAL framing, and derived indexes read-only on one directory (`--store`) or a full server data root (`--data-dir`).
 
 ## Tradeoffs and limits
 

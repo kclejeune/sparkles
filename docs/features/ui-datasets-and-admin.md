@@ -44,7 +44,7 @@ The read-only **Release board** at `/ui/datasets/{name}/releases` compares store
 
 ### Sources and withdrawal previews
 
-The **Sources** catalog at `/ui/sources` manages versioned external vocabularies and datasets. It tracks fetched mirrors, shared compressed-chunk storage savings, upstream release schedules, and licence obligations.
+The **Sources** catalog at `/ui/sources` manages versioned external vocabularies and datasets. It tracks fetched mirrors and shared compressed-chunk storage savings, schedules upstream release checks, and displays licence obligations.
 
 Each dataset's **Sources** tab records commit-level provenance manifests. Its **Withdraw a source** dialog classifies dependent facts, inferences, and stored queries as **Lost**, **Survives via other support**, or **Unknown or capped** before removal.
 

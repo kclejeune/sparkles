@@ -63,7 +63,7 @@ The editor retains 30 undo states, preserves unrecognized triples in **Additiona
 
 ### Stored mappings
 
-The **Mappings** workspace edits R2RML, RML, YARRRML, CSVW, and `CONSTRUCT` mappings shared across a dataset's branches, using version checks to prevent overwriting concurrent edits. **Preview the run** runs a dry run against uploaded input files and lists the first 50 quad changes before **Run and commit** publishes the pinned preview as a cancellable task.
+The **Mappings** workspace edits R2RML, RML, YARRRML, CSVW, and `CONSTRUCT` mappings shared across a dataset's branches, using version checks to prevent overwriting concurrent edits. **Preview the run** executes a dry-run preview against uploaded input files and lists the first 50 quad changes before **Run and commit** publishes the pinned preview as a cancellable task.
 
 ### Shape-driven nested forms
 

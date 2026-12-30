@@ -126,7 +126,7 @@ sparkles graph reason explain --store DB --why 'ex:tom a ex:Animal'
 
 Explore shows the proof with a one-line summary and a switch between **Plain**, **Manchester** and **Raw RDF**.
 
-Diagnostics run 19 OWL 2 RL inconsistency checks, minimal justifications isolate the smallest conflicting axiom set, and entailment diffs compare derived triples across commits or branches before a write or merge commits. In Explore, press `W` on any inferred edge to open the Why and Why-not panel.
+Diagnostics run 19 OWL 2 RL inconsistency checks, minimal justifications isolate a subset-minimal conflicting axiom set, and entailment diffs compare derived triples across commits or branches before a write or merge commits. In Explore, press `W` on any inferred edge to open the Why and Why-not panel.
 
 ![Explore graph highlighting inferred edges with a derivation tree tracing Alice Ng from ex:Manager through ex:Employee to ex:Person](../images/explore-why.png)
 

@@ -83,7 +83,7 @@ sparkles graph reason dl-query "partOf some Cell" --store ./db
 
 ### Locality modules and imports
 
-Bottom, top, and star locality modules isolate the minimal axiom subset preserving every OWL 2 DL entailment over a seed signature. Both `graph ontology module` and the HTTP route include an evaluation mode that compares entailment recall against neighborhood slices.
+Bottom, top, and star syntactic locality modules perform conservative module extraction, preserving every OWL 2 DL entailment over a seed signature. Both `graph ontology module` and the HTTP route include an evaluation mode that compares entailment recall against neighborhood slices.
 
 Live ontology reads resolve `owl:imports` under the server outbound URL policy and accept uploaded XML catalog files.
 

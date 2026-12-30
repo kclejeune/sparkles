@@ -38,7 +38,7 @@ curl -X PUT http://localhost:3030/api/v1/datasets/org/views/active-teams \
   -d '{"query":"SELECT ?team ?lead WHERE { ?team <urn:lead> ?lead }","branches":["main"]}'
 ```
 
-Sparkles compiles basic graph patterns, named graphs, filters, bindings, unions, optionals, negation, subqueries, grouping, ordered aggregates, ordered windows, and `+` or `*` property paths into Z-set circuits. Unsupported operators fall back to exact whole-query recomputation. Unrelated commits skip maintenance, and identical queries under matching grants share one circuit.
+Sparkles compiles basic graph patterns, named graphs, filters, bindings, unions, optionals, negation, subqueries, grouping, ordered aggregates, ordered windows, and `+` or `*` property paths into Z-set circuits. Unsupported subtrees fall back to exact recomputation, while features without a value per snapshot are rejected outright. Unrelated commits skip maintenance, and identical queries under matching grants share one circuit.
 
 ### Querying views in SPARQL
 
@@ -58,7 +58,7 @@ SELECT ?team ?lead WHERE {
 By default, views update asynchronously on a shared worker pool (`--view-threads`). Views also support commit-time updates and derived named graphs:
 
 - **Commit-time maintenance:** setting `"maintenance": "commit"` on a fully incremental table view exposes updates immediately on commit. Adding `"onFailure": "reject"` rejects writes that exceed the view budget with HTTP 409 instead of suspending the view.
-- **Graph views:** setting `"mode": "graph"` on a `CONSTRUCT` view writes net changes into a reserved named graph (default `urn:x-sparkles:view:{name}`), making them visible to triple patterns, Graph Store reads, and exports. Under read-restricting policies, non-admin readers require explicit `"declassify": true`, recorded in the audit log.
+- **Graph views:** setting `"mode": "graph"` on a CONSTRUCT view writes net changes into a reserved named graph (default `urn:x-sparkles:view:{name}`), making them visible to triple patterns, Graph Store reads, and exports. Under restrictive policies, administrators must set `"declassify": true` when defining a graph view or creation fails with HTTP 403 (`declassify-required`), and the definition is recorded in the audit log.
 
 ## SSE and WebSocket live queries
 
