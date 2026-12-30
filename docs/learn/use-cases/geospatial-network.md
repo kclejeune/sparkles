@@ -19,7 +19,7 @@ flowchart TD
     route --> answer["Shortest feeder path<br/>+ total km"]
 ```
 
-- **Spatial assets:** `grid:Substation` nodes store geometry literals in Well-Known Text (WKT, the plain-text notation from [OGC Simple Feature Access](https://www.ogc.org/standards/sfa/)) via `geo:wktLiteral`, or in [GeoJSON](https://www.rfc-editor.org/rfc/rfc7946), [GML](https://www.ogc.org/standards/gml/), and [KML](https://www.ogc.org/standards/kml/). Coordinates use [WGS 84](https://epsg.io/4326), the World Geodetic System 1984 Coordinate Reference System (CRS) mapping longitude and latitude to positions on Earth. A Hilbert R-tree, a spatial index ordering bounding boxes along a space-filling curve for disk locality, accelerates k-nearest-neighbor (k-NN), bounding-box, and topological filters.
+- **Spatial assets:** `grid:Substation` nodes store geometry literals in Well-Known Text (WKT, the plain-text notation from [OGC Simple Feature Access](https://www.ogc.org/standards/sfa/)) via `geo:wktLiteral`, or in [GeoJSON](https://www.rfc-editor.org/rfc/rfc7946), [GML](https://www.ogc.org/standards/gml/), and [KML](https://www.ogc.org/standards/kml/). Unqualified WKT literals, like the example below, default to longitude-first OGC GeoSPARQL CRS84 (`POINT(lon lat)`), whereas [EPSG:4326](https://epsg.io/4326) is latitude-first. Both use the World Geodetic System 1984 (WGS 84) Coordinate Reference System (CRS). A Hilbert R-tree, a spatial index ordering bounding boxes along a space-filling curve for disk locality, accelerates k-nearest-neighbor (k-NN), bounding-box, and topological filters.
 - **Weighted RDF 1.2 edges:** directed `grid:feeds` edges store numeric `grid:km` lengths directly as RDF 1.2 annotations (introduced in [Chapter 2](../statements-and-provenance.md)), avoiding intermediate edge-wrapper nodes.
 - **Single-commit routing:** `SERVICE path:search` runs [Dijkstra's algorithm](https://doi.org/10.1007/BF01386390) (shortest weighted path over non-negative edge weights) or Yen's k-shortest paths (enumerating the *k* lowest-cost loopless routes) over edge weights against the same snapshot read by the GeoSPARQL subquery.
 
@@ -69,7 +69,7 @@ SELECT ?hop ?from ?to ?totalKm WHERE {
 ORDER BY ?hop
 ```
 
-Running weakly connected components (maximal subgraphs connected when ignoring edge direction) and betweenness centrality (how many shortest paths pass through a node, surfacing bottlenecks) over the same commit flags isolated islands and single-point feeder choke points. In Explore, the offline [MapLibre GL JS](https://maplibre.org/maplibre-gl-js/docs/) view (`Shift+M`) plots located stations with predicate-colored great-circle arcs (shortest paths across a sphere).
+Running weakly connected components (maximal subgraphs connected when ignoring edge direction) and betweenness centrality (the sum, over all endpoint pairs, of the fraction of shortest paths passing through a node, surfacing bottlenecks) over the same commit flags isolated islands and single-point feeder choke points. In Explore, the offline [MapLibre GL JS](https://maplibre.org/maplibre-gl-js/docs/) view (`Shift+M`) plots located stations with predicate-colored great-circle arcs (shortest paths across a sphere).
 
 ![Explore Map view rendering located links as predicate-colored great-circle arcs](../../images/map-arcs.png)
 

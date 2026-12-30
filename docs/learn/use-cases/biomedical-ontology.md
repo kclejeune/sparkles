@@ -22,7 +22,7 @@ flowchart TD
 
 - **Anatomy and disorder axioms:** transitive `partOf`, a property chain linking `locatedIn` over `partOf`, disjoint cells and organs, and equivalence definitions live in RDF or [OWL 2 Functional-Style Syntax](https://www.w3.org/TR/owl2-syntax/).
 - **Kept OWL 2 taxonomies:** tiered [OWL 2 EL](https://www.w3.org/TR/owl2-profiles/#OWL_2_EL) (a polynomial-time profile for large biomedical taxonomies), Horn-SHIQ (a Description Logic fragment adding inverse roles and cardinality constraints without arbitrary disjunction), and bounded Description Logic (DL) classification persist inferred hierarchies per commit for instant Workbench trees and DL queries.
-- **Combined release gates:** SHACL shapes enforce required `rdfs:label` annotations alongside `chk:UnsatisfiableClassesCheck` and `chk:ConservativityCheck` (verifying that edits introduce no unintended inferences over existing terms) on protected branches.
+- **Combined release gates:** SHACL shapes enforce required `rdfs:label` annotations alongside `chk:UnsatisfiableClassesCheck` and `chk:ConservativityCheck` on protected branches. `chk:ConservativityCheck` compares additions and removals of named-class subsumptions, unsatisfiable classes, and named individual types over existing names (excluding property hierarchies, property assertions, and anonymous expressions) rather than guaranteeing the absence of all unintended inferences.
 
 ```text
 TransitiveObjectProperty(:partOf)
@@ -50,7 +50,7 @@ PUT  /api/v1/datasets/{ds}/branches/{name}/gate
 
 From the axioms above, classification infers `Myocarditis` as a subclass of `CardiacDisorder` without manual parent edges.
 
-For release artifacts, chain ROBOT-compatible operations in memory without temporary files using `sparkles robot` or `sparkles graph ontology` (invoking [ELK](https://github.com/liveontologies/elk-reasoner)-style OWL 2 EL reasoning, then `relax` to weaken equivalence axioms to plain subclass edges and `reduce` to prune redundant subclass links):
+For release artifacts, chain ROBOT-compatible operations in memory without temporary files using `sparkles robot` or `sparkles graph ontology` (invoking [ELK](https://github.com/liveontologies/elk-reasoner)-style OWL 2 EL reasoning, then `relax` to add weaker subclass axioms while retaining the original equivalences, and `reduce` to prune redundant subclass links):
 
 ```sh
 sparkles robot reason --reasoner ELK --input bio.owl relax reduce --output release.ofn
