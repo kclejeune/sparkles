@@ -90,7 +90,8 @@ class ServicesTest {
         assertEquals(queued, ds.jobs().claim()!!.getString("run"))
     }
 
-    @Test fun clonesStartWithoutJobRecordsByDefault(@TempDir dir: Path) {
+    @Test fun clonesStartWithoutJobRecordsByDefault(@TempDir tempDir: Path) {
+        val dir = tempDir.toRealPath()
         SparklesDatasets.open(dir.resolve("source")).use { ds ->
             seedJobs(ds)
             ds.cloneTo(dir.resolve("plain"))
@@ -106,7 +107,8 @@ class ServicesTest {
         }
     }
 
-    @Test fun clonesCopyJobRecordsPausedAndCountThem(@TempDir dir: Path) {
+    @Test fun clonesCopyJobRecordsPausedAndCountThem(@TempDir tempDir: Path) {
+        val dir = tempDir.toRealPath()
         val counts = ClonedJobs(runs = 3, paused = 2, deliveries = 0, schedules = 0, skipped = 0)
         SparklesDatasets.open(dir.resolve("source")).use { ds ->
             val runs = seedJobs(ds)
@@ -127,7 +129,8 @@ class ServicesTest {
         }
     }
 
-    @Test fun catalogClonesCopyJobRecordsOnRequest(@TempDir dir: Path) {
+    @Test fun catalogClonesCopyJobRecordsOnRequest(@TempDir tempDir: Path) {
+        val dir = tempDir.toRealPath()
         SparklesCatalog.open(dir).use { catalog ->
             val runs = seedJobs(catalog.create("source"))
             val plain = catalog.cloneDataset("source", "plain")

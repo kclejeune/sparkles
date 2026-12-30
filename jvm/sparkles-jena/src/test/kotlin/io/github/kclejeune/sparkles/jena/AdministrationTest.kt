@@ -161,7 +161,8 @@ class AdministrationTest {
     }
 
     @Test
-    fun capture_calls_refuse_the_current_transaction_without_mutating_it(@TempDir dir: Path) {
+    fun capture_calls_refuse_the_current_transaction_without_mutating_it(@TempDir tempDir: Path) {
+        val dir = tempDir.toRealPath()
         SparklesDatasets.memory().use { ds ->
             ds.begin(TxnType.WRITE)
             try {

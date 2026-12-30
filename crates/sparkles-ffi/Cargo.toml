@@ -22,6 +22,7 @@ crate-type = ["cdylib", "lib"]
 [dependencies]
 tempfile = "3"
 uniffi.workspace = true
+url = "2.5"
 sparkles = { path = "../sparkles", features = ["zstd", "brotli"] }
 sparkles-binding-support = { path = "../sparkles-binding-support" }
 oxrdf = { version = "0.3", features = ["rdfc-10", "rdf-12"] }

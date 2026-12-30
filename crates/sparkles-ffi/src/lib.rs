@@ -499,8 +499,18 @@ impl FfiDataset {
         let g = graph_iri(graph)?;
         let sources = paths
             .iter()
-            .map(|p| Source::from_path(std::path::Path::new(p), g.clone()))
-            .collect::<sparkles::Result<Vec<_>>>()?;
+            .map(|p| {
+                let path = std::path::Path::new(p);
+                let mut source = Source::from_path(path, g.clone())?;
+                // Keep the native path for I/O, but resolve relative RDF references
+                // against a file URL with escaped components and URL separators.
+                let absolute = path.canonicalize().map_err(sparkles::Error::from)?;
+                let base = url::Url::from_file_path(absolute)
+                    .map_err(|()| invalid(&format!("cannot form a file URL for {p}")))?;
+                source.base = Some(base.into());
+                Ok(source)
+            })
+            .collect::<FfiResult<Vec<_>>>()?;
         let opts = sparkles::guard::WriteOptions {
             cancel: Some(operation.control.cancel.flag()),
             deadline: operation.control.deadline,

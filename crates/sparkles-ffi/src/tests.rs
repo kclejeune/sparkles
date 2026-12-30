@@ -709,15 +709,11 @@ fn queries_and_cancellation() {
 fn persistent_dataset_is_locked_and_reopens() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db").to_string_lossy().into_owned();
+    let file = dir.path().join("d #1.ttl");
     {
         let ds = FfiDataset::open(path.clone(), opts(BlankNodeMode::Dataset)).unwrap();
         ds.set_prefix("ex".into(), "http://ex.org/".into()).unwrap();
-        let file = dir.path().join("d.ttl");
-        std::fs::write(
-            &file,
-            "<http://ex.org/a> <http://ex.org/p> <http://ex.org/b> .",
-        )
-        .unwrap();
+        std::fs::write(&file, "<#a> <http://ex.org/p> <http://ex.org/b> .").unwrap();
         let r = ds
             .load_files(
                 vec![file.to_string_lossy().into_owned()],
@@ -730,6 +726,13 @@ fn persistent_dataset_is_locked_and_reopens() {
     let ds = FfiDataset::open(path, opts(BlankNodeMode::Dataset)).unwrap();
     assert_eq!(
         ds.count(pattern(G::Named(&iri("g")), None, None, None))
+            .unwrap(),
+        1
+    );
+    let base = url::Url::from_file_path(file.canonicalize().unwrap()).unwrap();
+    let subject = NamedNode::new(format!("{base}#a")).unwrap().into();
+    assert_eq!(
+        ds.count(pattern(G::Named(&iri("g")), Some(&subject), None, None))
             .unwrap(),
         1
     );
@@ -1428,6 +1431,8 @@ fn dataset_metrics_reports_store_and_cache_counters() {
     assert!(m_fast.commit >= 1);
     assert_eq!(m_fast.disk_bytes, 0);
 
+    // Finish the queued change-log write before comparing two directory walks.
+    ds.inner.ds.store().flush_change_log().unwrap();
     let m_full = ds.metrics(true);
     assert_eq!(m_full.quads, 2);
     assert!(m_full.disk_bytes > 0);

@@ -52,7 +52,9 @@ class CatalogAndBranchesTest {
             assertThrows(SparklesInvalidException::class.java) { catalog.list() }
         }
     }
-    @Test fun catalog_clone_reservation_and_registered_repository(@TempDir directory: Path) {
+    @Test fun catalog_clone_reservation_and_registered_repository(@TempDir tempDir: Path) {
+        // Restore rejects symlinked ancestors, including /var on macOS.
+        val directory = tempDir.toRealPath()
         SparklesCatalog.open(directory.resolve("catalog")).use { catalog ->
             val ds = catalog.create("source")
             UpdateAction.parseExecute("INSERT DATA { <urn:example:a> <urn:example:p> 1 }", ds)

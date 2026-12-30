@@ -132,7 +132,8 @@ class ParityAndMetricsTest {
     }
 
     @Test
-    fun operation_progress_callbacks_are_monotonic_and_tolerate_throwing_listeners(@TempDir tmp: Path) {
+    fun operation_progress_callbacks_are_monotonic_and_tolerate_throwing_listeners(@TempDir tempDir: Path) {
+        val tmp = tempDir.toRealPath()
         val dbDir = tmp.resolve("db")
         val f1 = tmp.resolve("a.nt")
         val f2 = tmp.resolve("b.nt")

@@ -74,7 +74,8 @@ class AdvancedAdministrationTest {
         assertThrows(SparklesInvalidException::class.java) { validation.shacl(shapes) }
         assertThrows(SparklesInvalidException::class.java) { vector.list() }
     }
-    @Test fun backup_capture_guards_and_controls(@TempDir dir: Path) {
+    @Test fun backup_capture_guards_and_controls(@TempDir tempDir: Path) {
+        val dir = tempDir.toRealPath()
         SparklesDatasets.memory().use { ds ->
             SparklesBackupRepository.open(dir.resolve("repo").toUri().toString(), true).use { repo ->
                 val backups = ds.backups(repo)
