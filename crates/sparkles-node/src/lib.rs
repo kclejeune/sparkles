@@ -133,18 +133,76 @@ fn parse(s: &str) -> napi::Result<Value> {
     serde_json::from_str(s).map_err(|e| invalid(e.to_string()))
 }
 
-/// Strip a Windows `\\?\` verbatim prefix from standard drive and UNC paths so
-/// callers and downstream Win32 path-component walks see ordinary paths.
+const MAX_LEGACY_WINDOWS_DIR_UTF16: usize = 248;
+
+fn is_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.first().is_some_and(u8::is_ascii_alphabetic)
+        && b.get(1) == Some(&b':')
+        && matches!(b.get(2), Some(b'\\' | b'/'))
+}
+
+fn is_reserved_windows_device_name(component: &str) -> bool {
+    let stem = component
+        .split(['.', ':'])
+        .next()
+        .unwrap_or(component)
+        .trim_end_matches(' ');
+    if stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    bytes.len() == 4
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+        && matches!(bytes[3], b'1'..=b'9')
+}
+
+fn is_safe_windows_component(component: &str) -> bool {
+    !component.is_empty()
+        && component != "."
+        && component != ".."
+        && !component.ends_with(['.', ' '])
+        && !component.contains('/')
+        && !is_reserved_windows_device_name(component)
+}
+
+fn has_unc_server_and_share(rest: &str) -> bool {
+    let mut parts = rest.split(['\\', '/']);
+    parts.next().is_some_and(|server| !server.is_empty())
+        && parts.next().is_some_and(|share| !share.is_empty())
+}
+
+/// Strip a Windows `\\?\` verbatim prefix from standard drive and UNC paths only
+/// when the stripped path stays below the legacy directory length limit and every
+/// component preserves its Win32 identity without verbatim parsing.
 pub(crate) fn strip_verbatim_prefix_str(s: &str) -> std::borrow::Cow<'_, str> {
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        return std::borrow::Cow::Owned(format!(r"\\{rest}"));
+        let mut parts = rest.split('\\');
+        let has_server_and_share = parts.next().is_some_and(is_safe_windows_component)
+            && parts.next().is_some_and(is_safe_windows_component);
+        if has_server_and_share
+            && 2 + rest.encode_utf16().count() < MAX_LEGACY_WINDOWS_DIR_UTF16
+            && parts.all(is_safe_windows_component)
+        {
+            return std::borrow::Cow::Owned(format!(r"\\{rest}"));
+        }
+        return std::borrow::Cow::Borrowed(s);
     }
-    if let Some(rest) = s.strip_prefix(r"\\?\")
-        && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-        && rest.as_bytes().get(1) == Some(&b':')
-        && matches!(rest.as_bytes().get(2), Some(b'\\' | b'/') | None)
-    {
-        return std::borrow::Cow::Borrowed(rest);
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        let is_drive_backslash = b.first().is_some_and(u8::is_ascii_alphabetic)
+            && b.get(1) == Some(&b':')
+            && b.get(2) == Some(&b'\\');
+        if is_drive_backslash && rest.encode_utf16().count() < MAX_LEGACY_WINDOWS_DIR_UTF16 {
+            let tail = &rest[3..];
+            if tail.is_empty() || tail.split('\\').all(is_safe_windows_component) {
+                return std::borrow::Cow::Borrowed(rest);
+            }
+        }
     }
     std::borrow::Cow::Borrowed(s)
 }
@@ -158,21 +216,33 @@ pub(crate) fn canonical_path(path: impl AsRef<Path>) -> std::io::Result<PathBuf>
     Ok(path)
 }
 
-/// Format a filesystem path string as an RFC 8089 `file://` IRI without raw
-/// Windows verbatim prefixes or unencoded backslashes.
-pub(crate) fn file_url_from_str(raw: &str) -> String {
+/// Format an absolute filesystem path string as an RFC 8089 `file://` IRI without
+/// raw Windows verbatim prefixes or unencoded backslashes. Returns `None` for
+/// relative paths and unsupported device paths.
+pub(crate) fn file_url_from_str(raw: &str) -> Option<String> {
     let stripped = strip_verbatim_prefix_str(raw);
     let s = stripped.as_ref();
-    let is_unc = s.starts_with(r"\\");
-    let is_drive = s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-        && s.as_bytes().get(1) == Some(&b':')
-        && matches!(s.as_bytes().get(2), Some(b'\\' | b'/') | None);
-    let (prefix, body, convert_backslash) = if is_unc {
-        ("file://", &s[2..], true)
-    } else if is_drive {
+    let (prefix, body, convert_backslash) = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        if !has_unc_server_and_share(rest) {
+            return None;
+        }
+        ("file://", rest, true)
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if !is_windows_drive_prefix(rest) {
+            return None;
+        }
+        ("file:///", rest, true)
+    } else if let Some(rest) = s.strip_prefix(r"\\") {
+        if !has_unc_server_and_share(rest) {
+            return None;
+        }
+        ("file://", rest, true)
+    } else if is_windows_drive_prefix(s) {
         ("file:///", s, true)
-    } else {
+    } else if s.starts_with('/') {
         ("file://", s, false)
+    } else {
+        return None;
     };
     let mut out = String::with_capacity(prefix.len() + body.len());
     out.push_str(prefix);
@@ -212,12 +282,16 @@ pub(crate) fn file_url_from_str(raw: &str) -> String {
             let _ = write!(out, "%{b:02X}");
         }
     }
-    out
+    Some(out)
 }
 
 pub(crate) fn file_url_from_path(path: &Path) -> Option<String> {
-    let abs = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
-    abs.to_str().map(file_url_from_str)
+    let abs = match canonical_path(path) {
+        Ok(p) => p,
+        Err(_) if path.is_absolute() => path.to_path_buf(),
+        Err(_) => std::env::current_dir().ok()?.join(path),
+    };
+    abs.to_str().and_then(file_url_from_str)
 }
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> sparkles::Result<T> + Send + 'static,

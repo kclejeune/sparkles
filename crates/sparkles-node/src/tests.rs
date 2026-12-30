@@ -385,28 +385,53 @@ mod deadline_tests {
 
     #[test]
     fn windows_verbatim_prefixes_strip_cleanly_and_file_urls_are_valid_iris() {
+        let exact_247 = format!(r"\\?\C:\{}", "a".repeat(244));
+        let exact_248 = format!(r"\\?\C:\{}", "a".repeat(245));
+        let utf16_248 = format!("\\\\?\\C:\\{}\u{1F600}", "a".repeat(243));
         assert_eq!(
             strip_verbatim_prefix_str(r"\\?\C:\Users\runneradmin\AppData\Local\Temp\db"),
             r"C:\Users\runneradmin\AppData\Local\Temp\db"
         );
+        assert_eq!(strip_verbatim_prefix_str(r"\\?\C:\"), r"C:\");
         assert_eq!(
             strip_verbatim_prefix_str(r"\\?\UNC\server\share\dir\db"),
             r"\\server\share\dir\db"
         );
-        assert_eq!(
-            strip_verbatim_prefix_str(r"\\?\Volume{1234}\db"),
-            r"\\?\Volume{1234}\db"
-        );
-        assert_eq!(
-            strip_verbatim_prefix_str("/private/var/folders/db"),
-            "/private/var/folders/db"
-        );
+        assert_eq!(strip_verbatim_prefix_str(&exact_247), &exact_247[4..]);
+        for preserved in [
+            r"\\?\C:\data\db.",
+            r"\\?\C:\data\db ",
+            r"\\?\C:\data\NUL.ttl",
+            r"\\?\C:\data\con",
+            r"\\?\C:\data\COM9.txt",
+            r"\\?\C:\data\lpt1",
+            r"\\?\C:\data\NUL .ttl",
+            r"\\?\C:\data\.\db",
+            r"\\?\C:\data\..\db",
+            r"\\?\C:\data/db",
+            r"\\?\C:\data\\db",
+            r"\\?\UNC\server\share\dir.",
+            r"\\?\UNC\server\share\NUL",
+            r"\\?\UNC\server",
+            r"\\?\Volume{1234}\db",
+            "/private/var/folders/db",
+            exact_248.as_str(),
+            utf16_248.as_str(),
+        ] {
+            assert_eq!(
+                strip_verbatim_prefix_str(preserved),
+                preserved,
+                "expected preserved: {preserved}"
+            );
+        }
 
         let cases = [
             (
                 r"\\?\C:\Users\runneradmin\AppData\Local\Temp\sparkles-syntaxes-OMQYFU\d.trix",
                 "file:///C:/Users/runneradmin/AppData/Local/Temp/sparkles-syntaxes-OMQYFU/d.trix",
             ),
+            (r"\\?\C:\data\db.\d.trix", "file:///C:/data/db./d.trix"),
+            (r"\\?\C:\data\db ", "file:///C:/data/db%20"),
             (
                 r"C:\Users\with space\d.trix",
                 "file:///C:/Users/with%20space/d.trix",
@@ -416,14 +441,67 @@ mod deadline_tests {
                 "file://server/share/my%20dir/d.trix",
             ),
             (
+                r"\\?\UNC\server\share\dir.\d.trix",
+                "file://server/share/dir./d.trix",
+            ),
+            (
                 "/tmp/sparkles syntaxes/a#b/d.trix",
                 "file:///tmp/sparkles%20syntaxes/a%23b/d.trix",
             ),
+            ("/tmp/100% done.ttl", "file:///tmp/100%25%20done.ttl"),
+            (r"/tmp/a\b.ttl", "file:///tmp/a%5Cb.ttl"),
         ];
         for (input, expected) in cases {
-            let url = file_url_from_str(input);
+            let url =
+                file_url_from_str(input).unwrap_or_else(|| panic!("expected file URL for {input}"));
             assert_eq!(url, expected, "input={input}");
             oxrdf::NamedNode::new(&url).unwrap_or_else(|e| panic!("invalid IRI {url}: {e}"));
+        }
+
+        for rejected in [
+            "",
+            "data/input.ttl",
+            "./input.ttl",
+            "../input.ttl",
+            "C:input.ttl",
+            r"\\",
+            r"\\server",
+            r"\\?\UNC\server",
+            r"\\?\Volume{1234}\db",
+        ] {
+            assert_eq!(
+                file_url_from_str(rejected),
+                None,
+                "expected rejection for {rejected}"
+            );
+        }
+
+        let rel_url = file_url_from_path(Path::new("data/input.ttl"))
+            .expect("relative path should resolve against current_dir");
+        assert!(rel_url.starts_with("file:///"), "got {rel_url}");
+        assert!(rel_url.ends_with("/data/input.ttl"), "got {rel_url}");
+        oxrdf::NamedNode::new(&rel_url).expect("absolutized relative path must be a valid IRI");
+
+        for (base_path, expected_resolved) in [
+            ("/tmp/dir/a.ttl", "file:///tmp/dir/sub.ttl"),
+            (r"C:\tmp\dir\a.ttl", "file:///C:/tmp/dir/sub.ttl"),
+            (r"/tmp/100%/a\b.ttl", "file:///tmp/100%25/sub.ttl"),
+        ] {
+            let base = file_url_from_str(base_path).expect("valid base file URL");
+            let mut quads = oxrdfio::RdfParser::from_format(oxrdfio::RdfFormat::Turtle)
+                .with_base_iri(&base)
+                .expect("base IRI must parse")
+                .for_slice(b"<sub.ttl> <urn:p> <urn:o> .");
+            let quad = quads
+                .next()
+                .expect("expected one quad")
+                .expect("valid turtle");
+            assert_eq!(
+                quad.subject,
+                oxrdf::NamedOrBlankNode::NamedNode(
+                    oxrdf::NamedNode::new(expected_resolved).unwrap()
+                )
+            );
         }
     }
 }
