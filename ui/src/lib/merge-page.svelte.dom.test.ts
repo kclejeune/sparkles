@@ -517,6 +517,7 @@ class LifecycleServer extends SimServer {
   private nextMergeMeta: PendingMerge | null = null;
   /** Preview requests and delivered responses ordered by request generation. */
   previewSeq = 0;
+  latestPreviewSeqByPair: Record<string, number> = {};
   deliveredPreviews: PreviewRecord[] = [];
   private nextPreviewMeta: Omit<PreviewRecord, 'ok'> | null = null;
   reorderedPreviews: { older: PreviewRecord; newer: PreviewRecord }[] = [];
@@ -563,20 +564,26 @@ class LifecycleServer extends SimServer {
         }
         if (previewMeta) {
           const delivered = { ...previewMeta, ok: res.ok };
-          const newer = this.deliveredPreviews
-            .filter(
-              (d) =>
-                d.caller === delivered.caller &&
-                d.source === delivered.source &&
-                d.target === delivered.target &&
-                d.id > delivered.id &&
-                (d.sSeq !== delivered.sSeq || d.tSeq !== delivered.tSeq || d.ok !== delivered.ok),
-            )
+          const latestForPair = this.deliveredPreviews
+            .filter((d) => d.source === delivered.source && d.target === delivered.target)
             .reduce<PreviewRecord | null>(
               (best, cur) => (!best || cur.id > best.id ? cur : best),
               null,
             );
-          if (newer) this.reorderedPreviews.push({ older: delivered, newer });
+          const issuedForPair =
+            this.latestPreviewSeqByPair[pairKey(delivered.source, delivered.target)] ?? 0;
+          if (
+            latestForPair &&
+            latestForPair.id > delivered.id &&
+            latestForPair.id >= issuedForPair &&
+            latestForPair.ok &&
+            latestForPair.caller === delivered.caller &&
+            (latestForPair.sSeq !== delivered.sSeq ||
+              latestForPair.tSeq !== delivered.tSeq ||
+              latestForPair.ok !== delivered.ok)
+          ) {
+            this.reorderedPreviews.push({ older: delivered, newer: latestForPair });
+          }
           this.deliveredPreviews.push(delivered);
         }
         if (dryMeta) {
@@ -694,6 +701,21 @@ class LifecycleServer extends SimServer {
     const by = this.confirmed?.name ?? 'nobody';
     const srcCaller = this.deliveredBranchCaller(source);
     const dstCaller = this.deliveredBranchCaller(target);
+    const sSeq = this.heads[source] ?? 1;
+    const tSeq = this.heads[target] ?? 1;
+
+    if (sent.dryRun && sent.changes == null) {
+      const id = ++this.previewSeq;
+      this.latestPreviewSeqByPair[pairKey(source, target)] = id;
+      this.nextPreviewMeta = {
+        id,
+        caller: by,
+        source,
+        target,
+        sSeq,
+        tSeq,
+      };
+    }
 
     if (!may(srcCaller, 'read') || srcCaller?.restricted) {
       if (!sent.dryRun) this.faults.push(`merge without read access to ${source} for ${by}`);
@@ -703,8 +725,6 @@ class LifecycleServer extends SimServer {
     const mode = this.conflictModes[pairKey(source, target)] ?? 'none';
     const cells = mode === 'none' ? [] : conflictCellsOf(source, target);
     const conflictCount = mode === 'none' ? 0 : mode === 'unseen' ? 5 : cells.length;
-    const sSeq = this.heads[source] ?? 1;
-    const tSeq = this.heads[target] ?? 1;
     const outcome = {
       source: { branch: source, seq: sSeq },
       target: { branch: target, seq: tSeq },
@@ -760,14 +780,6 @@ class LifecycleServer extends SimServer {
     }
 
     if (sent.dryRun) {
-      this.nextPreviewMeta = {
-        id: ++this.previewSeq,
-        caller: by,
-        source,
-        target,
-        sSeq,
-        tSeq,
-      };
       return reply(outcome);
     }
 
@@ -1114,462 +1126,532 @@ async function openLifecycle(onCollected?: (label: string) => void) {
   };
 }
 
-propTest(
-  'the merge review page publishes only the current comparison, invalidates confirmation on scope changes, and submits exact reviewed state',
-  { ...simOptions, maxRuns: 48 },
-  property(mergeActions, gen.bool(0.5), async (sequence, honorsAbort, cx) => {
-    const page = await openLifecycle((label) => cx.collect(label));
-    const ls = page.server;
-    ls.honorsAbort = honorsAbort;
-    let previewMinId = 0;
-    let shownPreviewId = 0;
-    let reviewInvalidated = false;
-    let reviewConfirmedFor: {
-      caller: string;
-      source: string;
-      target: string;
-      sSeq: number;
-      tSeq: number;
-    } | null = null;
-    let expectHeadsMoved = false;
-    let lastSeenPairHeads: {
-      caller: string;
-      source: string;
-      target: string;
-      sSeq: number;
-      tSeq: number;
-    } | null = null;
-    let prevComparisonScope: string | null = null;
-    let prevGrantKey: string | null = null;
-    let draftResetPending = false;
-    let dirtyDraft = { message: false, rule: false, choices: false };
-    let reorderedSeen = 0;
-    let pendingReordered: { older: PreviewRecord; newer: PreviewRecord }[] = [];
-    const assertDraftClean = (src: string, dst: string) => {
-      const msgEl = messageInput();
-      if (msgEl) expect(msgEl.value, 'draft message must reset on caller/pair change').toBe('');
-      const ruleEl = onConflictSelect();
-      if (ruleEl)
-        expect(ruleEl.value, 'fallback rule must reset on caller/pair change').toBe('fail');
-      const cellTakes = readCellTakes(src, dst);
-      for (const [key, take] of cellTakes) {
-        expect(take, `conflict choice for ${key} must reset on caller/pair change`).toBeNull();
-      }
-      const groupSelects = [
-        ...document.querySelectorAll<HTMLSelectElement>('tr.subject-row select'),
-      ];
-      for (const sel of groupSelects) {
-        expect(sel.value, 'group conflict choice must reset on caller/pair change').toBe('');
-      }
-      const hasConflicts = (ls.conflictModes[pairKey(src, dst)] ?? 'none') !== 'none';
-      const inspected =
-        !!shownSummaryHeads() &&
-        !!msgEl &&
-        (!hasConflicts || (!!ruleEl && cellTakes.size > 0 && groupSelects.length > 0));
-      return { msgEl, ruleEl, cellTakes, inspected };
-    };
-    const isDirty = () => dirtyDraft.message || dirtyDraft.rule || dirtyDraft.choices;
-    const isMustRenew = (caller: string, src: string, dst: string, sSeq: number, tSeq: number) => {
-      const mode = ls.conflictModes[pairKey(src, dst)] ?? 'none';
-      const latestDry = ls.latestDryRun(caller, src, dst, sSeq, tSeq);
-      return (
-        expectHeadsMoved ||
-        mode === 'unseen' ||
-        !!latestDry?.truncated ||
-        (latestDry?.hidden ?? 0) > 0
+async function runLifecycleSequence(
+  sequence: MergeAction[],
+  honorsAbort: boolean,
+  collect?: (label: string) => void,
+) {
+  const page = await openLifecycle(collect);
+  const ls = page.server;
+  ls.honorsAbort = honorsAbort;
+  let previewMinId = 0;
+  let shownPreviewId = 0;
+  let reviewInvalidated = false;
+  let reviewConfirmedFor: {
+    caller: string;
+    source: string;
+    target: string;
+    sSeq: number;
+    tSeq: number;
+  } | null = null;
+  let expectHeadsMoved = false;
+  let lastSeenPairHeads: {
+    caller: string;
+    source: string;
+    target: string;
+    sSeq: number;
+    tSeq: number;
+  } | null = null;
+  let prevComparisonScope: string | null = null;
+  let prevGrantKey: string | null = null;
+  let draftResetPending = false;
+  let dirtyDraft = { message: false, rule: false, choices: false };
+  let reorderedSeen = 0;
+  let pendingReordered: { older: PreviewRecord; newer: PreviewRecord }[] = [];
+  const assertDraftClean = (src: string, dst: string) => {
+    const msgEl = messageInput();
+    if (msgEl) expect(msgEl.value, 'draft message must reset on caller/pair change').toBe('');
+    const ruleEl = onConflictSelect();
+    if (ruleEl) expect(ruleEl.value, 'fallback rule must reset on caller/pair change').toBe('fail');
+    const cellTakes = readCellTakes(src, dst);
+    for (const [key, take] of cellTakes) {
+      expect(take, `conflict choice for ${key} must reset on caller/pair change`).toBeNull();
+    }
+    const groupSelects = [...document.querySelectorAll<HTMLSelectElement>('tr.subject-row select')];
+    for (const sel of groupSelects) {
+      expect(sel.value, 'group conflict choice must reset on caller/pair change').toBe('');
+    }
+    const hasConflicts = (ls.conflictModes[pairKey(src, dst)] ?? 'none') !== 'none';
+    const inspected =
+      !!shownSummaryHeads() &&
+      !!msgEl &&
+      (!hasConflicts || (!!ruleEl && cellTakes.size > 0 && groupSelects.length > 0));
+    return { msgEl, ruleEl, cellTakes, inspected };
+  };
+  const isDirty = () => dirtyDraft.message || dirtyDraft.rule || dirtyDraft.choices;
+  const isMustRenew = (caller: string, src: string, dst: string, sSeq: number, tSeq: number) => {
+    const mode = ls.conflictModes[pairKey(src, dst)] ?? 'none';
+    const latestDry = ls.latestDryRun(caller, src, dst, sSeq, tSeq);
+    return (
+      expectHeadsMoved ||
+      mode === 'unseen' ||
+      !!latestDry?.truncated ||
+      (latestDry?.hidden ?? 0) > 0
+    );
+  };
+  const clickMerge = () => {
+    const btn = mergeButton();
+    const heads = shownSummaryHeads();
+    if (btn && !btn.disabled && heads && ls.confirmed) {
+      const src = curSrc();
+      const dst = curDst();
+      const cb = reviewCheckbox();
+      const mustRenew = isMustRenew(
+        ls.confirmed.name,
+        src,
+        dst,
+        heads.source.seq,
+        heads.target.seq,
       );
-    };
-    const clickMerge = () => {
-      const btn = mergeButton();
-      const heads = shownSummaryHeads();
-      if (btn && !btn.disabled && heads && ls.confirmed) {
-        const src = curSrc();
-        const dst = curDst();
-        const cb = reviewCheckbox();
-        const mustRenew = isMustRenew(
-          ls.confirmed.name,
-          src,
-          dst,
-          heads.source.seq,
-          heads.target.seq,
-        );
-        ls.pendingClick = {
-          caller: ls.confirmed.name,
-          source: src,
-          target: dst,
-          expect: { source: heads.source.seq, target: heads.target.seq },
-          onConflict: (onConflictSelect()?.value as RuleChoice | undefined) ?? 'fail',
-          cellTakes: readCellTakes(src, dst),
-          message: messageInput()?.value ?? '',
-          mustRenew,
-          renewShown: !!cb,
-          reviewed: cb?.checked ?? false,
-          openCount: currentOpenCount(),
-        };
-        btn.click();
-      }
-    };
-    const curSrc = () => location.url.searchParams.get('source') ?? '';
-    const curDst = () => location.url.searchParams.get('target') ?? 'main';
-    try {
-      for (const action of sequence) {
-        if (!page.isMounted()) break;
-        const mergesBefore = ls.merges.length;
-        const staleBefore = ls.staleRefusals;
-        const beforePreviewSeq = ls.previewSeq;
-        let scopeChanged = false;
-        let switchedPair = false;
-        const checkDraftBeforeEdit = () => {
-          if (auth.error === null && draftResetPending) {
-            if (assertDraftClean(curSrc(), curDst()).inspected) {
-              draftResetPending = false;
-            }
+      ls.pendingClick = {
+        caller: ls.confirmed.name,
+        source: src,
+        target: dst,
+        expect: { source: heads.source.seq, target: heads.target.seq },
+        onConflict: (onConflictSelect()?.value as RuleChoice | undefined) ?? 'fail',
+        cellTakes: readCellTakes(src, dst),
+        message: messageInput()?.value ?? '',
+        mustRenew,
+        renewShown: !!cb,
+        reviewed: cb?.checked ?? false,
+        openCount: currentOpenCount(),
+      };
+      btn.click();
+    }
+  };
+  const curSrc = () => location.url.searchParams.get('source') ?? '';
+  const curDst = () => location.url.searchParams.get('target') ?? 'main';
+  try {
+    for (const action of sequence) {
+      if (!page.isMounted()) break;
+      const mergesBefore = ls.merges.length;
+      const staleBefore = ls.staleRefusals;
+      const beforePreviewSeq = ls.previewSeq;
+      let scopeChanged = false;
+      let switchedPair = false;
+      const checkDraftBeforeEdit = () => {
+        if (auth.error === null && draftResetPending) {
+          if (assertDraftClean(curSrc(), curDst()).inspected) {
+            draftResetPending = false;
           }
-        };
+        }
+      };
 
-        switch (action.do) {
-          case 'switch': {
-            if (action.source !== curSrc() || action.target !== curDst()) {
-              if (isDirty()) cx.collect('pair-switched-with-draft');
-              location.url = compare(action.source, action.target);
-              ls.invalidatePendingMerges();
-              cx.collect('branch-switched');
+      switch (action.do) {
+        case 'switch': {
+          if (action.source !== curSrc() || action.target !== curDst()) {
+            if (isDirty()) collect?.('pair-switched-with-draft');
+            location.url = compare(action.source, action.target);
+            ls.invalidatePendingMerges();
+            collect?.('branch-switched');
+            scopeChanged = true;
+            switchedPair = true;
+            previewMinId = Math.max(previewMinId, beforePreviewSeq);
+            shownPreviewId = 0;
+            expectHeadsMoved = false;
+            lastSeenPairHeads = null;
+            draftResetPending = true;
+            dirtyDraft = { message: false, rule: false, choices: false };
+          }
+          break;
+        }
+        case 'refresh': {
+          const btn = [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+            b.getAttribute('aria-label')?.includes('Compare again'),
+          );
+          if (btn && !btn.disabled) btn.click();
+          break;
+        }
+        case 'racePreview': {
+          const toggle = reasoningCheckbox();
+          const src = curSrc();
+          const dst = curDst();
+          if (!ls.honorsAbort && toggle && ls.confirmed && src) {
+            const wasHolding = ls.holding;
+            ls.holding = true;
+            try {
+              const beforeWait = new Set(ls.waiting);
+              toggle.click();
+              await settle(ls);
+              const olderWaiting = ls.waiting.filter(
+                (w) =>
+                  !beforeWait.has(w) &&
+                  w.path === '/api/v1/datasets/wiki/merge' &&
+                  (w.body as { dryRun?: boolean; changes?: number } | null)?.dryRun === true &&
+                  (w.body as { dryRun?: boolean; changes?: number } | null)?.changes == null,
+              );
+              ls.heads[src] = (ls.heads[src] ?? 1) + 1;
+              const beforeWait2 = new Set(ls.waiting);
+              toggle.click();
+              await settle(ls);
+              const newerWaiting = ls.waiting.filter(
+                (w) =>
+                  !beforeWait2.has(w) &&
+                  w.path === '/api/v1/datasets/wiki/merge' &&
+                  (w.body as { dryRun?: boolean; changes?: number } | null)?.dryRun === true &&
+                  (w.body as { dryRun?: boolean; changes?: number } | null)?.changes == null,
+              );
+              // Deliver newer same-pair preview before older while abort is ignored.
+              for (const entry of newerWaiting) {
+                const idx = ls.waiting.indexOf(entry);
+                if (idx >= 0) ls.waiting.splice(idx, 1)[0].answer();
+              }
+              await settle(ls);
+              for (const entry of olderWaiting) {
+                const idx = ls.waiting.indexOf(entry);
+                if (idx >= 0) ls.waiting.splice(idx, 1)[0].answer();
+              }
               scopeChanged = true;
-              switchedPair = true;
-              previewMinId = Math.max(previewMinId, beforePreviewSeq);
-              shownPreviewId = 0;
-              expectHeadsMoved = false;
-              lastSeenPairHeads = null;
-              draftResetPending = true;
-              dirtyDraft = { message: false, rule: false, choices: false };
+            } finally {
+              ls.holding = wasHolding;
             }
-            break;
           }
-          case 'refresh': {
-            const btn = [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
-              b.getAttribute('aria-label')?.includes('Compare again'),
-            );
-            if (btn && !btn.disabled) btn.click();
-            break;
+          break;
+        }
+        case 'move': {
+          ls.heads[action.branch] = (ls.heads[action.branch] ?? 1) + 1;
+          break;
+        }
+        case 'branchGrant': {
+          if (action.grant === null) delete ls.branches[action.branch];
+          else ls.branches[action.branch] = action.grant;
+          if (auth.error === null) void auth.recheck();
+          break;
+        }
+        case 'cellTake': {
+          checkDraftBeforeEdit();
+          const groups = [...document.querySelectorAll<HTMLElement>('[role="radiogroup"]')];
+          const group = groups[action.cellIdx % (groups.length || 1)];
+          const radios = group
+            ? [...group.querySelectorAll<HTMLButtonElement>('button[role="radio"]')]
+            : [];
+          const target = radios[action.takeIdx % (radios.length || 1)];
+          if (target) {
+            const before = target.getAttribute('aria-checked') === 'true';
+            target.click();
+            collect?.('conflict-edited');
+            dirtyDraft.choices = true;
+            if (!before) scopeChanged = true;
           }
-          case 'racePreview': {
-            const toggle = reasoningCheckbox();
-            const src = curSrc();
-            const dst = curDst();
-            if (!ls.honorsAbort && toggle && ls.confirmed && src) {
-              const wasHolding = ls.holding;
-              ls.holding = true;
-              try {
-                const beforeWait = new Set(ls.waiting);
-                toggle.click();
-                await settle(ls);
-                const olderWaiting = ls.waiting.filter(
-                  (w) =>
-                    !beforeWait.has(w) &&
-                    w.path === '/api/v1/datasets/wiki/merge' &&
-                    (w.body as { dryRun?: boolean; changes?: number } | null)?.dryRun === true &&
-                    (w.body as { dryRun?: boolean; changes?: number } | null)?.changes == null,
-                );
-                ls.heads[src] = (ls.heads[src] ?? 1) + 1;
-                const beforeWait2 = new Set(ls.waiting);
-                toggle.click();
-                await settle(ls);
-                const newerWaiting = ls.waiting.filter(
-                  (w) =>
-                    !beforeWait2.has(w) &&
-                    w.path === '/api/v1/datasets/wiki/merge' &&
-                    (w.body as { dryRun?: boolean; changes?: number } | null)?.dryRun === true &&
-                    (w.body as { dryRun?: boolean; changes?: number } | null)?.changes == null,
-                );
-                // Deliver newer same-pair preview before older while abort is ignored.
-                for (const entry of newerWaiting) {
-                  const idx = ls.waiting.indexOf(entry);
-                  if (idx >= 0) ls.waiting.splice(idx, 1)[0].answer();
-                }
-                await settle(ls);
-                for (const entry of olderWaiting) {
-                  const idx = ls.waiting.indexOf(entry);
-                  if (idx >= 0) ls.waiting.splice(idx, 1)[0].answer();
-                }
-                scopeChanged = true;
-              } finally {
-                ls.holding = wasHolding;
+          break;
+        }
+        case 'groupTake': {
+          checkDraftBeforeEdit();
+          const selects = [
+            ...document.querySelectorAll<HTMLSelectElement>('tr.subject-row select'),
+          ];
+          const sel = selects[action.groupIdx % (selects.length || 1)];
+          if (sel) {
+            const before = sel.value;
+            choose(sel, action.nth);
+            collect?.('conflict-edited');
+            if (sel.value) dirtyDraft.choices = true;
+            if (sel.value !== before) scopeChanged = true;
+          }
+          break;
+        }
+        case 'allTake': {
+          checkDraftBeforeEdit();
+          const btns = [
+            ...document.querySelectorAll<HTMLButtonElement>('.conflicts .panel-head button'),
+          ];
+          if (btns.length) {
+            const beforeTakes = [...readCellTakes(curSrc(), curDst()).values()].join(',');
+            btns[action.takeIdx % btns.length].click();
+            collect?.('conflict-edited');
+            dirtyDraft.choices = true;
+            await settle(ls);
+            const afterTakes = [...readCellTakes(curSrc(), curDst()).values()].join(',');
+            if (afterTakes !== beforeTakes) scopeChanged = true;
+          }
+          break;
+        }
+        case 'rule': {
+          checkDraftBeforeEdit();
+          const sel = onConflictSelect();
+          if (sel) {
+            const before = sel.value;
+            choose(sel, action.nth);
+            collect?.('conflict-edited');
+            if (sel.value !== 'fail') dirtyDraft.rule = true;
+            if (sel.value !== before) scopeChanged = true;
+          }
+          break;
+        }
+        case 'tick': {
+          vi.advanceTimersByTime(action.ms);
+          break;
+        }
+        case 'message': {
+          checkDraftBeforeEdit();
+          const input = messageInput();
+          if (input && ls.confirmed) {
+            type(input, `msg of ${ls.confirmed.name} ${curSrc()}->${curDst()}`);
+            dirtyDraft.message = true;
+          }
+          break;
+        }
+        case 'confirmReview': {
+          const cb = reviewCheckbox();
+          const heads = shownSummaryHeads();
+          if (cb && reviewInvalidated) {
+            expect(
+              cb.checked,
+              'review confirmation must be cleared before fresh confirmation',
+            ).toBe(false);
+          }
+          if (cb && !cb.checked && ls.confirmed) {
+            cb.click();
+            if (cb.checked) {
+              collect?.('reviewed-confirmed');
+              if (heads) {
+                reviewInvalidated = false;
+                reviewConfirmedFor = {
+                  caller: ls.confirmed.name,
+                  source: curSrc(),
+                  target: curDst(),
+                  sSeq: heads.source.seq,
+                  tSeq: heads.target.seq,
+                };
               }
             }
-            break;
           }
-          case 'move': {
-            ls.heads[action.branch] = (ls.heads[action.branch] ?? 1) + 1;
-            break;
-          }
-          case 'branchGrant': {
-            if (action.grant === null) delete ls.branches[action.branch];
-            else ls.branches[action.branch] = action.grant;
-            if (auth.error === null) void auth.recheck();
-            break;
-          }
-          case 'cellTake': {
+          break;
+        }
+        case 'completeReview':
+        case 'reviewAndMerge': {
+          // Resolve open conflicts, let the debounced dry run settle, and check the review box if shown.
+          const btns = [
+            ...document.querySelectorAll<HTMLButtonElement>('.conflicts .panel-head button'),
+          ];
+          if (currentOpenCount() > 0 && btns.length) {
             checkDraftBeforeEdit();
-            const groups = [...document.querySelectorAll<HTMLElement>('[role="radiogroup"]')];
-            const group = groups[action.cellIdx % (groups.length || 1)];
-            const radios = group
-              ? [...group.querySelectorAll<HTMLButtonElement>('button[role="radio"]')]
-              : [];
-            const target = radios[action.takeIdx % (radios.length || 1)];
-            if (target) {
-              const before = target.getAttribute('aria-checked') === 'true';
-              target.click();
-              cx.collect('conflict-edited');
-              dirtyDraft.choices = true;
-              if (!before) scopeChanged = true;
-            }
-            break;
+            btns[action.takeIdx % btns.length].click();
+            collect?.('conflict-edited');
+            dirtyDraft.choices = true;
+            reviewInvalidated = true;
+            reviewConfirmedFor = null;
+            await settle(ls);
           }
-          case 'groupTake': {
-            checkDraftBeforeEdit();
-            const selects = [
-              ...document.querySelectorAll<HTMLSelectElement>('tr.subject-row select'),
-            ];
-            const sel = selects[action.groupIdx % (selects.length || 1)];
-            if (sel) {
-              const before = sel.value;
-              choose(sel, action.nth);
-              cx.collect('conflict-edited');
-              if (sel.value) dirtyDraft.choices = true;
-              if (sel.value !== before) scopeChanged = true;
-            }
-            break;
-          }
-          case 'allTake': {
-            checkDraftBeforeEdit();
-            const btns = [
-              ...document.querySelectorAll<HTMLButtonElement>('.conflicts .panel-head button'),
-            ];
-            if (btns.length) {
-              const beforeTakes = [...readCellTakes(curSrc(), curDst()).values()].join(',');
-              btns[action.takeIdx % btns.length].click();
-              cx.collect('conflict-edited');
-              dirtyDraft.choices = true;
-              await settle(ls);
-              const afterTakes = [...readCellTakes(curSrc(), curDst()).values()].join(',');
-              if (afterTakes !== beforeTakes) scopeChanged = true;
-            }
-            break;
-          }
-          case 'rule': {
-            checkDraftBeforeEdit();
+          if (action.do === 'reviewAndMerge' && currentOpenCount() > 0) {
             const sel = onConflictSelect();
             if (sel) {
-              const before = sel.value;
-              choose(sel, action.nth);
-              cx.collect('conflict-edited');
-              if (sel.value !== 'fail') dirtyDraft.rule = true;
-              if (sel.value !== before) scopeChanged = true;
-            }
-            break;
-          }
-          case 'tick': {
-            vi.advanceTimersByTime(action.ms);
-            break;
-          }
-          case 'message': {
-            checkDraftBeforeEdit();
-            const input = messageInput();
-            if (input && ls.confirmed) {
-              type(input, `msg of ${ls.confirmed.name} ${curSrc()}->${curDst()}`);
-              dirtyDraft.message = true;
-            }
-            break;
-          }
-          case 'confirmReview': {
-            const cb = reviewCheckbox();
-            const heads = shownSummaryHeads();
-            if (cb && reviewInvalidated) {
-              expect(
-                cb.checked,
-                'review confirmation must be cleared before fresh confirmation',
-              ).toBe(false);
-            }
-            if (cb && !cb.checked && ls.confirmed) {
-              cb.click();
-              if (cb.checked) {
-                cx.collect('reviewed-confirmed');
-                if (heads) {
-                  reviewInvalidated = false;
-                  reviewConfirmedFor = {
-                    caller: ls.confirmed.name,
-                    source: curSrc(),
-                    target: curDst(),
-                    sSeq: heads.source.seq,
-                    tSeq: heads.target.seq,
-                  };
-                }
-              }
-            }
-            break;
-          }
-          case 'completeReview':
-          case 'reviewAndMerge': {
-            // Resolve open conflicts, let the debounced dry run settle, and check the review box if shown.
-            const btns = [
-              ...document.querySelectorAll<HTMLButtonElement>('.conflicts .panel-head button'),
-            ];
-            if (currentOpenCount() > 0 && btns.length) {
               checkDraftBeforeEdit();
-              btns[action.takeIdx % btns.length].click();
-              cx.collect('conflict-edited');
-              dirtyDraft.choices = true;
+              choose(sel, action.ruleNth);
+              collect?.('conflict-edited');
+              if (sel.value !== 'fail') dirtyDraft.rule = true;
               reviewInvalidated = true;
               reviewConfirmedFor = null;
               await settle(ls);
             }
-            if (action.do === 'reviewAndMerge' && currentOpenCount() > 0) {
-              const sel = onConflictSelect();
-              if (sel) {
-                checkDraftBeforeEdit();
-                choose(sel, action.ruleNth);
-                cx.collect('conflict-edited');
-                if (sel.value !== 'fail') dirtyDraft.rule = true;
-                reviewInvalidated = true;
-                reviewConfirmedFor = null;
-                await settle(ls);
+          }
+          vi.advanceTimersByTime(300);
+          await settle(ls);
+          const cb = reviewCheckbox();
+          const heads = shownSummaryHeads();
+          if (cb && reviewInvalidated) {
+            expect(
+              cb.checked,
+              'review confirmation must stay unchecked until freshly confirmed',
+            ).toBe(false);
+          }
+          if (cb && !cb.checked && ls.confirmed) {
+            cb.click();
+            if (cb.checked) {
+              collect?.('reviewed-confirmed');
+              if (heads) {
+                reviewInvalidated = false;
+                reviewConfirmedFor = {
+                  caller: ls.confirmed.name,
+                  source: curSrc(),
+                  target: curDst(),
+                  sSeq: heads.source.seq,
+                  tSeq: heads.target.seq,
+                };
               }
             }
-            vi.advanceTimersByTime(300);
-            await settle(ls);
-            const cb = reviewCheckbox();
-            const heads = shownSummaryHeads();
-            if (cb && reviewInvalidated) {
-              expect(
-                cb.checked,
-                'review confirmation must stay unchecked until freshly confirmed',
-              ).toBe(false);
-            }
-            if (cb && !cb.checked && ls.confirmed) {
-              cb.click();
-              if (cb.checked) {
-                cx.collect('reviewed-confirmed');
-                if (heads) {
-                  reviewInvalidated = false;
-                  reviewConfirmedFor = {
-                    caller: ls.confirmed.name,
-                    source: curSrc(),
-                    target: curDst(),
-                    sSeq: heads.source.seq,
-                    tSeq: heads.target.seq,
-                  };
-                }
-              }
-            }
-            if (action.do === 'reviewAndMerge') clickMerge();
-            break;
           }
-          case 'merge': {
-            clickMerge();
-            break;
+          if (action.do === 'reviewAndMerge') clickMerge();
+          break;
+        }
+        case 'merge': {
+          clickMerge();
+          break;
+        }
+        case 'unmount': {
+          await page.close();
+          collect?.('unmounted');
+          break;
+        }
+        default: {
+          if (action.do === 'caller') collect?.('caller-switched');
+          await simulate(ls, action);
+          break;
+        }
+      }
+
+      await settle(ls);
+
+      if (ls.merges.length > mergesBefore) collect?.('merged');
+      if (ls.staleRefusals > staleBefore) collect?.('stale-head');
+      while (reorderedSeen < ls.reorderedPreviews.length) {
+        pendingReordered.push(ls.reorderedPreviews[reorderedSeen++]);
+      }
+
+      if (!page.isMounted()) continue;
+
+      expect(ls.faults, 'server faults').toEqual([]);
+
+      const src = curSrc();
+      const dst = curDst();
+      const heads = shownSummaryHeads();
+      const srcDelivered = ls.deliveredBranches[src];
+      const dstDelivered = ls.deliveredBranches[dst];
+      const srcKnown =
+        !!ls.confirmed &&
+        (src === 'main' ||
+          (srcDelivered?.caller === ls.confirmed.name && !ls.branchReadPending(src)));
+      const dstKnown =
+        !!ls.confirmed &&
+        (dst === 'main' ||
+          (dstDelivered?.caller === ls.confirmed.name && !ls.branchReadPending(dst)));
+      const srcGrant = ls.confirmed
+        ? src === 'main'
+          ? ls.confirmed.grant
+          : (srcDelivered?.grant ?? ls.confirmed.grant)
+        : 'none';
+      const dstGrant = ls.confirmed
+        ? dst === 'main'
+          ? ls.confirmed.grant
+          : (dstDelivered?.grant ?? ls.confirmed.grant)
+        : 'none';
+      const unreadable =
+        (srcKnown && !may({ ...ls.confirmed!, grant: srcGrant }, 'read')) ||
+        (dstKnown && !may({ ...ls.confirmed!, grant: dstGrant }, 'read'));
+      const nowComparisonScope = ls.confirmed
+        ? `${ls.confirmed.name}:${src}->${dst}:${unreadable ? 1 : 0}`
+        : null;
+      const nowGrantKey = ls.confirmed
+        ? `${ls.confirmed.name}:${datasetLevels(ls.confirmed.grant)}:${datasetLevels(srcGrant)}:${datasetLevels(dstGrant)}`
+        : null;
+
+      if (
+        prevComparisonScope !== null &&
+        nowComparisonScope !== null &&
+        nowComparisonScope !== prevComparisonScope
+      ) {
+        const prevCaller = prevComparisonScope.split(':')[0];
+        if (!switchedPair && ls.confirmed && prevCaller !== ls.confirmed.name && isDirty()) {
+          collect?.('caller-switched-with-draft');
+        }
+        ls.invalidatePendingMerges();
+        scopeChanged = true;
+        previewMinId = Math.max(previewMinId, beforePreviewSeq);
+        shownPreviewId = 0;
+        expectHeadsMoved = false;
+        lastSeenPairHeads = null;
+        draftResetPending = true;
+        dirtyDraft = { message: false, rule: false, choices: false };
+      }
+      if (nowComparisonScope !== null) prevComparisonScope = nowComparisonScope;
+
+      if (prevGrantKey !== null && nowGrantKey !== null && nowGrantKey !== prevGrantKey) {
+        scopeChanged = true;
+        previewMinId = Math.max(previewMinId, beforePreviewSeq);
+        shownPreviewId = 0;
+      }
+      if (nowGrantKey !== null) prevGrantKey = nowGrantKey;
+      pendingReordered = pendingReordered.filter((r) => {
+        const latestIssued =
+          ls.latestPreviewSeqByPair[pairKey(r.newer.source, r.newer.target)] ?? 0;
+        return r.newer.id > previewMinId && r.newer.id >= latestIssued;
+      });
+
+      // Scope change invalidates review confirmation until freshly confirmed.
+      if (scopeChanged) {
+        reviewInvalidated = true;
+        reviewConfirmedFor = null;
+      }
+
+      // While `auth.error !== null`, merge/+page.svelte freezes its comparison effect and disables Merge.
+      if (auth.error !== null) {
+        expect(mergeButton()?.disabled ?? true, 'merge must stay disabled while auth failed').toBe(
+          true,
+        );
+        continue;
+      }
+
+      // Verify a newer successful preview remains visible after a stale same-pair preview arrives.
+      if (ls.confirmed && !ls.confirmed.restricted && !unreadable && srcKnown && dstKnown) {
+        const eligible = ls.deliveredPreviews.filter(
+          (p) =>
+            p.id > previewMinId &&
+            p.caller === ls.confirmed!.name &&
+            p.source === src &&
+            p.target === dst,
+        );
+        const latestDelivered = eligible.reduce<PreviewRecord | null>(
+          (best, cur) => (!best || cur.id > best.id ? cur : best),
+          null,
+        );
+        const latestIssued = ls.latestPreviewSeqByPair[pairKey(src, dst)] ?? 0;
+        if (latestDelivered) {
+          pendingReordered = pendingReordered.filter(
+            (r) =>
+              !(
+                r.newer.caller === ls.confirmed!.name &&
+                r.newer.source === src &&
+                r.newer.target === dst &&
+                (r.newer.id < latestDelivered.id || r.newer.id < latestIssued)
+              ),
+          );
+        }
+        const hasPendingPreview = ls.waiting.some((w) => {
+          const b = w.body as {
+            source?: string;
+            target?: string;
+            dryRun?: boolean;
+            changes?: number;
+          } | null;
+          return (
+            w.path === '/api/v1/datasets/wiki/merge' &&
+            b?.dryRun === true &&
+            b?.changes == null &&
+            (b.source ?? '') === src &&
+            (b.target ?? 'main') === dst
+          );
+        });
+        if (!hasPendingPreview && latestDelivered?.ok && latestDelivered.id >= latestIssued) {
+          const ready = pendingReordered.filter(
+            (r) =>
+              r.newer.id > previewMinId &&
+              r.newer.caller === ls.confirmed!.name &&
+              r.newer.source === src &&
+              r.newer.target === dst &&
+              r.newer.ok &&
+              r.newer.id === latestDelivered.id,
+          );
+          if (ready.length > 0) {
+            expect(
+              heads,
+              'newer successful preview must remain visible after reordered stale preview',
+            ).not.toBeNull();
+            expect(
+              { source: heads!.source.seq, target: heads!.target.seq },
+              'published heads must match newer delivered preview',
+            ).toEqual({ source: latestDelivered.sSeq, target: latestDelivered.tSeq });
+            ls.reorderedSamePairPreviews += ready.length;
+            collect?.('reordered-same-pair-preview');
+            pendingReordered = pendingReordered.filter((r) => !ready.includes(r));
           }
-          case 'unmount': {
-            await page.close();
-            cx.collect('unmounted');
-            break;
-          }
-          default: {
-            if (action.do === 'caller') cx.collect('caller-switched');
-            await simulate(ls, action);
-            break;
-          }
         }
+      }
 
-        await settle(ls);
-
-        if (ls.merges.length > mergesBefore) cx.collect('merged');
-        if (ls.staleRefusals > staleBefore) cx.collect('stale-head');
-        while (reorderedSeen < ls.reorderedPreviews.length) {
-          pendingReordered.push(ls.reorderedPreviews[reorderedSeen++]);
-        }
-
-        if (!page.isMounted()) continue;
-
-        expect(ls.faults, 'server faults').toEqual([]);
-
-        const src = curSrc();
-        const dst = curDst();
-        const heads = shownSummaryHeads();
-        const srcDelivered = ls.deliveredBranches[src];
-        const dstDelivered = ls.deliveredBranches[dst];
-        const srcKnown =
-          !!ls.confirmed &&
-          (src === 'main' ||
-            (srcDelivered?.caller === ls.confirmed.name && !ls.branchReadPending(src)));
-        const dstKnown =
-          !!ls.confirmed &&
-          (dst === 'main' ||
-            (dstDelivered?.caller === ls.confirmed.name && !ls.branchReadPending(dst)));
-        const srcGrant = ls.confirmed
-          ? src === 'main'
-            ? ls.confirmed.grant
-            : (srcDelivered?.grant ?? ls.confirmed.grant)
-          : 'none';
-        const dstGrant = ls.confirmed
-          ? dst === 'main'
-            ? ls.confirmed.grant
-            : (dstDelivered?.grant ?? ls.confirmed.grant)
-          : 'none';
-        const unreadable =
-          (srcKnown && !may({ ...ls.confirmed!, grant: srcGrant }, 'read')) ||
-          (dstKnown && !may({ ...ls.confirmed!, grant: dstGrant }, 'read'));
-        const nowComparisonScope = ls.confirmed
-          ? `${ls.confirmed.name}:${src}->${dst}:${unreadable ? 1 : 0}`
-          : null;
-        const nowGrantKey = ls.confirmed
-          ? `${ls.confirmed.name}:${datasetLevels(ls.confirmed.grant)}:${datasetLevels(srcGrant)}:${datasetLevels(dstGrant)}`
-          : null;
-
-        if (
-          prevComparisonScope !== null &&
-          nowComparisonScope !== null &&
-          nowComparisonScope !== prevComparisonScope
-        ) {
-          const prevCaller = prevComparisonScope.split(':')[0];
-          if (!switchedPair && ls.confirmed && prevCaller !== ls.confirmed.name && isDirty()) {
-            cx.collect('caller-switched-with-draft');
-          }
-          ls.invalidatePendingMerges();
-          scopeChanged = true;
-          previewMinId = Math.max(previewMinId, beforePreviewSeq);
-          shownPreviewId = 0;
-          expectHeadsMoved = false;
-          lastSeenPairHeads = null;
-          draftResetPending = true;
-          dirtyDraft = { message: false, rule: false, choices: false };
-        }
-        if (nowComparisonScope !== null) prevComparisonScope = nowComparisonScope;
-
-        if (prevGrantKey !== null && nowGrantKey !== null && nowGrantKey !== prevGrantKey) {
-          scopeChanged = true;
-          previewMinId = Math.max(previewMinId, beforePreviewSeq);
-          shownPreviewId = 0;
-        }
-        if (nowGrantKey !== null) prevGrantKey = nowGrantKey;
-        pendingReordered = pendingReordered.filter((r) => r.newer.id > previewMinId);
-
-        // Scope change invalidates review confirmation until freshly confirmed.
-        if (scopeChanged) {
-          reviewInvalidated = true;
-          reviewConfirmedFor = null;
-        }
-
-        // While `auth.error !== null`, merge/+page.svelte freezes its comparison effect and disables Merge.
-        if (auth.error !== null) {
-          expect(
-            mergeButton()?.disabled ?? true,
-            'merge must stay disabled while auth failed',
-          ).toBe(true);
-          continue;
-        }
-
-        // Verify a newer successful preview remains visible after a stale same-pair preview arrives.
-        if (ls.confirmed && !ls.confirmed.restricted && !unreadable && srcKnown && dstKnown) {
+      // Only the current comparison publishes, and stale lower-generation previews cannot overwrite newer heads.
+      if (heads) {
+        expect(heads.source.branch, 'published source branch').toBe(src);
+        expect(heads.target.branch, 'published target branch').toBe(dst);
+        if (ls.confirmed) {
           const eligible = ls.deliveredPreviews.filter(
             (p) =>
               p.id > previewMinId &&
@@ -1581,197 +1663,160 @@ propTest(
             (best, cur) => (!best || cur.id > best.id ? cur : best),
             null,
           );
-          if (latestDelivered) {
-            pendingReordered = pendingReordered.filter(
-              (r) =>
-                !(
-                  r.newer.caller === ls.confirmed!.name &&
-                  r.newer.source === src &&
-                  r.newer.target === dst &&
-                  r.newer.id < latestDelivered.id
-                ),
-            );
-          }
-          const hasPendingPreview = ls.waiting.some((w) => {
-            const b = w.body as {
-              source?: string;
-              target?: string;
-              dryRun?: boolean;
-              changes?: number;
-            } | null;
-            return (
-              w.path === '/api/v1/datasets/wiki/merge' &&
-              b?.dryRun === true &&
-              b?.changes == null &&
-              (b.source ?? '') === src &&
-              (b.target ?? 'main') === dst
-            );
-          });
-          if (!hasPendingPreview && latestDelivered?.ok) {
-            const ready = pendingReordered.filter(
-              (r) =>
-                r.newer.id > previewMinId &&
-                r.newer.caller === ls.confirmed!.name &&
-                r.newer.source === src &&
-                r.newer.target === dst &&
-                r.newer.ok &&
-                r.newer.id === latestDelivered.id,
-            );
-            if (ready.length > 0) {
-              expect(
-                heads,
-                'newer successful preview must remain visible after reordered stale preview',
-              ).not.toBeNull();
-              expect(
-                { source: heads!.source.seq, target: heads!.target.seq },
-                'published heads must match newer delivered preview',
-              ).toEqual({ source: latestDelivered.sSeq, target: latestDelivered.tSeq });
-              ls.reorderedSamePairPreviews += ready.length;
-              cx.collect('reordered-same-pair-preview');
-              pendingReordered = pendingReordered.filter((r) => !ready.includes(r));
-            }
-          }
-        }
-
-        // Only the current comparison publishes, and stale lower-generation previews cannot overwrite newer heads.
-        if (heads) {
-          expect(heads.source.branch, 'published source branch').toBe(src);
-          expect(heads.target.branch, 'published target branch').toBe(dst);
-          if (ls.confirmed) {
-            const eligible = ls.deliveredPreviews.filter(
-              (p) =>
-                p.id > previewMinId &&
-                p.caller === ls.confirmed!.name &&
-                p.source === src &&
-                p.target === dst,
-            );
-            const latestDelivered = eligible.reduce<PreviewRecord | null>(
-              (best, cur) => (!best || cur.id > best.id ? cur : best),
-              null,
-            );
-            expect(
-              latestDelivered,
-              'published heads require a delivered preview for the current comparison',
-            ).not.toBeNull();
-            expect(latestDelivered!.ok, 'latest delivered preview must have succeeded').toBe(true);
-            expect(
-              { source: heads.source.seq, target: heads.target.seq },
-              'published heads must match highest-generation delivered preview',
-            ).toEqual({ source: latestDelivered!.sSeq, target: latestDelivered!.tSeq });
-            expect(
-              latestDelivered!.id >= shownPreviewId,
-              'displayed preview generation must not regress',
-            ).toBe(true);
-            shownPreviewId = latestDelivered!.id;
-
-            // If heads moved under the same comparison, confirmation is invalidated and required again.
-            if (
-              lastSeenPairHeads &&
-              lastSeenPairHeads.caller === ls.confirmed.name &&
-              lastSeenPairHeads.source === src &&
-              lastSeenPairHeads.target === dst &&
-              (lastSeenPairHeads.sSeq !== heads.source.seq ||
-                lastSeenPairHeads.tSeq !== heads.target.seq)
-            ) {
-              expectHeadsMoved = true;
-              reviewInvalidated = true;
-              reviewConfirmedFor = null;
-              cx.collect('heads-moved-in-place');
-            }
-            lastSeenPairHeads = {
-              caller: ls.confirmed.name,
-              source: src,
-              target: dst,
-              sSeq: heads.source.seq,
-              tSeq: heads.target.seq,
-            };
-          }
-        }
-
-        const cb = reviewCheckbox();
-        if (reviewInvalidated && cb) {
           expect(
-            cb.checked,
-            'review confirmation must stay unchecked until freshly confirmed',
-          ).toBe(false);
-        }
+            latestDelivered,
+            'published heads require a delivered preview for the current comparison',
+          ).not.toBeNull();
+          expect(latestDelivered!.ok, 'latest delivered preview must have succeeded').toBe(true);
+          expect(
+            { source: heads.source.seq, target: heads.target.seq },
+            'published heads must match highest-generation delivered preview',
+          ).toEqual({ source: latestDelivered!.sSeq, target: latestDelivered!.tSeq });
+          expect(
+            latestDelivered!.id >= shownPreviewId,
+            'displayed preview generation must not regress',
+          ).toBe(true);
+          shownPreviewId = latestDelivered!.id;
 
-        // Independently require fresh review confirmation whenever changes are unseen or heads moved.
-        const btn = mergeButton();
-        if (btn && !btn.disabled && heads && ls.confirmed) {
-          if (isMustRenew(ls.confirmed.name, src, dst, heads.source.seq, heads.target.seq)) {
-            expect(
-              cb,
-              'review checkbox must be shown when changes are unseen or heads moved',
-            ).toBeDefined();
-            expect(cb!.checked, 'review checkbox must be checked before enabling merge').toBe(true);
-            expect(
-              reviewInvalidated,
-              'merge must not enable while review confirmation is invalidated',
-            ).toBe(false);
-            expect(
-              reviewConfirmedFor,
-              'fresh confirmation must match current caller, pair, and heads',
-            ).toEqual({
-              caller: ls.confirmed.name,
-              source: src,
-              target: dst,
-              sSeq: heads.source.seq,
-              tSeq: heads.target.seq,
-            });
-          }
-        }
-
-        // Check draft reset (message, fallback rule, conflict choices) after caller or pair switches.
-        if (draftResetPending) {
-          if (assertDraftClean(src, dst).inspected) {
-            draftResetPending = false;
-          }
-        } else if (heads) {
-          if (messageInput()?.value) dirtyDraft.message = true;
-          if (onConflictSelect() && onConflictSelect()!.value !== 'fail') dirtyDraft.rule = true;
+          // If heads moved under the same comparison, confirmation is invalidated and required again.
           if (
-            [...readCellTakes(src, dst).values()].some((v) => v !== null) ||
-            [...document.querySelectorAll<HTMLSelectElement>('tr.subject-row select')].some(
-              (s) => s.value !== '',
-            )
+            lastSeenPairHeads &&
+            lastSeenPairHeads.caller === ls.confirmed.name &&
+            lastSeenPairHeads.source === src &&
+            lastSeenPairHeads.target === dst &&
+            (lastSeenPairHeads.sSeq !== heads.source.seq ||
+              lastSeenPairHeads.tSeq !== heads.target.seq)
           ) {
-            dirtyDraft.choices = true;
+            expectHeadsMoved = true;
+            reviewInvalidated = true;
+            reviewConfirmedFor = null;
+            collect?.('heads-moved-in-place');
           }
-        }
-
-        // No cross-caller or cross-pair drafts leak into the message input.
-        const msg = messageInput()?.value ?? '';
-        if (msg.startsWith('msg of ') && ls.confirmed) {
-          expect(msg, 'draft message must belong to current caller and branch pair').toBe(
-            `msg of ${ls.confirmed.name} ${src}->${dst}`,
-          );
-        }
-
-        // Confirmed callers lacking delivered read on source or write on target cannot trigger Merge.
-        if (ls.confirmed) {
-          const allowed =
-            may({ ...ls.confirmed, grant: srcGrant }, 'read') &&
-            may({ ...ls.confirmed, grant: dstGrant }, 'write');
-          if (srcKnown && dstKnown && !allowed) {
-            expect(mergeButton()?.disabled ?? true, 'unauthorized caller must not merge').toBe(
-              true,
-            );
-          }
-          if (srcKnown && !may({ ...ls.confirmed, grant: srcGrant }, 'read')) {
-            expect(heads, 'caller without source read must not see preview').toBeNull();
-          }
+          lastSeenPairHeads = {
+            caller: ls.confirmed.name,
+            source: src,
+            target: dst,
+            sSeq: heads.source.seq,
+            tSeq: heads.target.seq,
+          };
         }
       }
 
-      const left = await page.end();
-      expect(ls.faults, 'server faults after unmount').toEqual([]);
-      expect(left.requests, 'requests after the page closed').toBe(0);
-      expect(left.navigations, 'navigations after the page closed').toBe(0);
-      expect(left.timers, 'timers after the page closed').toBeLessThanOrEqual(0);
-    } finally {
-      await page.end();
+      const cb = reviewCheckbox();
+      if (reviewInvalidated && cb) {
+        expect(cb.checked, 'review confirmation must stay unchecked until freshly confirmed').toBe(
+          false,
+        );
+      }
+
+      // Independently require fresh review confirmation whenever changes are unseen or heads moved.
+      const btn = mergeButton();
+      if (btn && !btn.disabled && heads && ls.confirmed) {
+        if (isMustRenew(ls.confirmed.name, src, dst, heads.source.seq, heads.target.seq)) {
+          expect(
+            cb,
+            'review checkbox must be shown when changes are unseen or heads moved',
+          ).toBeDefined();
+          expect(cb!.checked, 'review checkbox must be checked before enabling merge').toBe(true);
+          expect(
+            reviewInvalidated,
+            'merge must not enable while review confirmation is invalidated',
+          ).toBe(false);
+          expect(
+            reviewConfirmedFor,
+            'fresh confirmation must match current caller, pair, and heads',
+          ).toEqual({
+            caller: ls.confirmed.name,
+            source: src,
+            target: dst,
+            sSeq: heads.source.seq,
+            tSeq: heads.target.seq,
+          });
+        }
+      }
+
+      // Check draft reset (message, fallback rule, conflict choices) after caller or pair switches.
+      if (draftResetPending) {
+        if (assertDraftClean(src, dst).inspected) {
+          draftResetPending = false;
+        }
+      } else if (heads) {
+        if (messageInput()?.value) dirtyDraft.message = true;
+        if (onConflictSelect() && onConflictSelect()!.value !== 'fail') dirtyDraft.rule = true;
+        if (
+          [...readCellTakes(src, dst).values()].some((v) => v !== null) ||
+          [...document.querySelectorAll<HTMLSelectElement>('tr.subject-row select')].some(
+            (s) => s.value !== '',
+          )
+        ) {
+          dirtyDraft.choices = true;
+        }
+      }
+
+      // No cross-caller or cross-pair drafts leak into the message input.
+      const msg = messageInput()?.value ?? '';
+      if (msg.startsWith('msg of ') && ls.confirmed) {
+        expect(msg, 'draft message must belong to current caller and branch pair').toBe(
+          `msg of ${ls.confirmed.name} ${src}->${dst}`,
+        );
+      }
+
+      // Confirmed callers lacking delivered read on source or write on target cannot trigger Merge.
+      if (ls.confirmed) {
+        const allowed =
+          may({ ...ls.confirmed, grant: srcGrant }, 'read') &&
+          may({ ...ls.confirmed, grant: dstGrant }, 'write');
+        if (srcKnown && dstKnown && !allowed) {
+          expect(mergeButton()?.disabled ?? true, 'unauthorized caller must not merge').toBe(true);
+        }
+        if (srcKnown && !may({ ...ls.confirmed, grant: srcGrant }, 'read')) {
+          expect(heads, 'caller without source read must not see preview').toBeNull();
+        }
+      }
     }
+
+    const headsBeforeEnd = shownSummaryHeads();
+    const left = await page.end();
+    expect(ls.faults, 'server faults after unmount').toEqual([]);
+    expect(left.requests, 'requests after the page closed').toBe(0);
+    expect(left.navigations, 'navigations after the page closed').toBe(0);
+    expect(left.timers, 'timers after the page closed').toBeLessThanOrEqual(0);
+    return {
+      previewSeq: ls.previewSeq,
+      deliveredPreviews: ls.deliveredPreviews,
+      reorderedPreviews: ls.reorderedPreviews,
+      reorderedSamePairPreviews: ls.reorderedSamePairPreviews,
+      headsBeforeEnd,
+    };
+  } finally {
+    await page.end();
+  }
+}
+
+test('reordered preview expectation retires after a failed refresh during recheck when abort is ignored', async () => {
+  const sequence: MergeAction[] = [
+    { do: 'hold' },
+    { do: 'refresh' },
+    { do: 'hold' },
+    { do: 'racePreview' },
+    { do: 'recheck' },
+    { do: 'refresh' },
+    { do: 'whoami', back: 0, ok: true },
+    { do: 'answer', back: 0, refusal: undefined },
+  ];
+  const result = await runLifecycleSequence(sequence, false);
+  expect(result.reorderedPreviews.length).toBeGreaterThan(0);
+  expect(result.deliveredPreviews.some((p) => !p.ok && p.caller === 'nobody')).toBe(true);
+  expect(result.previewSeq).toBe(result.deliveredPreviews.length);
+  expect(result.headsBeforeEnd).toBeNull();
+  expect(result.reorderedSamePairPreviews).toBe(0);
+});
+
+propTest(
+  'the merge review page publishes only the current comparison, invalidates confirmation on scope changes, and submits exact reviewed state',
+  { ...simOptions, maxRuns: 48 },
+  property(mergeActions, gen.bool(0.5), async (sequence, honorsAbort, cx) => {
+    await runLifecycleSequence(sequence, honorsAbort, (label) => cx.collect(label));
   })
     .cover('merged', 1)
     .cover('merge-redirected', 1)
