@@ -30,7 +30,8 @@ Sparkles implements W3C Semantic Web standards on a single Rust engine:
   validation, search, and versioning share one Rust core. The CLI,
   [Fuseki-compatible HTTP server](docs/get-started/migration/fuseki-and-jena.md), MCP
   server, and [Jena, rdflib, and RDF/JS libraries](docs/reference/libraries/README.md)
-  run the same engine with identical semantics.
+  call the same engine. The JVM binding uses configurable ARQ fallback (`AUTO`,
+  `NEVER`, or `ALWAYS`) for Java-only functions.
 - **Columnar storage and streaming execution:** compressed quad indexes, streaming
   execution with disk spill, and native Rust classification keep queries, reasoning,
   diffs, and search fast enough for interactive editing.
@@ -64,8 +65,8 @@ Sparkles implements W3C Semantic Web standards on a single Rust engine:
   forms, and a [release board](docs/features/ui-datasets-and-admin.md) for merge impact
   previews.
 - **Embedded and client bindings:** runs in-process from Rust, Python (`sparkles.aio` and
-  `rdflib`), Node.js (`RDF/JS` and Comunica), and the JVM (`DatasetGraph`), or over
-  standard SPARQL and Graph Store endpoints
+  `rdflib`), Node.js (`RDF/JS` and Comunica), and the JVM (`DatasetGraph` with
+  configurable ARQ fallback), or over standard SPARQL and Graph Store endpoints
   ([libraries overview](docs/reference/libraries/README.md)).
 
 ## Architecture
@@ -86,12 +87,12 @@ hosts.
 
 | Workload | Sparkles | Peer comparison (geomean or wall speedup) |
 |---|---|---|
-| [SPARQL over HTTP (WatDiv)](docs/benchmarks/watdiv/RESULTS.md#watdiv) | **4.63 ms** warm geomean (20 templates, 10.97M triples) | **1.5×** faster than Fluree, **2.9×** vs Jena Fuseki, **3.5×** vs Oxigraph, **3.9×** vs QLever (all 5 agreed on all 88 instances). |
-| [Bulk load (DBpedia & 10M–24M)](docs/benchmarks/loading/RESULTS.md#bulk-loading) | **480 s** on [1.24B lines](docs/benchmarks/dbpedia/RESULTS.md#dbpedia-at-124-billion-triples) (6,059 MiB RSS) | **3.5×** faster than QLever and **6.1×** faster than Fluree on DBpedia with nearly half the RAM. **8–12×** faster than Jena `tdb2.tdbloader` on 10M–24M suites. |
-| [OWL 2 EL (GO, ChEBI, `ore_ont_868`)](docs/benchmarks/owl-el.md#biomedical-and-large-ore-ontologies) | **77 ms** GO, **393 ms** ChEBI, **599 ms** `ore_ont_868` (8T, post-parse) | **6.6–9.2×** faster than ELK and **10.6–20.4×** faster than Konclude across the three ontologies, using a fraction of the peak RSS. |
-| [OWL 2 DL (ORE 2015, 591 ontologies)](docs/benchmarks/owl-dl.md#ore-2015-dl-corpus-on-forge) | **591/591** under 120 s at 4T (**590/591** at 1T) | **2.79×** geomean (**4.91×** wall, 552/580 wins) vs Konclude at 4T on 580 shared ontologies. **25.73×** geomean (458/458 wins) vs HermiT at 1T on 458 shared ontologies (30 s cap). |
-| [OWL 2 RL materialization](docs/benchmarks/owl-rl-ql.md#owl-2-rl-materialization-against-nemo-0101) | **0.83 s** OWL2Bench(1), **1.68 s** LUBM(10), **21.08 s** LUBM(100) (20T) | **14.5–23.6×** faster than single-threaded Nemo total wall (**9.7×** vs Nemo reasoning on LUBM(100), 27% less RAM) with identical closures. |
-| [OWL 2 QL query rewriting](docs/benchmarks/owl-rl-ql.md#owl-2-ql-query-answering-against-ontop-550) | **1.25 s** LUBM (14/14), **1.67 s** NPD (26/31 exact) | **25.6×** geomean faster than Ontop on LUBM, **71.4×** on NPD exact matches, and **20.2–39.2×** on OWL2Bench-1/-5. |
+| [SPARQL over HTTP (WatDiv)](docs/benchmarks/watdiv/RESULTS.md#watdiv) | **4.46 ms** warm geomean (20 templates, 10.97M triples) | **1.6×** faster than Fluree, **3.0×** vs Jena Fuseki, **3.6×** vs Oxigraph, **4.0×** vs QLever (all 5 agreed on all 88 instances). |
+| [Bulk load (DBpedia & 10M–24M)](docs/benchmarks/loading/RESULTS.md#bulk-loading) | **439 s** on [1.24B lines](docs/benchmarks/dbpedia/RESULTS.md#dbpedia-at-124-billion-triples) (5,723 MiB RSS) | **3.8×** faster than QLever and **6.6×** faster than Fluree on DBpedia with about half the RAM. **9.9–15.2×** faster than Jena `tdb2.tdbloader` on 10M–24M suites. |
+| [OWL 2 EL (GO, ChEBI lite, `ore_ont_868`)](docs/benchmarks/owl-el.md#biomedical-and-large-ore-ontologies) | **77 ms** GO, **393 ms** ChEBI lite, **599 ms** `ore_ont_868` (8T, post-parse) | **6.6–9.2×** faster than ELK and **10.6–20.4×** faster than Konclude across the three ontologies, using a fraction of the peak RSS. |
+| [OWL 2 DL (ORE 2015, 591 ontologies)](docs/benchmarks/owl-dl.md#ore-2015-dl-corpus-on-forge) | **591/591** under 120 s at 4T (**590/591** at 1T) | **2.79×** geomean (**4.91×** wall, 552/580 wins) vs Konclude at 4T on 580 common strict completions. **25.73×** geomean (458/458 wins) vs HermiT at 1T on 458 common strict completions (30 s cap). |
+| [OWL 2 RL materialization](docs/benchmarks/owl-rl-ql.md#owl-2-rl-materialization-against-nemo-0101) | **0.92 s** OWL2Bench(1), **1.84 s** LUBM(10), **21.08 s** LUBM(100) (20T) | **14.5–21.3×** faster than single-threaded Nemo total wall (**9.7×** vs Nemo reasoning on LUBM(100), 27% less RAM) with identical closures. |
+| [OWL 2 QL query rewriting](docs/benchmarks/owl-rl-ql.md#owl-2-ql-query-answering-against-ontop-550) | **0.90 s** LUBM (14/14), **1.72 s** NPD (26/31 exact) | **33.44×** geomean faster than Ontop on LUBM, **69.91×** on NPD exact matches, and **20.46–39.21×** on OWL2Bench(1) and (5) (excluding `q20`). |
 
 Memory and cache sizing are [measured tradeoffs](docs/BENCHMARKS.md#known-tradeoffs).
 Review [engine comparisons](docs/COMPARISON.md) and

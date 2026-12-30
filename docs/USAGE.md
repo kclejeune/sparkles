@@ -1385,7 +1385,8 @@ web console shows the progress of each file.
 Standard input streams through the local parser or into one remote request, and local
 loads refuse `--parse-mode buffered` on stdin. Operations that need a second pass (such
 as `--check`, mixed files and stdin on a remote load, or compression without an HTTP
-content coding) stage into a temporary file up to 8 GiB (`--max-stage-bytes BYTES`).
+content coding) stage into temporary files against one shared 8 GiB allowance per load
+(`--max-stage-bytes BYTES`), deducting each staged file from the same budget.
 
 When staging OWL functional syntax from stdin, Sparkles counts decoded bytes and reuses
 the plain file for preflight and loading. A staging limit failure sends no write. Pass
@@ -1398,7 +1399,7 @@ file after local parsing.
 
 Standard error reports each confirmed commit and server counts, while failures list
 completed and pending files. If a reply is missing or inconsistent, Sparkles identifies
-files with unknown receipts and stops so you can inspect server history before retrying.
+files with unknown receipts and stops. Check server history before retrying.
 
 `sparkles patch` streams text or binary RDF Patch, with one transaction per
 input. A final compression extension such as `.trp.gz` preserves the patch
@@ -2011,7 +2012,7 @@ sparkles graph schema --store db --diff snapshot:before-import --to commit:57
 A profile line such as
 `<http://ex.org/name>  instances 1890/2000  triples 2210  values 1..3  string 2210`
 shows that 1,890 of 2,000 people have a name and one person has three. An arrow lists
-value classes, and a leading `←` marks an incoming predicate pointing at the class.
+value classes, and a leading `←` marks an incoming predicate pointing at the class's instances.
 
 A diff prints one line per added or removed class or predicate, plus changed counts,
 declarations or labels (such as `~ class http://ex.org/Person: observed.instances 2000 -> 2004`).
@@ -5051,13 +5052,14 @@ enables background fetches of missing pinned snapshots under the outbound policy
 `$HF_TOKEN` for gated repositories (`pull` also accepts `--hub-token-file`).
 
 Weights load on first use and unload after ten idle minutes (`idleUnloadSecs`). Each
-model runs on its own two-thread pool (`threads`) at lower priority than queries so
-embedding backlogs do not stall searches.
+model runs on its own pool of two threads by default (`threads`), at lower priority
+than queries, to limit how much large embedding backlogs slow searches.
 
 At startup, the server sets `CANDLE_NUM_THREADS=1` and `CANDLE_CPU_MASK` unless already
 set in the environment, keeping Candle work inside those pools (`CANDLE_NUM_THREADS > 1`
 spawns external Candle threads). `GET /api/v1/server/models` and the index card report
-each model's state (`absent`, `present`, `loaded`, `unloaded`) and memory usage.
+each model's state (`absent`, `downloading`, `present`, `unloaded`, `loading`, or
+`loaded`) and memory usage.
 
 The architectures are BERT (all-MiniLM, BGE), XLM-RoBERTa (multilingual-e5), NomicBERT
 (nomic-embed-text) and Qwen3 (Qwen3-Embedding), with safetensors weights.
@@ -6635,7 +6637,8 @@ own.
 When the server configures an `extract` role model (see
 [Ingesting documents in the server](#ingesting-documents-in-the-server)), setting
 `imports.extract: "server"` or passing `sync --extract server` triggers server extraction
-for every new, edited or renamed memory file and reports task IDs under `extractions`.
+for every new, edited or renamed memory or instruction file that needs extraction
+(excluding transcripts) and reports task IDs under `extractions`.
 Extracted facts land unreviewed in the file's graph on `main`; non-main branches reject
 server extraction before writing.
 
@@ -7942,11 +7945,12 @@ sparkles ai graphrag --dataset org refresh --confirm
 ```
 
 Before calling a model, a build reports an upper token bound and waits for confirmation
-unless `--confirm` is passed (non-interactive runs require `--confirm`, and `--no-wait`
-prints the task for confirmation via the Communities tab or
-`POST /api/v1/datasets/{ds}/ai/graphrag/confirm`). Builds stop before any reservation
-exceeding `budget.tokensPerBuild` or `budget.tokensPerDay`, leaving remaining communities
-pending.
+unless `--confirm` is passed. Non-interactive runs require `--confirm` or `--no-wait`.
+With `--no-wait` alone, the command returns the pending task for confirmation in the
+Communities tab or via `POST /api/v1/datasets/{ds}/ai/graphrag/confirm`. With
+`--confirm`, it authorizes the build immediately and returns without waiting when
+combined with `--no-wait`. Builds stop before any reservation exceeding
+`budget.tokensPerBuild` or `budget.tokensPerDay`, leaving remaining communities pending.
 
 `refresh` rewrites only communities whose members changed or whose facts changed by at
 least `refresh.minChangedFraction`. With `"refresh": {"mode": "auto"}`, the server
@@ -7997,7 +8001,8 @@ confirming the configuration.
 
 To rename a configuration, declare it under the new name with the `id` shown by
 `sparkles config`; omitting `id` creates a new configuration that fails if its reports
-graph already belongs to another one (drop the graph first to reuse it). Changing
+graph already belongs to another one. Dropping that graph discards its existing reports
+and frees it for reuse. Changing
 `language` causes the next `refresh` or `build` to rewrite every report. Automatic
 refresh, Ask, memory tools and the web UI use the default configuration, and the web UI
 settings form edits single-configuration datasets only.
@@ -8457,11 +8462,11 @@ let result = ds.query_with(
 ```
 
 `AggregateDescriptor::new` sets the aggregate's arity (0 to 128), called as `AGG <iri>()`
-or `AGG <iri>(?x, ?y)`; mismatched argument counts fail during planning. Multi-argument
-accumulators implement `add_row` (and optionally `add_rows` for up to 1,024 solutions per
-group), while single-argument accumulators use `add` and `add_batch`. Implement `settle`
-when deferred work or cleanup can fail, as it runs instead of `finish` after a later
-argument error.
+or `AGG <iri>(?x, ?y)`; mismatched argument counts fail during planning. Zero- and
+multi-argument accumulators implement `add_row` (and optionally `add_rows` for batches of
+up to 1,024 solutions from a group), while single-argument accumulators use `add` and
+`add_batch`. Implement `settle` when deferred work or cleanup can fail, as it runs
+instead of `finish` after a later argument error.
 
 `DISTINCT` deduplicates argument tuples and requires at least one argument. Empty input
 produces one finished accumulator without `GROUP BY` and none with `GROUP BY`, while an

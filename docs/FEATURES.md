@@ -12,59 +12,59 @@ Follow the [Quick start](get-started/quick-start.md) for a first run, or read
 
 ## Web workbench
 
-| Capability | Scope | Guide |
-|---|---|---|
-| Responsive workbench and command palette | Browser UI at `/ui/` with `Ctrl+K` navigation, dark and light themes, and demo dataset presets. | [UI tour and gallery](features/ui-tour.md) |
-| Query, explore, and visual analytics | SPARQL editor with synced Pattern pane, live profiler, WebGL graph explorer, lenses, maps, and embedding scatter plots. | [Query, explore, and analytics](features/ui-query-and-explore.md) |
-| Ontology, SKOS, and shape curation | Asserted and inferred class trees, Manchester frames, DL Query, SKOS thesaurus, visual SHACL editor, and nested forms. | [Ontology and schema workbench](features/ui-ontology-workbench.md) |
-| Dataset, branch, and server admin | Dataset views, branch graphs, three-way merge conflict resolver, release board, watches, Ask console, and admin panels. | [Datasets, branches, and admin](features/ui-datasets-and-admin.md) |
+| Capability | Scope |
+|---|---|
+| [Responsive workbench and command palette](features/ui-tour.md) | Browser UI at `/ui/` with `Ctrl+K` navigation, light/dark themes, and demo presets. |
+| [Query, explore, and visual analytics](features/ui-query-and-explore.md) | SPARQL editor, synced Pattern pane, profiler, WebGL graph, lenses, maps, and scatter plots. |
+| [Ontology, SKOS, and shape curation](features/ui-ontology-workbench.md) | Asserted/inferred class trees, Manchester frames, DL Query, SKOS thesaurus, SHACL editor, and forms. |
+| [Dataset, branch, and server admin](features/ui-datasets-and-admin.md) | Dataset views, branches, three-way merge resolver, release board, watches, Ask, and admin panels. |
 
 ## Storage and versioning
 
-| Capability | Scope | Guide |
-|---|---|---|
-| Columnar storage and bulk loading | Seven compressed quad indexes, WAL with group commit, online compaction, quotas, CSVW, and R2RML/RML/YARRRML imports with RDF 1.2 directional literals. | [Storage, loading, and mappings](features/storage-and-loading.md) |
-| Commits, snapshots, and time travel | Gap-free monotonic commits, read receipts, point-in-time queries, named snapshot pins, change feeds, and diffs. | [Versions and branches](features/versions-and-branches.md) |
-| Zero-copy branches, gates, and Git | Isolated branches sharing immutable base files, three-way merges, required gate suites, RDF Patch, `.spkx` archives, and Git sync. | [Versions and branches](features/versions-and-branches.md) |
-| Storage engine internals | 64-bit tagged term IDs, Format 5, 6, and 7 layouts, S3 segment tiering, and cold-read prefetching. | [Storage engine](reference/architecture/storage-engine.md) |
+| Capability | Scope |
+|---|---|
+| [Columnar storage and bulk loading](features/storage-and-loading.md) | Seven compressed quad indexes, group-commit WAL, online compaction, quotas, CSVW, R2RML/RML/YARRRML, and RDF 1.2. |
+| [Commits, snapshots, and time travel](features/versions-and-branches.md) | Gap-free commits, read receipts, point-in-time queries, snapshot pins, change feeds, and diffs. |
+| [Zero-copy branches, gates, and Git](features/versions-and-branches.md) | Isolated branches, three-way merges, gate suites, RDF Patch, `.spkx` archives, and Git sync. |
+| [Storage engine internals](reference/architecture/storage-engine.md) | 64-bit tagged term IDs, Formats 5–7, S3 tiering, and cold-read prefetching. |
 
 ## Querying, search, and graphs
 
-| Capability | Scope | Guide |
-|---|---|---|
-| SPARQL 1.0 to 1.2 and protocols | Full SPARQL query and update, Jena ARQ extensions, federated `SERVICE` caching, GraphQL, read-only openCypher, and Bolt. | [SPARQL, protocols, and execution](features/sparql-and-execution.md) |
-| Streaming execution and disk spill | Streaming cursor execution, cost-based join ordering, memory budgets, and optional encrypted disk spill. | [Query planner and executor](reference/architecture/query-engine.md) |
-| Incremental views and live queries | Materialized table and graph views updated incrementally on commit with SSE and WebSocket change streams. | [Incremental views and live queries](features/incremental-views.md) |
-| Full-text, vector, entity, and spatial search | Tantivy BM25F with CJK and Thai analyzers, filtered quantized HNSW vectors, typo-tolerant typeahead, and GeoSPARQL 1.1. | [Text, vector, entity, and spatial search](features/search-and-spatial.md) |
-| Shortest paths and graph algorithms | Weighted shortest paths via `SERVICE path:search`, PageRank, community detection, centrality, node embeddings, and Arrow export. | [Paths and graph algorithms](features/paths-and-graph-algorithms.md) |
+| Capability | Scope |
+|---|---|
+| [SPARQL 1.0 to 1.2 and protocols](features/sparql-and-execution.md) | Full SPARQL query and update, Jena ARQ extensions, federated `SERVICE` caching, GraphQL, read-only openCypher, and Bolt. |
+| [Streaming execution and disk spill](reference/architecture/query-engine.md) | Streaming cursor execution, cost-based join ordering, memory budgets, and optional encrypted disk spill. |
+| [Incremental views and live queries](features/incremental-views.md) | Materialized table and graph views updated incrementally on commit with SSE and WebSocket change streams. |
+| [Full-text, vector, entity, and spatial search](features/search-and-spatial.md) | Tantivy BM25F with CJK and Thai analyzers, filtered quantized HNSW vectors, typo-tolerant typeahead, and GeoSPARQL 1.1. |
+| [Shortest paths and graph algorithms](features/paths-and-graph-algorithms.md) | Weighted shortest paths via `SERVICE path:search`, PageRank, community detection, centrality, node embeddings, and Arrow export. |
 
 ## Reasoning and validation
 
-| Capability | Scope | Guide |
-|---|---|---|
-| Forward and query-time reasoning | Incremental RDFS, OWL 2 RL, Jena rules, Datalog, DL-safe SWRL, RDFS on read, demand derivation, and OWL 2 QL rewriting. | [Reasoning and rules](features/reasoning-and-rules.md) |
-| Explanations and entailment diffs | Derivation proof trees (`Why` and `Why not`), minimal inconsistency justifications, and commit-to-commit entailment diffs. | [Reasoning and rules](features/reasoning-and-rules.md) |
-| OWL 2 classification and ROBOT | Tiered EL, Horn-SHIQ, and bounded DL classification, Manchester DL queries, locality modules, and ROBOT command chains. | [OWL 2 classification](features/owl-classification.md) |
-| SHACL, ShEx, and write guards | Pre-commit SHACL, ShEx 2.2, and combined write guards, dry-run previews, OWL-compiled guards, quality history, and schema discovery. | [SHACL, ShEx, and write guards](features/validation-and-guards.md) |
+| Capability | Scope |
+|---|---|
+| [Forward and query-time reasoning](features/reasoning-and-rules.md) | Incremental RDFS, OWL 2 RL, Jena rules, Datalog, DL-safe SWRL, demand derivation, and QL rewriting. |
+| [Explanations and entailment diffs](features/reasoning-and-rules.md) | Proof trees (`Why` and `Why not`), minimal inconsistency justifications, and entailment diffs. |
+| [OWL 2 classification and ROBOT](features/owl-classification.md) | Tiered EL, Horn-SHIQ, and bounded DL classification, DL queries, locality modules, and ROBOT chains. |
+| [SHACL, ShEx, and write guards](features/validation-and-guards.md) | Pre-commit SHACL, ShEx 2.2, write guards, dry-run previews, OWL-compiled guards, quality history, and schema discovery. |
 
 ## AI, tooling, and operations
 
 ### AI, CLI, and editors
 
-| Capability | Scope | Guide |
-|---|---|---|
-| MCP server and grounded Ask | Stdio and Streamable HTTP MCP profiles with OAuth 2.1, plain-language Ask with verified SPARQL citations, and approval queues. | [MCP server and grounded Ask](features/mcp-and-ask.md) |
-| Agent memory, GraphRAG, and ingestion | Cited PROV-O RDF 1.2 memory without an LLM, valid-time claims, Markdown/Office/PDF ingestion, durable jobs, and community reports. | [Agent memory, GraphRAG, and ingestion](features/agent-memory-and-graphrag.md) |
-| CLI, formatting, and linting | Single-binary local and remote tools, Jena-compatible file utilities, `.sparklesfmt.toml` formatter, and semantic linter with auto-fixes. | [CLI, formatting, and linting](features/cli-and-formatting.md) |
-| Editor integration and LSP | Stdio language server (`sparkles tools lsp`) providing diagnostics, formatting, quick fixes, and live schema completions. | [Editor integration and LSP](features/editor-integration.md) |
+| Capability | Scope |
+|---|---|
+| [MCP server and grounded Ask](features/mcp-and-ask.md) | Stdio/HTTP MCP with OAuth 2.1, Ask with verified SPARQL citations, and approval queues. |
+| [Agent memory, GraphRAG, and ingestion](features/agent-memory-and-graphrag.md) | Cited PROV-O memory without an LLM, valid-time claims, document ingestion, jobs, and reports. |
+| [CLI, formatting, and linting](features/cli-and-formatting.md) | Local/remote CLI, Jena-compatible utilities, `.sparklesfmt.toml` formatter, and semantic linter with auto-fixes. |
+| [Editor integration and LSP](features/editor-integration.md) | Stdio LSP (`sparkles tools lsp`) for diagnostics, formatting, quick fixes, and schema completions. |
 
 ### Libraries and operations
 
-| Capability | Scope | Guide |
-|---|---|---|
-| Embedded libraries and HTTP clients | Native in-process bindings for Rust, Python (`sparkles.aio`, Arrow), Node.js (RDF/JS), and JVM (Apache Jena) plus HTTP clients. | [Libraries overview](reference/libraries/README.md) |
-| Server configuration | Versioned JSONC and YAML files compose disjoint sections. The CLI validates them and shows the source of each setting. | [Configuration](USAGE.md#deployment-limits) |
-| Packaging and deployment | Single binary, Debian and OCR Docker images, Compose, single-replica Kubernetes Helm chart, NixOS, and Home Manager modules. | [Choose a deployment](deploy/choose-a-deployment.md) |
-| Security, TLS, and access control | Layered pinned settings, [online sealing key rotation](USAGE.md#rotating-the-sealing-key-online), post-quantum hybrid TLS 1.3, mTLS/PKCS#11, OIDC, tokens, and engine-enforced grants. | [Access control and security](deploy/access-control.md) |
-| Backups, replication, and monitoring | Encrypted local or S3 backups, async `main` read replicas, readiness probes, Prometheus metrics, OpenTelemetry traces, and webhooks. | [Backup, restore, and replication](deploy/backup-and-replication.md) |
-| Reference lookup and benchmarks | Full CLI, HTTP API, configuration, standards, limits, architecture essays, and peer engine benchmarks. | [Reference overview](reference/README.md) |
+| Capability | Scope |
+|---|---|
+| [Embedded libraries and HTTP clients](reference/libraries/README.md) | In-process Rust, Python (`sparkles.aio`, Arrow), Node.js (RDF/JS), and JVM (Jena) bindings plus HTTP. |
+| [Server configuration](USAGE.md#deployment-limits) | Versioned JSONC/YAML files compose disjoint sections. The CLI validates and reports setting sources. |
+| [Packaging and deployment](deploy/choose-a-deployment.md) | Single binary, Debian/OCR Docker images, Compose, Helm chart, NixOS, and Home Manager. |
+| [Security, TLS, and access control](deploy/access-control.md) | Pinned settings, [online sealing key rotation](USAGE.md#rotating-the-sealing-key-online), hybrid TLS 1.3, mTLS/PKCS#11, OIDC, tokens, and grants. |
+| [Backups, replication, and monitoring](deploy/backup-and-replication.md) | Encrypted local/S3 backups, async `main` replicas, readiness probes, Prometheus, OpenTelemetry, and webhooks. |
+| [Reference lookup and benchmarks](reference/README.md) | CLI, HTTP API, configuration, standards, limits, architecture essays, and peer benchmarks. |

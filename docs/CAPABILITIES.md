@@ -64,8 +64,8 @@ measured performance comparisons live in [Engine comparison](COMPARISON.md).
 - **Default differences:** computed decimals can omit a trailing `.0`, aggregate errors
   follow Jena rules by default (`--aggregate-errors`), and `DESCRIBE` includes RDF 1.2
   reifiers by default. Materialized facts live in `urn:x-sparkles:inferred`, GeoSPARQL
-  defaults to WGS 84 geodesics over spherical haversine, and language analyzers default
-  to Snowball stemming.
+  defaults to WGS 84 geodesics over spherical haversine, and applicable language analyzers
+  default to Snowball stemming.
 - **Excluded features:** native `sparkles serve` does not load Java servlets, Fuseki Java
   modules, JavaScript or context ARQ extensions, or raw TDB2 and Lucene directories. Dump
   TDB2 to N-Quads to migrate, or embed `sparkles-jena` in Java for `DatasetGraph` with
