@@ -150,6 +150,11 @@ runtimes, additional query languages, extra comparators and demos, and
 post-merge optimization backlogs, alongside the remaining deferred tail phases
 of narrowed v1 umbrellas.
 
+[Named instances](specs/U14-unified-connections/README.md) connect the CLI,
+web workbench and Desktop under item 1827. Configuration and private Desktop
+routes can ship in v0.1.0. Shared switching, keychain logins and local recovery
+follow in v0.1.1 or later.
+
 Application and security platforms in Wave G also include the OpenTelemetry,
 eBPF, audit and SBOM threat correlation graph (`1825`,
 [C37](specs/C37-otel-threat-correlation-graph/README.md)) and the self-hosted

@@ -220,6 +220,7 @@ every later extension or compatibility goal is built.
 | [U11](U11-linked-views.md) | Selection-linked map arcs, server-computed facet histograms and vector-index embedding maps whose brushes and lassos filter the query and graph. | implemented (Phases 1–3) |
 | [U12](U12-ontology-workbench/README.md) | Ontology and thesaurus editing, inferred browsing, DL Query, SHACL editing, vocabulary governance and co-editing. The editable schema diagram remains planned. | implemented in part |
 | [U13](U13-desktop-application/README.md) | Standalone desktop application for local datasets and remote servers, with framework selection gated on performance and web UI parity. | specified |
+| [U14](U14-unified-connections/README.md) | Named instances connect the CLI, web workbench and Desktop to local catalogs and remote servers with shared login storage and local recovery. | specified |
 
 ### Interop and query surfaces
 

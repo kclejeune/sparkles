@@ -442,6 +442,10 @@ draft list parameters and Sparkles' existing patch, branch and validation contra
 
 Read the [design provenance](U13-desktop-application/SPEC.md#provenance).
 
+## Named instances across the CLI, web workbench and Desktop
+
+Read the [design provenance](U14-unified-connections/SPEC.md#provenance).
+
 ## Resource catalog
 
 Read the [design provenance](C30-resource-catalog/SPEC.md#provenance).
