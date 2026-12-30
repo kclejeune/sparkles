@@ -158,8 +158,13 @@ follow in v0.1.1 or later.
 [Opt-in prefix packs and dataset-scoped prefix resolution](ROADMAP-DETAILS.md#graph-interaction-ui)
 follow in item 1828 on top of [C20](specs/C20-declared-prefixes.md) and
 [C30](specs/C30-resource-catalog/SPEC.md#vocabulary-header-and-prefix-bundles).
-The feature pairs offline registry discovery for stored IRIs with explicit pack
-imports through UI Settings or the CLI.
+Dataset-scoped discovery matches stored-IRI namespaces against a bundled offline
+catalog covering Bioregistry, LOV, prefix.cc and OBO for SPARQL, Turtle, LSP
+completion and CURIE shortening without adding unused namespaces or overriding
+`defaults.prefixes`, dataset prefixes or reserved Sparkles prefixes. UI Settings
+and the CLI import named offline packs into `defaults.prefixes` or a dataset's
+prefixes, with optional explicit registry refresh, while respecting
+`server.locked` and `pinned`.
 
 Application and security platforms in Wave G also include the OpenTelemetry,
 eBPF, audit and SBOM threat correlation graph (`1825`,
