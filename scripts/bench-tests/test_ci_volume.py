@@ -507,6 +507,138 @@ class RunnerPolicy(unittest.TestCase):
             self.run_volume(root, "desktop")
             self.assertFalse(stale.parent.parent.exists())
 
+    def test_desktop_volume_refuses_redirected_release_or_bundle_paths(self):
+        cases = (
+            ("target-release-symlink", Path("desktop/src-tauri/target/release"), False),
+            ("target-bundle-symlink", Path("desktop/src-tauri/target/release/bundle"), False),
+            ("target-bundle-dangling", Path("desktop/src-tauri/target/release/bundle"), True),
+            ("source-release-symlink", Path("sparkles-v2-desktop/desktop-target/release"), False),
+            ("source-bundle-symlink", Path("sparkles-v2-desktop/desktop-target/release/bundle"), False),
+            ("target-dir-symlink", Path("desktop/src-tauri/target"), False),
+        )
+        for name, rel_link, dangling in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                victim = root / "victim"
+                keep = victim / "bundle/keep"
+                keep.parent.mkdir(parents=True)
+                keep.write_text("keep")
+                link = root / rel_link
+                link.parent.mkdir(parents=True, exist_ok=True)
+                target = root / "missing" if dangling else (victim / "bundle" if rel_link.name == "bundle" else victim)
+                link.symlink_to(target)
+                sudo = """case "$1" in
+                  install) mkdir -p "${!#}" ;;
+                  mount) echo "$*" >> calls ;;
+                  rm|rmdir) exec "$@" ;;
+                  *) exit 1 ;;
+                esac"""
+                for tool_name, cmd in (("mountpoint", "exit 0"), ("sudo", sudo)):
+                    tool = root / tool_name
+                    tool.write_text("#!/bin/bash\n" + cmd + "\n")
+                    tool.chmod(0o755)
+                for path in ("env", "path", "calls"):
+                    (root / path).write_text("")
+                env = dict(os.environ, NSC_CACHE_PATH=str(root), SPARKLES_CI_TEST_VOLUME=str(root),
+                           PATH=f"{root}:{os.environ['PATH']}",
+                           GITHUB_ENV=str(root / "env"), GITHUB_PATH=str(root / "path"))
+                result = subprocess.run(["bash", ROOT / "scripts/ci-rust-volume.sh", "desktop"],
+                                        cwd=root, env=env, capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("::error::", result.stdout + result.stderr)
+                self.assertTrue(keep.exists())
+                self.assertTrue(link.is_symlink())
+
+    def test_linux_release_action_refuses_redirected_cache_sources(self):
+        action = (ROOT / ".github/actions/linux-release/action.yml").read_text()
+        step1 = action.split("    - id: builder\n", 1)[1].split("      run: |\n", 1)[1].split("\n    # Only main", 1)[0]
+        step1 = "\n".join(line[8:] for line in step1.splitlines())
+        step3 = action.split("    - shell: bash\n", 1)[1].split("      run: |\n", 1)[1].split("\n    - if: always()", 1)[0]
+        step3 = "\n".join(line[8:] for line in step3.splitlines())
+        digest = re.search(r"image=node:24-alpine@sha256:([0-9a-f]{64})", action).group(1)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            nvme = root / "nvme"
+            nvme.mkdir()
+            outside = root / "outside"
+            outside.mkdir()
+            nvme_alias = root / "nvme-alias"
+            nvme_alias.symlink_to(nvme)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            calls = root / "docker-calls"
+            docker = bin_dir / "docker"
+            docker.write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\n')
+            docker.chmod(0o755)
+            output = root / "output"
+            base_env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", RUNNER_TEMP=str(root / "tmp"),
+                            KIND="node", ABI="musl", TOOLCHAIN="tc1", GITHUB_OUTPUT=str(output))
+            cache_dir = nvme / f"release-node-musl-{digest}-tc1"
+
+            # Valid canonical volume creates the release directory.
+            output.write_text("")
+            subprocess.run(["bash", "-euo", "pipefail", "-c", step1],
+                           env=base_env | {"SPARKLES_NVME": str(nvme)}, check=True, timeout=10)
+            self.assertTrue(cache_dir.is_dir())
+            self.assertIn(f"directory={cache_dir}", output.read_text().splitlines())
+
+            # Step 1 rejects symlinked NVME, slash injection, symlinked directory, and dangling symlink.
+            cache_dir.rmdir()
+            for label, extra, setup in (
+                ("nvme-symlink", {"SPARKLES_NVME": str(nvme_alias)}, None),
+                ("kind-traversal", {"SPARKLES_NVME": str(nvme), "KIND": "../escape"}, None),
+                ("cache-symlink", {"SPARKLES_NVME": str(nvme)}, lambda: cache_dir.symlink_to(outside)),
+                ("cache-dangling", {"SPARKLES_NVME": str(nvme)}, lambda: cache_dir.symlink_to(root / "missing")),
+            ):
+                with self.subTest(step="builder", case=label):
+                    if cache_dir.is_symlink() or cache_dir.exists():
+                        cache_dir.unlink()
+                    if setup:
+                        setup()
+                    output.write_text("")
+                    env = base_env | extra
+                    if label == "kind-traversal":
+                        # Use a stub ci-linux-artifact.sh that returns a pinned image digest.
+                        scripts_dir = root / "scripts"
+                        scripts_dir.mkdir(exist_ok=True)
+                        stub = scripts_dir / "ci-linux-artifact.sh"
+                        stub.write_text(f'#!/bin/sh\necho "example@sha256:{digest}"\n')
+                        stub.chmod(0o755)
+                    res = subprocess.run(["bash", "-euo", "pipefail", "-c", step1],
+                                         cwd=root, env=env, capture_output=True, text=True, timeout=10)
+                    self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertIn("::error::", res.stdout + res.stderr)
+
+            # Step 3 refuses redirected or out-of-volume bind sources without calling docker.
+            if cache_dir.is_symlink():
+                cache_dir.unlink()
+            cache_dir.symlink_to(outside)
+            for label, extra in (
+                ("nvme-symlink", {"SPARKLES_NVME": str(nvme_alias), "SPARKLES_RELEASE_CACHE": str(nvme_alias / "x")}),
+                ("outside-nvme", {"SPARKLES_NVME": str(nvme), "SPARKLES_RELEASE_CACHE": str(outside)}),
+                ("nested-path", {"SPARKLES_NVME": str(nvme), "SPARKLES_RELEASE_CACHE": str(nvme / "a/b")}),
+                ("cache-symlink", {"SPARKLES_NVME": str(nvme), "SPARKLES_RELEASE_CACHE": str(cache_dir)}),
+            ):
+                with self.subTest(step="docker", case=label):
+                    calls.write_text("")
+                    res = subprocess.run(["bash", "-euo", "pipefail", "-c", step3],
+                                         env=base_env | {"IMAGE": f"node@sha256:{digest}"} | extra,
+                                         capture_output=True, text=True, timeout=10)
+                    self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertIn("::error::", res.stdout + res.stderr)
+                    self.assertEqual(calls.read_text(), "")
+
+            # Valid canonical directory invokes docker.
+            cache_dir.unlink()
+            cache_dir.mkdir()
+            calls.write_text("")
+            subprocess.run(["bash", "-euo", "pipefail", "-c", step3],
+                           env=base_env | {"IMAGE": f"node@sha256:{digest}",
+                                           "SPARKLES_NVME": str(nvme),
+                                           "SPARKLES_RELEASE_CACHE": str(cache_dir)},
+                           check=True, timeout=10)
+            self.assertIn(f"-v {cache_dir}:/cache", calls.read_text())
+
     def test_container_scopes_keep_their_own_tools(self):
         for scope in ("server-musl", "node-musl", "python-manylinux", "python-musllinux"):
             values, calls = self.setup_volume(scope)

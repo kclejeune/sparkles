@@ -152,6 +152,44 @@ bind_cache() {
   sudo mount --bind "$source" "$2"
 }
 
+clear_desktop_bundles() {
+  local source_root=$root/desktop-target
+  local target=desktop/src-tauri/target
+  local target_real release bundle path
+
+  # Validate the volume-side desktop-target children before touching the mounted view.
+  if [[ -L $source_root || ! -d $source_root || $(realpath -e -- "$source_root") != "$source_root" ]]; then
+    echo "::error::Refusing redirected cache bind source $source_root"
+    exit 1
+  fi
+  for path in "$source_root/release" "$source_root/release/bundle"; do
+    if [[ -L $path ]] || { [[ -e $path ]] && [[ $(realpath -e -- "$path") != "$path" ]]; }; then
+      echo "::error::Refusing redirected desktop bundle path $path"
+      exit 1
+    fi
+  done
+
+  if [[ -L desktop || -L desktop/src-tauri || -L $target ]]; then
+    echo "::error::Refusing symlinked desktop target path under $target"
+    exit 1
+  fi
+  target_real=$(realpath -e -- "$target")
+  if [[ $target_real != "$(realpath -e -- .)/$target" ]]; then
+    echo "::error::Refusing redirected desktop target path $target"
+    exit 1
+  fi
+  release=$target/release
+  bundle=$release/bundle
+  for path in "$release" "$bundle"; do
+    if [[ -L $path ]] || { [[ -e $path ]] && [[ $(realpath -e -- "$path") != "$target_real/${path#"$target"/}" ]]; }; then
+      echo "::error::Refusing redirected desktop bundle path $path"
+      exit 1
+    fi
+  done
+  [[ -e $bundle ]] || return 0
+  rm -rf --one-file-system -- "$bundle"
+}
+
 case "$scope" in
   server-gnu)
     # Boxington manages the target under MBX_CACHE_DIR inside manylinux.
@@ -180,7 +218,7 @@ case "$scope" in
     # Format Wasm builds into target; Tauri builds into desktop/src-tauri/target.
     bind_cache target target
     bind_cache desktop-target desktop/src-tauri/target
-    rm -rf desktop/src-tauri/target/release/bundle
+    clear_desktop_bundles
     ;;
   *) exit 2 ;;
 esac

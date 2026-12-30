@@ -38,9 +38,58 @@ if [ "${3:-}" = --image ]; then
   exit 0
 fi
 
+# Validate every existing path component between base and path before creating missing directories.
+ensure_confined_dir() {
+  local base=$1 path=$2 label=$3 rel cur part
+  if [[ $base != /* || ! -d $base || -L $base || $(realpath -e -- "$base") != "$base" ]]; then
+    echo "::error::Refusing redirected cache volume $base" >&2
+    exit 1
+  fi
+  if [[ $path != "$base" && $path != "$base/"* ]]; then
+    echo "::error::Refusing $label outside $base: $path" >&2
+    exit 1
+  fi
+  if [[ $path != "$base" ]]; then
+    rel=${path#"$base"/}
+    if [[ -z $rel || $rel == */ || /$rel/ == *//* || /$rel/ == */./* || /$rel/ == */../* ]]; then
+      echo "::error::Refusing non-canonical $label $path" >&2
+      exit 1
+    fi
+    cur=$base
+    while [[ -n $rel ]]; do
+      part=${rel%%/*}
+      if [[ $rel == */* ]]; then
+        rel=${rel#*/}
+      else
+        rel=
+      fi
+      cur=$cur/$part
+      if [[ -L $cur ]]; then
+        echo "::error::Refusing symlinked $label $cur" >&2
+        exit 1
+      fi
+      if [[ -e $cur && ! -d $cur ]]; then
+        echo "::error::Refusing non-directory $label $cur" >&2
+        exit 1
+      fi
+    done
+  fi
+  mkdir -p -- "$path"
+  if [[ -L $path || ! -d $path || $(realpath -e -- "$path") != "$path" ]]; then
+    echo "::error::Refusing redirected $label $path" >&2
+    exit 1
+  fi
+}
+
 memory=(--memory 13g --memory-swap 15g)
 cache=()
 if [ -n "${SPARKLES_RELEASE_CACHE:-}" ]; then
+  if [[ -n ${SPARKLES_NVME:-} ]]; then
+    ensure_confined_dir "$SPARKLES_NVME" "$SPARKLES_RELEASE_CACHE" "release cache"
+  elif [[ -L $SPARKLES_RELEASE_CACHE ]]; then
+    echo "::error::Refusing symlinked release cache $SPARKLES_RELEASE_CACHE" >&2
+    exit 1
+  fi
   # Only the builder sees the cache. The smoke test gets just the binary.
   cache=(-v "$SPARKLES_RELEASE_CACHE:/cache" -e CARGO_HOME=/cache/cargo)
   if [[ -n ${SPARKLES_NVME:-} ]]; then
@@ -50,6 +99,7 @@ if [ -n "${SPARKLES_RELEASE_CACHE:-}" ]; then
     # Binding builds pass --target-dir target in the unpacked source tree.
     # Only the server uses Boxington's managed target under /cache/mbx.
     if [[ $kind != server ]]; then
+      ensure_confined_dir "$SPARKLES_NVME" "$SPARKLES_RELEASE_CACHE/target" "cache bind source"
       cache+=(-v "$SPARKLES_RELEASE_CACHE/target:/build/target")
     fi
   elif [[ $kind == server && $target == aarch64-unknown-linux-musl ]]; then

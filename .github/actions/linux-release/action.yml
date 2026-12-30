@@ -32,8 +32,22 @@ runs:
         directory=$RUNNER_TEMP/release-cache
         if [[ -n ${SPARKLES_NVME:-} ]]; then
           directory=$SPARKLES_NVME/release-$KIND-$ABI-${BASH_REMATCH[1]}-$TOOLCHAIN
+          if [[ $SPARKLES_NVME != /* || ! -d $SPARKLES_NVME || -L $SPARKLES_NVME ||
+            $(realpath -e -- "$SPARKLES_NVME") != "$SPARKLES_NVME" ]]; then
+            echo "::error::Refusing redirected cache volume $SPARKLES_NVME" >&2
+            exit 1
+          fi
+          if [[ $directory != "$SPARKLES_NVME/"* || ${directory#"$SPARKLES_NVME"/} == */* || -L $directory ]]; then
+            echo "::error::Refusing redirected release cache $directory" >&2
+            exit 1
+          fi
         fi
-        mkdir -p "$directory"
+        mkdir -p -- "$directory"
+        if [[ -n ${SPARKLES_NVME:-} ]] &&
+          [[ -L $directory || ! -d $directory || $(realpath -e -- "$directory") != "$directory" ]]; then
+          echo "::error::Refusing redirected release cache $directory" >&2
+          exit 1
+        fi
         echo "directory=$directory" >> "$GITHUB_OUTPUT"
     # Only main seeds these entries. Tag builds can reuse main's cache.
     - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -57,6 +71,17 @@ runs:
         SPARKLES_RELEASE_CACHE: ${{ steps.builder.outputs.directory }}
       run: |
         if [[ "$KIND-$ABI" == node-musl ]]; then
+          if [[ -n ${SPARKLES_NVME:-} ]]; then
+            if [[ $SPARKLES_NVME != /* || ! -d $SPARKLES_NVME || -L $SPARKLES_NVME ||
+              $(realpath -e -- "$SPARKLES_NVME") != "$SPARKLES_NVME" ||
+              $SPARKLES_RELEASE_CACHE != "$SPARKLES_NVME/"* ||
+              ${SPARKLES_RELEASE_CACHE#"$SPARKLES_NVME"/} == */* ||
+              -L $SPARKLES_RELEASE_CACHE || ! -d $SPARKLES_RELEASE_CACHE ||
+              $(realpath -e -- "$SPARKLES_RELEASE_CACHE") != "$SPARKLES_RELEASE_CACHE" ]]; then
+              echo "::error::Refusing redirected release cache $SPARKLES_RELEASE_CACHE" >&2
+              exit 1
+            fi
+          fi
           docker run --rm -e CI=true -e NODE_PROFILE -e MBX_CACHE_LINKS=0 \
             -e GITHUB_ACTIONS -e GITHUB_EVENT_NAME -e GITHUB_REF -e GITHUB_REF_TYPE -e GITHUB_REF_PROTECTED \
             -e MBX_CACHE_DIR=/cache/mbx -e MBX_SHIMS_DIR=/tmp/container-shims \

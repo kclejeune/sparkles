@@ -1367,6 +1367,57 @@ for arg in sys.argv:
                     Path(temp) / f".artifacts/server-{arch}-unknown-linux-{abi}/dist/SHA256SUMS"])
         self.assertEqual(len(rocky), 2)
 
+    def test_linux_artifact_refuses_redirected_release_cache_sources(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            for name in ("ci-linux-artifact.sh", "server-artifact-images.json"):
+                shutil.copy(ROOT / "scripts" / name, scripts)
+            (scripts / "server-artifact.py").touch()
+            calls = root / "docker-calls"
+            (scripts / "docker").write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\nexit 99\n')
+            (scripts / "uname").write_text('#!/bin/sh\necho x86_64\n')
+            for tool in ("docker", "uname"):
+                (scripts / tool).chmod(0o755)
+            nvme = root / "nvme"
+            nvme.mkdir()
+            nvme_alias = root / "nvme-alias"
+            nvme_alias.symlink_to(nvme)
+            outside = root / "outside"
+            outside.mkdir()
+            linked_parent = nvme / "linked-parent"
+            linked_parent.symlink_to(outside)
+            linked_cache = nvme / "linked-cache"
+            linked_cache.symlink_to(outside)
+            target_link_cache = nvme / "target-link-cache"
+            target_link_cache.mkdir()
+            (target_link_cache / "target").symlink_to(outside)
+            dangling_target_cache = nvme / "dangling-target-cache"
+            dangling_target_cache.mkdir()
+            (dangling_target_cache / "target").symlink_to(root / "missing")
+            cases = (
+                ("nvme-symlink", "jvm", str(nvme_alias), str(nvme_alias / "release")),
+                ("outside-nvme", "jvm", str(nvme), str(outside)),
+                ("dotdot-traversal", "jvm", str(nvme), f"{nvme}/../outside"),
+                ("symlinked-ancestor", "jvm", str(nvme), str(linked_parent / "should-not-exist")),
+                ("symlinked-cache", "jvm", str(nvme), str(linked_cache)),
+                ("symlinked-target", "jvm", str(nvme), str(target_link_cache)),
+                ("dangling-target", "node", str(nvme), str(dangling_target_cache)),
+            )
+            base_env = dict(os.environ, PATH=str(scripts) + os.pathsep + os.environ["PATH"])
+            for label, kind, nvme_val, cache_val in cases:
+                with self.subTest(case=label):
+                    calls.write_text("")
+                    res = subprocess.run(
+                        ["bash", scripts / "ci-linux-artifact.sh", kind, "gnu"],
+                        env=base_env | {"SPARKLES_NVME": nvme_val, "SPARKLES_RELEASE_CACHE": cache_val},
+                        capture_output=True, text=True, timeout=10)
+                    self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                    self.assertIn("::error::", res.stdout + res.stderr)
+                    self.assertEqual(calls.read_text(), "")
+            self.assertFalse((outside / "should-not-exist").exists())
+
     def test_main_ref_and_resource_limits_are_exact_and_precede_builds(self):
         workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
         branches = re.search(r"^    branches: \[([^\]]+)\]$", workflow, re.M).group(1)
