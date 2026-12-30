@@ -47,6 +47,12 @@ The flake publishes prebuilt artifacts through `cache.kclj.io` for supported Lin
 nix build github:kclejeune/sparkles#sparkles-cli
 ```
 
+On Linux, the `sparkles-desktop` package builds and wraps the Tauri desktop workbench with the embedded browser UI, desktop entry, and application icons. macOS desktop installs use the Homebrew cask.
+
+```sh
+nix run github:kclejeune/sparkles#sparkles-desktop
+```
+
 For production NixOS services and Home Manager client setups, see [Choose a deployment](../deploy/choose-a-deployment.md).
 
 ### Docker and Compose

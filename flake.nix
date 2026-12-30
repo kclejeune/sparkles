@@ -111,6 +111,10 @@
                 sparkles-node-native-deps = self'.packages.sparkles-node-native.passthru.cargoArtifacts;
                 devShell = self'.devShells.default;
               }
+              // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+                inherit (self'.packages) sparkles-desktop;
+                sparkles-desktop-deps = self'.packages.sparkles-desktop.passthru.cargoArtifacts;
+              }
               // lib.mapAttrs' (name: lib.nameValuePair "bench-${name}") benchmarks
               // lib.mapAttrs' (name: lib.nameValuePair "tool-${name}") tools
               // lib.mapAttrs' (name: lib.nameValuePair "check-${name}") (
@@ -122,8 +126,9 @@
             )
           );
 
-          # Adds `sparkles`, `sparkles-cli`, `sparkles-ui`, `sparkles-fmt-wasm` and the
-          # `sparkles-model-snapshots` helper to a package set.
+          # Adds `sparkles`, `sparkles-cli`, `sparkles-ui`, `sparkles-fmt-wasm`,
+          # `sparkles-desktop` (on Linux) and the `sparkles-model-snapshots` helper to a
+          # package set.
           overlays.default =
             final: prev:
             let
@@ -143,6 +148,9 @@
                 inherit craneLib;
                 ui = null;
               };
+            }
+            // final.lib.optionalAttrs final.stdenv.hostPlatform.isLinux {
+              sparkles-desktop = final.callPackage ./nix/desktop.nix { inherit craneLib ui; };
             };
         };
 
@@ -213,6 +221,11 @@
             }
             // import ./nix/benchmarks.nix { inherit pkgs; }
             // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              # Tauri v2 desktop workbench (Linux; macOS uses the Homebrew cask or native bundle)
+              sparkles-desktop = pkgs.callPackage ./nix/desktop.nix {
+                inherit craneLib;
+                ui = self'.packages.sparkles-ui;
+              };
               # OCI images of the server (nix/image.nix): `nix build .#image && ./result | docker load`
               image = pkgs.callPackage ./nix/image.nix { sparkles = self'.packages.sparkles; };
               image-ocr = pkgs.callPackage ./nix/image.nix {

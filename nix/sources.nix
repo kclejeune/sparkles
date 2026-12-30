@@ -24,11 +24,13 @@
 # - `bindingDepCrates`: transitive workspace closure shared by `sparkles-py`,
 #   `sparkles-ffi`, and `sparkles-node`.
 # - `fmtWasmCrates`: transitive workspace closure of `sparkles-fmt-wasm`.
+# - `desktopDepCrates`: transitive workspace closure of `desktop/src-tauri`.
 #
-# Evaluation-time closure assertions below verify every list against root `Cargo.toml`
-# and `crates/*/Cargo.toml` — checking declared build roots, top-level and target-specific
-# dependency tables, `workspace = true` aliases, and feature-enabled optional dependencies
-# — so an omitted local crate fails during `nix eval` before compilation starts.
+# Evaluation-time closure assertions below verify every list against root `Cargo.toml`,
+# `crates/*/Cargo.toml`, and `desktop/src-tauri/Cargo.toml` — checking declared build
+# roots, top-level and target-specific dependency tables, `workspace = true` aliases, and
+# feature-enabled optional dependencies — so an omitted local crate fails during `nix eval`
+# before compilation starts.
 {
   lib,
   craneLib ? null,
@@ -341,6 +343,35 @@ let
     "sparkles-fmt"
     "sparkles-fmt-wasm"
     "sparkles-shaclc"
+  ];
+
+  # Transitive workspace dependency closure of `desktop/src-tauri` (`nix/desktop.nix`).
+  desktopDepCrates = [
+    "sparkles-tls"
+    "sparkles-budget"
+    "sparkles-shaclc"
+    "sparkles-ontology"
+    "sparkles-io"
+    "sparkles-evidence"
+    "sparkles-owl"
+    "sparkles-geometry"
+    "sparkles-text"
+    "sparkles-graph"
+    "sparkles-fmt"
+    "sparkles-modelstore"
+    "sparkles-openapi"
+    "sparkles-lsp"
+    "sparkles-core"
+    "sparkles-mapping"
+    "sparkles-schema"
+    "sparkles-incremental"
+    "sparkles-graphql"
+    "sparkles-shacl"
+    "sparkles-shex"
+    "sparkles-reasoner"
+    "sparkles"
+    "sparkles-runtime"
+    "sparkles-http"
   ];
 
   # Declared build roots checked independently of the overlay lists above so removing a
@@ -1241,6 +1272,61 @@ let
     roots = fmtWasmRoots;
     targetProfile = "wasm32";
   };
+
+  desktopManifest = lib.importTOML ../desktop/src-tauri/Cargo.toml;
+  desktopDepTables = [
+    (desktopManifest.dependencies or { })
+    (desktopManifest.build-dependencies or { })
+  ]
+  ++ lib.concatMap (t: [
+    (t.dependencies or { })
+    (t.build-dependencies or { })
+  ]) (builtins.attrValues (desktopManifest.target or { }));
+  desktopDepSpecs = lib.concatMap (
+    table:
+    lib.filter (x: x != null) (
+      lib.mapAttrsToList (
+        _depKey: spec:
+        if builtins.isAttrs spec && (spec ? path) then
+          let
+            target = workspaceCrateFromPath (
+              normalizeRelPath [
+                "desktop"
+                "src-tauri"
+              ] spec.path
+            );
+          in
+          if target == null then
+            null
+          else
+            {
+              inherit target;
+              defaultFeatures = spec.default-features or true;
+              features = spec.features or [ ];
+            }
+        else
+          null
+      ) table
+    )
+  ) desktopDepTables;
+  desktopDepRoots = sortUnique (map (d: d.target) desktopDepSpecs);
+  desktopExtraFeatures = builtins.foldl' (
+    acc: dep:
+    acc
+    // {
+      ${dep.target} = sortUnique (
+        (acc.${dep.target} or [ ])
+        ++ lib.optionals dep.defaultFeatures (defaultFeatOf { } dep.target)
+        ++ dep.features
+      );
+    }
+  ) { } desktopDepSpecs;
+  missingDesktopDeps = missingFromClosure {
+    crates = desktopDepCrates;
+    roots = desktopDepRoots;
+    defaultFeatures = false;
+    extraFeatures = desktopExtraFeatures;
+  };
   overlappingLayers = lib.unique (
     lib.intersectLists foundationCrates coreCrates
     ++ lib.intersectLists coreLayerCrates engineCrates
@@ -1361,6 +1447,55 @@ let
         ++ extraFilesets
       );
     };
+
+  # Dummy source for the standalone `desktop/src-tauri` workspace. Places
+  # `desktop/src-tauri/Cargo.lock` so `buildDepsOnly` with
+  # `sourceRoot = "source/desktop/src-tauri"` caches third-party crates while keeping
+  # every workspace crate stubbed (and without depending on the web UI bundle).
+  mkDesktopDummySrc =
+    let
+      depsSrc = lib.fileset.toSource {
+        root = ../.;
+        fileset = lib.fileset.unions (
+          [
+            ../Cargo.toml
+            vendorManifestFileset
+            ../desktop/src-tauri/Cargo.toml
+            ../desktop/src-tauri/src/main.rs
+          ]
+          ++ map crateManifestFileset desktopDepCrates
+        );
+      };
+    in
+    craneLib.mkDummySrc {
+      src = depsSrc;
+      extraDummyScript = ''
+        chmod -R u+w "$out"
+        cp --no-preserve=mode "${../desktop/src-tauri/Cargo.lock}" "$out/desktop/src-tauri/Cargo.lock"
+      ''
+      + realVendorScript;
+    };
+
+  # Strict runtime source for `desktop/src-tauri`, containing only its transitive
+  # workspace crate closure, the vendored crates, root `Cargo.toml`, and the Tauri
+  # manifest, sources, configuration, and icons.
+  mkDesktopSrc = lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.unions (
+      [
+        ../Cargo.toml
+        ../desktop/src-tauri/Cargo.toml
+        ../desktop/src-tauri/Cargo.lock
+        ../desktop/src-tauri/build.rs
+        ../desktop/src-tauri/src
+        ../desktop/src-tauri/icons
+        ../desktop/src-tauri/tauri.conf.json
+        ../desktop/src-tauri/tauri.linux.conf.json
+        vendorSourceFileset
+      ]
+      ++ map crateRuntimeFileset desktopDepCrates
+    );
+  };
 in
 assert lib.assertMsg (overlappingLayers == [ ])
   "nix/sources.nix: crates listed in multiple CLI build layers: ${lib.concatStringsSep ", " overlappingLayers}";
@@ -1382,6 +1517,8 @@ assert lib.assertMsg (missingBindingDeps == [ ])
   "nix/sources.nix: bindingDepCrates is missing workspace dependencies: ${lib.concatStringsSep ", " missingBindingDeps}";
 assert lib.assertMsg (missingFmtWasm == [ ])
   "nix/sources.nix: fmtWasmCrates is missing workspace dependencies: ${lib.concatStringsSep ", " missingFmtWasm}";
+assert lib.assertMsg (missingDesktopDeps == [ ])
+  "nix/sources.nix: desktopDepCrates is missing workspace dependencies: ${lib.concatStringsSep ", " missingDesktopDeps}";
 {
   inherit
     excludedWorkspaceCrates
@@ -1400,10 +1537,13 @@ assert lib.assertMsg (missingFmtWasm == [ ])
     unitTestCrates
     bindingDepCrates
     fmtWasmCrates
+    desktopDepCrates
     mkWorkspaceLayerSrc
     mkBindingDummySrc
     bindingExampleStubs
     bindingExampleStubsAt
     mkBindingSrc
+    mkDesktopDummySrc
+    mkDesktopSrc
     ;
 }
