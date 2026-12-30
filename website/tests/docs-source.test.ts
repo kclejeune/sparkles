@@ -650,6 +650,11 @@ describe("escapeCurrencyDollars", () => {
         "Budget is $12 and $-0.05 delta, whereas subsets number $2^{|V|}$ and monomials read $2xy$.",
         "Budget is \\$12 and \\$-0.05 delta, whereas subsets number $2^{|V|}$ and monomials read $2xy$.",
       ],
+      [
+        "currency followed by emphasized inline math",
+        "Pay $12 for *$n$ items*.",
+        "Pay \\$12 for *$n$ items*.",
+      ],
     ];
     for (const [name, input, expected] of fixtures) {
       assert.equal(escapeCurrencyDollars(input), expected, name);

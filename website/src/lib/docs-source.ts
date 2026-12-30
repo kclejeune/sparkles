@@ -228,7 +228,11 @@ function isNumericInlineMathContent(content: string): boolean {
   const withoutMathFunctions = stripped.replace(/[A-Za-z]+/g, (word) =>
     MATH_FUNCTION_WORDS.has(word) ? "" : word,
   );
+  const withMathFunctionMarkers = stripped.replace(/[A-Za-z]+/g, (word) =>
+    MATH_FUNCTION_WORDS.has(word) ? " + " : word,
+  );
   if (/[A-Za-z]{2,}\s+[A-Za-z]{2,}/.test(withoutMathFunctions)) return false;
+  if (/\d\s+[A-Za-z]{2,}/.test(withMathFunctionMarkers)) return false;
   return true;
 }
 
