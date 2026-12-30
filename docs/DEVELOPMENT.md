@@ -336,10 +336,12 @@ and `test` to workspace packages affected since the merge base of `<base>` and `
   `--premerge <rev>` runs `scripts/premerge.sh`) in one serialized systemd user unit
   holding the heavy lock (`--no-wait`, `--status`, `--fetch`; see
   [remote CI](REMOTE-EXECUTORS.md#remote-ci)).
-- **Single remote command (`mise run check:remote`):** runs one command (such as
-  `mbx check` or `mbx nextest run`) against the working tree (as a temporary detached
-  commit, or `HEAD` with `--commit`) under the commit's pinned `RUSTUP_TOOLCHAIN` and
-  `mbx`, logging `rustc --version` and `mbx --version`.
+- **Single remote command (`mise run check:remote --host <host> '<command>'`):** runs one
+  command (such as `mbx check`, `mbx clippy --all-targets -- -D warnings`, or
+  `mbx nextest run -p <crate> --test <name>`) against the working tree (as a temporary
+  detached commit, or `HEAD` with `--commit`) under the commit's pinned `RUSTUP_TOOLCHAIN`
+  and `mbx`, logging `rustc --version` and `mbx --version`. It runs through
+  `scripts/remote-ci.sh --cmd`, waiting for the host's heavy lock and disk floor.
 - **Remote CI exit codes:** besides the check's own exit code, `scripts/remote-ci.sh`
   returns `2` (setup failure), `3` (insufficient remaining time), `4` (admission refusal,
   usually disk below floor), `5` (disk fell below `REMOTE_CI_RUN_FLOOR_GIB` mid-run), and
@@ -515,9 +517,12 @@ of all external suites and prints environment exports
   on 1,000 fixed random cases (`PROPTEST_CASES=2000` scales runs), shrinking failures and
   matching empty-graph `FROM NAMED` semantics.
 - **JSON-LD 1.1 (`mise run test:jsonld`):** runs W3C `json-ld-api` and `json-ld-framing`
-  manifests offline against `sparkles_io::jsonld`, skipping 1.0-only, remote HTTP, and
-  HTML script manifests (`jsonld-known-failures.txt` fails if a listed test passes). Not
-  in the batch gate.
+  manifests offline against `sparkles_io::jsonld`, skipping 1.0-only, remote document, and
+  HTML script manifests. Framing tests requesting the 1.0 mode run with its two different
+  defaults, except those using the `@last` embed flag. A test listed in
+  `jsonld-known-failures.txt` that passes is counted and reported rather than failing the
+  suite. Runs that set `SPARKLES_JSONLD_SUITES` (as the task does) fail when a manifest is
+  missing, and the task stops when the suites cannot be fetched. Not in the batch gate.
 - **ShEx 2.2 (`mise run test:shex`):** reads `jena-shex` or `SPARKLES_SHEX_TESTS`. Passes
   425 syntax, 99 negative-syntax, 14 negative-structure, 418 representation, 418 ShExR,
   and 1,062 validation tests (1 listed in `known-failures.txt`; 42 blank-node label tests
@@ -608,8 +613,9 @@ kernel-assigned loopback port with `--gsp-direct-naming` and runs
 `testsuite/jena-clients/JenaClients.java`. It exercises Jena's `RDFConnectionRemote`,
 `RDFConnectionFuseki`, `GSP`, `DSP`, `QueryExecHTTP`, and `UpdateExecHTTP` across send
 modes, result formats, RDF syntaxes, gzip, uploads, direct naming, SHACL, text/binary RDF
-Patch, and Fuseki admin routes. Set `JENA_HOME`, `JAVA`, `SPARKLES_BIN`, or `PORT` to
-override defaults (not part of `mise run ci`).
+Patch, and Fuseki admin routes. It prints a line per check and exits with the number of
+failures, capped at 100. Set `JENA_HOME`, `JAVA`, `SPARKLES_BIN`, or `PORT` to override
+defaults (not part of `mise run ci`).
 
 `JenaClientsTest` in `mise run jvm:test` compiles the same Java 17 file against Fuseki
 (comparing Jena's in-memory dataset with `sparkles:DatasetSparkles`) and an embedded
@@ -721,7 +727,8 @@ manual dispatches (building abi3 wheels for manylinux 2.28, musllinux 1.2, macOS
 Windows across x86_64 and aarch64 plus an sdist). Each job tests installed wheels on
 CPython 3.10 and 3.14 (Alpine for musl; wheel-from-sdist for sdist) before publishing
 ([Releases](#releases)). Reproduce x86_64 Linux wheels locally with Docker
-(`quay.io/pypa/manylinux_2_28_x86_64` or `musllinux_1_2_x86_64`).
+(`quay.io/pypa/manylinux_2_28_x86_64` or `musllinux_1_2_x86_64`) using
+`maturin build --compatibility manylinux_2_28` or `musllinux_1_2`.
 
 ### JVM bindings
 
@@ -745,11 +752,13 @@ strict C11 `examples/gate.c`).
   on UniFFI handles, toggled via `-Dsparkles.jni=false` or a comma-separated group list.
   `mise run jvm:test` runs both `test` (JNI with `-Xcheck:jni`, filtering JNA's own
   reports and failing on any non-JNA or critical-region defect) and `testUniffi` (UniFFI
-  only).
+  only), and `mise run bench:bindings --jvm-opts=-Dsparkles.jni=false` measures UniFFI
+  calls alone.
 - **Benchmarks and packaging:** `mise run bench:jena` (and `bench:jena-remote --executor
-  boat:bx_ID`) compares Sparkles, TDB2, and Jena TIM in fresh A/B/B/A JVMs;
-  `./gradlew :sparkles-jena:perfCheck -Pdata=DATA.nt -Pqueries=QUERIES.tsv` and the Rust
-  `perf` example time targeted TSV queries. Builds produce `sparkles-jena`,
+  boat:bx_ID`) compares Sparkles, TDB2, and Jena TIM in fresh A/B/B/A JVMs.
+  `./gradlew :sparkles-jena:perfCheck -Pdata=DATA.nt -Pqueries=QUERIES.tsv` and
+  `mbx run --release --example perf --manifest-path crates/sparkles-ffi/Cargo.toml --target-dir target -- DATA.nt QUERIES.tsv 10`
+  time targeted TSV queries. Builds produce `sparkles-jena`,
   `sparkles-jena-natives`, `sparkles-jena-all` (Fuseki bundle), source/Dokka JARs, and
   SHA-256 checksums across Java 17/Jena 5.6 and Java 21/Jena 6.2 ([Releases](#releases)).
 
@@ -896,8 +905,10 @@ remove their worktree; failures keep sources and drop build directories.
 - **Split CI and conformance halves:** `scripts/ci.sh` (~45 min) runs on the primary host
   (`GATE_PRIMARY` or first gate host) while conformance steps (~18 min) dispatch to the
   first idle helper host (`--helper H` forces a helper; `--helper none` disables split).
-  The coordinator merges both halves into one `steps.txt` and `gate.exit`, falling back
-  to sequential execution on unreachable SSH helpers (explicit Boat helpers fail closed).
+  `GATE_HELPER=none` turns the split off, `GATE_HELPER=<host>` always splits onto that
+  host, and an unresolvable `GATE_HELPER` exercises the unreachable-host fallback. The
+  coordinator merges both halves into one `steps.txt` and `gate.exit`, falling back to
+  sequential execution on unreachable SSH helpers (explicit Boat helpers fail closed).
 
 | Invocation | Effect |
 |---|---|
@@ -954,7 +965,8 @@ only when every rerun passes.
   20 s), requiring a passing JUnit report with zero crate recompilation, followed by
   package doctests.
 - **Verdict and evidence:** full passage writes `ci.forgiven` (listing flaky tests) and
-  marks `FLAKY` in `steps.txt`; `ci.exit` keeps the original status, and `test-retry.txt`
+  marks `FLAKY` in `steps.txt`. `ci.exit` keeps the original status, and the gate verdict
+  skips it only when `ci.forgiven` exists and `test-retry.exit` is `0`. `test-retry.txt`
   plus `test-retry/` keep full logs and JUnit reports. Recurring forgiven tests belong
   under [known flaky tests](#known-flaky-tests).
 
@@ -969,10 +981,12 @@ and `mise run test` still execute them.
 idle worker (`SPARKLES_TIMING_WORKER`, e.g., `boat:bx_ID`, defaulting to hostname).
 `scripts/timing-cohort.py check` compares timings against qualified thresholds
 (`SPARKLES_TIMING_THRESHOLDS` or `--thresholds`) and writes a fix-forward `regression.md`
-row on failure without blocking push. Qualify thresholds from 3+ `origin/main` runs via
-`scripts/timing-cohort.py qualify RUN RUN RUN --out FILE` (`max(slowest + 3 * spread, 1.5 * slowest)`),
-pinned to worker, Boxington version, Cargo flags, profiles, and config hashes in
-`run.json` (results under `.artifacts/timing-cohort/<time>-<commit>/`).
+row on failure without blocking push. Checking a run from another worker or build
+configuration exits `2` and asks for a new qualification. Qualify thresholds from 3+
+`origin/main` runs via `scripts/timing-cohort.py qualify RUN RUN RUN --out FILE`
+(`max(slowest + 3 * spread, 1.5 * slowest)`), pinned in `run.json` to worker, Boxington
+version, Cargo and compiler overrides (`CARGO_ENCODED_RUSTFLAGS`, `CARGO_PROFILE_*`),
+manifest profiles, and config hashes (results under `.artifacts/timing-cohort/<time>-<commit>/`).
 
 ### Checks a batch selects
 

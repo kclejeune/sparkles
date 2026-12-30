@@ -174,7 +174,7 @@ mise run bench:remote --executor "$worker" path/to/baseline path/to/candidate
 mise run bench:remote-writes --executor "$worker" base=path/to/baseline head=path/to/candidate
 mise run bench:jena-remote --executor "$worker" --no-build -- --arm sparkles=sparkles-mem --people 100 --small-people 10 --rounds 1 --seconds 1 --warmup-seconds 1 --threads 1 --jvm-heap 2g
 mise run test:partitioned --hosts "$worker" --no-local
-scripts/gate/setup-host.sh "$worker" "$GATE_HOST"
+scripts/gate/setup-host.sh "$worker" "$GATE_HOST"  # $GATE_HOST is the suites-source SSH host (optional; defaults to wally)
 scripts/gate/gate.sh --host "$worker" --helper none HEAD
 python3 scripts/remote-executor.py exec "$worker" 'python3 -I ~/gate/bin/disk_clean.py --force --log ~/gate/disk-clean.jsonl'
 mise run boat:finish --operation "$OWNED_OPERATION" --job-closure "$PRIVATE_JOB_CLOSURE"

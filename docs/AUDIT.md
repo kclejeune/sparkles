@@ -11,7 +11,7 @@
 > [COMPARISON.md](COMPARISON.md) (compatibility differences). Features added beyond these
 > three projects have design specs in [`specs/`](specs/README.md) (§2b).
 
-## 1. Apache Jena — functional inventory
+## 1. Apache Jena functional inventory
 
 | Module | Java LOC (main/test) | Role | Sparkles status |
 |---|---|---|---|
@@ -59,7 +59,7 @@ tests in `jena-arq/testing/ARQ`. The formatter's tests read the Turtle and TriG 
 `jena-shacl/src/test/files/std`, and `sparkles-shex` runs the shexTest copy in
 `jena-shex/src/test/files/spec`.
 
-## 2. QLever — architecture and performance mechanisms
+## 2. QLever architecture and performance mechanisms
 
 | Area | Mechanism | Adopted in Sparkles |
 |---|---|---|
@@ -77,7 +77,7 @@ tests in `jena-arq/testing/ARQ`. The formatter's tests read the Turtle and TriG 
 | Server | Streaming results, `qlever-json` with a runtime-information tree, and websockets for the live plan | Adopted in part. `x-sparkles+json` carries the executed plan tree ([API.md](API.md)). |
 | Patterns / text / spatial | `ql:has-predicate` patterns, a text index and spatial joins | Adapted. Tantivy BM25 powers `text:query` without a co-occurrence index; a packed R-tree drives GeoSPARQL spatial joins and nearest neighbors ([F03](specs/F03-full-text-search/README.md), [G01](specs/G01-geosparql/README.md)); predicate patterns answer `ql:has-predicate` and subject counts ([X11](specs/X11-index-compression-and-predicate-patterns.md#outcome)). |
 
-## 2a. Oxigraph — what Sparkles reuses
+## 2a. Oxigraph reuse in Sparkles
 
 [Oxigraph](https://github.com/oxigraph/oxigraph) (MIT / Apache-2.0) is both a database and
 a set of RDF libraries. The database stores data in RocksDB and evaluates SPARQL lazily
@@ -110,7 +110,7 @@ licensed library documentation, published papers, and Sparkles' existing code. S
 [F04](specs/F04-vector-search.md), [C09](specs/C09-dataset-access-control.md),
 [C11](specs/C11-mcp-server.md), [F05](specs/F05-snapshot-repositories/README.md)) and
 [`specs/PROVENANCE.md`](specs/PROVENANCE.md). Fluree appears as a benchmark peer,
-downloaded at benchmark time, and in [COMPARISON.md](COMPARISON.md#vs-fluree) based on
+downloaded at benchmark time, and in [COMPARISON.md](COMPARISON.md#versioned-and-typed-schema-knowledge-stores) based on
 its public documentation.
 
 ## 3. Language decision: Rust

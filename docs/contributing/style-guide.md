@@ -208,7 +208,7 @@ python3 scripts/check-doc-paths.py
 ```
 
 The first command compares the working tree with `origin/main` and reports added or edited
-lines alongside whole-page checks; pass another base after the flag to change the
+lines alongside whole-page checks. Pass another base after the flag to change the
 comparison point. A path argument checks an entire page.
 
 Running the script without arguments checks the conforming pages, which `mise run lint:doc-paths`

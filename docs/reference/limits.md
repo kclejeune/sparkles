@@ -12,7 +12,7 @@ conformance numbers, see [Standards and compatibility](../CAPABILITIES.md).
 
 ### Scale, formats, and encryption
 
-- **Published scale:** the published English DBpedia comparison indexes 1.24 billion input lines (1,014,683,275 distinct triples, 28.7 GiB index on disk, 14 GiB memory scope).
+- **Published scale:** the published English DBpedia comparison indexes 1.24 billion input lines (1,014,683,275 distinct triples, 25.8 GiB index on disk, 14 GiB memory scope).
 - **Format cutoff:** pre-cutoff index generations 2 through 4 and dataset format 1 are refused (current index formats are 5, 6, and 7). Check compatibility with `sparkles dataset migrate --check`, and export with a compatible older build before reloading.
 - **Format selection:** persistent datasets default to Format 6 (`partitioned`) after an empty flat first generation, raising the reader floor to version 15 (18 with BP128, 19 with virtual default GSPO, and 20 with Unix-only Format 7 `lsm`; other enabled features can raise the floor further). `SPARKLES_INDEX_FORMAT=flat` keeps Format 5; existing datasets do not convert on open, though forced writer switches can convert the next build.
 - **Opt-in layouts:** BP128 column compression and Format 7 (`lsm`) require explicit opt-in, and the `lsm` writer switch applies process-wide.
@@ -100,7 +100,30 @@ conformance numbers, see [Standards and compatibility](../CAPABILITIES.md).
 
 ## Web workbench
 
-- **Query and results:** read receipts display on the Query page outside Explain, and browser preview truncation at 16 MiB or the row cap (1,000, 10,000 default, 100,000, or 1,000,000 rows) can drop trailing receipt metadata (explained in the preview notice). The Pattern pane locks subqueries, `BIND`, `SERVICE`, positive `FILTER EXISTS`, nested `UNION`, and multi-variable `VALUES` as text without server fallback. Live plans attribute CPU time on the pulling thread, and nested eager fallback children lack independent cursor pulls.
-- **Explore, maps, and embeddings:** large-graph ForceAtlas2 runs in a browser worker without server layout caching, binary graph-layout transfer, or named-graph grouping in the overview. Labelled query WebGL edges preserve parallel predicates and self-loops while unlabelled views collapse directed pairs and skip loops; up to 1,500 count badges render (abbreviating above 99) without badge-specific interaction. Explore base date bins use years and refine eligible scopes to months over 1 to 24 months (limit 25). Embedding projections read branch head, limit restricted readers to PCA, and reuse saved projections only while the head commit matches.
-- **Ontology, thesaurus, and forms:** ontology frames cap at 1,000 rows per part, the general DL Query fallback copies ontology data in memory (kept results avoid copying), and **Why?** can lack retained justifications for some classified parents. Locality module extraction is exposed in HTTP clients only (omitted from Ask, GraphRAG, MCP, and embedded facades). Derived frames, `skosxl:labelRelation`, and cross-graph SKOS edits stay read-only, and co-editing presence scopes to one entity. Shape-driven forms cap at 500 additional affected targets, 200 values per field, 1,000 term edits per change, and a 10 s validation timeout; well-formed non-inverse lists edit up to 200 IRI or literal members while blank-node members and ambiguous multi-triple paths stay read-only.
-- **Quality and schema diagrams:** validation overlays revalidate up to 1,500 drawn nodes in batches of 500, and both validation overlays and data quality history require whole-dataset visibility. Quality history starts fresh in clones, omits follower staging, and switches from individual results to counts past 50,000 results or 32 MiB (timeline compaction targets 10,000 commits). Schema overlays inspect direct class instances and SHACL guard reports (counting blank and untyped nodes as unclassified), shape diagrams parse ShExC only, Query, Ask, and Explore share reasoning preferences, and citation tracing selects materialized inference mode without excluding asserted evidence.
+### Query and results
+
+- **Read receipt preview truncation:** read receipts display on the Query page outside Explain. Browser preview truncation at 16 MiB or the row cap (1,000, 10,000 default, 100,000, or 1,000,000 rows) can drop trailing receipt metadata, which the preview notice explains.
+- **Pattern pane lockouts:** subqueries, `BIND`, `SERVICE`, positive `FILTER EXISTS`, nested `UNION`, and multi-variable `VALUES` stay locked as text without server-side fallback.
+- **Live plan attribution:** live plans attribute CPU time on the pulling thread, and nested eager fallback children do not run independent cursor pulls.
+
+### Explore, maps, and embeddings
+
+- **ForceAtlas2 layout scope:** large-graph ForceAtlas2 runs inside a browser worker without server-side layout caching, binary layout transfer, or named-graph grouping in the overview.
+- **WebGL edge rendering:** labelled query views preserve parallel predicates and self-loops, whereas unlabelled views collapse directed pairs and skip loops.
+- **Count badges:** up to 1,500 count badges render, abbreviating counts above 99, with no badge-specific interaction.
+- **Explore date binning:** base date bins use years and refine eligible scopes to months over 1 to 24 months (limit 25).
+- **Embedding projections:** projections read branch head, restrict limited readers to PCA, and reuse saved projections only while the head commit matches.
+
+### Ontology, thesaurus, and forms
+
+- **Ontology frames and DL Query:** ontology frames cap at 1,000 rows per part. The general DL Query fallback copies ontology data in memory (kept results avoid copying), and **Why?** can omit justifications for classified parents when evidence is not retained.
+- **Locality module extraction:** locality module extraction is exposed in HTTP clients only and is omitted from Ask, GraphRAG, MCP, and embedded language facades.
+- **Read-only ontology and SKOS edits:** derived frames, `skosxl:labelRelation`, and cross-graph SKOS edits stay read-only, and co-editing presence scopes to a single entity.
+- **Shape-driven forms:** forms cap at 500 additional affected targets, 200 values per field, 1,000 term edits per change, and a 10 s validation timeout. Well-formed non-inverse lists edit up to 200 IRI or literal members, while blank-node members and ambiguous multi-triple paths stay read-only.
+
+### Quality and schema diagrams
+
+- **Validation overlays and visibility:** validation overlays revalidate up to 1,500 drawn nodes in batches of 500. Both validation overlays and data quality history require whole-dataset visibility by design.
+- **Quality history retention:** history starts fresh in clones, omits follower staging, and switches from individual results to counts past 50,000 results or 32 MiB. Timeline compaction targets 10,000 commits.
+- **Schema overlays and shape diagrams:** schema overlays inspect direct class instances and SHACL guard reports, counting blank and untyped nodes as unclassified. Shape diagrams currently parse ShExC only.
+- **Reasoning and citation preferences:** Query, Ask, and Explore share reasoning preferences, and citation tracing selects materialized inference mode without excluding asserted evidence.

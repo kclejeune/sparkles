@@ -131,15 +131,16 @@ small hosts so resident memory stays inside container limits.
 Benchmark runs measure one workload on a dedicated host and are not production SLAs. On
 the reference Intel Core i5-13500 benchmark host (16 GiB RAM, NVMe SSD), full English
 DBpedia (1.01B distinct triples, 205.9M terms) ran inside a 14 GiB cap with no swap and
-an 8 GiB query budget. Sparkles built a 28.7 GiB index (versus 33.4 GiB for QLever and
-69.7 GiB for Fluree) and served 1,517 q/s on `entity-facts-1` at 16 clients
-([DBpedia results](../benchmarks/dbpedia/RESULTS.md)). Peak RSS reached 4,480 MiB because
-`mmap` counts reclaimable file pages, whereas QLever's `pread` at 1,426 MiB excludes them.
+a 12 GiB Sparkles query budget (8 GiB in earlier peer baselines). Sparkles built a 25.8 GiB
+index (versus 33.4 GiB for QLever and 69.7 GiB for Fluree) and served 1,180 q/s on
+`entity-facts-1` at 16 clients ([DBpedia results](../benchmarks/dbpedia/RESULTS.md)).
+Peak RSS reached 5,723 MiB and post-run server RSS was 4,286 MiB because `mmap` counts
+reclaimable file pages, whereas QLever's `pread` at 1,426 MiB excludes them.
 
 On the same host with the 10.5M-triple synthetic set (378 MiB working set), a 256 MiB
-block cache matched 1,024 MiB (237 q/s and 1,056 ms versus 234 q/s and 1,058 ms).
-Disabling the cache dropped throughput to 127 q/s and raised latency to 3,548 ms
-([Memory and disk results](../benchmarks/memory/RESULTS.md)).
+block cache matched 1,024 MiB (237 q/s and 1,056 ms sum of 28 query means versus 234 q/s
+and 1,058 ms). Disabling the cache dropped throughput to 127 q/s and raised the sum of
+28 query means to 3,548 ms ([Memory and disk results](../benchmarks/memory/RESULTS.md)).
 
 ### Disk spill and capacity errors
 
