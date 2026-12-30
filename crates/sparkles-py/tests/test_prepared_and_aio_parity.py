@@ -811,34 +811,44 @@ def test_async_bulk_post_dispatch_cancel_and_timeout(tmp_path: Path) -> None:
 
                 # 7b. Single absolute deadline spans BOTH iterable consumption AND writer wait
                 #     Each 250ms phase fits separately, but together they exceed 400ms.
-                deadline_errors: list[BaseException] = []
-                iter_done = threading.Event()
+                #     Retry if scheduling delay exhausts the deadline before the iterator ends.
+                exercised_both_phases = False
+                for _attempt in range(3):
+                    deadline_errors: list[BaseException] = []
+                    iter_done = threading.Event()
+                    iter_exhausted = threading.Event()
 
-                def deadline_quads():
-                    try:
-                        time.sleep(0.25)
-                        yield Quad(ex("dl0"), ex("p"), Literal("v"))
-                    finally:
-                        iter_done.set()
+                    def deadline_quads():
+                        try:
+                            time.sleep(0.25)
+                            yield Quad(ex("dl0"), ex("p"), Literal("v"))
+                            iter_exhausted.set()
+                        finally:
+                            iter_done.set()
 
-                def run_deadline_extend() -> None:
-                    try:
-                        # A timeout at the first yield can leave the generator suspended.
-                        with closing(deadline_quads()) as quads:
-                            lock_ds.extend(quads, timeout=0.4)
-                    except BaseException as exc:
-                        deadline_errors.append(exc)
+                    def run_deadline_extend() -> None:
+                        try:
+                            # A timeout at the first yield can leave the generator suspended.
+                            with closing(deadline_quads()) as quads:
+                                lock_ds.extend(quads, timeout=0.4)
+                        except BaseException as exc:
+                            deadline_errors.append(exc)
 
-                with lock_ds.transaction():
-                    worker2 = threading.Thread(target=run_deadline_extend)
-                    worker2.start()
-                    assert iter_done.wait(timeout=2.0)
-                    time.sleep(0.25)
-                worker2.join(timeout=5.0)
-                assert not worker2.is_alive()
-                assert len(deadline_errors) == 1
-                assert isinstance(deadline_errors[0], sparkles.QueryTimeoutError)
-                assert len(lock_ds) == 0
+                    with lock_ds.transaction():
+                        worker2 = threading.Thread(target=run_deadline_extend)
+                        worker2.start()
+                        assert iter_done.wait(timeout=2.0)
+                        if iter_exhausted.is_set():
+                            time.sleep(0.25)
+                    worker2.join(timeout=5.0)
+                    assert not worker2.is_alive()
+                    assert len(deadline_errors) == 1
+                    assert isinstance(deadline_errors[0], sparkles.QueryTimeoutError)
+                    assert len(lock_ds) == 0
+                    if iter_exhausted.is_set():
+                        exercised_both_phases = True
+                        break
+                assert exercised_both_phases
             finally:
                 lock_ds.close()
 
