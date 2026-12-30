@@ -42,7 +42,10 @@ class RunnerPolicy(unittest.TestCase):
                 self.assertIn("!inputs.github-hosted && ", line)
                 self.assertIn(GUARD, line)
                 if name.endswith(("packages", "bindings", "wheels")):
-                    self.assertIn("github.ref_type != 'tag' && ", line)
+                    self.assertNotIn("github.ref_type != 'tag'", line)
+            if name.endswith(("packages", "bindings", "wheels")):
+                publish = re.split(r"\n  [a-z][a-z-]+:\n", text.split("\n  publish:\n", 1)[1], maxsplit=1)[0]
+                self.assertIn("\n    runs-on: ubuntu-24.04\n", publish)
             for block in re.split(r"^  [a-z][a-z-]+:$", text, flags=re.M):
                 if "scripts/ci-rust-volume.sh " not in block and "*builder-volume" not in block:
                     continue

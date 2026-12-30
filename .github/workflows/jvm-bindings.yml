@@ -108,9 +108,9 @@ jobs:
           - platform: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'macos-x86_64' || 'none' }}
           - platform: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'windows-x86_64' || 'none' }}
           - platform: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'windows-aarch64' || 'none' }}
-    # Linux x86_64 uses SPARKLES_RUNNER_LARGE for same-repository branch events. Tags
-    # (releases) and fork pull requests use GitHub's runners.
-    runs-on: ${{ matrix.platform == 'macos-x86_64' && 'macos-15-intel' || matrix.platform == 'windows-x86_64' && 'windows-2025' || matrix.platform == 'windows-aarch64' && 'windows-11-arm' || matrix.platform == 'macos-aarch64' && 'macos-15' || matrix.platform == 'linux-aarch64' && 'ubuntu-24.04-arm' || !inputs.github-hosted && github.ref_type != 'tag' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    # Linux x86_64 uses SPARKLES_RUNNER_LARGE for same-repository events, including tags.
+    # Fork pull requests use GitHub's runners.
+    runs-on: ${{ matrix.platform == 'macos-x86_64' && 'macos-15-intel' || matrix.platform == 'windows-x86_64' && 'windows-2025' || matrix.platform == 'windows-aarch64' && 'windows-11-arm' || matrix.platform == 'macos-aarch64' && 'macos-15' || matrix.platform == 'linux-aarch64' && 'ubuntu-24.04-arm' || !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     defaults:
@@ -236,9 +236,9 @@ jobs:
     timeout-minutes: 90
     needs: natives
     if: github.event_name != 'push' || github.ref_type == 'tag'
-    # SPARKLES_RUNNER for same-repository branch events. Tags (releases) and fork pull
-    # requests use GitHub's runner.
-    runs-on: ${{ !inputs.github-hosted && github.ref_type != 'tag' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
+    # SPARKLES_RUNNER for same-repository events, including tags. Fork pull requests use
+    # GitHub's runner.
+    runs-on: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
     steps:
       - &namespace-small
         name: Detect Namespace caches
@@ -281,9 +281,9 @@ jobs:
     timeout-minutes: 30
     needs: natives
     if: github.event_name != 'push' || github.ref_type == 'tag'
-    # SPARKLES_RUNNER for same-repository branch events. Tags (releases) and fork pull
-    # requests use GitHub's runner.
-    runs-on: ${{ !inputs.github-hosted && github.ref_type != 'tag' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
+    # SPARKLES_RUNNER for same-repository events, including tags. Fork pull requests use
+    # GitHub's runner.
+    runs-on: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:

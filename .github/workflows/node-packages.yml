@@ -119,9 +119,9 @@ jobs:
           - platform: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'darwin-x64' || 'none' }}
           - platform: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'win32-x64-msvc' || 'none' }}
           - platform: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'win32-arm64-msvc' || 'none' }}
-    # Linux x64 uses SPARKLES_RUNNER_LARGE for same-repository branch events. Tags
-    # (releases) and fork pull requests use GitHub's runners.
-    runs-on: ${{ matrix.platform == 'darwin-x64' && 'macos-15-intel' || matrix.platform == 'win32-x64-msvc' && 'windows-2025' || matrix.platform == 'win32-arm64-msvc' && 'windows-11-arm' || matrix.platform == 'darwin-arm64' && 'macos-15' || matrix.platform == 'linux-arm64' && 'ubuntu-24.04-arm' || !inputs.github-hosted && github.ref_type != 'tag' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    # Linux x64 uses SPARKLES_RUNNER_LARGE for same-repository events, including tags.
+    # Fork pull requests use GitHub's runners.
+    runs-on: ${{ matrix.platform == 'darwin-x64' && 'macos-15-intel' || matrix.platform == 'win32-x64-msvc' && 'windows-2025' || matrix.platform == 'win32-arm64-msvc' && 'windows-11-arm' || matrix.platform == 'darwin-arm64' && 'macos-15' || matrix.platform == 'linux-arm64' && 'ubuntu-24.04-arm' || !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     defaults:
@@ -261,7 +261,7 @@ jobs:
   client-server:
     name: Remote client against a server
     timeout-minutes: 60
-    runs-on: ${{ !inputs.github-hosted && github.ref_type != 'tag' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    runs-on: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       # the tests only run this server, so it carries no debug information
@@ -355,9 +355,9 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-    # amd64 uses SPARKLES_RUNNER_LARGE for same-repository branch events. Tags
-    # (releases) and fork pull requests use GitHub's runners.
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || !inputs.github-hosted && github.ref_type != 'tag' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    # amd64 uses SPARKLES_RUNNER_LARGE for same-repository events, including tags. Fork
+    # pull requests use GitHub's runners.
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     steps:
       - *namespace-large
       - *mirror-checkout

@@ -102,9 +102,9 @@ jobs:
       CARGO_HOME: ${{ github.workspace }}/.cache/cargo
       MBX_CACHE_DIR: ${{ github.workspace }}/.cache/mbx
       COMPAT: ${{ matrix.libc == 'manylinux' && '2_28' || 'musllinux_1_2' }}
-    # Linux x86_64 uses SPARKLES_RUNNER_LARGE for same-repository branch events. Tags
-    # (releases) and fork pull requests use GitHub's runners.
-    runs-on: ${{ matrix.target == 'aarch64' && 'ubuntu-24.04-arm' || !inputs.github-hosted && github.ref_type != 'tag' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    # Linux x86_64 uses SPARKLES_RUNNER_LARGE for same-repository events, including tags.
+    # Fork pull requests use GitHub's runners.
+    runs-on: ${{ matrix.target == 'aarch64' && 'ubuntu-24.04-arm' || !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     steps:
       - name: Detect Namespace caches
         id: namespace
@@ -258,9 +258,9 @@ jobs:
     name: Source distribution
     # tags and manual runs only
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-    # SPARKLES_RUNNER for same-repository branch events. Tags (releases) and fork pull
-    # requests use GitHub's runner.
-    runs-on: ${{ !inputs.github-hosted && github.ref_type != 'tag' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
+    # SPARKLES_RUNNER for same-repository events, including tags. Fork pull requests use
+    # GitHub's runner.
+    runs-on: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
