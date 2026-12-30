@@ -716,10 +716,18 @@ def load_json(path):
 
 
 def version(value):
-    # Release policy requires final SemVer. Prereleases need a separately reviewed policy.
-    if not isinstance(value, str) or not re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', value):
-        raise InputError('compatibility versions must be final X.Y.Z SemVer')
-    return tuple(map(int, value.split('.')))
+    if not isinstance(value, str):
+        raise InputError('compatibility versions must be X.Y.Z or X.Y.Z-rc.N SemVer')
+    match = re.fullmatch(
+        r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-rc\.([1-9][0-9]*))?',
+        value,
+    )
+    if not match:
+        raise InputError('compatibility versions must be X.Y.Z or X.Y.Z-rc.N SemVer')
+    major, minor, patch = int(match[1]), int(match[2]), int(match[3])
+    if match[4] is None:
+        return (major, minor, patch, 1, 0)
+    return (major, minor, patch, 0, int(match[4]))
 
 
 def safe_path(root, value):
@@ -806,7 +814,10 @@ def inventory(path, root=ROOT):
 def apply_entries(diagnostics, data, breaks, target, changelog):
     b = data['baseline']
     before, after = version(b['version']), version(target)
-    if after < before:
+    # A bootstrap baseline names its unreleased target line (for example 0.1.0),
+    # so release candidates for that same line (0.1.0-rc.N) evaluate against it.
+    precedes = after[:3] < before[:3] if b['kind'] == 'bootstrap' and before[3] == 1 else after < before
+    if precedes:
         raise InputError('target version precedes baseline')
     if type(breaks.get('schema_version')) is not int or breaks['schema_version'] != 1 or set(breaks) - {'schema_version', 'entry'}:
         raise InputError('unsupported breaks schema version or fields')
@@ -829,17 +840,22 @@ def apply_entries(diagnostics, data, breaks, target, changelog):
             raise InputError(f'stale or unmatched compatibility entry: {diagnostic}')
         # Require a real Compatibility subsection, not a substring in arbitrary prose.
         anchor = entry['changelog']
-        if anchor not in {'unreleased-compatibility', target + '-compatibility'}:
+        if anchor == 'unreleased-compatibility':
+            heading = r'^## Unreleased$'
+        elif anchor == target + '-compatibility':
+            heading = rf'^## (?:{re.escape(target)}|\[{re.escape(target)}\])(?: - \d{{4}}-\d{{2}}-\d{{2}})?$'
+        else:
             raise InputError('invalid changelog anchor')
-        section = '## Unreleased' if anchor == 'unreleased-compatibility' else '## ' + target
-        start = changelog.find(section + '\n')
-        if start < 0:
-            raise InputError('missing changelog release anchor')
-        block = changelog[start:].split('\n## ', 1)[0]
-        if '\n### Compatibility\n' not in block:
+        matches = list(re.finditer(heading, changelog, flags=re.M))
+        if len(matches) != 1:
+            raise InputError('missing or duplicate changelog release anchor')
+        tail = changelog[matches[0].end():]
+        next_section = re.search(r'^## ', tail, flags=re.M)
+        block = tail[:next_section.start()] if next_section else tail
+        if not re.search(r'^### Compatibility$', block, flags=re.M):
             raise InputError('missing changelog Compatibility heading')
         if b['kind'] == 'bootstrap':
-            if entry['disposition'] != 'development' or anchor != 'unreleased-compatibility':
+            if entry['disposition'] != 'development':
                 raise InputError('bootstrap differences require explicit development review')
         elif entry['severity'] == 'review' and entry['disposition'] == 'nonbreaking-review':
             pass  # Exact independent semantic review; never applies to proven breaks.

@@ -3,8 +3,11 @@ import copy
 import importlib.util
 import json
 from pathlib import Path
+import re
 import sys
+import tomllib
 import unittest
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'api-compat.py'
 spec = importlib.util.spec_from_file_location('api_compat', SCRIPT)
@@ -1107,9 +1110,123 @@ class ExceptionPolicy(unittest.TestCase):
             self.apply('0.1.0')
 
     def test_invalid_and_downgrade_versions(self):
-        for value in ('01.2.0', '0.2', '0.2.0-pre', '0.0.9'):
+        for value in (
+            '01.2.0',
+            '0.2',
+            '0.2.0-pre',
+            '0.1.0-rc.0',
+            '0.1.0-rc.01',
+            '0.1.0-alpha.1',
+            '0.1.0-beta.1',
+            '0.1.0-rc.1+build',
+            '0.1.0+build',
+            '0.1.0-rc',
+            '0.1.0-rc.',
+            '0.1.0-rc.1.2',
+            'v0.1.0-rc.1',
+            '0.0.9',
+            '0.0.9-rc.1',
+        ):
             with self.subTest(value=value), self.assertRaises(api.InputError):
                 self.apply(value)
+
+    def test_rc_version_parsing_and_ordering(self):
+        ordered = [
+            '0.1.0-rc.1',
+            '0.1.0-rc.2',
+            '0.1.0-rc.10',
+            '0.1.0',
+            '0.1.1-rc.1',
+            '0.1.1',
+            '0.2.0-rc.1',
+            '0.2.0',
+            '1.0.0-rc.1',
+            '1.0.0',
+        ]
+        parsed = [api.version(value) for value in ordered]
+        self.assertEqual(parsed, sorted(parsed))
+        for earlier, later in zip(parsed, parsed[1:]):
+            self.assertLess(earlier, later)
+        for bad in (
+            None,
+            123,
+            '0.1.0-rc.0',
+            '0.1.0-rc.01',
+            '0.1.0-alpha.1',
+            '0.1.0-rc.1+build',
+            '0.1.0+build',
+            '0.1.0-rc',
+            '0.1.0-rc.',
+            'v0.1.0-rc.1',
+        ):
+            with self.subTest(bad=bad), self.assertRaises(api.InputError):
+                api.version(bad)
+
+    def test_bootstrap_accepts_target_line_rc_with_release_or_unreleased_anchor(self):
+        self.data['baseline']['kind'] = 'bootstrap'
+        self.entry.update(target='0.1.0-rc.1', disposition='development', changelog='unreleased-compatibility')
+        self.log = '## Unreleased\n\n### Compatibility\n\nReviewed pre-release note.\n'
+        self.assertEqual(self.apply('0.1.0-rc.1'), [])
+
+        self.entry['changelog'] = '0.1.0-rc.1-compatibility'
+        for heading in (
+            '## 0.1.0-rc.1',
+            '## [0.1.0-rc.1]',
+            '## 0.1.0-rc.1 - 2026-12-29',
+            '## [0.1.0-rc.1] - 2026-12-29',
+        ):
+            with self.subTest(heading=heading):
+                self.log = f'## Unreleased\n\n{heading}\n\n### Format\n\nNone.\n\n### Compatibility\n\nRC note.\n'
+                self.assertEqual(self.apply('0.1.0-rc.1'), [])
+
+        # An empty Unreleased section above the RC heading must not satisfy unreleased-compatibility.
+        self.entry['changelog'] = 'unreleased-compatibility'
+        self.log = '## Unreleased\n\n## [0.1.0-rc.1] - 2026-12-29\n\n### Compatibility\n\nRC note.\n'
+        with self.assertRaisesRegex(api.InputError, 'Compatibility heading'):
+            self.apply('0.1.0-rc.1')
+
+        # Duplicate, malformed, or mismatched release headings fail.
+        self.entry['changelog'] = '0.1.0-rc.1-compatibility'
+        for bad_log in (
+            '## [0.1.0-rc.1\n\n### Compatibility\n',
+            '## 0.1.0-rc.1]\n\n### Compatibility\n',
+            '## [0.1.0-rc.1] - 2026-12-29\n\n### Compatibility\n\n## 0.1.0-rc.1\n\n### Compatibility\n',
+        ):
+            with self.subTest(bad_log=bad_log), self.assertRaisesRegex(api.InputError, 'release anchor'):
+                api.apply_entries([self.d], self.data, {'schema_version': 1, 'entry': [self.entry]}, '0.1.0-rc.1', bad_log)
+
+        # Bootstrap still requires development disposition and rejects earlier lines.
+        self.log = '## [0.1.0-rc.1] - 2026-12-29\n\n### Compatibility\n\nRC note.\n'
+        self.entry['disposition'] = 'break'
+        with self.assertRaisesRegex(api.InputError, 'development review'):
+            self.apply('0.1.0-rc.1')
+        self.entry.update(target='0.0.9-rc.1', disposition='development', changelog='unreleased-compatibility')
+        with self.assertRaisesRegex(api.InputError, 'precedes baseline'):
+            self.apply('0.0.9-rc.1')
+
+    def test_release_baseline_rc_precedence_and_waiver_rules(self):
+        # A release candidate for an already-shipped release precedes the release baseline.
+        self.entry.update(target='0.1.0-rc.1', changelog='0.1.0-rc.1-compatibility', disposition='break')
+        self.log = '## [0.1.0-rc.1] - 2026-12-29\n\n### Compatibility\n\nNote.\n'
+        with self.assertRaisesRegex(api.InputError, 'precedes baseline'):
+            self.apply('0.1.0-rc.1')
+
+        # Pre-1.0 minor RC may declare a break with a dated bracketed changelog heading.
+        self.entry.update(target='0.2.0-rc.1', changelog='0.2.0-rc.1-compatibility', disposition='break')
+        self.log = '## [0.2.0-rc.1] - 2026-12-29\n\n### Compatibility\n\nBreaking change.\n'
+        self.assertEqual(self.apply('0.2.0-rc.1'), [])
+
+        # Patch RC and stable minor RC cannot waive breaks.
+        self.entry.update(target='0.1.1-rc.1', changelog='0.1.1-rc.1-compatibility')
+        self.log = '## [0.1.1-rc.1] - 2026-12-29\n\n### Compatibility\n\nNote.\n'
+        with self.assertRaisesRegex(api.InputError, 'cannot waive breaks'):
+            self.apply('0.1.1-rc.1')
+
+        self.data['baseline']['version'] = '1.1.0'
+        self.entry.update(target='1.2.0-rc.1', changelog='1.2.0-rc.1-compatibility')
+        self.log = '## [1.2.0-rc.1] - 2026-12-29\n\n### Compatibility\n\nNote.\n'
+        with self.assertRaisesRegex(api.InputError, 'cannot waive breaks'):
+            self.apply('1.2.0-rc.1')
 
     def test_unknown_break_schema_refused(self):
         with self.assertRaises(api.InputError):
@@ -1736,18 +1853,28 @@ class CliBaselineSeparation(unittest.TestCase):
         self.assertIn('sparkles index vector create', out)
         self.assertIn('/flags/--store', out)
 
+        current_version = tomllib.loads((api.ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
+        changelog = (api.ROOT / 'CHANGELOG.md').read_text()
+        unreleased = re.search(r'^## Unreleased$', changelog, flags=re.M)
+        unreleased_block = ''
+        if unreleased:
+            tail = changelog[unreleased.end():]
+            next_section = re.search(r'^## ', tail, flags=re.M)
+            unreleased_block = tail[:next_section.start()] if next_section else tail
+        anchor = 'unreleased-compatibility' if re.search(r'^### Compatibility$', unreleased_block, flags=re.M) else f'{current_version}-compatibility'
+
         breaks = self.dir / 'reviewed.toml'
-        breaks.write_text(self.real_breaks + """
+        breaks.write_text(self.real_breaks + f"""
 [[entry]]
 baseline = "0.1.0"
-target = "0.1.0"
+target = "{current_version}"
 surface = "cli"
 identity = "sparkles index vector create"
 pointer = "/flags/--store"
 rule = "flag-removed"
 severity = "break"
 reason = "Synthetic removal of the local store selector."
-changelog = "unreleased-compatibility"
+changelog = "{anchor}"
 disposition = "development"
 """)
         args.extend(['--breaks', str(breaks)])
@@ -1757,6 +1884,40 @@ disposition = "development"
         code, _, err = self.run_main(args)
         self.assertEqual(code, 2)
         self.assertIn('stale or unmatched compatibility entry', err)
+
+    def test_check_manifest_accepts_rc_workspace_version(self):
+        cargo_path = (api.ROOT / 'Cargo.toml').resolve()
+        changelog_path = (api.ROOT / 'CHANGELOG.md').resolve()
+        cargo_text = re.sub(
+            r'(\[workspace\.package\][^\[]*?\bversion\s*=\s*")[^"]+(")',
+            r'\g<1>0.1.0-rc.1\g<2>',
+            cargo_path.read_text(),
+            count=1,
+            flags=re.S,
+        )
+        rc_breaks_base = re.sub(r'(?m)^target = "[^"]+"$', 'target = "0.1.0-rc.1"', self.real_breaks)
+        real_read_text = Path.read_text
+
+        for anchor, log_text in (
+            ('0.1.0-rc.1-compatibility', '# Changelog\n\n## Unreleased\n\n## [0.1.0-rc.1] - 2026-12-29\n\n### Format\n\nNone.\n\n### Compatibility\n\nRC notes.\n'),
+            ('unreleased-compatibility', '# Changelog\n\n## Unreleased\n\n### Compatibility\n\nUnreleased notes.\n'),
+        ):
+            with self.subTest(anchor=anchor):
+                breaks = self.dir / f'breaks-{anchor}.toml'
+                breaks.write_text(re.sub(r'(?m)^changelog = "[^"]+"$', f'changelog = "{anchor}"', rc_breaks_base))
+
+                def fake_read_text(path_self, *args, **kwargs):
+                    resolved = path_self.resolve()
+                    if resolved == cargo_path:
+                        return cargo_text
+                    if resolved == changelog_path:
+                        return log_text
+                    return real_read_text(path_self, *args, **kwargs)
+
+                with patch.object(Path, 'read_text', fake_read_text):
+                    code, out, err = self.run_main(['--check-manifest', '--breaks', str(breaks)])
+                self.assertEqual(code, 0, out + err)
+                self.assertIn('API compatibility passed against 0.1.0', out)
 
 
 if __name__ == "__main__":
