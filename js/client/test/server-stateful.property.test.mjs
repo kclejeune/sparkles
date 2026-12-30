@@ -151,140 +151,158 @@ async function loseResponse(base, name, model, g, t) {
   model.commit([g, 'add', t]);
 }
 
-async function trial({ base, client, freshDataset }, actions, cx) {
-  const { name, path, main } = await freshDataset();
-  const branches = `${path}/branches`;
-  const list = async () => (await (await client.request(branches)).json()).branches;
-  const root = new Branch('main', (await list())[0].id);
-  const ids = new Set([root.id]);
-  let work;
-  const fork = async (branch, at = root.head) => {
-    const response = await client.request(branches, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: branch, from: 'main', at: String(at) }),
-    });
-    const { id } = await response.json();
-    assert.ok(id && !ids.has(id));
-    ids.add(id);
-    work = new Branch(branch, id, root, at);
-    if (at < root.head) cx.collect('historical fork');
-  };
-  const checkBranches = async () => {
-    const live = work ? [root, work] : [root];
-    const identify = ({ name, id, head }) => [name, id, head];
-    assert.deepEqual((await list()).map(identify).sort(), live.map(identify).sort());
-  };
+async function trial({ base, client, withDataset }, actions, cx) {
+  await withDataset(async ({ name, path, main }) => {
+    const branches = `${path}/branches`;
+    const list = async () => (await (await client.request(branches)).json()).branches;
+    const root = new Branch('main', (await list())[0].id);
+    const ids = new Set([root.id]);
+    let work;
+    const fork = async (branch, at = root.head) => {
+      const response = await client.request(branches, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: branch, from: 'main', at: String(at) }),
+      });
+      const { id } = await response.json();
+      assert.ok(id && !ids.has(id));
+      ids.add(id);
+      work = new Branch(branch, id, root, at);
+      if (at < root.head) cx.collect('historical fork');
+    };
+    const checkBranches = async () => {
+      const live = work ? [root, work] : [root];
+      const identify = ({ name, id, head }) => [name, id, head];
+      assert.deepEqual((await list()).map(identify).sort(), live.map(identify).sort());
+    };
 
-  // Seed both graphs in one commit so even the first fork has a past.
-  await main.batch(graphs.map((g) => insert(g, value('seed'))));
-  root.commit(...graphs.map((g) => [g, 'add', value('seed')]));
-  await checkBranches();
-  for (const [i, { op, graph: g, branch, index }] of actions.entries()) {
-    if (!work && op !== 'fork' && (branch || op === 'rename' || op === 'recreate'))
-      await fork('work');
-    let model = branch && work ? work : root;
-    const ds = client.dataset(name, model.name);
-    const t = value(i);
-    switch (op) {
-      case 'rename': {
-        const next = work.name === 'work' ? 'renamed' : 'work';
-        const response = await client.request(`${branches}/${work.name}`, {
-          method: 'PATCH',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ name: next }),
-        });
-        assert.equal((await response.json()).id, work.id);
-        work.name = next;
-        model = work;
-        break;
-      }
-      case 'fork':
-      case 'recreate': {
-        const old = work?.name ?? 'work';
-        if (work) {
-          await checkPages(client, path, work, 2);
-          const response = await client.request(`${branches}/${old}?force=true`, {
-            method: 'DELETE',
-          });
-          assert.equal(response.status, 204);
-          work = undefined;
-          await checkBranches();
-        }
-        await fork(old, op === 'fork' ? 1 + (index % root.head) : root.head);
-        model = work;
-        break;
-      }
-      case 'insert':
-        await ds.update(insert(g, t));
-        model.commit([g, 'add', t]);
-        break;
-      case 'batch':
-        await ds.batch(graphs.map((graph) => insert(graph, t)));
-        model.commit(...graphs.map((graph) => [graph, 'add', t]));
-        break;
-      case 'refuse':
-        await assert.rejects(
-          ds.batch([insert(g, t), 'LOAD <urn:unsupported-scheme>', insert(g, value('tail'))]),
-          /LOAD/,
-        );
-        break;
-      case 'preview': {
-        const preview = await ds.previewUpdate(insert(g, t), { changes: 1 });
-        assert.equal(preview.outcome, 'commit');
-        assert.equal(preview.committed, false);
-        assert.equal(preview.head, BigInt(model.head));
-        assert.equal(preview.changes.total, 1n);
-        break;
-      }
-      case 'put':
-      case 'post':
-        await ds.graphs[op](graphTerm(g), t, { contentType });
-        model.commit([g, op === 'put' ? 'replace' : 'add', t]);
-        cx.collect(`${op} ${g ? 'named' : 'default'}`);
-        break;
-      case 'delete':
-        if (model.current.get(g).size) {
-          await ds.graphs.delete(graphTerm(g));
-          model.commit([g, 'replace']);
-          cx.collect(g ? 'deleted named' : 'deleted default');
-        }
-        break;
-      case 'conditional':
-      case 'race':
-        await conditional(client, path, model, g, i, op === 'race');
-        break;
-      case 'abort':
-        await interrupt(ds);
-        break;
-      case 'lost':
-        await loseResponse(base, name, model, g, t);
-        break;
-      case 'history':
-        if (model.head > 1) await model.checkReads(ds, 1 + (index % (model.head - 1)));
-        break;
-      case 'feed':
-        await checkPages(client, path, model, 1 + (index % 3));
-        break;
-    }
+    // Seed both graphs in one commit so even the first fork has a past.
+    await main.batch(graphs.map((g) => insert(g, value('seed'))));
+    root.commit(...graphs.map((g) => [g, 'add', value('seed')]));
     await checkBranches();
-    await model.checkReads(client.dataset(name, model.name));
-    cx.collect(op);
-  }
-  for (const model of work ? [root, work] : [root]) {
-    const ds = client.dataset(name, model.name);
-    await model.checkReads(ds);
-    if (model.head > 1) {
-      await model.checkReads(ds, 1);
-      cx.collect('immutable history');
+    for (const [i, { op, graph: g, branch, index }] of actions.entries()) {
+      if (!work && op !== 'fork' && (branch || op === 'rename' || op === 'recreate'))
+        await fork('work');
+      let model = branch && work ? work : root;
+      const ds = client.dataset(name, model.name);
+      const t = value(i);
+      switch (op) {
+        case 'rename': {
+          const next = work.name === 'work' ? 'renamed' : 'work';
+          const response = await client.request(`${branches}/${work.name}`, {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ name: next }),
+          });
+          assert.equal((await response.json()).id, work.id);
+          work.name = next;
+          model = work;
+          break;
+        }
+        case 'fork':
+        case 'recreate': {
+          const old = work?.name ?? 'work';
+          if (work) {
+            await checkPages(client, path, work, 2);
+            const response = await client.request(`${branches}/${old}?force=true`, {
+              method: 'DELETE',
+            });
+            assert.equal(response.status, 204);
+            work = undefined;
+            await checkBranches();
+          }
+          await fork(old, op === 'fork' ? 1 + (index % root.head) : root.head);
+          model = work;
+          break;
+        }
+        case 'insert':
+          await ds.update(insert(g, t));
+          model.commit([g, 'add', t]);
+          break;
+        case 'batch':
+          await ds.batch(graphs.map((graph) => insert(graph, t)));
+          model.commit(...graphs.map((graph) => [graph, 'add', t]));
+          break;
+        case 'refuse':
+          await assert.rejects(
+            ds.batch([insert(g, t), 'LOAD <urn:unsupported-scheme>', insert(g, value('tail'))]),
+            /LOAD/,
+          );
+          break;
+        case 'preview': {
+          const preview = await ds.previewUpdate(insert(g, t), { changes: 1 });
+          assert.equal(preview.outcome, 'commit');
+          assert.equal(preview.wouldCommit, true);
+          assert.equal(preview.committed, false);
+          assert.equal(preview.head, BigInt(model.head));
+          assert.equal(preview.commit.seq, BigInt(model.head + 1));
+          assert.equal(preview.commit.parent, BigInt(model.head));
+          assert.deepEqual(preview.graphs, [{ graph: g || null, inserted: 1n, deleted: 0n }]);
+          assert.deepEqual(preview.changes, {
+            total: 1n,
+            limit: 1,
+            truncated: false,
+            quads: [
+              {
+                op: '+',
+                graph: g ? `<${g}>` : null,
+                subject: `<urn:s${i}>`,
+                predicate: '<urn:p>',
+                object: `<urn:o${i}>`,
+              },
+            ],
+          });
+          break;
+        }
+        case 'put':
+        case 'post':
+          await ds.graphs[op](graphTerm(g), t, { contentType });
+          model.commit([g, op === 'put' ? 'replace' : 'add', t]);
+          cx.collect(`${op} ${g ? 'named' : 'default'}`);
+          break;
+        case 'delete':
+          if (model.current.get(g).size) {
+            await ds.graphs.delete(graphTerm(g));
+            model.commit([g, 'replace']);
+            cx.collect(g ? 'deleted named' : 'deleted default');
+          }
+          break;
+        case 'conditional':
+        case 'race':
+          await conditional(client, path, model, g, i, op === 'race');
+          break;
+        case 'abort':
+          await interrupt(ds);
+          break;
+        case 'lost':
+          await loseResponse(base, name, model, g, t);
+          break;
+        case 'history':
+          if (model.head > 1) await model.checkReads(ds, 1 + (index % (model.head - 1)));
+          break;
+        case 'feed':
+          await checkPages(client, path, model, 1 + (index % 3));
+          break;
+      }
+      await checkBranches();
+      await model.checkReads(client.dataset(name, model.name));
+      cx.collect(op);
     }
-    await checkPages(client, path, model, 2);
-  }
-  if (root.head >= 2) {
-    const last = await readEvent(client, path, root);
-    await readEvent(client, path, root, last);
-    cx.collect('reconnected');
-  }
+    for (const model of work ? [root, work] : [root]) {
+      const ds = client.dataset(name, model.name);
+      await model.checkReads(ds);
+      if (model.head > 1) {
+        await model.checkReads(ds, 1);
+        cx.collect('immutable history');
+      }
+      await checkPages(client, path, model, 2);
+    }
+    if (root.head >= 2) {
+      const last = await readEvent(client, path, root);
+      await readEvent(client, path, root, last);
+      cx.collect('reconnected');
+    }
+  });
 }
 
 registerProfile('live-server', { slowCaseMs: null, totalGenerationTimeoutMs: null });
