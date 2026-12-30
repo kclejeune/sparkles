@@ -431,6 +431,9 @@ jobs:
           MBX_GC_MAX_SIZE: 35GiB
           MBX_GC_MAX_TOTAL_SIZE: 40GiB
         run: mbx gc
+      - name: Trim the Namespace Cargo cache
+        if: ${{ !cancelled() && env.SPARKLES_CI_VOLUME_JOB != '' }}
+        run: scripts/ci-rust-volume.sh ci-cleanup
       - name: Collect the mbx store to its size limit
         if: env.SPARKLES_NVME == '' && github.ref == 'refs/heads/main'
         run: mbx gc
@@ -589,6 +592,9 @@ jobs:
           MBX_GC_MAX_SIZE: 35GiB
           MBX_GC_MAX_TOTAL_SIZE: 40GiB
         run: mbx gc
+      - name: Trim the Namespace Cargo cache
+        if: ${{ !cancelled() && env.SPARKLES_CI_VOLUME_JOB != '' }}
+        run: scripts/ci-rust-volume.sh ci-cleanup
       - name: Remove swap
         if: ${{ always() && env.CI_SWAP != '' }}
         run: *remove-swap

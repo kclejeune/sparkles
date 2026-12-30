@@ -3,6 +3,7 @@ import git_isolation  # noqa: F401, first, so no fixture sees the host Git setti
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -123,7 +124,11 @@ class RunnerPolicy(unittest.TestCase):
                 if "setup-rust-toolchain@" in block:
                     self.assertLess(block.index("scripts/ci-rust-volume.sh "), block.index("setup-rust-toolchain@"))
                 for step in block.split("\n      - "):
-                    if "scripts/ci-rust-volume.sh " in step:
+                    if "scripts/ci-rust-volume.sh ci-cleanup" in step:
+                        self.assertEqual(name, "ci")
+                        self.assertIn("!cancelled() && env.SPARKLES_CI_VOLUME_JOB != ''", step)
+                        self.assertLess(block.index("run: mbx gc"), block.index("run: scripts/ci-rust-volume.sh ci-cleanup"))
+                    elif "scripts/ci-rust-volume.sh " in step:
                         if ((name == "server-artifacts" and "scripts/ci-rust-volume.sh server-musl" in step)
                                 or (name == "python-wheels" and "scripts/ci-rust-volume.sh python-" in step)
                                 or (name == "node-packages" and re.search(r"scripts/ci-rust-volume\.sh node(-musl)?\b", step))
@@ -140,6 +145,7 @@ class RunnerPolicy(unittest.TestCase):
                     if re.search("uses: (Swatinem/rust-cache|actions/cache/(restore|save))@", step):
                         self.assertIn(HOSTED, step, name)
         ci = (WORKFLOWS / "ci.yml").read_text()
+        self.assertEqual(ci.count("run: scripts/ci-rust-volume.sh ci-cleanup"), 2)
         self.assertEqual(ci.count("vars.SPARKLES_RUNNER_LARGE"), 3)
         self.assertEqual(ci.count("vars.SPARKLES_RUNNER_ARM_LARGE"), 3)
         self.assertEqual(ci.count("vars.SPARKLES_RUNNER"), 6)
@@ -279,23 +285,116 @@ class RunnerPolicy(unittest.TestCase):
     def test_no_mount_leaves_the_environment_alone(self):
         self.assertEqual(self.setup_volume("ci", mounted=False), ({}, []))
 
+    def run_volume(self, root, scope, mounted=True, **extra):
+        sudo = """case "$1" in
+          install) mkdir -p "${!#}" ;;
+          mount) echo "$*" >> calls ;;
+          rm|rmdir) exec "$@" ;;
+          *) exit 1 ;;
+        esac"""
+        # Exercise both sides of the real size checks without allocating GiBs.
+        du = '''path=${!#}
+        if [[ $2 == -BG && ( -f $path/oversized || -f $path/debug/incremental/oversized ) ]]; then
+          printf '25G\\t%s\\n' "$path"
+        else
+          exec "$REAL_DU" "$@"
+        fi'''
+        for name, command in (("mountpoint", "exit 0" if mounted else "exit 1"),
+                              ("sudo", sudo), ("du", du)):
+            tool = root / name
+            tool.write_text("#!/bin/bash\n" + command + "\n")
+            tool.chmod(0o755)
+        for path in ("env", "path", "calls"):
+            (root / path).write_text("")
+        env = dict(os.environ, NSC_CACHE_PATH=str(root), PATH=f"{root}:{os.environ['PATH']}",
+                   REAL_DU=shutil.which("du"), GITHUB_ENV=str(root / "env"), GITHUB_PATH=str(root / "path"))
+        result = subprocess.run(["bash", ROOT / "scripts/ci-rust-volume.sh", scope], cwd=root, env=env | extra,
+                                check=True, capture_output=True, text=True, timeout=10)
+        values = dict(line.split("=", 1) for line in (root / "env").read_text().splitlines())
+        return values, (root / "calls").read_text().splitlines(), result.stdout
+
     def setup_volume(self, scope, mounted=True):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            for name, command in (("mountpoint", "exit 0" if mounted else "exit 1"),
-                                  ("sudo", 'echo "$*" >> calls')):
-                tool = root / name
-                tool.write_text("#!/bin/sh\n" + command + "\n")
-                tool.chmod(0o755)
-            for path in ("env", "path", "calls"):
-                (root / path).touch()
-            env = dict(os.environ, NSC_CACHE_PATH=directory, PATH=f"{directory}:{os.environ['PATH']}",
-                       GITHUB_ENV=str(root / "env"), GITHUB_PATH=str(root / "path"))
-            subprocess.run(["bash", ROOT / "scripts/ci-rust-volume.sh", scope], cwd=root, env=env,
-                           check=True, capture_output=True, timeout=10)
-            values = dict(line.split("=", 1) for line in (root / "env").read_text().splitlines())
-            calls = [line for line in (root / "calls").read_text().splitlines() if line.startswith("mount ")]
+            values, calls, _ = self.run_volume(Path(directory), scope, mounted)
             return values, calls
+
+    @staticmethod
+    def age_tree(root):
+        for path in [root, *root.rglob("*")]:
+            os.utime(path, (1, 1), follow_symlinks=False)
+
+    def test_prunes_only_inactive_plain_caches_and_reports_usage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stale = ["sparkles-jvm/target", "sparkles-jvm/release-jvm-gnu-old/rustup",
+                     "sparkles-python-manylinux/wheel/cargo", "sparkles-desktop/desktop-target"]
+            keep = ["sparkles-ci/target", "sparkles-jvm/mbx/targets/lease",
+                    "sparkles-jvm/release-jvm-gnu-old/mbx/targets/lease",
+                    "sparkles-python-manylinux/wheel/mbx/targets/lease",
+                    "sparkles-node/target", "sparkles-unknown/target", "other/target"]
+            for path in stale + keep:
+                (root / path).mkdir(parents=True)
+            (root / "sparkles-node-musl").symlink_to(root / "other")
+            (root / "sparkles-jvm/release-link").symlink_to(root / "other")
+            self.age_tree(root)
+            # Legacy jobs may have updated a descendant only.
+            (root / "sparkles-node/target").touch()
+            _, _, output = self.run_volume(root, "ci")
+            for path in stale:
+                self.assertFalse((root / path).exists(), path)
+            for path in keep:
+                self.assertTrue((root / path).is_dir(), path)
+            self.assertIn("Namespace Rust cache volume usage", output)
+            self.assertIn(f"\t{root}\n", output)
+
+    def test_opt_in_registration_protects_a_warm_target_without_writes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "sparkles-jvm/target"
+            target.mkdir(parents=True)
+            self.age_tree(root)
+            self.run_volume(root, "jvm")
+            self.run_volume(root, "ci")
+            self.assertTrue(target.is_dir())
+
+    def test_only_last_ci_job_trims_oversized_plain_caches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first, _, _ = self.run_volume(root, "ci")
+            second, _, _ = self.run_volume(root, "ci")
+            cache = root / "sparkles-ci"
+            for name in ("target/debug/incremental", "cargo/registry", "mbx/targets", "cargo/bin"):
+                path = cache / name
+                path.mkdir(parents=True, exist_ok=True)
+                (path / "oversized").touch()
+            (cache / "target/debug/deps").mkdir()
+            (cache / "cargo/git").mkdir()
+            self.run_volume(root, "ci-cleanup", **first)
+            self.assertTrue((cache / "target/debug/incremental").exists())
+            self.assertTrue((cache / "cargo/registry").exists())
+            self.run_volume(root, "ci-cleanup", **second)
+            self.assertFalse((cache / "target/debug/incremental").exists())
+            self.assertFalse((cache / "cargo/registry").exists())
+            for name in ("target/debug/deps", "cargo/git", "mbx/targets/oversized", "cargo/bin/oversized"):
+                self.assertTrue((cache / name).exists(), name)
+
+    def test_cancelled_job_expires_and_cleanup_keeps_mount_and_symlink_destinations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cancelled, _, _ = self.run_volume(root, "ci")
+            os.utime(cancelled["SPARKLES_CI_VOLUME_JOB"], (1, 1))
+            active, _, _ = self.run_volume(root, "ci")
+            cache = root / "sparkles-ci"
+            (cache / "target/oversized").touch()
+            (cache / "mbx/incremental").mkdir()
+            (cache / "target/debug").symlink_to(cache / "mbx")
+            (cache / "cargo/git").symlink_to(cache / "mbx")
+            (cache / "mbx/oversized").touch()
+            self.run_volume(root, "ci-cleanup", **active)
+            self.assertEqual(list((cache / "target").iterdir()), [])
+            self.assertTrue((cache / "mbx/incremental").is_dir())
+            self.assertTrue((cache / "mbx/oversized").exists())
+            self.assertTrue((cache / "cargo/git").is_symlink())
 
     def test_host_targets_and_toolchains_share_only_their_job_volume(self):
         for scope in ("ci", "jvm", "node", "client-server", "server-gnu", "desktop"):
@@ -316,20 +415,10 @@ class RunnerPolicy(unittest.TestCase):
     def test_desktop_volume_clears_stale_release_bundles(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name, command in (("mountpoint", "exit 0"),
-                                  ("sudo", 'echo "$*" >> calls')):
-                tool = root / name
-                tool.write_text("#!/bin/sh\n" + command + "\n")
-                tool.chmod(0o755)
-            for path in ("env", "path", "calls"):
-                (root / path).touch()
             stale = root / "desktop/src-tauri/target/release/bundle/deb/stale.deb"
             stale.parent.mkdir(parents=True)
             stale.write_text("old installer")
-            env = dict(os.environ, NSC_CACHE_PATH=directory, PATH=f"{directory}:{os.environ['PATH']}",
-                       GITHUB_ENV=str(root / "env"), GITHUB_PATH=str(root / "path"))
-            subprocess.run(["bash", ROOT / "scripts/ci-rust-volume.sh", "desktop"], cwd=root, env=env,
-                           check=True, capture_output=True, timeout=10)
+            self.run_volume(root, "desktop")
             self.assertFalse(stale.parent.parent.exists())
 
     def test_container_scopes_keep_their_own_tools(self):

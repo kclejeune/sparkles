@@ -1368,6 +1368,17 @@ After checkout, the job bind-mounts the cached target at its normal path (deskto
 also bind `desktop/src-tauri/target` to `/cache/sparkles-desktop/desktop-target` and clear
 old `release/bundle` outputs).
 
+Linux Rust CI reports volume usage before and after the build. At setup it removes
+plain build outputs, downloads and toolchains from other Rust jobs whose caches
+have been idle for seven days. Each job refreshes its cache directory before use.
+Only Boxington collects its own stores and leased targets.
+
+The last CI job using the volume drops debug incremental data if the plain target
+exceeds 24 GiB. If the target still exceeds that limit, CI clears its contents.
+CI also clears the Cargo registry and Git caches individually when either exceeds
+4 GiB. These limits govern what CI retains between runs. Builds can use more space
+while they run.
+
 Container builders pass the volume in with isolated targets per binding, image, and
 toolchain: GNU Node and JVM builders mount `/build/target` and extract source archives
 without commit timestamps so backwards source moves trigger rebuilds, Alpine Node and
