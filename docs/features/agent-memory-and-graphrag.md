@@ -90,7 +90,7 @@ curl -X POST http://localhost:3030/api/v1/datasets/docs/ai/ingestions \
 
 Document conversion runs in an address-space-limited Linux child process. Server-side redaction checks configured secret patterns, exact known secrets (on by default), optional high-entropy detection, and opt-in personal-data categories (email, phone, payment card, IBAN, and IP address). In `redact` mode (the default), matches are masked before chunking, storage, or model calls; `refuse` rejects matching documents with `secret-detected` before writing or calling a model; `off` skips redaction and leaves text unchanged.
 
-The `extract` model role verifies quoted spans and links entities, while spreadsheets generate draft CSVW mappings. By default (`branch` mode), proposals land on a review branch for inspection and merge into the target branch; in `preview` mode, the task holds a pending preview until `POST .../approve` commits it.
+The `extract` model role proposes facts and quotations while Sparkles verifies quoted spans and links entities, and spreadsheets generate draft CSVW mappings. By default (`branch` mode), proposals land on a review branch for inspection and merge into the target branch; in `preview` mode, the task holds a pending preview until `POST .../approve` commits it.
 
 ```mermaid
 flowchart TD
