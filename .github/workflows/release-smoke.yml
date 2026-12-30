@@ -81,13 +81,17 @@ jobs:
           fi
           python scripts/server-installed-smoke.py --archive "$archive" --checksums SHA256SUMS \
             --target "$TARGET" --version "$VERSION" --runtime "$RUNTIME" --out .artifacts/smoke
-      - name: Verify both registries and run the installed images on each architecture
+      - name: Verify published registries and run the installed images on each architecture
         if: startsWith(matrix.runtime, 'rocky')
         env:
           HUB: ${{ vars.DOCKERHUB_IMAGE }}
         run: |
           sudo apt-get update && sudo apt-get install -y skopeo
-          for registry in "docker.io/$HUB" "ghcr.io/$GITHUB_REPOSITORY"; do
+          registries=("ghcr.io/$GITHUB_REPOSITORY")
+          if [[ -n "$HUB" ]]; then
+            registries=("docker.io/$HUB" "${registries[@]}")
+          fi
+          for registry in "${registries[@]}"; do
             for suffix in '' -ocr; do
               tag="$registry:$VERSION$suffix"
               digest="sha256:$(skopeo inspect --raw "docker://$tag" | sha256sum | cut -d' ' -f1)"

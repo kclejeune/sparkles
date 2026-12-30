@@ -26,6 +26,7 @@ jobs:
     outputs:
       version: ${{ steps.check.outputs.version }}
       publish: ${{ steps.check.outputs.publish }}
+      dockerhub: ${{ steps.check.outputs.dockerhub }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {fetch-depth: 0, persist-credentials: false}
@@ -46,7 +47,12 @@ jobs:
             echo "version=sha-${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
           fi
           if [[ $ENABLED == true ]]; then
-            [[ $HUB =~ ^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$ ]]
+            if [[ -n $HUB ]]; then
+              [[ $HUB =~ ^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$ ]]
+              echo dockerhub=true >> "$GITHUB_OUTPUT"
+            else
+              echo dockerhub=false >> "$GITHUB_OUTPUT"
+            fi
             echo publish=true >> "$GITHUB_OUTPUT"
           fi
 
@@ -81,7 +87,7 @@ jobs:
       fail-fast: false
       matrix:
         variant: [standard, ocr]
-        registry: [docker.io, ghcr.io]
+        registry: ${{ fromJson(needs.preflight.outputs.dockerhub == 'true' && '["docker.io","ghcr.io"]' || '["ghcr.io"]') }}
     env:
       VERSION: ${{ needs.preflight.outputs.version }}
       IMAGE: ${{ matrix.registry == 'docker.io' && format('docker.io/{0}', vars.DOCKERHUB_IMAGE) || format('ghcr.io/{0}', github.repository) }}
@@ -224,7 +230,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        registry: [docker.io, ghcr.io]
+        registry: ${{ fromJson(vars.DOCKERHUB_IMAGE != '' && '["docker.io","ghcr.io"]' || '["ghcr.io"]') }}
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.installed.outputs.version }}

@@ -49,8 +49,10 @@ jobs:
       - run: pnpm -C desktop install --frozen-lockfile
       - run: node --test desktop/tests/initialize.test.mjs
       - name: Build the visual query builder and formatter
+        # mise-action installs wasm-bindgen without activating it because it is
+        # pinned on ui:wasm rather than in [tools].
         shell: bash
-        run: bash scripts/build-fmt-wasm.sh
+        run: mise exec github:wasm-bindgen/wasm-bindgen@0.2.130 -- bash scripts/build-fmt-wasm.sh
       - name: Build native packages
         shell: bash
         env:
@@ -127,10 +129,12 @@ jobs:
       - run: pnpm -C desktop install --frozen-lockfile
       - run: node --test desktop/tests/initialize.test.mjs
       - name: Build the visual query builder and formatter
-        # Git Bash also runs the repository script on Windows. The action
-        # provides the cargo shim and target views are disabled in CI.
+        # mise-action installs wasm-bindgen without activating it because it is
+        # pinned on ui:wasm rather than in [tools]. Git Bash runs the script on
+        # Windows; the boxington action provides the cargo shim and target views
+        # are disabled in CI.
         shell: bash
-        run: bash scripts/build-fmt-wasm.sh
+        run: mise exec github:wasm-bindgen/wasm-bindgen@0.2.130 -- bash scripts/build-fmt-wasm.sh
       - name: Build native packages
         run: pnpm -C desktop build --runner mbx --ci -- --locked
       - name: Test the embedded runtime
