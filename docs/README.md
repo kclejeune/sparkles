@@ -40,7 +40,8 @@ per-workload reports.
 
 ### Learn
 
-Work through [the Semantic Web book](learn/README.md) across six chapters and browse
+Work through [the Semantic Web book](learn/README.md), with guides covering RDF,
+provenance, SPARQL, ontologies, logic foundations, reasoning, validation, alignment, and
 [applied use cases](learn/use-cases/README.md).
 
 ## Contributing

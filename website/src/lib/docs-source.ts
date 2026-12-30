@@ -186,58 +186,254 @@ function pageLinkLabel(page: DocPage): string {
   return page.title ?? page.label;
 }
 
-const CURRENCY_DOLLAR_RE =
-  /(?<![\\$])\$(?=\d+(?:,\d{3})*\.\d+(?:\/[A-Za-z]+)?(?:[\s),.;:*|]|$)|\d+(?:,\d{3})*\s+(?:cap|hard\s+cap|budget)\b)/g;
+const NUMERIC_AMOUNT_RE = /^[-+]?\d+(?:,\d{3})*(?:\.\d+)?/;
+
+function isBalancedDelimiters(text: string): boolean {
+  let parens = 0;
+  let braces = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === "(") parens++;
+    else if (ch === ")") {
+      if (parens === 0) return false;
+      parens--;
+    } else if (ch === "{") braces++;
+    else if (ch === "}") {
+      if (braces === 0) return false;
+      braces--;
+    }
+  }
+  return parens === 0 && braces === 0;
+}
+
+const MATH_FUNCTION_WORDS = new Set([
+  "sin", "cos", "tan", "cot", "sec", "csc",
+  "log", "ln", "exp", "min", "max", "mod",
+  "sup", "inf", "lim", "det", "dim", "ker",
+  "deg", "gcd", "lcm", "arg",
+]);
+
+function isNumericInlineMathContent(content: string): boolean {
+  if (!isBalancedDelimiters(content)) return false;
+  if (content.includes("**") || content.includes("|") || content.includes("`")) return false;
+  const stripped = content
+    .replace(/\\(?:text|textrm|textbf|textit|mathsf|mathtt|mathrm|operatorname)\{[^{}]*\}/g, " ")
+    .replace(/\\[A-Za-z]+/g, " ");
+  const words = stripped.match(/[A-Za-z]{2,}/g);
+  if (words && words.some((w) => !MATH_FUNCTION_WORDS.has(w))) return false;
+  return true;
+}
+
+/** Find the next unescaped single `$` (not part of `$$`) at or after `from`. */
+function findClosingSingleDollar(text: string, from: number): number {
+  for (let i = from; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === "$") {
+      if (text[i + 1] === "$") {
+        i++;
+        continue;
+      }
+      return i;
+    }
+  }
+  return -1;
+}
+
+/** Find the next unescaped `$$` at or after `from`. */
+function findClosingDoubleDollar(text: string, from: number): number {
+  for (let i = from; i < text.length - 1; i++) {
+    const ch = text[i]!;
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === "$" && text[i + 1] === "$") return i;
+  }
+  return -1;
+}
+
+/** Find a closing backtick run of exact length `tickLen` at or after `from`. */
+function findClosingBackticks(text: string, from: number, tickLen: number): number {
+  let i = from;
+  while (i < text.length) {
+    const idx = text.indexOf("`", i);
+    if (idx === -1) return -1;
+    let end = idx;
+    while (end < text.length && text[end] === "`") end++;
+    if (end - idx === tickLen) return idx;
+    i = end;
+  }
+  return -1;
+}
+
+function escapeCurrencyInParagraph(text: string): string {
+  if (!text.includes("$")) return text;
+  let out = "";
+  let pos = 0;
+  while (pos < text.length) {
+    const ch = text[pos]!;
+    if (ch === "\\" && pos + 1 < text.length) {
+      out += text.slice(pos, pos + 2);
+      pos += 2;
+      continue;
+    }
+    if (ch === "`") {
+      let runEnd = pos;
+      while (runEnd < text.length && text[runEnd] === "`") runEnd++;
+      const tickLen = runEnd - pos;
+      const close = findClosingBackticks(text, runEnd, tickLen);
+      if (close === -1) {
+        out += text.slice(pos, runEnd);
+        pos = runEnd;
+      } else {
+        out += text.slice(pos, close + tickLen);
+        pos = close + tickLen;
+      }
+      continue;
+    }
+    if (ch === "$") {
+      if (text[pos + 1] === "$") {
+        const close = findClosingDoubleDollar(text, pos + 2);
+        if (close === -1) {
+          out += "$$";
+          pos += 2;
+        } else {
+          out += text.slice(pos, close + 2);
+          pos = close + 2;
+        }
+        continue;
+      }
+      const after = text.slice(pos + 1);
+      const amountMatch = NUMERIC_AMOUNT_RE.exec(after);
+      const close = findClosingSingleDollar(text, pos + 1);
+      const validBoundary =
+        close !== -1 &&
+        close > pos + 1 &&
+        !/\s/.test(text[pos + 1]!) &&
+        !/\s/.test(text[close - 1]!) &&
+        !/^\d|^[+-]\d/.test(text.slice(close + 1, close + 3));
+      if (amountMatch) {
+        if (validBoundary && isNumericInlineMathContent(text.slice(pos + 1, close))) {
+          out += text.slice(pos, close + 1);
+          pos = close + 1;
+        } else {
+          out += "\\$";
+          pos += 1;
+        }
+        continue;
+      }
+      if (validBoundary) {
+        out += text.slice(pos, close + 1);
+        pos = close + 1;
+        continue;
+      }
+      out += "$";
+      pos += 1;
+      continue;
+    }
+    out += ch;
+    pos += 1;
+  }
+  return out;
+}
 
 /**
- * Escape literal USD currency amounts outside fenced code blocks and inline
- * code spans so single-dollar TeX math parsing (`features: { math: true }`)
- * never turns paired prices like `($0.0032)` and `($0.0029)` into a formula.
- * Only used for `mode === "render"`; Markdown exports keep the original text.
+ * Escape literal USD currency amounts outside fenced code blocks (including
+ * blockquoted fences), standalone display-math blocks, and inline code spans
+ * (including multiline spans) so single-dollar TeX math parsing
+ * (`features: { math: true }`) never turns paired prices like `($0.0032)` and
+ * `($0.0029)` or `$12 and $15` into a formula. Only used for `mode === "render"`;
+ * Markdown exports keep the original text.
  */
 export function escapeCurrencyDollars(markdown: string): string {
   if (!markdown.includes("$")) return markdown;
   const lines = markdown.split("\n");
-  let fence: { char: string; len: number } | null = null;
+  const out: string[] = [];
+  let fence: { char: string; len: number; bqDepth: number } | null = null;
+  let displayMathBqDepth: number | null = null;
+  let paragraph: string[] = [];
+  let paragraphBqDepth: number | null = null;
+
+  const flushParagraph = () => {
+    if (paragraph.length === 0) return;
+    out.push(escapeCurrencyInParagraph(paragraph.join("\n")));
+    paragraph = [];
+    paragraphBqDepth = null;
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    const fenceMatch = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    const bqPrefix = /^((?:[ \t]{0,3}>[ \t]?)*)/.exec(line)![1]!;
+    const bqDepth = (bqPrefix.match(/>/g) ?? []).length;
+    const rest = line.slice(bqPrefix.length);
+
     if (fence) {
-      if (fenceMatch && fenceMatch[1]![0] === fence.char && fenceMatch[1]!.length >= fence.len && !fenceMatch[2]!.trim()) {
+      if (bqDepth < fence.bqDepth) {
         fence = null;
-      }
-      continue;
-    }
-    if (fenceMatch && !(fenceMatch[1]![0] === "`" && fenceMatch[2]!.includes("`"))) {
-      fence = { char: fenceMatch[1]![0]!, len: fenceMatch[1]!.length };
-      continue;
-    }
-    if (!line.includes("$")) continue;
-    // Skip inline code spans (matching backtick runs) while escaping currency `$` in prose.
-    let out = "";
-    let pos = 0;
-    while (pos < line.length) {
-      const tick = line.indexOf("`", pos);
-      if (tick === -1) {
-        out += line.slice(pos).replace(CURRENCY_DOLLAR_RE, "\\$");
-        break;
-      }
-      out += line.slice(pos, tick).replace(CURRENCY_DOLLAR_RE, "\\$");
-      let runEnd = tick;
-      while (runEnd < line.length && line[runEnd] === "`") runEnd++;
-      const ticks = line.slice(tick, runEnd);
-      const close = line.indexOf(ticks, runEnd);
-      if (close === -1) {
-        out += ticks;
-        pos = runEnd;
       } else {
-        out += line.slice(tick, close + ticks.length);
-        pos = close + ticks.length;
+        out.push(line);
+        const closeMatch = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(rest);
+        if (
+          bqDepth === fence.bqDepth &&
+          closeMatch &&
+          closeMatch[1]![0] === fence.char &&
+          closeMatch[1]!.length >= fence.len
+        ) {
+          fence = null;
+        }
+        continue;
       }
     }
-    lines[i] = out;
+
+    if (displayMathBqDepth !== null) {
+      if (bqDepth < displayMathBqDepth) {
+        displayMathBqDepth = null;
+      } else {
+        out.push(line);
+        if (bqDepth === displayMathBqDepth && /^[ \t]{0,3}\$\$[ \t]*$/.test(rest)) {
+          displayMathBqDepth = null;
+        }
+        continue;
+      }
+    }
+
+    const fenceMatch = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(rest);
+    if (fenceMatch && !(fenceMatch[1]![0] === "`" && fenceMatch[2]!.includes("`"))) {
+      flushParagraph();
+      fence = { char: fenceMatch[1]![0]!, len: fenceMatch[1]!.length, bqDepth };
+      out.push(line);
+      continue;
+    }
+
+    if (/^[ \t]{0,3}\$\$[ \t]*$/.test(rest)) {
+      flushParagraph();
+      displayMathBqDepth = bqDepth;
+      out.push(line);
+      continue;
+    }
+
+    if (rest.trim() === "") {
+      flushParagraph();
+      out.push(line);
+      continue;
+    }
+
+    if (paragraphBqDepth !== null && paragraphBqDepth !== bqDepth) {
+      flushParagraph();
+    }
+    paragraphBqDepth = bqDepth;
+    paragraph.push(line);
   }
-  return lines.join("\n");
+  flushParagraph();
+  return out.join("\n");
 }
 
 /** Split a file into its YAML frontmatter block (with delimiters) and its Markdown. */

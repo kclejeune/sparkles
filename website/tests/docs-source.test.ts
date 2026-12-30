@@ -576,11 +576,24 @@ describe("escapeCurrencyDollars", () => {
   test("escapes USD currency amounts while preserving inline and display TeX math and code", () => {
     const input = [
       "Cost was $0.0032/correct and $51.72 under a $45 cap (table cell: **$0.31**).",
-      "Inline math: $\\mathcal{I} = (\\Delta^{\\mathcal{I}}, \\cdot^{\\mathcal{I}})$ and $2^k$ branches.",
+      "Paired prices: $12 and $15, range $12-$15, single $0.05, delta $-0.05, rate $1,200/month.",
+      "Paired signed delta: ($-0.05) and ($+0.05).",
+      "Inline math: $\\mathcal{I} = (\\Delta^{\\mathcal{I}}, \\cdot^{\\mathcal{I}})$, $0.05 + 2$, $1 + 2$, $0 \\le x$, and $2^k$ branches.",
+      "Mixed math and currency: $0.05 + 2$ costs $0.10, and $12 precedes $x + 1$.",
       "Code span: `echo $51.72` stays untouched.",
+      "Multiline code: `echo",
+      "$12 and $15` stays untouched.",
+      "Nested code: ``echo `$0.05`",
+      "and $-0.05`` stays untouched.",
       "```sh",
       "echo $51.72",
       "```",
+      "> ```sh",
+      "> echo $12 and $15",
+      "> ```",
+      "> Quoted price: $0.05 and $12.",
+      "",
+      "Unclosed ` backtick still escapes $12 and $15.",
       "$$",
       "\\mathcal{K} \\models \\alpha",
       "$$",
@@ -589,10 +602,21 @@ describe("escapeCurrencyDollars", () => {
     assert.ok(escaped.includes("\\$0.0032/correct"));
     assert.ok(escaped.includes("\\$51.72 under a \\$45 cap"));
     assert.ok(escaped.includes("**\\$0.31**"));
+    assert.ok(escaped.includes("Paired prices: \\$12 and \\$15, range \\$12-\\$15, single \\$0.05, delta \\$-0.05, rate \\$1,200/month."));
+    assert.ok(escaped.includes("Paired signed delta: (\\$-0.05) and (\\$+0.05)."));
     assert.ok(escaped.includes("$\\mathcal{I} = (\\Delta^{\\mathcal{I}}, \\cdot^{\\mathcal{I}})$"));
+    assert.ok(escaped.includes("$0.05 + 2$"));
+    assert.ok(escaped.includes("$1 + 2$"));
+    assert.ok(escaped.includes("$0 \\le x$"));
     assert.ok(escaped.includes("$2^k$"));
+    assert.ok(escaped.includes("$0.05 + 2$ costs \\$0.10, and \\$12 precedes $x + 1$."));
     assert.ok(escaped.includes("`echo $51.72`"));
+    assert.ok(escaped.includes("`echo\n$12 and $15`"));
+    assert.ok(escaped.includes("``echo `$0.05`\nand $-0.05``"));
     assert.ok(escaped.includes("```sh\necho $51.72\n```"));
+    assert.ok(escaped.includes("> ```sh\n> echo $12 and $15\n> ```"));
+    assert.ok(escaped.includes("> Quoted price: \\$0.05 and \\$12."));
+    assert.ok(escaped.includes("Unclosed ` backtick still escapes \\$12 and \\$15."));
     assert.ok(escaped.includes("$$\n\\mathcal{K} \\models \\alpha\n$$"));
   });
 });
