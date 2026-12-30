@@ -32,7 +32,7 @@ class RunnerPolicy(unittest.TestCase):
 
     def test_large_runners_and_rust_cache_actions_are_mutually_exclusive(self):
         for name, expected in (("ci", 2), ("server-artifacts", 1), ("jvm-bindings", 1),
-                               ("node-packages", 3), ("python-wheels", 1)):
+                               ("node-packages", 3), ("python-wheels", 1), ("desktop", 1)):
             text = (WORKFLOWS / f"{name}.yml").read_text()
             if name != "ci":
                 self.assertIn("      - 'scripts/ci-rust-volume.sh'", text)
@@ -41,6 +41,21 @@ class RunnerPolicy(unittest.TestCase):
             for line in large:
                 self.assertIn("!inputs.github-hosted && ", line)
                 self.assertIn(GUARD, line)
+                if name.endswith(("packages", "bindings", "wheels")):
+                    self.assertNotIn("github.ref_type != 'tag'", line)
+            arm_expected = {
+                "ci": 1,
+                "server-artifacts": 1,
+                "jvm-bindings": 1,
+                "node-packages": 2,
+                "python-wheels": 1,
+                "desktop": 0,
+            }[name]
+            arm = [line for line in text.splitlines() if "runs-on:" in line and "SPARKLES_RUNNER_ARM_LARGE" in line]
+            self.assertEqual(len(arm), arm_expected, name)
+            for line in arm:
+                self.assertIn("!inputs.github-hosted && ", line)
+                self.assertIn(ARM_GUARD, line)
                 if name.endswith(("packages", "bindings", "wheels")):
                     self.assertNotIn("github.ref_type != 'tag'", line)
             if name.endswith(("packages", "bindings", "wheels")):
@@ -59,6 +74,10 @@ class RunnerPolicy(unittest.TestCase):
                 for job in hosted_jobs:
                     block = re.split(r"\n  [a-z][a-z-]+:\n", text.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
                     self.assertIn("\n    runs-on: ubuntu-24.04\n", block, f"{name}:{job}")
+            if name == "desktop":
+                for job in ("publish-cask", "publish-desktop-assets"):
+                    block = re.split(r"\n  [a-z][a-z-]+:\n", text.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
+                    self.assertIn("\n    runs-on: ubuntu-24.04\n", block, f"{name}:{job}")
             for block in re.split(r"^  [a-z][a-z-]+:$", text, flags=re.M):
                 if "scripts/ci-rust-volume.sh " not in block and "*builder-volume" not in block:
                     continue
@@ -66,8 +85,15 @@ class RunnerPolicy(unittest.TestCase):
                     self.assertLess(block.index("scripts/ci-rust-volume.sh "), block.index("setup-rust-toolchain@"))
                 for step in block.split("\n      - "):
                     if "scripts/ci-rust-volume.sh " in step:
-                        if name == "server-artifacts" and "scripts/ci-rust-volume.sh server-musl" in step:
-                            self.assertIn(NAMESPACE_ARCH_GUARD, step)
+                        if ((name == "server-artifacts" and "scripts/ci-rust-volume.sh server-musl" in step)
+                                or (name == "python-wheels" and "scripts/ci-rust-volume.sh python-" in step)
+                                or (name == "node-packages" and re.search(r"scripts/ci-rust-volume\.sh node(-musl)?\b", step))
+                                or (name == "jvm-bindings" and "scripts/ci-rust-volume.sh jvm" in step)):
+                            self.assertIn(NAMESPACE_ARCH_GUARD, step, name)
+                        elif name == "ci" and "SPARKLES_RUNNER_ARM_LARGE" in block:
+                            self.assertIn("runner.os == 'Linux' && runner.arch == 'ARM64'", step)
+                            self.assertIn("runner.environment == 'self-hosted'", step)
+                            self.assertIn("startsWith(vars.SPARKLES_RUNNER_ARM_LARGE, 'namespace-profile-')", step)
                         else:
                             self.assertIn("runner.os == 'Linux' && runner.arch == 'X64'", step)
                             self.assertIn("runner.environment == 'self-hosted'", step)
@@ -75,7 +101,9 @@ class RunnerPolicy(unittest.TestCase):
                     if re.search("uses: (Swatinem/rust-cache|actions/cache/(restore|save))@", step):
                         self.assertIn(HOSTED, step, name)
         ci = (WORKFLOWS / "ci.yml").read_text()
-        self.assertEqual(ci.count("vars.SPARKLES_RUNNER"), 6)
+        self.assertEqual(ci.count("vars.SPARKLES_RUNNER_LARGE"), 6)
+        self.assertEqual(ci.count("vars.SPARKLES_RUNNER_ARM_LARGE"), 3)
+        self.assertEqual(ci.count("vars.SPARKLES_RUNNER"), 9)
         self.assertIn('tools=$SPARKLES_NVME/nextest/$NEXTEST_VERSION', ci)
         self.assertIn("steps.nextest.outputs.warm != 'true'", ci)
         server = (WORKFLOWS / "server-artifacts.yml").read_text()
@@ -87,8 +115,8 @@ class RunnerPolicy(unittest.TestCase):
         self.assertLess(server.index("*builder-volume"), server.index("*builder-rust"))
 
     def test_namespace_checkout_and_fallback(self):
-        for name, uses in (("ci", 2), ("server-artifacts", 3), ("jvm-bindings", 3),
-                           ("node-packages", 3), ("python-wheels", 2)):
+        for name, uses in (("ci", 3), ("server-artifacts", 3), ("jvm-bindings", 3),
+                           ("node-packages", 3), ("python-wheels", 2), ("desktop", 1)):
             text = (WORKFLOWS / f"{name}.yml").read_text()
             with self.subTest(workflow=name):
                 self.assertIn("if: steps.namespace.outputs.mirror == 'true'\n"
@@ -105,8 +133,14 @@ class RunnerPolicy(unittest.TestCase):
                 for block in re.split(r"^  [\w-]+:$", text, flags=re.M):
                     if "id: namespace" not in block:
                         continue
-                    if name == "server-artifacts" and "SPARKLES_RUNNER_ARM_LARGE" in block:
+                    if ("SPARKLES_RUNNER_ARM_LARGE" in block and "SPARKLES_RUNNER_LARGE" in block):
                         self.assertIn(f"id: namespace\n        if: {NAMESPACE_ARCH_GUARD}", block)
+                        self.assertIn("!inputs.github-hosted && ", block)
+                        self.assertIn(ARM_GUARD, block)
+                    elif "SPARKLES_RUNNER_ARM_LARGE" in block:
+                        self.assertIn("id: namespace\n        if: runner.os == 'Linux' && runner.arch == 'ARM64' && "
+                                      "runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_ARM_LARGE, 'namespace-profile-')",
+                                      block)
                         self.assertIn("!inputs.github-hosted && ", block)
                         self.assertIn(ARM_GUARD, block)
                     else:
@@ -124,7 +158,7 @@ class RunnerPolicy(unittest.TestCase):
             mountpoint = root / "mountpoint"
             mountpoint.write_text('#!/bin/sh\ntest "$2" = "$MOUNTED"\n')
             mountpoint.chmod(0o755)
-            for name in ("ci", "jvm-bindings", "node-packages", "python-wheels", "server-artifacts"):
+            for name in ("ci", "jvm-bindings", "node-packages", "python-wheels", "server-artifacts", "desktop"):
                 text = (WORKFLOWS / f"{name}.yml").read_text()
                 step = text.split("id: namespace\n", 1)[1].split("\n      - ", 1)[0]
                 script = step.split("|\n", 1)[1]
@@ -200,13 +234,20 @@ class RunnerPolicy(unittest.TestCase):
             return values, calls
 
     def test_host_targets_and_toolchains_share_only_their_job_volume(self):
-        for scope in ("ci", "jvm", "node", "client-server", "server-gnu"):
+        for scope in ("ci", "jvm", "node", "client-server", "server-gnu", "desktop"):
             values, calls = self.setup_volume(scope)
             base = values["SPARKLES_NVME"]
             self.assertTrue(base.endswith(f"/sparkles-{scope}"))
             for var, leaf in (("RUSTUP_HOME", "rustup"), ("CARGO_HOME", "cargo"), ("MBX_CACHE_DIR", "mbx")):
                 self.assertEqual(values[var], f"{base}/{leaf}")
-            self.assertEqual(calls, [] if scope == "server-gnu" else [f"mount --bind {base}/target target"])
+            if scope == "server-gnu":
+                expected = []
+            elif scope == "desktop":
+                expected = [f"mount --bind {base}/target target",
+                            f"mount --bind {base}/desktop-target desktop/src-tauri/target"]
+            else:
+                expected = [f"mount --bind {base}/target target"]
+            self.assertEqual(calls, expected)
 
     def test_container_scopes_keep_their_own_tools(self):
         for scope in ("server-musl", "node-musl", "python-manylinux", "python-musllinux"):

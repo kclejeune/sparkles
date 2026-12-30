@@ -494,8 +494,15 @@ class HomebrewTapTests(unittest.TestCase):
         self.assertIn('--config "{\\"version\\":\\"$version\\"}"', macos_block)
         self.assertIn("Sparkles_${version}_aarch64.dmg", macos_block)
         self.assertIn("os: [ubuntu-24.04, windows-latest]", other_bundle_block)
+        self.assertIn("vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04'", other_bundle_block)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", other_bundle_block)
+        self.assertIn("!inputs.github-hosted &&", other_bundle_block)
+        self.assertIn("scripts/ci-rust-volume.sh desktop", other_bundle_block)
         self.assertNotIn("macos-latest", other_bundle_block)
         self.assertNotIn("--config", other_bundle_block)
+
+        self.assertIn("runs-on: ubuntu-24.04\n", cask_block)
+        self.assertIn("runs-on: ubuntu-24.04\n", assets_block)
 
         self.assertIn("needs: bundle-macos", cask_block)
         self.assertNotIn("needs: bundle\n", cask_block)

@@ -4,12 +4,18 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      github-hosted:
+        description: Use GitHub's runner even when SPARKLES_RUNNER_LARGE is set
+        type: boolean
+        default: false
   push:
     tags: ['v*']
   pull_request:
     paths:
       - 'desktop/**'
       - '.github/workflows/desktop.yml'
+      - 'scripts/ci-rust-volume.sh'
 
 permissions:
   contents: read
@@ -93,17 +99,30 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-latest]
-    runs-on: ${{ matrix.os }}
+    # Linux x86_64 uses SPARKLES_RUNNER_LARGE for same-repository events, including tags.
+    # Fork pull requests use GitHub's runners.
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04') || matrix.os }}
     timeout-minutes: 150
     env:
-      CARGO_BUILD_JOBS: '2'
+      CARGO_BUILD_JOBS: ${{ matrix.os == 'ubuntu-24.04' && !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE && 'default' || '2' }}
       MBX_TARGET_VIEWS: '0'
       MBX_BUILD_SCRIPT_EXECUTION: '0'
       MISE_DISABLE_TOOLS: mr-boxington
     steps:
       - if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Detect Namespace caches
+        id: namespace
+        if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
+        shell: bash
+        run: |
+          if [[ -d "${NSC_GIT_MIRROR:-}" ]]; then echo 'mirror=true' >> "$GITHUB_OUTPUT"; fi
+          if [[ -n "${NSC_CACHE_PATH:-}" ]] && mountpoint -q "$NSC_CACHE_PATH"; then echo 'volume=true' >> "$GITHUB_OUTPUT"; fi
+      - if: steps.namespace.outputs.mirror == 'true'
+        uses: namespacelabs/nscloud-checkout-action@c79409f8642d7fca9c1169a97f84d7ada5de1f9e # v9.0.2
+        with: {persist-credentials: false, dissociate: true}
+      - if: steps.namespace.outputs.mirror != 'true'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       - name: Install WebKitGTK and bundling tools
@@ -112,6 +131,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
             librsvg2-dev libssl-dev libxdo-dev libdbus-1-dev pkg-config patchelf libfuse2t64
+      - name: Configure Namespace Rust cache
+        if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
+        run: scripts/ci-rust-volume.sh desktop
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           target: wasm32-unknown-unknown
@@ -121,10 +143,12 @@ jobs:
         with:
           install_args: node pnpm github:wasm-bindgen/wasm-bindgen@0.2.130
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        id: boxington
         with:
           backend: local
           version: 2.5.1
           cache-links: false
+          empty-volume-fallback: false
       - run: pnpm -C ui install --frozen-lockfile
       - run: pnpm -C desktop install --frozen-lockfile
       - run: node --test desktop/tests/initialize.test.mjs
@@ -140,6 +164,12 @@ jobs:
       - name: Test the embedded runtime
         working-directory: desktop/src-tauri
         run: mbx test --locked --release --features tauri/custom-protocol
+      - name: Collect the Namespace mbx cache
+        if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
+        env:
+          MBX_GC_MAX_SIZE: 4GiB
+          MBX_GC_MAX_TOTAL_SIZE: 6GiB
+        run: mbx gc
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sparkles-desktop-${{ matrix.os }}

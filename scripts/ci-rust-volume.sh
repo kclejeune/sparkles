@@ -49,6 +49,11 @@ case "$scope" in
   ci | jvm | node | client-server)
     bind_cache target target
     ;;
+  desktop)
+    # Format Wasm builds into target; Tauri builds into desktop/src-tauri/target.
+    bind_cache target target
+    bind_cache desktop-target desktop/src-tauri/target
+    ;;
   *) exit 2 ;;
 esac
 

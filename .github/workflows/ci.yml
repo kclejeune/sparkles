@@ -1,5 +1,5 @@
-# Only the Linux x86_64 Rust and Clippy jobs can use a larger runner. Both runner
-# classes execute the same checks in one checkout and one Boxington lease per job.
+# Only the Linux x86_64 and Linux arm64 Rust and Clippy jobs can use larger runners.
+# Both runner classes execute the same checks in one checkout and one Boxington lease per job.
 name: CI
 
 # Only pull requests use the diff to narrow the Rust checks.
@@ -20,7 +20,7 @@ on:
         type: boolean
         default: false
       github-hosted:
-        description: Use GitHub's runner even when SPARKLES_RUNNER_LARGE is set
+        description: Use GitHub's runners even when the runner variables are set
         type: boolean
         default: false
 
@@ -531,9 +531,22 @@ jobs:
       fail-fast: false
       matrix:
         platform: [linux-arm64, macos-arm64]
-    runs-on: ${{ matrix.platform == 'macos-arm64' && 'macos-15' || 'ubuntu-24.04-arm' }}
+    # Linux arm64 uses SPARKLES_RUNNER_ARM_LARGE for same-repository events.
+    # A merge group does not identify every contributing PR's head repository.
+    runs-on: ${{ matrix.platform == 'macos-arm64' && 'macos-15' || !inputs.github-hosted && github.event_name != 'merge_group' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm' }}
     steps:
-      - uses: actions/checkout@v5
+      - name: Detect Namespace caches
+        id: namespace
+        if: runner.os == 'Linux' && runner.arch == 'ARM64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_ARM_LARGE, 'namespace-profile-')
+        shell: bash
+        run: |
+          if [[ -d "${NSC_GIT_MIRROR:-}" ]]; then echo 'mirror=true' >> "$GITHUB_OUTPUT"; fi
+          if [[ -n "${NSC_CACHE_PATH:-}" ]] && mountpoint -q "$NSC_CACHE_PATH"; then echo 'volume=true' >> "$GITHUB_OUTPUT"; fi
+      - *mirror-checkout
+      - *github-checkout
+      - name: Configure Namespace Rust cache
+        if: runner.os == 'Linux' && runner.arch == 'ARM64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_ARM_LARGE, 'namespace-profile-')
+        run: scripts/ci-rust-volume.sh ci
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with: { cache: false, rustflags: "" }
       # The test build can exceed the runner's physical memory.
@@ -542,6 +555,7 @@ jobs:
         shell: bash
         run: *add-swap
       - uses: Swatinem/rust-cache@v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           cache-bin: false
           env-vars: *rust-cache-env
@@ -552,6 +566,7 @@ jobs:
       # local mode: no remote cache, and no link cache, which would add every test binary
       # to the saved store
       - uses: jdx/mr-boxington-action@v1.10.2
+        id: boxington
         with:
           backend: local
           version: 2.5.1
@@ -580,6 +595,15 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = macOS ]; then ulimit -c 0; fi
           mbx test --locked --workspace --doc
+      - name: Collect the Namespace mbx cache
+        if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
+        env:
+          MBX_GC_MAX_SIZE: 35GiB
+          MBX_GC_MAX_TOTAL_SIZE: 40GiB
+        run: mbx gc
+      - name: Remove swap
+        if: ${{ always() && env.CI_SWAP != '' }}
+        run: *remove-swap
 
   # GitHub counts a skipped job as a success. This job fails the run when a job that had to
   # run was skipped, failed or was cancelled.
