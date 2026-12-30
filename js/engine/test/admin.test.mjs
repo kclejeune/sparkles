@@ -21,10 +21,11 @@ const test = (name, options, callback) => {
   });
 };
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { QueryEngine } from '@comunica/query-sparql-rdfjs';
 import {
   Dataset,
@@ -103,7 +104,7 @@ test('strict inferred browse retains materialization source and bigint commits',
   await assert.rejects(ds.ontology.hierarchy(read));
 });
 import { native } from '../dist/native.js';
-const temp = () => mkdtemp(join(tmpdir(), 'sparkles-node-admin-'));
+const temp = async () => realpath(await mkdtemp(join(tmpdir(), 'sparkles-node-admin-')));
 for (const mode of ['compute-cancel', 'compute-timeout', 'slot-cancel', 'slot-timeout']) {
   test(
     `algorithm stats controls reach native ${mode}`,
@@ -115,7 +116,7 @@ for (const mode of ['compute-cancel', 'compute-timeout', 'slot-cancel', 'slot-ti
       const dir = await temp();
       const child = spawn(
         process.execPath,
-        [new URL('./fixtures/algo-stats-child.mjs', import.meta.url).pathname, mode, dir],
+        [fileURLToPath(new URL('./fixtures/algo-stats-child.mjs', import.meta.url)), mode, dir],
         {
           env: { ...process.env, SPARKLES_TEST_ALGO_STATS_DIR: dir },
           stdio: ['ignore', 'pipe', 'pipe'],

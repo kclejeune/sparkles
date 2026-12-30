@@ -67,24 +67,32 @@ test('successful readiness received after the child exits is rejected', async ()
   }
 });
 
-test('child shutdown escalates and reaps a process that ignores SIGTERM', async () => {
-  const child = spawn(process.execPath, [
-    '-e',
-    "process.on('SIGTERM', () => {}); console.log('started'); setInterval(() => {}, 1000);",
-  ]);
-  try {
-    await once(child.stdout, 'data');
-    await stopServer(child, 30);
-    assert.equal(child.signalCode, 'SIGKILL');
-  } finally {
-    if (child.signalCode === null) await stopServer(child, 30);
-  }
-});
+test(
+  'child shutdown escalates and reaps a process that ignores SIGTERM',
+  {
+    skip: process.platform === 'win32' ? 'Windows terminates on SIGTERM without a handler' : false,
+  },
+  async () => {
+    const child = spawn(process.execPath, [
+      '-e',
+      "process.on('SIGTERM', () => {}); console.log('started'); setInterval(() => {}, 1000);",
+    ]);
+    try {
+      await once(child.stdout, 'data');
+      await stopServer(child, 30);
+      assert.equal(child.signalCode, 'SIGKILL');
+    } finally {
+      if (child.signalCode === null) await stopServer(child, 30);
+    }
+  },
+);
 
 // A descendant keeps the pipe open briefly after the child process exits.
+// `detached: true` keeps libuv on Windows from assigning it to the child's
+// kill-on-close job object, so it outlives the child's exit there too.
 const lateStderr = `require('node:child_process')
   .spawn(process.execPath, ['-e', "setTimeout(() => console.error('final diagnostic'), 250)"],
-    { stdio: ['ignore', 'ignore', 'inherit'] }).unref();`;
+    { detached: true, stdio: ['ignore', 'ignore', 'inherit'] }).unref();`;
 
 test('failed startup includes stderr received after child exit', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'sparkles-startup-stderr-'));
@@ -129,41 +137,47 @@ test('shutdown bounds the drain of stderr inherited by a descendant', async () =
   }
 });
 
-test('seed shutdown drains echoed stderr and keeps only startup output in its log', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'sparkles-seed-stderr-'));
-  const log = join(dir, 'server.log');
-  const server = createServer((_request, response) => response.end());
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const url = `http://127.0.0.1:${server.address().port}`;
-  const record = `2026-01-01T00:00:00Z  INFO sparkles: Sparkles test listening on ${url}/ (UI at /ui/), opening 0 datasets`;
-  let child;
-  let closed;
-  let echoed = '';
-  try {
-    const running = await startServer(
-      process.execPath,
-      [
-        '-e',
-        `process.on('SIGTERM', () => { ${lateStderr} process.exit(23); });
-        console.error(${JSON.stringify(record)}); setInterval(() => {}, 1000);`,
-      ],
-      log,
-      { echo: true, timeout: 2000 },
-    );
-    child = running.child;
-    closed = once(child, 'close');
-    child.stderr.on('data', (data) => (echoed += data));
-    await stopServer(child);
-    assert.match(echoed, /final diagnostic/);
-    assert.equal(await readFile(log, 'utf8'), record + '\n');
-  } finally {
-    if (child) await stopServer(child);
-    await closed;
-    server.close();
-    await rm(dir, { recursive: true, force: true });
-  }
-});
+test(
+  'seed shutdown drains echoed stderr and keeps only startup output in its log',
+  {
+    skip: process.platform === 'win32' ? 'Windows terminates on SIGTERM without a handler' : false,
+  },
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sparkles-seed-stderr-'));
+    const log = join(dir, 'server.log');
+    const server = createServer((_request, response) => response.end());
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const url = `http://127.0.0.1:${server.address().port}`;
+    const record = `2026-01-01T00:00:00Z  INFO sparkles: Sparkles test listening on ${url}/ (UI at /ui/), opening 0 datasets`;
+    let child;
+    let closed;
+    let echoed = '';
+    try {
+      const running = await startServer(
+        process.execPath,
+        [
+          '-e',
+          `process.on('SIGTERM', () => { ${lateStderr} process.exit(23); });
+          console.error(${JSON.stringify(record)}); setInterval(() => {}, 1000);`,
+        ],
+        log,
+        { echo: true, timeout: 2000 },
+      );
+      child = running.child;
+      closed = once(child, 'close');
+      child.stderr.on('data', (data) => (echoed += data));
+      await stopServer(child);
+      assert.match(echoed, /final diagnostic/);
+      assert.equal(await readFile(log, 'utf8'), record + '\n');
+    } finally {
+      if (child) await stopServer(child);
+      await closed;
+      server.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 test('seed setup finishing after child exit does not announce readiness', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'sparkles-seed-exit-'));
@@ -226,7 +240,10 @@ async function waitForReadyLine(stream, signal, timeoutMs = 8_000) {
 test(
   'design seed sends readiness and setup writes directly to its child',
   {
-    skip: !process.allowedNodeEnvironmentFlags.has('--use-env-proxy'),
+    skip:
+      process.platform === 'win32'
+        ? 'fixture uses a POSIX shebang script for SPARKLES_BIN'
+        : !process.allowedNodeEnvironmentFlags.has('--use-env-proxy'),
     timeout: 10_000,
   },
   async (t) => {

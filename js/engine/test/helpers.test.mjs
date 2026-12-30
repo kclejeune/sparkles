@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
@@ -150,8 +150,10 @@ test('catalog reservations prevent collisions and release explicitly or on close
     await cat.close();
   }
 });
+const temp = async (prefix) => realpath(await mkdtemp(join(tmpdir(), prefix)));
+
 test('catalog backupFiles collects sorted regular legacy files only', async () => {
-  const path = await mkdtemp(join(tmpdir(), 'sparkles-backup-files-'));
+  const path = await temp('sparkles-backup-files-');
   const cat = await Catalog.open(path);
   try {
     await mkdir(join(path, 'backups', 'nested'), { recursive: true });
@@ -174,7 +176,7 @@ test('catalog backupFiles collects sorted regular legacy files only', async () =
   }
 });
 test('catalog aliases observe reservation release and read-only helper protections', async () => {
-  const path = await mkdtemp(join(tmpdir(), 'sparkles-reservation-alias-'));
+  const path = await temp('sparkles-reservation-alias-');
   const cat = await Catalog.open(path);
   const alias = await Catalog.open(path, { readOnly: true });
   try {
@@ -207,7 +209,7 @@ test(
   'fixed registries, offline policy capture and retention preserve identities and counts',
   { timeout: 20000 },
   async () => {
-    const path = await mkdtemp(join(tmpdir(), 'sparkles-policy-'));
+    const path = await temp('sparkles-policy-');
     const cat = Catalog.memory();
     try {
       const ds = await cat.create('123', { kind: 'mem' });
@@ -288,7 +290,7 @@ test(
   'policy admission honors timeout and catalog close while a transaction owns the writer',
   { timeout: 10000 },
   async () => {
-    const path = await mkdtemp(join(tmpdir(), 'sparkles-policy-admission-'));
+    const path = await temp('sparkles-policy-admission-');
     const cat = Catalog.memory();
     const ds = await cat.create('data', { kind: 'mem' });
     try {

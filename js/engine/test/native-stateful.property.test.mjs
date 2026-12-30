@@ -3,7 +3,7 @@
 //
 // The seed is fixed, and `PBT_SEED`, `PBT_MAX_RUNS` and `PBT_REPLAY` change it.
 
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registerProfile } from '@anomaly/tear/pbt';
@@ -29,7 +29,7 @@ propTest(
     steps: 40,
     kind: 'mem',
     async openCatalog() {
-      directory = await mkdtemp(join(tmpdir(), 'sparkles-stateful-'));
+      directory = await realpath(await mkdtemp(join(tmpdir(), 'sparkles-stateful-')));
       return engine.Catalog.open(join(directory, 'catalog'));
     },
     openRepository: () =>

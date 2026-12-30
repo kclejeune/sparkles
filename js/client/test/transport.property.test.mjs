@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
-import { gen, property } from '@anomaly/tear/pbt';
+import { gen, property, registerProfile } from '@anomaly/tear/pbt';
 import { propTest } from '@anomaly/tear/pbt/node';
 import {
   BudgetExceededError,
@@ -24,7 +24,16 @@ import {
 import { previewMediaType, readUpdatePreview } from '../dist/preview.js';
 
 // The seed is fixed, so that a run of the suite always draws the same sequences.
-const options = { seed: 20261227, failureDir: 'none', maxRuns: 400, timeout: 120_000 };
+// Slower CI runners (such as Intel macOS) can exceed tear's default 30s health-check
+// budget during full GC trials; the node:test timeout still bounds total runtime.
+registerProfile('transport', { slowCaseMs: null, totalGenerationTimeoutMs: null });
+const options = {
+  seed: 20261227,
+  failureDir: 'none',
+  maxRuns: 400,
+  profile: 'transport',
+  timeout: 120_000,
+};
 const BASE = 'http://example.test';
 
 // A deadline must hold when the objects that only a pending request keeps are collected.
