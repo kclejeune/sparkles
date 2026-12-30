@@ -227,7 +227,8 @@ supplies its environment and explicitly opts peers into publication.
 
 Require a valid display name, a badge from the same enumeration and a unique
 ordered list of declared remote names. Reject collisions with the display
-name, local paths, loopback peers, same-origin peers and insecure publication. With no web object,
+name, local paths, loopback peers, same-hostname peers regardless of port and
+insecure publication. With no web object,
 show only the current origin and omit an unknown badge. Never infer production
 or local status from a hostname.
 
@@ -243,29 +244,35 @@ Operators must treat peer names and URLs as visible to every admitted UI user.
 Pin the list to the request's config generation. A bad ConfigMap reload keeps
 the previous list. A missing or forbidden endpoint leaves the current UI usable.
 
-Multi-backend web and Kubernetes peers require distinct origins using separate
-hostnames, subdomains or ports. The workbench currently builds with a fixed
-`/ui` base path in `ui/vite.config.ts` and issues root-relative API requests,
-while the server sets host-wide session cookies at `Path=/`. Over HTTPS the
-session cookie carries the `__Host-` prefix, which browsers restrict to
-`Path=/`, so same-host path-prefixed peers would share session cookies, CSRF
-state, storage keys and root-relative API paths.
+Multi-backend web and Kubernetes peers require distinct normalized hostnames
+such as separate hostnames or subdomains. Distinct ports on one hostname do not
+isolate browser sessions because browsers share cookies across ports on the
+same host under RFC 6265 section 8.5, and Sparkles uses the same host-wide
+cookie names and `Path=/`. The workbench currently builds with a fixed `/ui`
+base path in `ui/vite.config.ts` and issues root-relative API requests, while
+the server sets host-wide session cookies at `Path=/`. Over HTTPS the session
+cookie carries the `__Host-` prefix, which browsers restrict to `Path=/`, so
+peers sharing a hostname through either different ports or different path
+prefixes would share session cookies and CSRF state and, when also sharing a
+scheme and port, storage keys and root-relative API paths.
 
-Validation of `web.publish` rejects duplicate normalized origins among
-published peers and rejects any peer sharing `server.public_url` when
-configured. When that setting is absent, `GET /api/v1/server/instances` omits
-any peer whose normalized scheme, host and port match the resolved request
-origin and records a configuration diagnostic.
+Validation of `web.publish` rejects duplicate normalized hostnames among
+published peers regardless of port, and rejects any peer whose normalized
+hostname matches `server.public_url` when configured. When that setting is
+absent, `GET /api/v1/server/instances` omits any peer whose normalized hostname
+matches the resolved request host, regardless of port, and records a
+configuration diagnostic.
 
 A path-prefixed deployment such as `https://qa.example.org/graphs` is supported
-only when it owns a distinct origin and serves its assets, API requests,
-redirects and navigation links under that base path rather than from the host
-root. Supporting multiple independent browser deployments behind path prefixes
-on one origin requires a separate future change that replaces the static base
-and root-relative API paths with runtime base-path resolution. That change must
-also scope browser storage keys by deployment prefix and replace host-prefixed
-cookies with deployment-scoped names and paths covering session, CSRF and OIDC
-cookies.
+only when it uses a distinct normalized hostname and serves its assets, API
+requests, redirects and navigation links under that base path rather than from
+the host root. Supporting multiple independent browser deployments on one
+hostname, whether separated by path prefix or by port, requires a separate
+future change. That change must replace host-prefixed cookies with
+deployment-scoped names covering session, CSRF and OIDC cookies, and for
+path-prefixed deployments it must also replace the static base and
+root-relative API paths with runtime base-path resolution and scope browser
+storage keys and cookie paths by deployment prefix.
 
 Both shells use the same keyboard-accessible top bar switcher and text badges.
 Show the destination origin and path before leaving, repeat the badge on write
@@ -614,16 +621,21 @@ In `ui/src`, update `routes/+layout.svelte`, `lib/components/TopBar.svelte`,
 Test the same config directly and through
 `deploy/helm/sparkles/templates/configmap.yaml` with `deploy/test-parity.py`.
 Extend `cli_watch_config.rs` and `crates/sparkles-openapi/tests/spec_parity.rs`.
-Run `mise run ui:test` and `mise run ui:e2e` against two distinct origins with
-identical dataset names, including at least one deployment mounted behind a
-non-root path prefix such as `/graphs`. Verify rejection of same-origin
-path-prefixed peers in `web.publish` and omission when `server.public_url` is
-unset. Verify peer filtering, reload rollback, prefix retention, prefixed
-static assets, API requests, client navigation, login return paths, dirty
-edits, keyboard selection, badge visibility and independent login and logout
-session cookie isolation. Assert that signing in or out on one origin never
-grants or clears a session on the other and sends no request or credential to
-the previous origin.
+Run `mise run ui:test` and `mise run ui:e2e` against two distinct normalized
+hostnames with identical dataset names, including at least one deployment
+mounted behind a non-root path prefix such as `/graphs`.
+
+Verify rejection of same-hostname path-prefixed peers and peers differing only
+by port on the same hostname in `web.publish`, including both duplicate peer
+entries and collisions with `server.public_url`. Verify that when
+`server.public_url` is unset, `GET /api/v1/server/instances` omits both
+same-origin path-prefixed peers and peers differing only by port on the
+resolved request host. Verify peer filtering, reload rollback, prefix
+retention, prefixed static assets, API requests, client navigation, login
+return paths, dirty edits, keyboard selection, badge visibility and
+independent login and logout session cookie isolation. Assert that signing in
+or out on one hostname never grants or clears a session on the other and sends
+no request or credential to the previous origin.
 
 ### Phase 4. Credentials and launch
 
