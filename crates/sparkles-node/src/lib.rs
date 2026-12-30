@@ -132,6 +132,93 @@ fn internal(m: impl std::fmt::Display) -> napi::Error {
 fn parse(s: &str) -> napi::Result<Value> {
     serde_json::from_str(s).map_err(|e| invalid(e.to_string()))
 }
+
+/// Strip a Windows `\\?\` verbatim prefix from standard drive and UNC paths so
+/// callers and downstream Win32 path-component walks see ordinary paths.
+pub(crate) fn strip_verbatim_prefix_str(s: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return std::borrow::Cow::Owned(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\")
+        && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && rest.as_bytes().get(1) == Some(&b':')
+        && matches!(rest.as_bytes().get(2), Some(b'\\' | b'/') | None)
+    {
+        return std::borrow::Cow::Borrowed(rest);
+    }
+    std::borrow::Cow::Borrowed(s)
+}
+
+pub(crate) fn canonical_path(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    let path = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    if let Some(s) = path.to_str() {
+        return Ok(PathBuf::from(strip_verbatim_prefix_str(s).into_owned()));
+    }
+    Ok(path)
+}
+
+/// Format a filesystem path string as an RFC 8089 `file://` IRI without raw
+/// Windows verbatim prefixes or unencoded backslashes.
+pub(crate) fn file_url_from_str(raw: &str) -> String {
+    let stripped = strip_verbatim_prefix_str(raw);
+    let s = stripped.as_ref();
+    let is_unc = s.starts_with(r"\\");
+    let is_drive = s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && s.as_bytes().get(1) == Some(&b':')
+        && matches!(s.as_bytes().get(2), Some(b'\\' | b'/') | None);
+    let (prefix, body, convert_backslash) = if is_unc {
+        ("file://", &s[2..], true)
+    } else if is_drive {
+        ("file:///", s, true)
+    } else {
+        ("file://", s, false)
+    };
+    let mut out = String::with_capacity(prefix.len() + body.len());
+    out.push_str(prefix);
+    for &b in body.as_bytes() {
+        let b = if convert_backslash && b == b'\\' {
+            b'/'
+        } else {
+            b
+        };
+        if matches!(
+            b,
+            b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+                | b'@'
+                | b'/'
+        ) {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+pub(crate) fn file_url_from_path(path: &Path) -> Option<String> {
+    let abs = canonical_path(path).unwrap_or_else(|_| path.to_path_buf());
+    abs.to_str().map(file_url_from_str)
+}
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> sparkles::Result<T> + Send + 'static,
 ) -> napi::Result<T> {
@@ -726,7 +813,7 @@ impl NativeDataset {
         let shared = blocking(move || {
             let path = Path::new(&path);
             std::fs::create_dir_all(path)?;
-            let key = std::fs::canonicalize(path)?;
+            let key = canonical_path(path)?;
             // Opening is single-flight. This Rust-only lock never invokes JavaScript.
             let mut stores = STORES.lock();
             stores.retain(|_, value| value.strong_count() > 0);

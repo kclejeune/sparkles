@@ -877,8 +877,13 @@ impl NativeDataset {
                 let mut sources = Vec::new();
                 for path in paths {
                     opts.check()?;
-                    let mut source =
-                        sparkles::io::Source::from_path(Path::new(&path), graph.clone())?;
+                    let path_ref = Path::new(&path);
+                    let mut source = sparkles::io::Source::from_path(path_ref, graph.clone())?;
+                    if let Some(base) = v["baseIri"].as_str() {
+                        source.base = Some(base.to_owned());
+                    } else if let Some(base) = file_url_from_path(path_ref) {
+                        source.base = Some(base);
+                    }
                     if v["format"].is_string() {
                         source.format = syntax(&v)?
                     }

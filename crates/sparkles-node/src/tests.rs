@@ -382,4 +382,48 @@ mod deadline_tests {
         );
         assert_eq!(kind_of(EngineError::WriterBusy), "BusyError");
     }
+
+    #[test]
+    fn windows_verbatim_prefixes_strip_cleanly_and_file_urls_are_valid_iris() {
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\C:\Users\runneradmin\AppData\Local\Temp\db"),
+            r"C:\Users\runneradmin\AppData\Local\Temp\db"
+        );
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\UNC\server\share\dir\db"),
+            r"\\server\share\dir\db"
+        );
+        assert_eq!(
+            strip_verbatim_prefix_str(r"\\?\Volume{1234}\db"),
+            r"\\?\Volume{1234}\db"
+        );
+        assert_eq!(
+            strip_verbatim_prefix_str("/private/var/folders/db"),
+            "/private/var/folders/db"
+        );
+
+        let cases = [
+            (
+                r"\\?\C:\Users\runneradmin\AppData\Local\Temp\sparkles-syntaxes-OMQYFU\d.trix",
+                "file:///C:/Users/runneradmin/AppData/Local/Temp/sparkles-syntaxes-OMQYFU/d.trix",
+            ),
+            (
+                r"C:\Users\with space\d.trix",
+                "file:///C:/Users/with%20space/d.trix",
+            ),
+            (
+                r"\\?\UNC\server\share\my dir\d.trix",
+                "file://server/share/my%20dir/d.trix",
+            ),
+            (
+                "/tmp/sparkles syntaxes/a#b/d.trix",
+                "file:///tmp/sparkles%20syntaxes/a%23b/d.trix",
+            ),
+        ];
+        for (input, expected) in cases {
+            let url = file_url_from_str(input);
+            assert_eq!(url, expected, "input={input}");
+            oxrdf::NamedNode::new(&url).unwrap_or_else(|e| panic!("invalid IRI {url}: {e}"));
+        }
+    }
 }

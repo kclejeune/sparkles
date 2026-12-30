@@ -33,7 +33,7 @@ pub(crate) fn wrap(ds: Dataset, options: Value, read_only: bool) -> NativeDatase
     });
     drop(map);
     if let Some(root) = shared.ds.store().root()
-        && let Ok(path) = std::fs::canonicalize(root)
+        && let Ok(path) = canonical_path(root)
     {
         STORES.lock().insert(path, Arc::downgrade(&shared));
     }
@@ -74,7 +74,7 @@ pub(crate) fn shared_for_path(
             if info
                 .path
                 .as_ref()
-                .is_some_and(|p| std::fs::canonicalize(p).is_ok_and(|p| p == path))
+                .is_some_and(|p| canonical_path(p).is_ok_and(|p| p == path))
             {
                 if state.options["unionDefaultGraph"] != options["unionDefaultGraph"]
                     || state.options["cacheBytes"] != options["cacheBytes"]
@@ -192,7 +192,7 @@ impl NativeCatalog {
         let read_only = v["readOnly"].as_bool().unwrap_or(false);
         let state = blocking(move || {
             std::fs::create_dir_all(&path)?;
-            let path = std::fs::canonicalize(path)?;
+            let path = canonical_path(path)?;
             let mut map = CATALOGS.lock();
             map.retain(|_, v| v.strong_count() > 0);
             if let Some(s) = map.get(&path).and_then(Weak::upgrade) {

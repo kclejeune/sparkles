@@ -365,9 +365,22 @@ jobs:
       - name: Configure Namespace Rust cache
         if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
         run: scripts/ci-rust-volume.sh node-musl
+      - name: Configure musl dynamic linking for cdylib
+        run: |
+          mkdir -p .cargo
+          cat <<'EOF' > .cargo/config.toml
+          [target.x86_64-unknown-linux-musl]
+          rustflags = ["-C", "target-feature=-crt-static"]
+
+          [target.aarch64-unknown-linux-musl]
+          rustflags = ["-C", "target-feature=-crt-static"]
+          EOF
       - name: Build and test the addon on Alpine
         uses: ./.github/actions/linux-release
         with: {kind: node, abi: musl}
+      - name: Remove temporary Cargo config
+        if: always()
+        run: rm -f .cargo/config.toml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: node-musl-${{ matrix.arch }}
