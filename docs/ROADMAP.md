@@ -171,6 +171,16 @@ adds an offline-first bundled catalog and lock-aware settings picker in v0.1.1
 under item 536, followed by explicit `models.dev` sync, provider discovery,
 per-attempt tiered pricing and billing reconciliation in later releases.
 
+[Desktop auto-update checking and installation](ROADMAP-DETAILS.md#graph-interaction-ui)
+follow in item 1829 under [U13](specs/U13-desktop-application/SPEC.md) with
+signed `latest.json` self-updates via `tauri-plugin-updater` for standalone
+`.dmg`, `.AppImage`, `.msi` and `.exe` builds on user-confirmed restart,
+paired with macOS Developer signing and notarization in `v0.1.1+`. Homebrew
+Cask and system `.deb` installs receive quiet non-blocking upgrade command
+notices without in-place overwrites, while Nix store installs disable
+auto-update checks and all builds respect explicit opt-in and air-gapped
+settings.
+
 Application and security platforms in Wave G also include the OpenTelemetry,
 eBPF, audit and SBOM threat correlation graph (`1825`,
 [C37](specs/C37-otel-threat-correlation-graph/README.md)) and the self-hosted
