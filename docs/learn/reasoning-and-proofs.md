@@ -197,8 +197,13 @@ To guarantee finite rewrites, OWL 2 QL omits `owl:TransitiveProperty`, property 
 Choose OWL 2 QL when instance data is huge or mutates constantly, materialization is undesirable, and the ontology stays within hierarchies, inverses, disjointness, and right-hand existentials.
 
 > **Check your intuition:** Why can OWL 2 QL rewrite `owl:inverseOf` into a finite SPARQL union over asserted triples, yet exclude `owl:TransitiveProperty`?
->
-> **Answer:** An inverse property unfolds in one fixed step (`{ ?x q ?y } UNION { ?y p ?x }`), keeping the rewritten query finite and in `AC⁰` data complexity. Transitivity spans unbounded hop counts that cannot be expanded into any finite non-recursive union of conjunctive queries.
+
+<details>
+<summary>Reveal answer</summary>
+
+An inverse property unfolds in one fixed step (`{ ?x q ?y } UNION { ?y p ?x }`), keeping the rewritten query finite and in `AC⁰` data complexity. Transitivity spans unbounded hop counts that cannot be expanded into any finite non-recursive union of conjunctive queries.
+
+</details>
 
 ### OWL 2 RL
 
@@ -244,8 +249,13 @@ Forbidding right-hand existentials and disjunctions guarantees a finite fixpoint
 Choose OWL 2 RL for operational knowledge graphs, entity resolution with `owl:sameAs`, transitive impact chains, and rule-based policy checks over instance data.
 
 > **Check your intuition:** Why does OWL 2 RL forbid right-hand existential restrictions such as stating that every service has some owner team?
->
-> **Answer:** Forward chaining materializes concrete triples in the ABox. Materializing a right-hand existential forces the engine to mint a fresh blank node, and cyclic rules would mint new blank nodes forever instead of terminating in a finite `PTIME` Datalog fixpoint.
+
+<details>
+<summary>Reveal answer</summary>
+
+Forward chaining materializes concrete triples in the ABox. Materializing a right-hand existential forces the engine to mint a fresh blank node, and cyclic rules would mint new blank nodes forever instead of terminating in a finite `PTIME` Datalog fixpoint.
+
+</details>
 
 ### OWL 2 DL
 

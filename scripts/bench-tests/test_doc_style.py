@@ -33,6 +33,22 @@ class PageRules(unittest.TestCase):
             with self.subTest(tag=tag):
                 self.assertIn((3, "raw-html"), found(page(f"Text {tag}\n")))
 
+    def test_learn_allows_only_bare_details_and_summary_tags(self):
+        block = "<details>\n<summary>Reveal answer</summary>\n\nAn answer.\n\n</details>\n"
+        for name in ("docs/learn/chapter.md", "docs/learn/use-cases/ops.md"):
+            with self.subTest(name=name):
+                self.assertEqual(found(page(block), name), [])
+        for name in ("docs/page.md", "docs/features/a.md", "docs/learn-extra/a.md"):
+            with self.subTest(rejected_name=name):
+                self.assertEqual(
+                    [(line, rule) for line, rule in found(page(block), name) if rule == "raw-html"],
+                    [(3, "raw-html"), (4, "raw-html"), (4, "raw-html"), (8, "raw-html")],
+                )
+        for tag in ("<details open>", '<details class="x">', "<details >", "<details/>",
+                    '<summary id="a">', "<DETAILS>", "</SUMMARY>", "<br>", '<div class="x">'):
+            with self.subTest(rejected_tag=tag):
+                self.assertIn((3, "raw-html"), found(page(f"Text {tag}\n"), "docs/learn/chapter.md"))
+
     def test_code_comments_and_escapes_are_not_html(self):
         for body in ("Use `<br>` here.\n", "``a ` <br>``\n", "<!-- <br> -->\n", r"A \<name> here." + "\n",
                      "```html\n<br>\n```\n", "~~~\n```\n<br>\n~~~\n", "- Item\n\n  ```html\n  <br>\n  ```\n",

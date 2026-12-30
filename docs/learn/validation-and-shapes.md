@@ -96,8 +96,13 @@ When evaluated against `ops-catalog.trig`, `ops:ServiceShape` fails with one `Mi
 When evaluated against the entailed graph from Chapter 5, `ops:ApprovalGatedShape` also catches all four inferred approval-gated service IRIs (three equivalence classes under the known `owl:sameAs` relationships) until each records an `ops:approverGroup`.
 
 > **Check your intuition:** `ops:ApprovalGatedShape` targets `ops:RequiresHumanApproval` and requires an `ops:approverGroup`. If that shape runs strictly against raw `ops-catalog.trig` without reasoning, does it flag `ops:refund-worker`?
->
-> **Answer:** No. No asserted triple in `ops-catalog.trig` tags `ops:refund-worker` as `ops:RequiresHumanApproval`. That membership appears only after OWL reasoning closes the telemetry alias and transitive dependency chain, so policy shapes targeting inferred classes must validate the entailed graph.
+
+<details>
+<summary>Reveal answer</summary>
+
+No. No asserted triple in `ops-catalog.trig` tags `ops:refund-worker` as `ops:RequiresHumanApproval`. That membership appears only after OWL reasoning closes the telemetry alias and transitive dependency chain, so policy shapes targeting inferred classes must validate the entailed graph.
+
+</details>
 
 ### SHACL Compact Syntax
 
@@ -152,8 +157,13 @@ flowchart TD
 ```
 
 > **Check your intuition:** Suppose one RDF dataset must satisfy a strict completeness schema on internal ingest and a narrower subset schema when exported to an external partner. Which validation mechanism keeps node targeting separate from shape structure?
->
-> **Answer:** ShEx with external shape maps. Because a ShEx schema defines structural blueprints without hard-coding global `sh:targetClass` bindings, each pipeline supplies its own shape map over the same dataset.
+
+<details>
+<summary>Reveal answer</summary>
+
+ShEx with external shape maps. Because a ShEx schema defines structural blueprints without hard-coding global `sh:targetClass` bindings, each pipeline supplies its own shape map over the same dataset.
+
+</details>
 
 ### ShEx Compact Syntax
 

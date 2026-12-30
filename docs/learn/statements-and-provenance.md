@@ -120,8 +120,13 @@ An `rdf:reifies` triple does **not** assert its embedded triple in the graph. Th
 That separation lets a graph store disputed, proposed, or retired claims without polluting live queries. When `ops:billing-api` migrates off `ops:ledger-db`, deleting the asserted triple excludes the dependency from active queries while preserving `ops:review-42` as audit history.
 
 > **Check your intuition:** A dataset contains `ops:review-42 rdf:reifies <<( ops:billing-api ops:dependsOn ops:ledger-db )>>` and its PROV-O metadata, with no standalone triple for the dependency. Does a query for `ops:billing-api ops:dependsOn ?dep` return `ops:ledger-db`?
->
-> **Answer:** No. Reifying a triple term references a statement without asserting it. Deleting the asserted edge removes it from live dependency queries while keeping `ops:review-42` intact as historical provenance.
+
+<details>
+<summary>Reveal answer</summary>
+
+No. Reifying a triple term references a statement without asserting it. Deleting the asserted edge removes it from live dependency queries while keeping `ops:review-42` intact as historical provenance.
+
+</details>
 
 ## Turtle 1.2 annotation syntax
 
@@ -198,8 +203,13 @@ Valid-time modeling attaches start and end timestamps to claim reifiers as **hal
 Keep an omitted `validUntil` (still open-ended) distinct from an explicit unknown marker so queries never treat incomplete historical records as active forever.
 
 > **Check your intuition:** Service ownership changes on Monday, and an engineer commits the update on Tuesday. Which timeline changes for Monday noon once the Tuesday commit lands, and which timeline still returns the prior owner observed by Monday's deployment gate?
->
-> **Answer:** Valid time updates retroactively so queries over Monday's real-world interval return the new owner. Transaction time remains append-only, so replaying Monday's store commit returns the prior owner seen by the deployment gate.
+
+<details>
+<summary>Reveal answer</summary>
+
+Valid time updates retroactively so queries over Monday's real-world interval return the new owner. Transaction time remains append-only, so replaying Monday's store commit returns the prior owner seen by the deployment gate.
+
+</details>
 
 With these additions, `ops-catalog.trig` stays auditable without changing live operational reads. Active edges answer live queries, `ops:review-42` cites `ops:arch-doc-42` on the ledger dependency, retired ownership claims remain queryable via `rdf:reifies`, and separate timelines isolate store commits from real-world effective dates.
 

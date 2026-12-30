@@ -141,8 +141,13 @@ fin:Incident rdfs:subClassOf bfo:BFO_0000031 .
 Now suppose an integration script mistakenly asserts `ops:Incident owl:equivalentClass fin:Incident`. The OWL 2 classifier detects the disjointness clash automatically at the TBox level before any instance data enters production, flagging both classes unsatisfiable. Instead of equating the two classes, the teams relate them through an explicit domain predicate such as `fin:documentsOutage` (linking a ticket artifact to the outage process it describes).
 
 > **Check your intuition:** A hospital ontology aligns to BFO and needs to represent patients. Should `clin:PatientRole` inherit from `bfo:Role` (a specifically dependent continuant borne by a person during care) or should `clin:Patient` be declared equivalent to `clin:Human`?
->
-> **Answer:** Model `clin:PatientRole` under `bfo:Role`, or define a patient as a `clin:Human` bearing that role. Declaring `owl:equivalentClass` between patient and human guarantees identical class extensions in every model, entailing that every human is a patient and every patient is a human. That axiom alone does not formally express temporal permanence or equate the patient role with an independent continuant, yet it causes downstream modeling failures by classifying healthy non-patients as patients and applying care-only constraints to every human.
+
+<details>
+<summary>Reveal answer</summary>
+
+Model `clin:PatientRole` under `bfo:Role`, or define a patient as a `clin:Human` bearing that role. Declaring `owl:equivalentClass` between patient and human guarantees identical class extensions in every model, entailing that every human is a patient and every patient is a human. That axiom alone does not formally express temporal permanence or equate the patient role with an independent continuant, yet it causes downstream modeling failures by classifying healthy non-patients as patients and applying care-only constraints to every human.
+
+</details>
 
 ### DOLCE, PROV-O, SKOS, and Schema.org
 
@@ -334,8 +339,13 @@ Setting `owl:deprecated true` signals tools and search indexes to demote the ter
 Linking the retired class to its successor with `obo:IAO_0100001` ("term replaced by", or `dcterms:isReplacedBy` outside OBO) gives downstream migrations a machine-readable upgrade path. In Sparkles, the deprecation refactor adds `owl:deprecated` and `obo:IAO_0100001` while retaining existing logical triples, so removing subclass or equivalence axioms requires a separate axiom edit.
 
 > **Check your intuition:** An ontology maintainer deletes `ops:LegacyGateway` from the next release and immediately mints the same IRI for a new hardware appliance class. Local classification passes with no errors. What breaks downstream?
->
-> **Answer:** Reusing `ops:LegacyGateway` changes how every historical assertion and external alignment referencing that IRI is interpreted upon merge, reclassifying old software proxies as hardware appliances and corrupting historical queries. A disjointness violation does not follow automatically from reuse alone; it occurs whenever an assertion or inference also places one of those same individuals in a class declared disjoint from the new hardware appliance class (such as a software component class retained from an older graph).
+
+<details>
+<summary>Reveal answer</summary>
+
+Reusing `ops:LegacyGateway` changes how every historical assertion and external alignment referencing that IRI is interpreted upon merge, reclassifying old software proxies as hardware appliances and corrupting historical queries. A disjointness violation does not follow automatically from reuse alone; it occurs whenever an assertion or inference also places one of those same individuals in a class declared disjoint from the new hardware appliance class (such as a software component class retained from an older graph).
+
+</details>
 
 ### Asserted vs. inferred diffs
 

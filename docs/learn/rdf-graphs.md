@@ -87,8 +87,13 @@ A **literal** represents a scalar value such as text, a number, a boolean, or a 
 Separating lexical form from value space explains a subtle property of RDF literals: distinct lexical strings can denote the same typed value during query comparisons while remaining distinct RDF terms inside a graph.
 
 > **Check your intuition:** Can a single RDF graph contain both `"1"^^xsd:integer` and `"01"^^xsd:integer` as objects of the same predicate on one subject?
->
-> **Answer:** Yes. An RDF graph is a set of triples, and those two literals are distinct RDF terms with different lexical forms, so both triples coexist in the graph even though query filters compare them as equal integers in the numeric value space.
+
+<details>
+<summary>Reveal answer</summary>
+
+Yes. An RDF graph is a set of triples, and those two literals are distinct RDF terms with different lexical forms, so both triples coexist in the graph even though query filters compare them as equal integers in the numeric value space.
+
+</details>
 
 ### Existential blank nodes
 
@@ -112,8 +117,13 @@ The label `_:win1` is a serialization handle scoped to one parsed document or da
 Blank nodes fit small, self-contained composite structures (such as an address record, a maintenance window, or an anonymous OWL class expression) that no outside graph needs to reference. Mint a stable IRI for any entity that another query, feed, or audit log will link to later.
 
 > **Check your intuition:** Suppose two separate Turtle files both define a maintenance window using the label `_:win1` and are loaded into the same dataset. Do their triples merge onto one node?
->
-> **Answer:** No. Blank-node labels are existential placeholders scoped to one parsed document or dataset. Parsing and merging two separate files standardizes their labels apart so they denote two distinct nodes; cross-file merging always requires a shared IRI.
+
+<details>
+<summary>Reveal answer</summary>
+
+No. Blank-node labels are existential placeholders scoped to one parsed document or dataset. Parsing and merging two separate files standardizes their labels apart so they denote two distinct nodes; cross-file merging always requires a shared IRI.
+
+</details>
 
 ### Triple terms
 

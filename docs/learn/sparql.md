@@ -69,8 +69,13 @@ Three-valued logic prevents a single unexpected literal in an open, schema-free 
 - **Explicit bound checks:** use `BOUND(?var)` inside a filter whenever missing values must pass through an alternative branch.
 
 > **Check your intuition:** In `ops-catalog.trig`, `ops:refund-worker` has no `ops:sloTarget` triple. Does it survive `FILTER(?slo < 99.95)` or `FILTER(!(?slo < 99.95))`?
->
-> **Answer:** Neither. Evaluating a comparison on an unbound `?slo` yields *error* under three-valued logic, negating *error* still yields *error*, and `FILTER` drops both *false* and *error*. Use `BOUND(?slo)` explicitly when missing values must stay in the result.
+
+<details>
+<summary>Reveal answer</summary>
+
+Neither. Evaluating a comparison on an unbound `?slo` yields *error* under three-valued logic, negating *error* still yields *error*, and `FILTER` drops both *false* and *error*. Use `BOUND(?slo)` explicitly when missing values must stay in the result.
+
+</details>
 
 ## Optional patterns, negation, and alternatives
 
@@ -118,8 +123,13 @@ SELECT ?name WHERE {
 ```
 
 > **Check your intuition:** Suppose a left-hand pattern binds only `?service`, followed by `MINUS { ?other ops:owner ops:team-platform }`. How many rows does `MINUS` remove?
->
-> **Answer:** Zero. Set-difference negation with `MINUS` removes a left-hand solution only when it is compatible with a right-hand solution *and* shares at least one bound variable with it. When variable names are disjoint, use `FILTER NOT EXISTS` or align the shared variable name.
+
+<details>
+<summary>Reveal answer</summary>
+
+Zero. Set-difference negation with `MINUS` removes a left-hand solution only when it is compatible with a right-hand solution *and* shares at least one bound variable with it. When variable names are disjoint, use `FILTER NOT EXISTS` or align the shared variable name.
+
+</details>
 
 ### Alternatives and computed bindings
 

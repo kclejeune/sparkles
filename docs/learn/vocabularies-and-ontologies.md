@@ -93,8 +93,13 @@ Suppose a new triple asserts that `ops:worker-9` depends on `ops:ledger-db` with
 The same rule creates a subtle modeling hazard: overly narrow `rdfs:domain` declarations pollute graphs with unintended types whenever predicates are reused broadly across unrelated resources.
 
 > **Check your intuition:** The operations TBox declares `ops:dependsOn rdfs:domain ops:Component`. If an engineer accidentally asserts that `ops:team-payments` depends on `ops:ledger-db`, does RDFS reject the triple?
->
-> **Answer:** No. Under open-world semantics, `rdfs:domain` is an inference rule instead of a write check, so RDFS entails `ops:team-payments a ops:Component` rather than raising an error.
+
+<details>
+<summary>Reveal answer</summary>
+
+No. Under open-world semantics, `rdfs:domain` is an inference rule instead of a write check, so RDFS entails `ops:team-payments a ops:Component` rather than raising an error.
+
+</details>
 
 ### Expressivity limits
 
@@ -170,8 +175,13 @@ Under the Open-World Assumption, universal and existential restrictions diverge 
 2. **Propagation versus recognition:** asserting that *x* belongs to ∀*P*.*C* beside an edge *x P y* forces the reasoner to infer that *y* belongs to *C*. Seeing three edges from *x* along *P* whose targets all belong to *C* still does *not* prove *x* satisfies ∀*P*.*C* under OWA, because an unknown fourth edge might exist.
 
 > **Check your intuition:** Consider a standalone service with no asserted `ops:dependsOn` triples in an OWL graph. Does the ontology entail membership in `∀ops:dependsOn.ops:ApprovedService`, membership in `∃ops:dependsOn.ops:ApprovedService`, both, or neither?
->
-> **Answer:** Neither. Under the Open-World Assumption, having no asserted triples rules out neither an unasserted unapproved dependency (which falsifies ∀) nor the absence of any approved dependency (which falsifies ∃). Vacuous truth of ∀*dependsOn*.*ApprovedService* holds inside an interpretation known to have no successors, while in an OWL knowledge base the universal restriction is entailed when axioms guarantee every target is an `ops:ApprovedService` (such as `ops:dependsOn rdfs:range ops:ApprovedService`), even if successors remain unknown.
+
+<details>
+<summary>Reveal answer</summary>
+
+Neither. Under the Open-World Assumption, having no asserted triples rules out neither an unasserted unapproved dependency (which falsifies ∀) nor the absence of any approved dependency (which falsifies ∃). Vacuous truth of ∀*dependsOn*.*ApprovedService* holds inside an interpretation known to have no successors, while in an OWL knowledge base the universal restriction is entailed when axioms guarantee every target is an `ops:ApprovedService` (such as `ops:dependsOn rdfs:range ops:ApprovedService`), even if successors remain unknown.
+
+</details>
 
 ### Boolean constructors, cardinality, and disjointness
 

@@ -8,7 +8,7 @@ Usage:
   check-doc-style.py --all               check every public page
 
 Rules:
-  raw-html      an HTML tag outside code
+  raw-html      an HTML tag outside code (except bare <details>/<summary> in docs/learn/)
   wording       marketing words, hedges, intensifiers, sentences that announce or close a
                 section, stock contrasts and "You can"
   em-dash       a dash that stands in for a period, comma or colon
@@ -208,6 +208,8 @@ ARGUMENT_COLUMN = re.compile(r"why\b|rationale$|justification$", re.IGNORECASE)
 FENCE = re.compile(r"^(?:[ \t]|>)*(?:[-*+] +|\d+[.)] +)?(`{3,}|~{3,})(.*)$")
 # A tag can wrap over lines but not over a blank one.
 TAG = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?:(?=\s)(?:(?!\n[ \t]*\n)[^<>])*)?/?>")
+# Bare disclosure tags permitted in docs/learn/ for collapsible "Check your intuition" answers.
+LEARN_HTML_TAGS = frozenset({"<details>", "</details>", "<summary>", "</summary>"})
 LINK_TARGET = re.compile(r"\]\(\s*(?:<([^<>\n]*)>|([^\s()]*(?:\([^\s()]*\)[^\s()]*)*))[^()\n]*\)")
 DEFINITION = re.compile(r"^ {0,3}\[[^\]]+\]:\s*<?([^\s>]+)>?.*$", re.MULTILINE)
 SEPARATOR = re.compile(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$")
@@ -418,8 +420,11 @@ def check_text(name, text):
 
     for match in TAG.finditer(bare):
         if match.start() == 0 or bare[match.start() - 1] != "\\":
+            tag = match.group(0)
+            if name.startswith("docs/learn/") and tag in LEARN_HTML_TAGS:
+                continue
             findings.add((line_of(match.start()), "raw-html",
-                          f"{' '.join(match.group(0).split())[:60]}, use Markdown or code"))
+                          f"{' '.join(tag.split())[:60]}, use Markdown or code"))
 
     readable = without_targets(bare)
     for pattern, advice in WORDING:

@@ -160,6 +160,8 @@ adds to this file and does not override it.
   instead of repeating them inline.
 - Avoid raw HTML in public Markdown (`<a id>`, `<table>`, `<img>`, `<details>`) so Markdown
   previews such as Zed render cleanly. Use native Markdown headings, links, tables and images.
+  The narrow exception is bare `<details>` and `<summary>` tags in `docs/learn/` for
+  collapsible "Check your intuition" answers.
 - Public docs describe the project as it is now. Keep progress dates, validation dates,
   commit hashes, "Done (date)" notes, superseded measurements, review history and
   mentions of agents and lanes out of public prose across README, FEATURES, BENCHMARKS,
