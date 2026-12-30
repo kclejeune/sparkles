@@ -23,7 +23,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
         # a local `mise run ui:wasm` build (`fmtWasm` is this package's)
         (lib.fileset.maybeMissing ../ui/src/lib/wasm)
         # documentation edits do not rebuild the UI (and the server that embeds it)
-        ../ui/README.md
+        (lib.fileset.maybeMissing ../ui/README.md)
         # Vitest files live in src and scripts. Each Playwright suite has a config.
         (lib.fileset.fileFilter (
           file:

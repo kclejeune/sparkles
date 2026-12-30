@@ -54,6 +54,7 @@ jobs:
       # Avoid real-time scanning overhead during checkout, cache restore, compile and tests.
       - &defender
         name: Exclude workspace and temp directory from Windows Defender
+        if: runner.environment == 'github-hosted'
         shell: pwsh
         run: |
           try {
