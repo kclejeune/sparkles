@@ -53,6 +53,7 @@ case "$scope" in
     # Format Wasm builds into target; Tauri builds into desktop/src-tauri/target.
     bind_cache target target
     bind_cache desktop-target desktop/src-tauri/target
+    rm -rf desktop/src-tauri/target/release/bundle
     ;;
   *) exit 2 ;;
 esac

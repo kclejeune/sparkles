@@ -160,7 +160,10 @@ jobs:
         shell: bash
         run: mise exec github:wasm-bindgen/wasm-bindgen@0.2.130 -- bash scripts/build-fmt-wasm.sh
       - name: Build native packages
-        run: pnpm -C desktop build --runner mbx --ci -- --locked
+        shell: bash
+        run: |
+          rm -rf desktop/src-tauri/target/release/bundle
+          pnpm -C desktop build --runner mbx --ci -- --locked
       - name: Test the embedded runtime
         working-directory: desktop/src-tauri
         run: mbx test --locked --release --features tauri/custom-protocol

@@ -498,6 +498,11 @@ class HomebrewTapTests(unittest.TestCase):
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", other_bundle_block)
         self.assertIn("!inputs.github-hosted &&", other_bundle_block)
         self.assertIn("scripts/ci-rust-volume.sh desktop", other_bundle_block)
+        self.assertIn("rm -rf desktop/src-tauri/target/release/bundle", other_bundle_block)
+        self.assertLess(
+            other_bundle_block.index("rm -rf desktop/src-tauri/target/release/bundle"),
+            other_bundle_block.index("pnpm -C desktop build"),
+        )
         self.assertNotIn("macos-latest", other_bundle_block)
         self.assertNotIn("--config", other_bundle_block)
 

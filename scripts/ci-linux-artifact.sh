@@ -74,7 +74,8 @@ docker run --rm -i "${memory[@]}" --pids-limit 2048 \
   ' << 'BUILD'
 set -euo pipefail
 # The archive excludes cached runner targets and mutable compiler state.
-git -c safe.directory=/src -C /src archive HEAD | tar -x
+# Discard commit timestamps so a persisted /build/target never skips rebuilds.
+git -c safe.directory=/src -C /src archive HEAD | tar -xm
 # The archive has no Git metadata, so the build scripts take the commit from here.
 SPARKLES_BUILD_COMMIT=$(git -c safe.directory=/src -C /src rev-parse --verify HEAD)
 export SPARKLES_BUILD_COMMIT

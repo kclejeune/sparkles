@@ -36,6 +36,11 @@ class BindingWorkflows(unittest.TestCase):
             for workflow in (JVM, NODE):
                 self.assertIn(f"crates/{crate}/**", workflow.split("  pull_request:")[0])
 
+    def test_linux_artifact_archive_discards_commit_timestamps(self):
+        script = (ROOT / "scripts/ci-linux-artifact.sh").read_text()
+        self.assertIn("git -c safe.directory=/src -C /src archive HEAD | tar -xm\n", script)
+        self.assertNotIn("archive HEAD | tar -x\n", script)
+
     def test_jvm_dev_and_release_keep_bindgen_separate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -26,9 +26,13 @@ class RunnerPolicy(unittest.TestCase):
         ci = (WORKFLOWS / "ci.yml").read_text()
         clippy = ci.split("\n  clippy:\n")[1].split("\n  rust:\n")[0]
         rust = ci.split("\n  rust:\n")[1].split("\n  features:\n")[0]
+        other_platforms = ci.split("\n  other-platforms:\n")[1].split("\n  result:\n")[0]
         for job in (clippy, rust):
             self.assertIn("runs-on: ${{ !inputs.github-hosted && github.event_name != 'merge_group' && "
                           + GUARD + " }}", job)
+        self.assertIn("runs-on: ${{ matrix.platform == 'macos-arm64' && 'macos-15' || "
+                      "!inputs.github-hosted && github.event_name != 'merge_group' && "
+                      + ARM_GUARD + " }}", other_platforms)
 
     def test_large_runners_and_rust_cache_actions_are_mutually_exclusive(self):
         for name, expected in (("ci", 2), ("server-artifacts", 1), ("jvm-bindings", 1),
@@ -54,8 +58,9 @@ class RunnerPolicy(unittest.TestCase):
             arm = [line for line in text.splitlines() if "runs-on:" in line and "SPARKLES_RUNNER_ARM_LARGE" in line]
             self.assertEqual(len(arm), arm_expected, name)
             for line in arm:
-                self.assertIn("!inputs.github-hosted && ", line)
-                self.assertIn(ARM_GUARD, line)
+                arm_prefix = ("!inputs.github-hosted && github.event_name != 'merge_group' && "
+                              if name == "ci" else "!inputs.github-hosted && ")
+                self.assertIn(arm_prefix + ARM_GUARD, line)
                 if name.endswith(("packages", "bindings", "wheels")):
                     self.assertNotIn("github.ref_type != 'tag'", line)
             if name.endswith(("packages", "bindings", "wheels")):
@@ -106,6 +111,34 @@ class RunnerPolicy(unittest.TestCase):
         self.assertEqual(ci.count("vars.SPARKLES_RUNNER"), 9)
         self.assertIn('tools=$SPARKLES_NVME/nextest/$NEXTEST_VERSION', ci)
         self.assertIn("steps.nextest.outputs.warm != 'true'", ci)
+        other_platforms = ci.split("\n  other-platforms:\n")[1].split("\n  result:\n")[0]
+        self.assertIn("id: boxington", other_platforms)
+        self.assertIn("empty-volume-fallback: false", other_platforms)
+        self.assertIn("name: Collect the Namespace mbx cache", other_platforms)
+        self.assertIn("if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}",
+                      other_platforms)
+        self.assertIn("MBX_GC_MAX_SIZE: 35GiB", other_platforms)
+        self.assertIn("MBX_GC_MAX_TOTAL_SIZE: 40GiB", other_platforms)
+        self.assertIn("run: mbx gc", other_platforms)
+        self.assertIn("name: Remove swap\n        if: ${{ always() && env.CI_SWAP != '' }}\n        run: *remove-swap",
+                      other_platforms)
+        desktop = (WORKFLOWS / "desktop.yml").read_text()
+        desktop_bundle = desktop.split("\n  bundle:\n", 1)[1].split("\n  publish-cask:\n", 1)[0]
+        self.assertIn("id: boxington", desktop_bundle)
+        self.assertIn("empty-volume-fallback: false", desktop_bundle)
+        self.assertIn("name: Collect the Namespace mbx cache", desktop_bundle)
+        self.assertIn("if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}",
+                      desktop_bundle)
+        self.assertIn("MBX_GC_MAX_SIZE: 4GiB", desktop_bundle)
+        self.assertIn("MBX_GC_MAX_TOTAL_SIZE: 6GiB", desktop_bundle)
+        self.assertIn("run: mbx gc", desktop_bundle)
+        self.assertIn("os: [ubuntu-24.04, windows-latest]", desktop_bundle)
+        self.assertIn("name: sparkles-desktop-${{ matrix.os }}", desktop_bundle)
+        self.assertIn("rm -rf desktop/src-tauri/target/release/bundle", desktop_bundle)
+        self.assertLess(desktop_bundle.index("rm -rf desktop/src-tauri/target/release/bundle"),
+                        desktop_bundle.index("pnpm -C desktop build"))
+        self.assertIn("name: sparkles-desktop-ubuntu-24.04",
+                      desktop.split("\n  publish-desktop-assets:\n", 1)[1])
         server = (WORKFLOWS / "server-artifacts.yml").read_text()
         self.assertIn("&& '--volume /cache:/cache --volume /gitmirror:/gitmirror' || ''", server)
         self.assertIn("NSC_GIT_MIRROR: ${{ env.NSC_GIT_MIRROR }}", server)
@@ -133,16 +166,16 @@ class RunnerPolicy(unittest.TestCase):
                 for block in re.split(r"^  [\w-]+:$", text, flags=re.M):
                     if "id: namespace" not in block:
                         continue
+                    arm_prefix = ("!inputs.github-hosted && github.event_name != 'merge_group' && "
+                                  if name == "ci" else "!inputs.github-hosted && ")
                     if ("SPARKLES_RUNNER_ARM_LARGE" in block and "SPARKLES_RUNNER_LARGE" in block):
                         self.assertIn(f"id: namespace\n        if: {NAMESPACE_ARCH_GUARD}", block)
-                        self.assertIn("!inputs.github-hosted && ", block)
-                        self.assertIn(ARM_GUARD, block)
+                        self.assertIn(arm_prefix + ARM_GUARD, block)
                     elif "SPARKLES_RUNNER_ARM_LARGE" in block:
                         self.assertIn("id: namespace\n        if: runner.os == 'Linux' && runner.arch == 'ARM64' && "
                                       "runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_ARM_LARGE, 'namespace-profile-')",
                                       block)
-                        self.assertIn("!inputs.github-hosted && ", block)
-                        self.assertIn(ARM_GUARD, block)
+                        self.assertIn(arm_prefix + ARM_GUARD, block)
                     else:
                         runner = "SPARKLES_RUNNER_LARGE" if "SPARKLES_RUNNER_LARGE" in block else "SPARKLES_RUNNER"
                         self.assertIn("id: namespace\n        if: runner.os == 'Linux' && runner.arch == 'X64' && "
@@ -248,6 +281,25 @@ class RunnerPolicy(unittest.TestCase):
             else:
                 expected = [f"mount --bind {base}/target target"]
             self.assertEqual(calls, expected)
+
+    def test_desktop_volume_clears_stale_release_bundles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, command in (("mountpoint", "exit 0"),
+                                  ("sudo", 'echo "$*" >> calls')):
+                tool = root / name
+                tool.write_text("#!/bin/sh\n" + command + "\n")
+                tool.chmod(0o755)
+            for path in ("env", "path", "calls"):
+                (root / path).touch()
+            stale = root / "desktop/src-tauri/target/release/bundle/deb/stale.deb"
+            stale.parent.mkdir(parents=True)
+            stale.write_text("old installer")
+            env = dict(os.environ, NSC_CACHE_PATH=directory, PATH=f"{directory}:{os.environ['PATH']}",
+                       GITHUB_ENV=str(root / "env"), GITHUB_PATH=str(root / "path"))
+            subprocess.run(["bash", ROOT / "scripts/ci-rust-volume.sh", "desktop"], cwd=root, env=env,
+                           check=True, capture_output=True, timeout=10)
+            self.assertFalse(stale.parent.parent.exists())
 
     def test_container_scopes_keep_their_own_tools(self):
         for scope in ("server-musl", "node-musl", "python-manylinux", "python-musllinux"):

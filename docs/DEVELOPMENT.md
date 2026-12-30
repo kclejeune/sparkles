@@ -1776,7 +1776,10 @@ fail the scan at any severity, so the owner reads them in the report before a re
 
 The repository variable `SPARKLES_RUNNER_LARGE` selects the Linux x86_64
 runner for Rust CI, server candidates, JVM natives, the Node addon, the Node
-client's test server and Python wheels. The following steps configure
+client's test server, Python wheels and the Linux desktop bundle.
+`SPARKLES_RUNNER_ARM_LARGE` selects the Linux arm64 runner for the optional
+`other-platforms` CI job, ARM64 server candidates, ARM64 JVM natives, ARM64
+Node addons and ARM64 Python wheels. The following steps configure
 [Namespace for GitHub Actions](https://namespace.so/docs/solutions/github-actions).
 
 1. In the [repository settings](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository) under **Actions** and **General**, find
@@ -1785,30 +1788,34 @@ client's test server and Python wheels. The following steps configure
    Review workflow changes before approving a fork run.
 2. Connect the repository to the Namespace GitHub App. In
    [Runner Profiles](https://cloud.namespace.so/workspace/actions/profiles),
-   create a profile named `sparkles-ci`. Choose Ubuntu 24.04 on AMD64 with
-   16 vCPUs and 32 GB of memory.
+   create a profile named `sparkles-ci` for Ubuntu 24.04 on AMD64 with
+   16 vCPUs and 32 GB of memory, and optionally a matching Ubuntu 24.04 ARM64
+   profile for `SPARKLES_RUNNER_ARM_LARGE`.
 3. Enable a 50 GB NVMe [Cache Volume](https://namespace.so/docs/solutions/github-actions/caching)
-   on that profile. Keep the default repository isolation. In **Show Advanced features**,
+   on each profile. Keep the default repository isolation. In **Show Advanced features**,
    restrict cache updates to `main`. Other branches can read a warm volume and
    change their local copy without saving those changes. In the profile's
    caching settings, enable [Git repository checkouts](https://namespace.so/docs/solutions/github-actions/caching/git-checkouts)
    to attach the repository's Git mirror.
 4. In GitHub **Settings**, open **Secrets and variables**, **Actions**, then
-   **Variables**. Set the repository variable `SPARKLES_RUNNER_LARGE` to
-   `namespace-profile-sparkles-ci`. The profile supplies both the machine
-   size and the volume. Leave `SPARKLES_RUNNER` unset to keep the smaller
-   binding jobs on GitHub.
+   **Variables**. Set `SPARKLES_RUNNER_LARGE` to `namespace-profile-sparkles-ci`
+   and set `SPARKLES_RUNNER_ARM_LARGE` to the ARM64 profile name when ARM64
+   Namespace runners are enabled. Each profile supplies both the machine size
+   and the volume. Leave `SPARKLES_RUNNER` unset to keep the smaller binding
+   jobs on GitHub.
 5. Dispatch **CI** on `main` and check that **Configure Namespace Rust cache**
    reports a mounted volume. Check that `nscloud-checkout-action` ran.
    A second run can reuse the mirror, toolchain and nextest.
    Check **github-hosted** on a manual run to exercise the fallback.
 
-Removing the large runner variable restores `ubuntu-24.04`. Fork pull requests
-use GitHub runners even after approval. Merge groups run the full Rust suite
+Removing `SPARKLES_RUNNER_LARGE` restores `ubuntu-24.04`, and removing
+`SPARKLES_RUNNER_ARM_LARGE` restores `ubuntu-24.04-arm`. Fork pull requests
+use GitHub runners even after approval. Merge groups run the Linux Rust CI jobs
 on GitHub because their events omit the head repositories of individual pull
-requests. Binding release tags and release workflow calls also stay on
-GitHub. Changes, Checks, the optional feature and platform jobs, CI result,
-cache pruning and publishing all use GitHub runners.
+requests. Same-repository binding release tags, desktop tags and desktop
+releases use the configured Namespace runners on Linux. Changes, Checks, the
+optional feature matrix, macOS and Windows builds, CI result, cache pruning,
+collection and publishing all use GitHub runners.
 
 The builders use [Namespace checkout](https://namespace.so/docs/actions/nscloud-checkout-action)
 only when the profile provides a Git mirror directory. Otherwise they use
@@ -1853,11 +1860,16 @@ uses the following paths.
 | Pinned nextest | `/cache/sparkles-ci/nextest/` followed by the version |
 
 After checkout the job mounts the cached target at its usual path with a
-bind mount. The server builder passes the volume into the manylinux
-container. GNU Node and JVM release builders mount a separate `/build/target`
-for each binding, builder image and toolchain. The Alpine Node container and
-each Python wheel builder mount the checkout with a separate cached `target/`
-for each platform. The wheel container also sees `.cache/` through the checkout.
+bind mount. The desktop Linux job also binds `desktop/src-tauri/target` to
+`/cache/sparkles-desktop/desktop-target` and removes
+`desktop/src-tauri/target/release/bundle` before packaging so older installers
+never remain on the volume. The server builder passes the volume into the
+manylinux container. GNU Node and JVM release builders mount a separate
+`/build/target` for each binding, builder image and toolchain, and extract
+source archives without commit timestamps so cached targets rebuild when
+sources move backwards. The Alpine Node container and each Python wheel builder
+mount the checkout with a separate cached `target/` for each platform. The
+wheel container also sees `.cache/` through the checkout.
 The clean runtime containers receive only the candidate binary.
 
 Namespace runs skip both Rust cache transfers to GitHub. An empty volume
