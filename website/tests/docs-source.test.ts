@@ -574,49 +574,85 @@ describe("check-dist", () => {
 
 describe("escapeCurrencyDollars", () => {
   test("escapes USD currency amounts while preserving inline and display TeX math and code", () => {
-    const input = [
-      "Cost was $0.0032/correct and $51.72 under a $45 cap (table cell: **$0.31**).",
-      "Paired prices: $12 and $15, range $12-$15, single $0.05, delta $-0.05, rate $1,200/month.",
-      "Paired signed delta: ($-0.05) and ($+0.05).",
-      "Inline math: $\\mathcal{I} = (\\Delta^{\\mathcal{I}}, \\cdot^{\\mathcal{I}})$, $0.05 + 2$, $1 + 2$, $0 \\le x$, and $2^k$ branches.",
-      "Mixed math and currency: $0.05 + 2$ costs $0.10, and $12 precedes $x + 1$.",
-      "Code span: `echo $51.72` stays untouched.",
-      "Multiline code: `echo",
-      "$12 and $15` stays untouched.",
-      "Nested code: ``echo `$0.05`",
-      "and $-0.05`` stays untouched.",
-      "```sh",
-      "echo $51.72",
-      "```",
-      "> ```sh",
-      "> echo $12 and $15",
-      "> ```",
-      "> Quoted price: $0.05 and $12.",
-      "",
-      "Unclosed ` backtick still escapes $12 and $15.",
-      "$$",
-      "\\mathcal{K} \\models \\alpha",
-      "$$",
-    ].join("\n");
-    const escaped = escapeCurrencyDollars(input);
-    assert.ok(escaped.includes("\\$0.0032/correct"));
-    assert.ok(escaped.includes("\\$51.72 under a \\$45 cap"));
-    assert.ok(escaped.includes("**\\$0.31**"));
-    assert.ok(escaped.includes("Paired prices: \\$12 and \\$15, range \\$12-\\$15, single \\$0.05, delta \\$-0.05, rate \\$1,200/month."));
-    assert.ok(escaped.includes("Paired signed delta: (\\$-0.05) and (\\$+0.05)."));
-    assert.ok(escaped.includes("$\\mathcal{I} = (\\Delta^{\\mathcal{I}}, \\cdot^{\\mathcal{I}})$"));
-    assert.ok(escaped.includes("$0.05 + 2$"));
-    assert.ok(escaped.includes("$1 + 2$"));
-    assert.ok(escaped.includes("$0 \\le x$"));
-    assert.ok(escaped.includes("$2^k$"));
-    assert.ok(escaped.includes("$0.05 + 2$ costs \\$0.10, and \\$12 precedes $x + 1$."));
-    assert.ok(escaped.includes("`echo $51.72`"));
-    assert.ok(escaped.includes("`echo\n$12 and $15`"));
-    assert.ok(escaped.includes("``echo `$0.05`\nand $-0.05``"));
-    assert.ok(escaped.includes("```sh\necho $51.72\n```"));
-    assert.ok(escaped.includes("> ```sh\n> echo $12 and $15\n> ```"));
-    assert.ok(escaped.includes("> Quoted price: \\$0.05 and \\$12."));
-    assert.ok(escaped.includes("Unclosed ` backtick still escapes \\$12 and \\$15."));
-    assert.ok(escaped.includes("$$\n\\mathcal{K} \\models \\alpha\n$$"));
+    const fixtures: Array<[string, string, string]> = [
+      [
+        "currency caps and bold table cell",
+        "Cost was $0.0032/correct and $51.72 under a $45 cap (table cell: **$0.31**).",
+        "Cost was \\$0.0032/correct and \\$51.72 under a \\$45 cap (table cell: **\\$0.31**).",
+      ],
+      [
+        "paired prices, range, single, negative delta, and rate",
+        "Paired prices: $12 and $15, range $12-$15, single $0.05, delta $-0.05, rate $1,200/month.",
+        "Paired prices: \\$12 and \\$15, range \\$12-\\$15, single \\$0.05, delta \\$-0.05, rate \\$1,200/month.",
+      ],
+      [
+        "paired signed deltas",
+        "Paired signed delta: ($-0.05) and ($+0.05).",
+        "Paired signed delta: (\\$-0.05) and (\\$+0.05).",
+      ],
+      [
+        "inline math with numeric prefixes, vertical bars, braces, and multi-letter identifiers",
+        "Inline math: $\\mathcal{I} = (\\Delta^{\\mathcal{I}}, \\cdot^{\\mathcal{I}})$, $0.05 + 2$, $1 + 2$, $0 \\le x$, $2^k$, $2^{|V|}$, $2^{|V| + |E|}$, and $2xy$ branches.",
+        "Inline math: $\\mathcal{I} = (\\Delta^{\\mathcal{I}}, \\cdot^{\\mathcal{I}})$, $0.05 + 2$, $1 + 2$, $0 \\le x$, $2^k$, $2^{|V|}$, $2^{|V| + |E|}$, and $2xy$ branches.",
+      ],
+      [
+        "standalone numeric-leading math regressions",
+        "$2^{|V|}$ and $2xy$ and $0.05 + 2$ and $1 + 2$",
+        "$2^{|V|}$ and $2xy$ and $0.05 + 2$ and $1 + 2$",
+      ],
+      [
+        "mixed inline math and currency",
+        "Mixed math and currency: $0.05 + 2$ costs $0.10, and $12 precedes $x + 1$.",
+        "Mixed math and currency: $0.05 + 2$ costs \\$0.10, and \\$12 precedes $x + 1$.",
+      ],
+      [
+        "unbalanced delimiter and multi-word prose",
+        "Bad spans: $12 | x$ and $12 per month$ and $2^{|V}$.",
+        "Bad spans: \\$12 | x$ and \\$12 per month$ and \\$2^{|V}$.",
+      ],
+      [
+        "single-line inline code span",
+        "Code span: `echo $51.72` stays untouched.",
+        "Code span: `echo $51.72` stays untouched.",
+      ],
+      [
+        "multiline inline code span",
+        "Multiline code: `echo\n$12 and $15` stays untouched.",
+        "Multiline code: `echo\n$12 and $15` stays untouched.",
+      ],
+      [
+        "nested backtick inline code span",
+        "Nested code: ``echo `$0.05`\nand $-0.05`` stays untouched.",
+        "Nested code: ``echo `$0.05`\nand $-0.05`` stays untouched.",
+      ],
+      [
+        "fenced code block",
+        "```sh\necho $51.72\n```",
+        "```sh\necho $51.72\n```",
+      ],
+      [
+        "blockquoted fenced code block followed by quoted currency",
+        "> ```sh\n> echo $12 and $15\n> ```\n> Quoted price: $0.05 and $12.",
+        "> ```sh\n> echo $12 and $15\n> ```\n> Quoted price: \\$0.05 and \\$12.",
+      ],
+      [
+        "unclosed backtick still escapes currency",
+        "Unclosed ` backtick still escapes $12 and $15.",
+        "Unclosed ` backtick still escapes \\$12 and \\$15.",
+      ],
+      [
+        "display math block",
+        "$$\n\\mathcal{K} \\models \\alpha\n$$",
+        "$$\n\\mathcal{K} \\models \\alpha\n$$",
+      ],
+      [
+        "currency followed by inline math with vertical bars",
+        "Budget is $12 and $-0.05 delta, whereas subsets number $2^{|V|}$ and monomials read $2xy$.",
+        "Budget is \\$12 and \\$-0.05 delta, whereas subsets number $2^{|V|}$ and monomials read $2xy$.",
+      ],
+    ];
+    for (const [name, input, expected] of fixtures) {
+      assert.equal(escapeCurrencyDollars(input), expected, name);
+    }
   });
 });

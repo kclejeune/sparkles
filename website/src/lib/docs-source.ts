@@ -189,25 +189,27 @@ function pageLinkLabel(page: DocPage): string {
 const NUMERIC_AMOUNT_RE = /^[-+]?\d+(?:,\d{3})*(?:\.\d+)?/;
 
 function isBalancedDelimiters(text: string): boolean {
-  let parens = 0;
-  let braces = 0;
+  const stack: { open: "(" | "{" | null; bars: number }[] = [{ open: null, bars: 0 }];
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
     if (ch === "\\") {
       i++;
       continue;
     }
-    if (ch === "(") parens++;
-    else if (ch === ")") {
-      if (parens === 0) return false;
-      parens--;
-    } else if (ch === "{") braces++;
-    else if (ch === "}") {
-      if (braces === 0) return false;
-      braces--;
+    if (ch === "(" || ch === "{") {
+      stack.push({ open: ch, bars: 0 });
+    } else if (ch === ")" || ch === "}") {
+      const top = stack.pop();
+      const expected = ch === ")" ? "(" : "{";
+      if (!top || top.open !== expected || top.bars % 2 !== 0) return false;
+    } else if (ch === "|") {
+      const prev = text[i - 1] ?? "";
+      const next = text[i + 1] ?? "";
+      if (/\s/.test(prev) && /\s/.test(next)) return false;
+      stack[stack.length - 1]!.bars += 1;
     }
   }
-  return parens === 0 && braces === 0;
+  return stack.length === 1 && stack[0]!.bars % 2 === 0;
 }
 
 const MATH_FUNCTION_WORDS = new Set([
@@ -219,12 +221,14 @@ const MATH_FUNCTION_WORDS = new Set([
 
 function isNumericInlineMathContent(content: string): boolean {
   if (!isBalancedDelimiters(content)) return false;
-  if (content.includes("**") || content.includes("|") || content.includes("`")) return false;
+  if (content.includes("**") || content.includes("`")) return false;
   const stripped = content
-    .replace(/\\(?:text|textrm|textbf|textit|mathsf|mathtt|mathrm|operatorname)\{[^{}]*\}/g, " ")
-    .replace(/\\[A-Za-z]+/g, " ");
-  const words = stripped.match(/[A-Za-z]{2,}/g);
-  if (words && words.some((w) => !MATH_FUNCTION_WORDS.has(w))) return false;
+    .replace(/\\(?:text|textrm|textbf|textit|mathsf|mathtt|mathrm|operatorname)\{[^{}]*\}/g, " + ")
+    .replace(/\\[A-Za-z]+/g, " + ");
+  const withoutMathFunctions = stripped.replace(/[A-Za-z]+/g, (word) =>
+    MATH_FUNCTION_WORDS.has(word) ? "" : word,
+  );
+  if (/[A-Za-z]{2,}\s+[A-Za-z]{2,}/.test(withoutMathFunctions)) return false;
   return true;
 }
 
