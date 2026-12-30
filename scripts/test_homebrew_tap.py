@@ -487,7 +487,8 @@ class HomebrewTapTests(unittest.TestCase):
         self.assertIn("release:\n    types: [published]", desktop)
         macos_block = desktop.split("\n  bundle-macos:\n", 1)[1].split("\n  bundle:\n", 1)[0]
         other_bundle_block = desktop.split("\n  bundle:\n", 1)[1].split("\n  publish-cask:\n", 1)[0]
-        cask_block = desktop.split("\n  publish-cask:\n", 1)[1]
+        cask_block = desktop.split("\n  publish-cask:\n", 1)[1].split("\n  publish-desktop-assets:\n", 1)[0]
+        assets_block = desktop.split("\n  publish-desktop-assets:\n", 1)[1]
 
         self.assertIn("runs-on: macos-latest", macos_block)
         self.assertIn('--config "{\\"version\\":\\"$version\\"}"', macos_block)
@@ -515,6 +516,17 @@ class HomebrewTapTests(unittest.TestCase):
             cask_block.index("homebrew_tap.py should-update --existing Casks/sparkles.rb"),
             cask_block.index("cp ../tap-staging/Casks/sparkles.rb Casks/sparkles.rb"),
         )
+
+        self.assertIn("needs: bundle\n", assets_block)
+        self.assertIn("if: github.event_name == 'release'", assets_block)
+        self.assertIn("environment: server-release", assets_block)
+        self.assertIn("contents: write", assets_block)
+        self.assertIn("name: sparkles-desktop-ubuntu-24.04", assets_block)
+        self.assertIn("name: sparkles-desktop-windows-latest", assets_block)
+        self.assertIn("gh release upload", assets_block)
+        self.assertIn("--clobber=false", assets_block)
+        self.assertIn("cmp -s", assets_block)
+        self.assertNotIn("HOMEBREW_TAP_TOKEN", assets_block)
 
 
 if __name__ == "__main__":
