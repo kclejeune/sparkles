@@ -461,7 +461,22 @@ propTest(
           ? ds.select('SELECT ?s WHERE {}', { signal: controller.signal })
           : ds.construct('CONSTRUCT {} WHERE {}', { signal: controller.signal });
 
-      try {
+      async function waitForBlockedRead(result) {
+        for (;;) {
+          const p = result.next();
+          const outcome = await settled(
+            Promise.race([
+              p.then((step) => ({ kind: 'step', step })),
+              input.stalled.then(() => ({ kind: 'stalled' })),
+            ]),
+            'wait for stall barrier',
+          );
+          if (outcome.kind === 'stalled') return { blocked: p };
+          assert.equal(outcome.step.done, false, 'stream ended before reaching stall barrier');
+        }
+      }
+
+      async function runFault() {
         cx.collect(`${cfg.format}:${cfg.fault}`);
         if (cfg.fault === 'producerError') {
           // Error may hit during priming (for JSON when failAt === 0) or during iteration.
@@ -504,28 +519,19 @@ propTest(
         }
 
         if (cfg.fault === 'cancelPendingNext') {
-          // Drain up to hang point so the next `next()` is genuinely blocked on the hung producer.
-          while (input.pulls <= chunks.length) {
-            const p = result.next();
-            const raced = await Promise.race([
-              p.then((v) => ({ hit: true, v })),
-              new Promise((r) => setTimeout(() => r({ hit: false }), 15)),
-            ]);
-            if (!raced.hit) {
-              // `p` is now blocked waiting for the hung producer; queue more `next()` calls too.
-              const extras = Array.from({ length: cfg.pendingCount - 1 }, () => result.next());
-              const closers = Array.from({ length: cfg.returnCount }, (_, idx) =>
-                idx % 2 === 0 ? result.return() : result.close(),
-              );
-              const [firstDone, extraDone] = await settled(
-                Promise.all([p, Promise.all(extras), Promise.all(closers)]),
-                'cancel pending next',
-              );
-              assert.equal(firstDone.done, true);
-              for (const r of extraDone) assert.equal(r.done, true);
-              break;
-            }
-          }
+          const { blocked } = await waitForBlockedRead(result);
+          assert.equal(input.isStalled, true);
+          const extras = Array.from({ length: cfg.pendingCount - 1 }, () => result.next());
+          const closers = Array.from({ length: cfg.returnCount }, (_, idx) =>
+            idx % 2 === 0 ? result.return() : result.close(),
+          );
+          const [firstDone, extraDone] = await settled(
+            Promise.all([blocked, Promise.all(extras), Promise.all(closers)]),
+            'cancel pending next',
+          );
+          assert.equal(firstDone.done, true);
+          for (const r of extraDone) assert.equal(r.done, true);
+          assert.equal(input.cancels, 1);
           await settled(result.close(), 'final close');
           assert.equal((await settled(result.next(), 'post-close next')).done, true);
           assert.equal(input.cancels, 1);
@@ -534,21 +540,38 @@ propTest(
         }
 
         if (cfg.fault === 'abortPendingNext') {
-          // Advance until blocked or fire abort mid-read.
-          const pending = Array.from({ length: cfg.pendingCount }, () => result.next());
-          await turn();
+          const { blocked } = await waitForBlockedRead(result);
+          assert.equal(input.isStalled, true);
+          const extras = Array.from({ length: cfg.pendingCount - 1 }, () => result.next());
           controller.abort();
-          const outcomes = await settled(Promise.allSettled(pending), 'abort pending next');
-          for (const o of outcomes) {
-            if (o.status === 'rejected') {
+          const outcomes = await settled(
+            Promise.allSettled([blocked, ...extras]),
+            'abort pending next',
+          );
+          assert.equal(outcomes[0].status, 'rejected', 'blocked read must reject on abort');
+          assert.ok(
+            outcomes[0].reason instanceof CancelledError,
+            `expected CancelledError for blocked read, got ${outcomes[0].reason}`,
+          );
+          for (let i = 1; i < outcomes.length; i++) {
+            const o = outcomes[i];
+            if (o.status === 'fulfilled') {
+              assert.equal(o.value.done, true, `queued read ${i} fulfilled with non-done result`);
+            } else {
               assert.ok(
-                o.reason instanceof CancelledError || o.reason instanceof SparklesError,
-                `unexpected abort error: ${o.reason}`,
+                o.reason instanceof CancelledError,
+                `unexpected abort error for queued read ${i}: ${o.reason}`,
               );
             }
           }
+          assert.equal(
+            input.cancels,
+            1,
+            'abort must cancel upstream exactly once before explicit cleanup',
+          );
           await settled(Promise.all([result.return(), result.close()]), 'close after abort');
           assert.equal((await settled(result.next(), 'post-abort next')).done, true);
+          assert.equal(input.cancels, 1);
           assert.equal(input.body.locked, false);
           return;
         }
@@ -569,6 +592,10 @@ propTest(
         for (const r of nextResults) assert.equal(typeof r.done, 'boolean');
         assert.equal((await settled(result.next(), 'post-return next')).done, true);
         assert.equal(input.body.locked, false);
+      }
+
+      try {
+        await runFault();
       } finally {
         await turn();
         await turn();

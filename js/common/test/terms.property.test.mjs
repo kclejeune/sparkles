@@ -4,6 +4,7 @@
 // The seed is fixed, and `PBT_SEED`, `PBT_MAX_RUNS` and `PBT_REPLAY` change it.
 
 import assert from 'node:assert/strict';
+import test from 'node:test';
 import { DataFactory as N3 } from 'n3';
 import rdfDataModel from '@rdfjs/data-model';
 import { gen, property } from '@anomaly/tear/pbt';
@@ -19,7 +20,12 @@ import {
   wireCells,
   wireTerms,
 } from '../dist/index.js';
-import { anyTermGen, objectGen, selectResultGen } from './fixtures/rdf-generators.mjs';
+import {
+  anyTermGen,
+  areDatasetsIsomorphic,
+  objectGen,
+  selectResultGen,
+} from './fixtures/rdf-generators.mjs';
 
 const options = { seed: 20261230, failureDir: 'none', maxRuns: 400, timeout: 60_000 };
 
@@ -347,3 +353,133 @@ propTest(
     },
   ),
 );
+
+test('areDatasetsIsomorphic rejects split/collapsed blanks, graph mismatches, nested triple terms and non-isomorphic regular graphs', () => {
+  const iri = (v) => factory.namedNode(v);
+  const b = (v) => factory.blankNode(v);
+  const l = (v) => factory.literal(v);
+  const q = (s, p, o, g) => factory.quad(s, p, o, g);
+  const t = (s, p, o) => factory.quad(s, p, o, factory.defaultGraph());
+  const p = iri('urn:p');
+  const r = iri('urn:r');
+
+  // 1) Split vs collapsed blank-node identities.
+  assert.equal(
+    areDatasetsIsomorphic(
+      [q(b('a'), p, l('1')), q(b('b'), p, l('2'))],
+      [q(b('x'), p, l('1')), q(b('x'), p, l('2'))],
+    ),
+    false,
+    'collapsed blank nodes must not be isomorphic to distinct blank nodes',
+  );
+  assert.equal(
+    areDatasetsIsomorphic(
+      [q(b('x'), p, l('1')), q(b('x'), p, l('2'))],
+      [q(b('a'), p, l('1')), q(b('b'), p, l('2'))],
+    ),
+    false,
+    'split blank nodes must not be isomorphic to a shared blank node',
+  );
+  assert.equal(
+    areDatasetsIsomorphic(
+      [q(b('a'), p, b('b')), q(b('b'), r, b('c'))],
+      [q(b('a'), p, b('b')), q(b('d'), r, b('c'))],
+    ),
+    false,
+    'connected 2-edge chain must not match two disconnected edges',
+  );
+  assert.equal(
+    areDatasetsIsomorphic(
+      [q(b('a'), p, b('b')), q(b('b'), r, l('ok'))],
+      [q(b('x'), p, b('y')), q(b('y'), r, l('ok'))],
+    ),
+    true,
+    'bijective blank-node renaming should be isomorphic',
+  );
+
+  // 2) Different graph positions.
+  assert.equal(
+    areDatasetsIsomorphic([q(b('a'), p, l('1'))], [q(iri('urn:s'), p, l('1'), b('a'))]),
+    false,
+    'blank node in subject must not match blank node in graph position',
+  );
+  assert.equal(
+    areDatasetsIsomorphic([q(iri('urn:s'), p, l('1'))], [q(iri('urn:s'), p, l('1'), iri('urn:g'))]),
+    false,
+    'default graph quad must not match named graph quad',
+  );
+  assert.equal(
+    areDatasetsIsomorphic(
+      [q(iri('urn:s'), p, l('1'), b('g1')), q(iri('urn:s'), r, l('2'), b('g1'))],
+      [q(iri('urn:s'), p, l('1'), b('g1')), q(iri('urn:s'), r, l('2'), b('g2'))],
+    ),
+    false,
+    'shared blank graph must not match split blank graphs',
+  );
+
+  // 3) Nested RDF 1.2 triple terms.
+  assert.equal(
+    areDatasetsIsomorphic(
+      [q(iri('urn:s'), p, t(b('a'), r, b('b')))],
+      [q(iri('urn:s'), p, t(b('x'), r, b('y')))],
+    ),
+    true,
+    'isomorphic blank-node triple terms should match',
+  );
+  assert.equal(
+    areDatasetsIsomorphic(
+      [q(iri('urn:s'), p, t(b('a'), r, b('b')))],
+      [q(iri('urn:s'), p, t(b('x'), r, b('x')))],
+    ),
+    false,
+    'distinct vs self-loop blank nodes inside triple term must not match',
+  );
+  assert.equal(
+    areDatasetsIsomorphic(
+      [q(b('a'), p, t(b('a'), r, l('v')))],
+      [q(b('x'), p, t(b('y'), r, l('v')))],
+    ),
+    false,
+    'shared outer/inner blank node must not match distinct blank nodes',
+  );
+  assert.equal(
+    areDatasetsIsomorphic(
+      [q(iri('urn:s'), p, t(b('a'), r, t(b('b'), p, l('v'))))],
+      [q(iri('urn:s'), p, t(b('x'), r, t(b('x'), p, l('v'))))],
+    ),
+    false,
+    'nested triple term blank-node identity mismatch must not match',
+  );
+
+  // 4) Non-isomorphic 1-regular directed graphs with identical local signatures:
+  //    a single 6-cycle vs two disjoint 3-cycles.
+  const edge = iri('urn:edge');
+  const cycle6 = Array.from({ length: 6 }, (_, i) => q(b(`c${i}`), edge, b(`c${(i + 1) % 6}`)));
+  const cycle6Relabeled = Array.from({ length: 6 }, (_, i) =>
+    q(b(`z${(i * 5) % 6}`), edge, b(`z${((i + 1) * 5) % 6}`)),
+  );
+  const twoTriangles = [
+    q(b('t0'), edge, b('t1')),
+    q(b('t1'), edge, b('t2')),
+    q(b('t2'), edge, b('t0')),
+    q(b('u0'), edge, b('u1')),
+    q(b('u1'), edge, b('u2')),
+    q(b('u2'), edge, b('u0')),
+  ];
+  assert.equal(
+    areDatasetsIsomorphic(cycle6, cycle6Relabeled),
+    true,
+    'relabelled 6-cycle must be isomorphic',
+  );
+  assert.equal(
+    areDatasetsIsomorphic(cycle6, twoTriangles),
+    false,
+    '6-cycle and two disjoint 3-cycles have identical local signatures but are not isomorphic',
+  );
+
+  // 5) Search step budget throws diagnostically when exceeded.
+  assert.throws(
+    () => areDatasetsIsomorphic(cycle6, twoTriangles, { maxSteps: 1 }),
+    /exceeded search budget of 1 steps/,
+  );
+});

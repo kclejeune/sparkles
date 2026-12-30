@@ -11,8 +11,9 @@ import assert from 'node:assert/strict';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import test from 'node:test';
 import { gen, property, registerProfile } from '@anomaly/tear/pbt';
-import { propTest } from '@anomaly/tear/pbt/node';
+import { createNodePropTest } from '@anomaly/tear/pbt/node';
 import {
   ConflictError,
   Dataset,
@@ -21,6 +22,24 @@ import {
   SparklesError,
   factory,
 } from '../dist/index.js';
+
+// Capture `node:test`'s per-test AbortSignal so outer timeouts stop further trial work
+// and trigger resource cleanup promptly.
+let activeTestSignal = null;
+const propTest = createNodePropTest((name, optionsOrFn, maybeFn) => {
+  const opts = typeof optionsOrFn === 'function' ? undefined : optionsOrFn;
+  const fn = typeof optionsOrFn === 'function' ? optionsOrFn : maybeFn;
+  const wrapped = async (t) => {
+    const prev = activeTestSignal;
+    activeTestSignal = t.signal ?? null;
+    try {
+      return await fn();
+    } finally {
+      activeTestSignal = prev;
+    }
+  };
+  return opts === undefined ? test(name, wrapped) : test(name, opts, wrapped);
+});
 
 // A busy disk makes commits/backups/restores slower, which is no failure.
 registerProfile('disk', { slowCaseMs: null, totalGenerationTimeoutMs: null });
@@ -32,18 +51,72 @@ const BACKUP_NAMES = ['b1', 'b2', 'b3'];
 const SELECT = 'SELECT ?s ?p ?o { ?s ?p ?o }';
 const CONSTRUCT = 'CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }';
 
+const XSD_STRING = 'http://www.w3.org/2001/XMLSchema#string';
+const TRANSIENT_FS_CODES = new Set(['EBUSY', 'EPERM', 'ENOTEMPTY', 'EACCES']);
+
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 const timers = () => process.getActiveResourcesInfo().filter((kind) => kind === 'Timeout').length;
 
-async function settled(promise, what, ms = 30_000) {
+function abortReason(signal, what) {
+  return signal.reason ?? new assert.AssertionError({ message: `${what} cancelled` });
+}
+
+async function settled(promise, what, ms = 30_000, { signal = null, onLate = null } = {}) {
+  if (signal?.aborted) {
+    if (onLate) {
+      Promise.resolve(promise).then(
+        (val) => onLate(val),
+        () => {},
+      );
+    }
+    throw abortReason(signal, what);
+  }
   let timer;
+  let cancelled = false;
+  let onAbort;
+  const tracked = Promise.resolve(promise).then(
+    (val) => {
+      if (cancelled) {
+        onLate?.(val);
+        return undefined;
+      }
+      return val;
+    },
+    (err) => {
+      if (cancelled) return undefined;
+      throw err;
+    },
+  );
   const late = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new assert.AssertionError({ message: `${what} hangs` })), ms);
+    timer = setTimeout(() => {
+      cancelled = true;
+      reject(new assert.AssertionError({ message: `${what} hangs` }));
+    }, ms);
+    if (signal) {
+      onAbort = () => {
+        cancelled = true;
+        reject(abortReason(signal, what));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
   });
   try {
-    return await Promise.race([promise, late]);
+    return await Promise.race([tracked, late]);
   } finally {
     clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function rmWithRetry(dir, { attempts = 6, delayMs = 100 } = {}) {
+  for (let i = 0; i < attempts; i++) {
+    try {
+      await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      return;
+    } catch (err) {
+      if (i + 1 === attempts || !TRANSIENT_FS_CODES.has(err?.code)) throw err;
+      await new Promise((resolve) => setTimeout(resolve, delayMs * (i + 1)));
+    }
   }
 }
 
@@ -63,10 +136,46 @@ function quad(n) {
     factory.literal(objectValue(n)),
   );
 }
-function valueN(row) {
+function assertTermEquals(actual, expected, label) {
+  assert.ok(actual, `${label}: missing term`);
+  assert.equal(actual.termType, expected.termType, `${label}: termType mismatch`);
+  assert.equal(actual.value, expected.value, `${label}: value mismatch`);
+  if (expected.termType === 'Literal') {
+    assert.equal(actual.language, expected.language, `${label}: language mismatch`);
+    assert.equal(actual.direction ?? '', expected.direction ?? '', `${label}: direction mismatch`);
+    assert.ok(actual.datatype, `${label}: missing datatype`);
+    assert.equal(actual.datatype.termType, 'NamedNode', `${label}: datatype termType mismatch`);
+    assert.equal(actual.datatype.value, expected.datatype.value, `${label}: datatype mismatch`);
+  }
+  assert.ok(actual.equals(expected), `${label}: term.equals() mismatch`);
+}
+function assertRowMatchesQuad(row, expectedQuad, label) {
+  if (typeof row.get === 'function') {
+    assertTermEquals(row.get('s'), expectedQuad.subject, `${label} subject`);
+    assertTermEquals(row.get('p'), expectedQuad.predicate, `${label} predicate`);
+    assertTermEquals(row.get('o'), expectedQuad.object, `${label} object`);
+  } else {
+    assertTermEquals(row.subject, expectedQuad.subject, `${label} subject`);
+    assertTermEquals(row.predicate, expectedQuad.predicate, `${label} predicate`);
+    assertTermEquals(row.object, expectedQuad.object, `${label} object`);
+    assertTermEquals(row.graph, expectedQuad.graph, `${label} graph`);
+    assert.ok(row.equals(expectedQuad), `${label}: quad.equals() mismatch`);
+  }
+}
+function valueN(row, label = 'row') {
   const term = row.object ?? row.get('o');
-  assert.ok(term, 'expected bound object term');
-  return Number(term.value.split(':')[0]);
+  assert.ok(term, `${label}: expected bound object term`);
+  assert.equal(term.termType, 'Literal', `${label}: expected Literal object`);
+  assert.ok(term.datatype, `${label}: missing object datatype`);
+  assert.equal(term.datatype.value, XSD_STRING, `${label}: expected xsd:string datatype`);
+  const prefix = term.value.split(':')[0];
+  const n = Number(prefix);
+  assert.ok(
+    Number.isInteger(n) && n >= 0 && n < QUADS,
+    `${label}: unexpected quad index ${JSON.stringify(prefix)}`,
+  );
+  assertRowMatchesQuad(row, quad(n), label);
+  return n;
 }
 function sorted(set) {
   return [...set].sort((a, b) => a - b);
@@ -79,7 +188,7 @@ function sameSet(a, b) {
 async function readQuads(ds, options = {}) {
   const res = await ds.select(SELECT, options);
   const rows = await res.toArray();
-  return sorted(rows.map(valueN));
+  return sorted(rows.map((row, idx) => valueN(row, `readQuads[${idx}]`)));
 }
 
 const numberGen = gen.int({ min: 0, max: QUADS - 1 });
@@ -170,6 +279,66 @@ function threeWayQuadMerge(baseQuads, oursQuads, theirsQuads) {
   return out;
 }
 
+function cellId(n) {
+  return `${n % 4}:${Math.floor(n / 4) % 2}`;
+}
+
+function compareCells(a, b) {
+  return (
+    (a.graph ?? '').localeCompare(b.graph ?? '') ||
+    a.subject.localeCompare(b.subject) ||
+    (a.predicate ?? '').localeCompare(b.predicate ?? '')
+  );
+}
+
+/**
+ * Independent 3-way merge oracle matching `crates/sparkles-core/src/store/merge.rs`
+ * for unique-base histories (non-squash merges).
+ */
+function predictMerge(baseKey, srcKey, baseQuads, oursQuads, theirsQuads, scope) {
+  if (baseKey === srcKey) {
+    return { kind: 'upToDate' };
+  }
+  if (scope === 'predicate') {
+    const groups = new Map();
+    for (let n = 0; n < QUADS; n++) {
+      const b = baseQuads.has(n);
+      const o = oursQuads.has(n);
+      const t = theirsQuads.has(n);
+      if (o === b && t === b) continue;
+      const cid = cellId(n);
+      let entry = groups.get(cid);
+      if (!entry) {
+        entry = { ours: [], theirs: [] };
+        groups.set(cid, entry);
+      }
+      if (o !== b) entry.ours.push([n, o]);
+      if (t !== b) entry.theirs.push([n, t]);
+    }
+    const conflicts = [];
+    for (const [cid, { ours, theirs }] of groups) {
+      if (ours.length === 0 || theirs.length === 0) continue;
+      ours.sort((a, b) => a[0] - b[0]);
+      theirs.sort((a, b) => a[0] - b[0]);
+      const same =
+        ours.length === theirs.length &&
+        ours.every(([on, oa], idx) => on === theirs[idx][0] && oa === theirs[idx][1]);
+      if (!same) {
+        const [s, p] = cid.split(':');
+        conflicts.push({ graph: null, subject: `<urn:s${s}>`, predicate: `<urn:p${p}>` });
+      }
+    }
+    if (conflicts.length > 0) {
+      conflicts.sort(compareCells);
+      return { kind: 'conflict', cells: conflicts };
+    }
+  }
+  // Non-squash merges pass `force: true` in `merge.rs`, so once `base !== src` and no
+  // conflicts remain, the engine records a merge commit with a second parent even when
+  // the net quad delta is empty.
+  return { kind: 'merged', expected: threeWayQuadMerge(baseQuads, oursQuads, theirsQuads) };
+}
+
 class HistoryTrial {
   rootDir = null;
   storeDir = null;
@@ -178,13 +347,20 @@ class HistoryTrial {
   repo = null;
   mainDs = null;
   mainId = null;
+  signal = null;
+  stopped = false;
+  lateDisposals = [];
+  // Every live Dataset handle acquired during the trial (registered immediately on open).
+  acquiredHandles = new Set();
+  // branchId -> { branchId, seq } origin commit for normalizing inherited commits.
+  branchOrigins = new Map();
   // branchId -> { id, name, head: bigint, quads: Set<number>, snapshots: Map<name, { seq, quads }> }
   branches = new Map();
   // branchId -> Dataset[] (open handles for that branch; mainDs is handles.get(mainId)[0])
   handles = new Map();
-  // `${branchId}:${seq}` -> { branchId, seq, parents: string[], quads: Set<number> }
+  // Normalized `${branchId}:${seq}` -> { branchId, seq, parents: string[], quads: Set<number> }
   commits = new Map();
-  // backupName -> { mainId, branches: Map<name, { quads, snapshots: Map<name, Set<number>> }> }
+  // backupName -> { isBranch, sourceId, head, quads }
   backups = new Map();
   // Open streaming cursors
   cursors = [];
@@ -192,18 +368,90 @@ class HistoryTrial {
   retainedRows = [];
   events = new Set();
 
+  constructor(signal = null) {
+    this.signal = signal;
+  }
+
   seen(event) {
     this.events.add(event);
   }
 
+  checkActive() {
+    if (this.stopped) throw new assert.AssertionError({ message: 'trial already stopped' });
+    if (this.signal?.aborted) throw abortReason(this.signal, 'history trial');
+  }
+
+  trackLateDispose(label, disposeFn) {
+    return (value) => {
+      if (!value) return;
+      const p = Promise.resolve()
+        .then(() => disposeFn(value))
+        .catch((err) => {
+          console.error(`late disposal failed (${label}):`, err);
+        });
+      this.lateDisposals.push(p);
+    };
+  }
+
+  settled(promise, what, ms = 30_000, onLate = null) {
+    return settled(promise, what, ms, { signal: this.signal, onLate });
+  }
+
+  async acquireDataset(promise, what) {
+    const h = await this.settled(
+      promise,
+      what,
+      30_000,
+      this.trackLateDispose(what, (ds) => ds.close()),
+    );
+    this.acquiredHandles.add(h);
+    return h;
+  }
+
+  async acquireRepo(promise, what) {
+    const r = await this.settled(
+      promise,
+      what,
+      30_000,
+      this.trackLateDispose(what, (repo) => repo.close()),
+    );
+    this.repo = r;
+    return r;
+  }
+
+  async releaseDataset(h, what) {
+    this.acquiredHandles.delete(h);
+    await this.settled(h.close(), what, 30_000);
+  }
+
+  normalizeCommit(branchId, seq) {
+    let curId = branchId;
+    for (let i = 0; i < 1024; i++) {
+      const from = this.branchOrigins.get(curId);
+      if (from && seq <= from.seq) {
+        curId = from.branchId;
+      } else {
+        break;
+      }
+    }
+    return { branchId: curId, seq };
+  }
+
   commitKey(branchId, seq) {
-    return `${branchId}:${seq.toString()}`;
+    const norm = this.normalizeCommit(branchId, seq);
+    return `${norm.branchId}:${norm.seq.toString()}`;
   }
 
   recordCommit(branchId, seq, parents, quads) {
-    const key = this.commitKey(branchId, seq);
+    const norm = this.normalizeCommit(branchId, seq);
+    const key = `${norm.branchId}:${norm.seq.toString()}`;
     if (!this.commits.has(key)) {
-      this.commits.set(key, { branchId, seq, parents, quads: new Set(quads) });
+      this.commits.set(key, {
+        branchId: norm.branchId,
+        seq: norm.seq,
+        parents: [...new Set(parents)],
+        quads: new Set(quads),
+      });
     }
   }
 
@@ -226,9 +474,11 @@ class HistoryTrial {
   }
 
   async openStore() {
-    this.mainDs = await settled(Dataset.open(this.storeDir), 'Dataset.open');
-    const info = await this.mainDs.info();
-    const list = await this.mainDs.branches.list();
+    this.checkActive();
+    const mainDs = await this.acquireDataset(Dataset.open(this.storeDir), 'Dataset.open');
+    this.mainDs = mainDs;
+    const info = await this.settled(mainDs.info(), 'mainDs.info');
+    const list = await this.settled(mainDs.branches.list(), 'mainDs.branches.list');
     const mainInfo = list.find((b) => b.name === 'main');
     assert.ok(mainInfo, 'main branch must exist');
 
@@ -243,51 +493,58 @@ class HistoryTrial {
       });
       this.recordCommit(mainInfo.id, info.head.seq, [], new Set());
     }
-    this.handles.set(this.mainId, [this.mainDs]);
+    this.handles.set(this.mainId, [mainDs]);
 
-    // Reopen handles for every modeled non-main branch.
+    // Reopen handles for every modeled non-main branch, registering each immediately.
     for (const branch of this.branches.values()) {
       if (branch.id === this.mainId) continue;
-      const h = await settled(this.mainDs.branch(branch.name), `reopen branch ${branch.name}`);
+      this.checkActive();
+      const h = await this.acquireDataset(
+        mainDs.branch(branch.name),
+        `reopen branch ${branch.name}`,
+      );
       this.handles.set(branch.id, [h]);
     }
   }
 
   async closeAllHandles() {
-    for (const cursor of this.cursors) {
+    const errors = [];
+    const cursors = this.cursors;
+    this.cursors = [];
+    for (const cursor of cursors) {
       if (!cursor.closed) {
         cursor.closed = true;
-        await settled(cursor.result.close(), 'close cursor before store close');
+        try {
+          await settled(cursor.result.close(), 'close cursor before store close');
+        } catch (err) {
+          errors.push(err);
+        }
       }
     }
-    this.cursors = [];
 
-    const all = [];
+    const toClose = new Set(this.acquiredHandles);
     for (const list of this.handles.values()) {
-      for (const h of list) all.push(h);
+      for (const h of list) toClose.add(h);
     }
+    if (this.mainDs) toClose.add(this.mainDs);
+    this.acquiredHandles.clear();
     this.handles.clear();
     this.mainDs = null;
-    await settled(Promise.all(all.map((h) => h.close())), 'close all dataset handles');
+
+    const results = await Promise.allSettled(
+      [...toClose].map((h) => settled(h.close(), 'close dataset handle')),
+    );
+    for (const r of results) {
+      if (r.status === 'rejected') errors.push(r.reason);
+    }
+    return errors;
   }
 
-  /** Verify every retained cursor row still reads its exact captured terms. */
+  /** Verify every retained cursor row still reads its exact captured RDF terms. */
   verifyRetainedRows() {
-    for (const entry of this.retainedRows) {
-      const { row, kind, expectedN, expectedObj, expectedSubj } = entry;
-      if (kind === 'select') {
-        const s = row.get('s');
-        const p = row.get('p');
-        const o = row.get('o');
-        assert.ok(s && p && o, 'retained Bindings row lost a term');
-        assert.equal(s.value, expectedSubj, 'retained Bindings subject corrupted');
-        assert.equal(o.value, expectedObj, 'retained Bindings object corrupted');
-        assert.equal(valueN(row), expectedN);
-      } else {
-        assert.equal(row.subject.value, expectedSubj, 'retained Quad subject corrupted');
-        assert.equal(row.object.value, expectedObj, 'retained Quad object corrupted');
-        assert.equal(valueN(row), expectedN);
-      }
+    for (let i = 0; i < this.retainedRows.length; i++) {
+      const entry = this.retainedRows[i];
+      assertRowMatchesQuad(entry.row, entry.expectedQuad, `retainedRow[${i}](${entry.kind})`);
     }
   }
 
@@ -390,6 +647,7 @@ class HistoryTrial {
   }
 
   async step(a) {
+    this.checkActive();
     switch (a.op) {
       case 'writeValid': {
         const branch = this.pickBranch(a.branchIdx);
@@ -477,18 +735,23 @@ class HistoryTrial {
           baseQuads = new Set(snap.quads);
         }
 
-        const created = await settled(
+        const created = await this.settled(
           this.mainDs.branches.create(a.branchName, { from: source.name, at: atOpt }),
           'createBranch',
         );
         assert.equal(created.name, a.branchName);
-        const h1 = await settled(this.mainDs.branch(a.branchName), 'open new branch');
-        const handles = [h1];
+        this.branchOrigins.set(created.id, { branchId: source.id, seq: baseSeq });
+        const handles = [];
+        this.handles.set(created.id, handles);
+        const h1 = await this.acquireDataset(this.mainDs.branch(a.branchName), 'open new branch');
+        handles.push(h1);
         if (a.extraHandle) {
           // Multiple handles to the same branch.
-          handles.push(await settled(this.mainDs.branch(a.branchName), 'open alias branch handle'));
+          handles.push(
+            await this.acquireDataset(this.mainDs.branch(a.branchName), 'open alias branch handle'),
+          );
         }
-        const branchHead = (await h1.info()).head.seq;
+        const branchHead = (await this.settled(h1.info(), 'new branch info')).head.seq;
         const model = {
           id: created.id,
           name: a.branchName,
@@ -497,7 +760,6 @@ class HistoryTrial {
           snapshots: new Map(),
         };
         this.branches.set(created.id, model);
-        this.handles.set(created.id, handles);
         this.recordCommit(created.id, branchHead, [this.commitKey(source.id, baseSeq)], baseQuads);
         assert.deepEqual(await readQuads(h1), sorted(baseQuads));
         this.seen('createBranch');
@@ -528,12 +790,12 @@ class HistoryTrial {
 
         // Old name is gone; new name resolves; existing handles & fresh handle agree.
         await assert.rejects(this.mainDs.branches.get(oldName), NotFoundError);
-        const fresh = await settled(this.mainDs.branch(desired), 'open renamed branch');
+        const fresh = await this.acquireDataset(this.mainDs.branch(desired), 'open renamed branch');
         try {
           assert.deepEqual(await readQuads(fresh), sorted(target.quads));
           assert.deepEqual(await readQuads(this.handleFor(target.id)), sorted(target.quads));
         } finally {
-          await fresh.close();
+          await this.releaseDataset(fresh, 'close renamed branch');
         }
         this.seen('renameBranch');
         return;
@@ -552,8 +814,19 @@ class HistoryTrial {
         const srcKey = this.commitKey(source.id, source.head);
         const tgtKey = this.commitKey(target.id, target.head);
         const lcas = findLcas(this.commits, tgtKey, srcKey);
+        const prediction =
+          lcas.length === 1
+            ? predictMerge(
+                lcas[0],
+                srcKey,
+                this.commits.get(lcas[0]).quads,
+                tgtBefore,
+                srcBefore,
+                a.mergeScope,
+              )
+            : null;
 
-        const result = await settled(
+        const result = await this.settled(
           this.mainDs.branches.merge(source.name, target.name, { scope: a.mergeScope }),
           `merge(${source.name}->${target.name}, ${a.mergeScope})`,
         );
@@ -561,10 +834,41 @@ class HistoryTrial {
         const targetHandle = this.handleFor(target.id);
         const sourceHandle = this.handleFor(source.id);
         const afterTargetQuads = new Set(await readQuads(targetHandle));
-        const afterTargetHead = (await targetHandle.info()).head.seq;
+        const afterTargetHead = (await this.settled(targetHandle.info(), 'target info after merge'))
+          .head.seq;
 
         // Source branch must never be mutated by merging into target.
         assert.deepEqual(await readQuads(sourceHandle), sorted(srcBefore), 'merge mutated source');
+
+        if (prediction) {
+          if (prediction.kind === 'upToDate') {
+            assert.equal(result.upToDate, true, 'expected upToDate merge');
+            assert.equal(result.merged, false, 'upToDate merge must not set merged');
+          } else if (prediction.kind === 'conflict') {
+            assert.equal(result.merged, false, 'expected conflicting merge');
+            assert.ok(!result.upToDate, 'conflicting merge must not report upToDate');
+            assert.ok(result.conflicts, 'conflicting merge must return conflict report');
+            assert.equal(
+              Number(result.conflicts.conflicts),
+              prediction.cells.length,
+              'conflict count mismatch',
+            );
+            const gotCells = result.conflicts.cells
+              .map((c) => ({ graph: c.graph, subject: c.subject, predicate: c.predicate }))
+              .sort(compareCells);
+            assert.deepEqual(gotCells, prediction.cells, 'conflicting cells mismatch');
+          } else {
+            assert.equal(result.merged, true, `expected merged outcome (${a.mergeScope})`);
+            assert.ok(!result.upToDate, 'merged outcome must not report upToDate');
+            assert.ok(!result.conflicts, 'merged outcome must not report conflicts');
+            assert.ok(afterTargetHead > tgtHeadBefore, 'merge commit must advance target head');
+            assert.deepEqual(
+              sorted(afterTargetQuads),
+              sorted(prediction.expected),
+              `3-way merge mismatch (${a.mergeScope})`,
+            );
+          }
+        }
 
         if (result.upToDate) {
           assert.equal(result.merged, false);
@@ -585,15 +889,6 @@ class HistoryTrial {
         } else {
           assert.equal(result.merged, true);
           assert.ok(afterTargetHead > tgtHeadBefore, 'merge commit must advance target head');
-          if (lcas.length === 1) {
-            const baseNode = this.commits.get(lcas[0]);
-            const expected = threeWayQuadMerge(baseNode.quads, tgtBefore, srcBefore);
-            assert.deepEqual(
-              sorted(afterTargetQuads),
-              sorted(expected),
-              `3-way merge mismatch (${a.mergeScope})`,
-            );
-          }
           target.head = afterTargetHead;
           target.quads = afterTargetQuads;
           this.recordCommit(target.id, target.head, [tgtKey, srcKey], target.quads);
@@ -663,8 +958,11 @@ class HistoryTrial {
         const chosenName = names[a.targetIdx % names.length];
         const expected = this.backups.get(chosenName);
         const freshDir = join(this.rootDir, `restored-${++this.restoreSeq}`);
-        const report = await settled(this.repo.restoreToDir(chosenName, freshDir), 'restoreToDir');
-        const restored = await settled(Dataset.open(freshDir), 'open restored dataset');
+        const report = await this.settled(
+          this.repo.restoreToDir(chosenName, freshDir),
+          'restoreToDir',
+        );
+        const restored = await this.acquireDataset(Dataset.open(freshDir), 'open restored dataset');
         try {
           assert.equal(restored.id, report.datasetId, 'restored datasetId mismatch');
           if (expected.isBranch) {
@@ -701,7 +999,7 @@ class HistoryTrial {
           assert.equal(await restored.add(probe), true);
           assert.equal(await this.mainDs.has(probe), false, 'restored write leaked to live store');
         } finally {
-          await settled(restored.close(), 'close restored dataset');
+          await this.releaseDataset(restored, 'close restored dataset');
         }
         this.seen('restore');
         return;
@@ -792,22 +1090,63 @@ class HistoryTrial {
       return;
     }
     const row = step.value;
-    const n = valueN(row);
+    const n = valueN(row, `cursor(${cursor.kind})`);
     assert.ok(cursor.expected.has(n), `cursor returned row ${n} outside its snapshot`);
     assert.ok(!cursor.seen.has(n), `cursor returned duplicate row ${n}`);
     cursor.seen.add(n);
 
     // Retain the raw Bindings/Quad row across subsequent batches, writes, closes & reopens.
     const expectedQuad = quad(n);
+    assertRowMatchesQuad(row, expectedQuad, `cursor(${cursor.kind}) initial`);
     this.retainedRows.push({
       row,
       kind: cursor.kind,
-      expectedN: n,
-      expectedSubj: expectedQuad.subject.value,
-      expectedObj: expectedQuad.object.value,
+      expectedQuad,
     });
     this.seen('retainedRow');
   }
+}
+
+async function cleanupTrial(trial, onUnhandled) {
+  trial.stopped = true;
+  const errors = [];
+  try {
+    try {
+      errors.push(...(await trial.closeAllHandles()));
+    } catch (err) {
+      errors.push(err);
+    }
+    if (trial.repo) {
+      const repo = trial.repo;
+      trial.repo = null;
+      try {
+        await settled(repo.close(), 'Repository.close');
+      } catch (err) {
+        errors.push(err);
+      }
+    }
+    if (trial.lateDisposals.length > 0) {
+      const disposals = trial.lateDisposals;
+      trial.lateDisposals = [];
+      await Promise.allSettled(
+        disposals.map((p) => settled(p, 'late resource disposal', 5_000).catch(() => {})),
+      );
+    }
+    if (trial.rootDir) {
+      const dir = trial.rootDir;
+      trial.rootDir = null;
+      try {
+        await rmWithRetry(dir);
+      } catch (err) {
+        errors.push(err);
+      }
+    }
+    await turn();
+    await turn();
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+  return errors;
 }
 
 propTest(
@@ -826,26 +1165,35 @@ propTest(
     process.on('unhandledRejection', onUnhandled);
     const beforeTimers = timers();
 
-    const trial = new HistoryTrial();
-    trial.rootDir = await realpath(await mkdtemp(join(tmpdir(), 'sparkles-history-')));
-    trial.storeDir = join(trial.rootDir, 'store');
-    trial.repoDir = join(trial.rootDir, 'repo');
+    const trial = new HistoryTrial(activeTestSignal);
+    let bodyError = null;
+    let cleanupErrors = [];
 
     try {
-      trial.repo = await settled(
+      const createdDir = await mkdtemp(join(tmpdir(), 'sparkles-history-'));
+      trial.rootDir = createdDir;
+      trial.rootDir = await realpath(createdDir);
+      trial.storeDir = join(trial.rootDir, 'store');
+      trial.repoDir = join(trial.rootDir, 'repo');
+
+      await trial.acquireRepo(
         Repository.open({ name: 'hist-repo', type: 'fs', path: trial.repoDir }),
         'Repository.open',
       );
       await trial.openStore();
 
       for (const action of actions) {
+        trial.checkActive();
         await trial.step(action);
       }
 
       // Final full verification: drain any remaining open cursors, verify all branches,
       // snapshots, retained rows, and one final close + reopen cycle.
       for (const cursor of trial.cursors) {
-        while (!cursor.closed) await trial.pullOne(cursor);
+        while (!cursor.closed) {
+          trial.checkActive();
+          await trial.pullOne(cursor);
+        }
       }
       await trial.verifyAllBranches();
       for (const branch of trial.branches.values()) {
@@ -860,15 +1208,18 @@ propTest(
         await trial.verifyBranchSnapshots(branch);
       }
       trial.verifyRetainedRows();
+    } catch (err) {
+      bodyError = err;
+      throw err;
     } finally {
-      await trial.closeAllHandles();
-      if (trial.repo) await settled(trial.repo.close(), 'Repository.close');
-      await rm(trial.rootDir, { recursive: true, force: true });
-      await turn();
-      await turn();
-      process.off('unhandledRejection', onUnhandled);
+      cleanupErrors = await cleanupTrial(trial, onUnhandled);
+      if (bodyError && cleanupErrors.length > 0) {
+        for (const err of cleanupErrors) console.error('trial cleanup error:', err);
+      }
     }
 
+    if (cleanupErrors.length === 1) throw cleanupErrors[0];
+    if (cleanupErrors.length > 1) throw new AggregateError(cleanupErrors, 'trial cleanup failed');
     assert.deepEqual(unhandled, [], 'unhandled rejection');
     assert.equal(timers(), beforeTimers, 'leaked timer');
     for (const event of trial.events) cx.collect(event);
@@ -881,3 +1232,176 @@ propTest(
     .cover('closeAndReopen', 30)
     .cover('retainedRow', 30),
 );
+
+test('branch merge oracle regression covers clean merges, conflicts, up-to-date merges and inherited normalization', async (t) => {
+  const unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on('unhandledRejection', onUnhandled);
+  const beforeTimers = timers();
+
+  const trial = new HistoryTrial(t.signal);
+  let bodyError = null;
+  let cleanupErrors = [];
+
+  try {
+    const createdDir = await mkdtemp(join(tmpdir(), 'sparkles-merge-reg-'));
+    trial.rootDir = createdDir;
+    trial.rootDir = await realpath(createdDir);
+    trial.storeDir = join(trial.rootDir, 'store');
+    trial.repoDir = join(trial.rootDir, 'repo');
+
+    await trial.openStore();
+    // Seed base quad 0 on main and snapshot it as `s1`.
+    await trial.step({
+      op: 'writeValid',
+      branchIdx: 0,
+      targetIdx: 0,
+      writeKind: 'addAll',
+      ns: [0],
+      n: 0,
+    });
+    await trial.step({ op: 'createSnapshot', branchIdx: 0, snapName: 's1' });
+    // Advance main with quad 1 (different cell) and quad 2 (different cell).
+    await trial.step({
+      op: 'writeValid',
+      branchIdx: 0,
+      targetIdx: 0,
+      writeKind: 'addAll',
+      ns: [1, 2],
+      n: 1,
+    });
+
+    // Branch `dev` from historical snapshot `s1` (inherited commit normalization!).
+    await trial.step({
+      op: 'createBranch',
+      branchIdx: 0,
+      targetIdx: 0,
+      branchName: 'dev',
+      useHistorical: true,
+      extraHandle: false,
+    });
+    // Merging `dev` (still at main's `s1`) into `main` must be predicted as upToDate.
+    const mainBranch = trial.branches.get(trial.mainId);
+    const devBranch = trial.branchList().find((b) => b.name === 'dev');
+    assert.ok(devBranch);
+    assert.equal(
+      trial.commitKey(devBranch.id, devBranch.head),
+      trial.commitKey(mainBranch.id, mainBranch.snapshots.get('s1').seq),
+      'inherited branch head must normalize to upstream snapshot commit',
+    );
+    await trial.step({
+      op: 'mergeBranch',
+      branchIdx: trial.branchList().indexOf(devBranch),
+      targetIdx: 0,
+      mergeScope: 'predicate',
+    });
+    assert.ok(trial.events.has('merge:upToDate'));
+
+    // Edit same cell `(urn:s0, urn:p1)` with variant pair `(4, 12)` to trigger a genuine conflict.
+    await trial.step({
+      op: 'writeValid',
+      branchIdx: trial.branchList().indexOf(mainBranch),
+      targetIdx: 0,
+      writeKind: 'addAll',
+      ns: [4],
+      n: 4,
+    });
+    await trial.step({
+      op: 'writeValid',
+      branchIdx: trial.branchList().indexOf(devBranch),
+      targetIdx: 0,
+      writeKind: 'addAll',
+      ns: [12],
+      n: 12,
+    });
+
+    // Predicate-scope merge must predict and match the exact conflicting cell `<urn:s0>, <urn:p1>`.
+    const srcKey = trial.commitKey(devBranch.id, devBranch.head);
+    const tgtKey = trial.commitKey(mainBranch.id, mainBranch.head);
+    const lcas = findLcas(trial.commits, tgtKey, srcKey);
+    assert.equal(lcas.length, 1);
+    const conflictPred = predictMerge(
+      lcas[0],
+      srcKey,
+      trial.commits.get(lcas[0]).quads,
+      mainBranch.quads,
+      devBranch.quads,
+      'predicate',
+    );
+    assert.equal(conflictPred.kind, 'conflict');
+    assert.deepEqual(conflictPred.cells, [
+      { graph: null, subject: '<urn:s0>', predicate: '<urn:p1>' },
+    ]);
+    await trial.step({
+      op: 'mergeBranch',
+      branchIdx: trial.branchList().indexOf(devBranch),
+      targetIdx: 0,
+      mergeScope: 'predicate',
+    });
+
+    // Quad-scope merge of the same branches resolves cleanly with both variants 4 and 12.
+    await trial.step({
+      op: 'mergeBranch',
+      branchIdx: trial.branchList().indexOf(devBranch),
+      targetIdx: 0,
+      mergeScope: 'quad',
+    });
+    assert.ok(mainBranch.quads.has(4) && mainBranch.quads.has(12));
+
+    // Equal non-ancestor edits on both sides (non-squash predicate merge records merge commit).
+    await trial.step({
+      op: 'createBranch',
+      branchIdx: trial.branchList().indexOf(mainBranch),
+      targetIdx: 0,
+      branchName: 'alt',
+      useHistorical: false,
+      extraHandle: false,
+    });
+    const altBranch = trial.branchList().find((b) => b.name === 'alt');
+    assert.ok(altBranch);
+    await trial.step({
+      op: 'writeValid',
+      branchIdx: trial.branchList().indexOf(mainBranch),
+      targetIdx: 0,
+      writeKind: 'addAll',
+      ns: [5],
+      n: 5,
+    });
+    await trial.step({
+      op: 'writeValid',
+      branchIdx: trial.branchList().indexOf(altBranch),
+      targetIdx: 0,
+      writeKind: 'addAll',
+      ns: [5],
+      n: 5,
+    });
+    const altIdx = trial.branchList().indexOf(altBranch);
+    const mainIdx = trial.branchList().indexOf(mainBranch);
+    const targetOffset =
+      (mainIdx - altIdx - 1 + trial.branchList().length) % trial.branchList().length;
+    await trial.step({
+      op: 'mergeBranch',
+      branchIdx: altIdx,
+      targetIdx: targetOffset,
+      mergeScope: 'predicate',
+    });
+
+    assert.ok(trial.events.has('merge:upToDate'));
+    assert.ok(trial.events.has('merge:conflict'));
+    assert.ok(trial.events.has('merge:merged'));
+  } catch (err) {
+    bodyError = err;
+    throw err;
+  } finally {
+    cleanupErrors = await cleanupTrial(trial, onUnhandled);
+    if (bodyError && cleanupErrors.length > 0) {
+      for (const err of cleanupErrors) console.error('regression cleanup error:', err);
+    }
+  }
+
+  if (cleanupErrors.length === 1) throw cleanupErrors[0];
+  if (cleanupErrors.length > 1)
+    throw new AggregateError(cleanupErrors, 'regression cleanup failed');
+  assert.deepEqual(unhandled, [], 'unhandled rejection');
+  assert.equal(timers(), beforeTimers, 'leaked timer');
+});

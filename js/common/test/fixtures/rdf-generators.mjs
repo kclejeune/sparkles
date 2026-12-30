@@ -467,6 +467,12 @@ export function chunkedStream(
   let index = 0;
   let cancels = 0;
   let pulls = 0;
+  let isStalled = false;
+  let resolveStalled;
+  let releaseStall;
+  const stalled = new Promise((resolve) => {
+    resolveStalled = resolve;
+  });
   const body = new ReadableStream(
     {
       async pull(controller) {
@@ -479,19 +485,28 @@ export function chunkedStream(
         if (index < chunks.length) {
           controller.enqueue(chunks[index++]);
         } else if (hangAfter) {
-          await new Promise(() => {});
+          isStalled = true;
+          resolveStalled();
+          await new Promise((resolve) => {
+            releaseStall = resolve;
+          });
         } else {
           controller.close();
         }
       },
       cancel() {
         cancels++;
+        releaseStall?.();
       },
     },
     { highWaterMark: 0 },
   );
   return {
     body,
+    stalled,
+    get isStalled() {
+      return isStalled;
+    },
     get cancels() {
       return cancels;
     },
@@ -563,7 +578,7 @@ function signatureOf(quad, targetBlank) {
  * isomorphism (supporting named graphs, blank-node graphs, directional literals, and
  * nested RDF-star triple terms).
  */
-export function areDatasetsIsomorphic(leftQuads, rightQuads) {
+export function areDatasetsIsomorphic(leftQuads, rightQuads, { maxSteps = 50_000 } = {}) {
   const left = dedupeQuads(leftQuads);
   const right = dedupeQuads(rightQuads);
   if (left.length !== right.length) return false;
@@ -589,7 +604,12 @@ export function areDatasetsIsomorphic(leftQuads, rightQuads) {
 
   const leftBlanks = new Set();
   const rightBlanks = new Set();
-  for (const q of leftBlankQuads) collectBlanks(q, leftBlanks);
+  const leftQuadBlanks = leftBlankQuads.map((q) => {
+    const s = new Set();
+    collectBlanks(q, s);
+    for (const b of s) leftBlanks.add(b);
+    return [...s];
+  });
   for (const q of rightBlankQuads) collectBlanks(q, rightBlanks);
   if (leftBlanks.size !== rightBlanks.size) return false;
 
@@ -622,8 +642,15 @@ export function areDatasetsIsomorphic(leftQuads, rightQuads) {
   const rightKeySet = new Set(rightBlankQuads.map((q) => termKey(q)));
   const mapping = new Map();
   const used = new Set();
+  let steps = 0;
 
   function search(idx) {
+    if (++steps > maxSteps) {
+      throw new Error(
+        `areDatasetsIsomorphic exceeded search budget of ${maxSteps} steps ` +
+          `(${leftBlanks.size} blank nodes, ${leftBlankQuads.length} blank quads)`,
+      );
+    }
     if (idx === candidates.length) {
       for (const q of leftBlankQuads) {
         if (!rightKeySet.has(termKey(q, mapping))) return false;
@@ -637,9 +664,8 @@ export function areDatasetsIsomorphic(leftQuads, rightQuads) {
       used.add(rightName);
       // Prune early when any quad's blanks are all assigned.
       let ok = true;
-      for (const q of leftBlankQuads) {
-        const blanks = new Set();
-        collectBlanks(q, blanks);
+      for (let i = 0; i < leftBlankQuads.length; i++) {
+        const blanks = leftQuadBlanks[i];
         let complete = true;
         for (const b of blanks) {
           if (!mapping.has(b)) {
@@ -647,7 +673,7 @@ export function areDatasetsIsomorphic(leftQuads, rightQuads) {
             break;
           }
         }
-        if (complete && !rightKeySet.has(termKey(q, mapping))) {
+        if (complete && !rightKeySet.has(termKey(leftBlankQuads[i], mapping))) {
           ok = false;
           break;
         }

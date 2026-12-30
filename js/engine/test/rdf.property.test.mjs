@@ -303,7 +303,7 @@ propTest(
       process.on('unhandledRejection', onUnhandled);
       const beforeTimers = timers();
 
-      try {
+      async function runFault() {
         cx.collect(cfg.fault);
         if (cfg.fault === 'truncatedNq' || cfg.fault === 'badUtf8') {
           const doc = formatNQuadsDoc(quads, { mode: 'standard', trailingNewline: false });
@@ -474,6 +474,10 @@ propTest(
           ),
           'serializeProducerError',
         );
+      }
+
+      try {
+        await runFault();
       } finally {
         await turn();
         await turn();
