@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.1.0-rc.1] - 2026-12-29
+
 ### Readable values, memory and proofs
 
 - The web UI shows literals for reading, with digit groups, dates in words, and chips for

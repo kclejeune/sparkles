@@ -73,18 +73,25 @@ def check_tag(registry, tag, root=ROOT):
     return canonical[1:]
 
 
+def pypi_version(version):
+    """Map SemVer X.Y.Z-rc.N to PEP 440 X.Y.ZrcN as emitted by maturin."""
+    return re.sub(r"-rc\.([1-9]\d*)$", r"rc\1", version)
+
+
 def python_metadata(data, version):
+    py_version = pypi_version(version)
     metadata = BytesParser().parsebytes(data)
     require(
-        metadata["Name"] == "sparkles-db" and metadata["Version"] == version,
+        metadata["Name"] == "sparkles-db" and metadata["Version"] == py_version,
         "Python distribution metadata mismatch",
     )
 
 
 def check_sdist(path, version):
-    root = f"sparkles_db-{version}/"
+    py_version = pypi_version(version)
+    root = f"sparkles_db-{py_version}/"
     with tarfile.open(path, "r:gz") as archive:
-        python_metadata(archive.extractfile(root + "PKG-INFO").read(), version)
+        python_metadata(archive.extractfile(root + "PKG-INFO").read(), py_version)
         for member in (
             "sparkles-py/Cargo.toml",
             "sparkles-py/Cargo.lock",
@@ -97,7 +104,8 @@ def check_sdist(path, version):
 
 
 def wheel_platform(path, version):
-    prefix = f"sparkles_db-{version}-cp310-abi3-"
+    py_version = pypi_version(version)
+    prefix = f"sparkles_db-{py_version}-cp310-abi3-"
     require(path.name.startswith(prefix) and path.suffix == ".whl", f"invalid wheel {path}")
     tags = path.name[len(prefix) : -4].split(".")
     supported = {"win_amd64", "win_arm64"}
@@ -107,7 +115,7 @@ def wheel_platform(path, version):
     matches = supported.intersection(tags)
     require(len(matches) == 1 and len(tags) == 1, f"unexpected wheel platform {tags}")
     with zipfile.ZipFile(path) as wheel:
-        python_metadata(wheel.read(f"sparkles_db-{version}.dist-info/METADATA"), version)
+        python_metadata(wheel.read(f"sparkles_db-{py_version}.dist-info/METADATA"), py_version)
         for name in ("py.typed", "aio.pyi", "_sparkles.pyi"):
             wheel.getinfo("sparkles/" + name)
         extension = ".pyd" if tags[0].startswith("win_") else ".so"
@@ -198,7 +206,7 @@ def collect(registry, source, out, version):
     else:
         for path in sorted(source.glob("*/*")):
             if registry == "pypi":
-                if path.name == f"sparkles_db-{version}.tar.gz":
+                if path.name == f"sparkles_db-{pypi_version(version)}.tar.gz":
                     key = "sdist"
                     check_sdist(path, version)
                 else:
@@ -239,7 +247,7 @@ def remote(url, *, binary=False):
 def missing(registry, dist, version):
     files = {p.name: p for p in dist.iterdir() if p.name != "SHA256SUMS"}
     if registry == "pypi":
-        record = remote(f"https://pypi.org/pypi/sparkles-db/{version}/json")
+        record = remote(f"https://pypi.org/pypi/sparkles-db/{pypi_version(version)}/json")
         for entry in record["urls"] if record is not None else []:
             name = entry["filename"]
             require(

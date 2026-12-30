@@ -25,6 +25,7 @@ import package_publish as pub
 sys.path.pop(0)
 
 VERSION = pub.workspace_version()
+PYPI_VERSION = pub.pypi_version(VERSION)
 
 
 def tar(path, files):
@@ -57,7 +58,8 @@ class Packages(unittest.TestCase):
         pub.collect(registry, self.source, self.dist, VERSION)
         pub.check_manifest(self.dist)
 
-    def python(self):
+    def python(self, version=VERSION):
+        py_version = pub.pypi_version(version)
         for os_tag in (
             "win_arm64",
             "win_amd64",
@@ -68,19 +70,19 @@ class Packages(unittest.TestCase):
             "musllinux_1_2_x86_64",
             "musllinux_1_2_aarch64",
         ):
-            wheel = self.build / f"sparkles_db-{VERSION}-cp310-abi3-{os_tag}.whl"
+            wheel = self.build / f"sparkles_db-{py_version}-cp310-abi3-{os_tag}.whl"
             with zipfile.ZipFile(wheel, "w") as z:
                 z.writestr(
-                    f"sparkles_db-{VERSION}.dist-info/METADATA", f"Name: sparkles-db\nVersion: {VERSION}\n"
+                    f"sparkles_db-{py_version}.dist-info/METADATA", f"Name: sparkles-db\nVersion: {py_version}\n"
                 )
                 for entry in ("py.typed", "_sparkles.pyi", "aio.pyi"):
                     z.writestr("sparkles/" + entry, b"stub")
                 ext = ".pyd" if os_tag.startswith("win_") else ".abi3.so"
                 z.writestr("sparkles/_sparkles" + ext, b"native")
         tar(
-            self.build / f"sparkles_db-{VERSION}.tar.gz",
+            self.build / f"sparkles_db-{py_version}.tar.gz",
             {
-                f"sparkles_db-{VERSION}/" + path: b"source"
+                f"sparkles_db-{py_version}/" + path: b"source"
                 for path in (
                     "sparkles-py/Cargo.toml",
                     "sparkles-py/Cargo.lock",
@@ -89,7 +91,7 @@ class Packages(unittest.TestCase):
                     "vendor/oxrdfxml/Cargo.toml",
                 )
             }
-            | {f"sparkles_db-{VERSION}/PKG-INFO": f"Name: sparkles-db\nVersion: {VERSION}\n".encode()},
+            | {f"sparkles_db-{py_version}/PKG-INFO": f"Name: sparkles-db\nVersion: {py_version}\n".encode()},
         )
 
     def test_python_matrix_duplicates_and_manifest(self):
@@ -112,10 +114,22 @@ class Packages(unittest.TestCase):
             pub.check_manifest(self.dist)
 
     def test_source_metadata_rejects_a_relabelled_version(self):
-        path = self.build / f"sparkles_db-{VERSION}.tar.gz"
-        tar(path, {f"sparkles_db-{VERSION}/PKG-INFO": b"Name: sparkles-db\nVersion: 99.0.1\n"})
+        path = self.build / f"sparkles_db-{PYPI_VERSION}.tar.gz"
+        tar(path, {f"sparkles_db-{PYPI_VERSION}/PKG-INFO": b"Name: sparkles-db\nVersion: 99.0.1\n"})
         with self.assertRaisesRegex(ValueError, "metadata"):
             self.collect("pypi")
+
+    def test_pypi_version_maps_rc_to_pep440(self):
+        self.assertEqual(pub.pypi_version("0.1.0"), "0.1.0")
+        self.assertEqual(pub.pypi_version("0.1.0-rc.1"), "0.1.0rc1")
+        self.assertEqual(pub.pypi_version("0.1.0-rc.12"), "0.1.0rc12")
+        self.python("0.1.0-rc.1")
+        pub.collect("pypi", self.source, self.dist, "0.1.0-rc.1")
+        pub.check_manifest(self.dist)
+        with patch.object(pub, "remote", return_value=None) as remote:
+            pending = pub.missing("pypi", self.dist, "0.1.0-rc.1")
+        self.assertEqual(len(pending), 9)
+        remote.assert_called_once_with("https://pypi.org/pypi/sparkles-db/0.1.0rc1/json")
 
     def test_python_resume_and_conflict(self):
         self.python()
@@ -139,17 +153,20 @@ class Packages(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "conflict"):
                     pub.missing("pypi", self.dist, VERSION)
 
-    def npm(self):
+    def npm(self, version=VERSION):
         for name in pub.NPM:
             pkg = name.split("/")[1]
             directory = "engine/npm/" + pkg[7:] if pkg.startswith("engine-") else pkg
-            manifest = (ROOT / "js" / directory / "package.json").read_text().replace("workspace:*", VERSION)
+            manifest = (ROOT / "js" / directory / "package.json").read_text()
+            data = json.loads(manifest)
+            data["version"] = version
+            manifest = json.dumps(data).replace("workspace:*", version)
             files = {"package/package.json": manifest.encode()}
             if pkg.startswith("engine-"):
-                files["package/" + json.loads(manifest)["main"]] = b"native"
+                files["package/" + data["main"]] = b"native"
             else:
                 files.update({"package/dist/index.js": b"js", "package/dist/index.d.ts": b"types"})
-            tar(self.build / f"sparkles-db-{pkg}-{VERSION}.tgz", files)
+            tar(self.build / f"sparkles-db-{pkg}-{version}.tgz", files)
 
     def test_npm_missing_target_and_empty_addon(self):
         self.npm()
@@ -192,20 +209,24 @@ class Packages(unittest.TestCase):
                     native_jar(path, [platform])
 
     def test_npm_backfill_preserves_latest_and_uses_provenance(self):
-        self.npm()
-        paths = sorted(self.build.glob("*.tgz"))[:2]
-        with patch.object(pub.subprocess, "run") as run:
-            with patch.object(pub, "remote", side_effect=[None, {"version": "bad"}]):
-                with self.assertRaisesRegex(ValueError, "latest"):
-                    pub.publish_npm(paths, VERSION)
-                run.assert_not_called()
-            with patch.object(pub, "remote", side_effect=[None, {"version": "999.0.0"}]):
-                pub.publish_npm(paths, VERSION)
-            for call, tag in zip(run.call_args_list, ["latest", "release-" + VERSION], strict=True):
-                args = call.args[0]
-                self.assertEqual(args[args.index("--tag") + 1], tag)
-                self.assertIn("--provenance", args)
-                self.assertIn("--ignore-scripts", args)
+        for candidate, expected in (("0.1.0", ["latest", "release-0.1.0"]), ("0.1.0-rc.1", ["release-0.1.0-rc.1", "release-0.1.0-rc.1"])):
+            with self.subTest(version=candidate):
+                for existing in self.build.glob("*.tgz"):
+                    existing.unlink()
+                self.npm(candidate)
+                paths = sorted(self.build.glob("*.tgz"))[:2]
+                with patch.object(pub.subprocess, "run") as run:
+                    with patch.object(pub, "remote", side_effect=[None, {"version": "bad"}]):
+                        with self.assertRaisesRegex(ValueError, "latest"):
+                            pub.publish_npm(paths, candidate)
+                        run.assert_not_called()
+                    with patch.object(pub, "remote", side_effect=[None, {"version": "999.0.0"}]):
+                        pub.publish_npm(paths, candidate)
+                    for call, tag in zip(run.call_args_list, expected, strict=True):
+                        args = call.args[0]
+                        self.assertEqual(args[args.index("--tag") + 1], tag)
+                        self.assertIn("--provenance", args)
+                        self.assertIn("--ignore-scripts", args)
 
     def test_maven_checks_each_classifier_against_bundle(self):
         self.maven()
