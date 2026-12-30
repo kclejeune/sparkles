@@ -227,7 +227,7 @@ supplies its environment and explicitly opts peers into publication.
 
 Require a valid display name, a badge from the same enumeration and a unique
 ordered list of declared remote names. Reject collisions with the display
-name, local paths, loopback peers and insecure publication. With no web object,
+name, local paths, loopback peers, same-origin peers and insecure publication. With no web object,
 show only the current origin and omit an unknown badge. Never infer production
 or local status from a hostname.
 
@@ -242,6 +242,30 @@ credential references or session hints.
 Operators must treat peer names and URLs as visible to every admitted UI user.
 Pin the list to the request's config generation. A bad ConfigMap reload keeps
 the previous list. A missing or forbidden endpoint leaves the current UI usable.
+
+Multi-backend web and Kubernetes peers require distinct origins using separate
+hostnames, subdomains or ports. The workbench currently builds with a fixed
+`/ui` base path in `ui/vite.config.ts` and issues root-relative API requests,
+while the server sets host-wide session cookies at `Path=/`. Over HTTPS the
+session cookie carries the `__Host-` prefix, which browsers restrict to
+`Path=/`, so same-host path-prefixed peers would share session cookies, CSRF
+state, storage keys and root-relative API paths.
+
+Validation of `web.publish` rejects duplicate normalized origins among
+published peers and rejects any peer sharing `server.public_url` when
+configured. When that setting is absent, `GET /api/v1/server/instances` omits
+any peer whose normalized scheme, host and port match the resolved request
+origin and records a configuration diagnostic.
+
+A path-prefixed deployment such as `https://qa.example.org/graphs` is supported
+only when it owns a distinct origin and serves its assets, API requests,
+redirects and navigation links under that base path rather than from the host
+root. Supporting multiple independent browser deployments behind path prefixes
+on one origin requires a separate future change that replaces the static base
+and root-relative API paths with runtime base-path resolution. That change must
+also scope browser storage keys by deployment prefix and replace host-prefixed
+cookies with deployment-scoped names and paths covering session, CSRF and OIDC
+cookies.
 
 Both shells use the same keyboard-accessible top bar switcher and text badges.
 Show the destination origin and path before leaving, repeat the badge on write
@@ -367,6 +391,14 @@ Use `@desktop/desktop` for the unnamed workspace.
 sparkles query --server @desktop/desk --dataset main 'ASK {}'
 ```
 
+A `@desktop/NAME` request authenticates solely with the short-lived capability
+token issued over its authenticated IPC channel for that session and
+generation. It ignores `SPARKLES_TOKEN`, any other ambient credential
+environment variables and all saved CLI logins, including a saved login keyed
+by the same loopback origin and port. If the IPC capability handshake fails,
+refuse the request without falling back to environment variables, saved
+credentials or an unauthenticated request.
+
 The overlay cannot replace a static entry, default, path or credential. Refuse
 malformed or unknown versions and ignore stale entries during normal use.
 An explicit expired request fails without opening a store. Revoke access and
@@ -393,9 +425,12 @@ Keep the normalized deployment base including its path as the
 login key under a Sparkles service identifier. Two names for the same base
 share a login. A changed URL never inherits the previous token. Preserve
 explicit login, token verification, expiry, principal, token id and saved
-default semantics. For ordinary CLI requests a nonempty `SPARKLES_TOKEN`
-still wins. Saved-login operations ignore it. Never persist the environment
-override or forward it from Desktop.
+default semantics. For ordinary remote CLI requests a nonempty `SPARKLES_TOKEN`
+still wins. Saved-login operations and `@desktop/NAME` session requests ignore
+`SPARKLES_TOKEN` and other ambient credential environment variables. A
+`@desktop/NAME` request also ignores saved CLI logins and sends only its
+IPC-negotiated capability token. Never persist the environment override or
+forward it from Desktop.
 
 Write secrets first to macOS Keychain, Linux Secret Service or Windows
 Credential Manager. On an unavailable provider, including a headless host
@@ -470,16 +505,36 @@ Never follow catalog references outside the managed tree.
    revoke session access, drain the listener and workers, flush and wait for
    catalog release outside the registry mutex. Take the offline catalog lock
    and the config edit lock as appropriate. Revalidate the plan under lock.
-   A changed target, failed drain, timeout or competing owner stops the action
-   before deletion and requires a fresh preview.
-4. For a wipe, retain the root and its locked `catalog.lock`. Move only the
-   verified entries into a private same-filesystem quarantine using directory
-   handles without following links. Record a synced version 1 recovery manifest
-   before moving anything. Block all participating openers while it exists.
-   Before the durable commit marker, roll back moves on failure. After it,
-   finish cleanup from the manifest and never restore a partially deleted tree.
-   Use the same recovery rule for multi-file reset edits. Reject unknown
-   versions or mismatched identities and leave evidence for manual recovery.
+   For a wipe, also acquire and hold verified per-dataset `sparkles.lock`
+   leases matching `lock_candidate` and `LockedDeleteDir` in
+   `crates/sparkles/src/catalog/delete.rs` for every dataset directory and
+   staged entry before recording the manifest or moving files. Check each
+   directory's identity before creating `sparkles.lock`, take a non-blocking
+   exclusive lock on that file, verify the locked handle still names that
+   entry without following links, and recheck the identity under the lease. A
+   missing identity is permitted only for a staged directory whose removal has
+   already begun. Direct `--store` writers lock only `sparkles.lock` without
+   taking `catalog.lock`, so a busy or unverified dataset lock refuses the
+   wipe cleanly before any manifest write, move or deletion. A changed target,
+   failed drain, timeout or competing owner stops the action before deletion
+   and requires a fresh preview.
+4. For a wipe, retain the root and its locked `catalog.lock` while keeping
+   each dataset's `LockedDeleteDir` lease paired with its verified directory
+   handle through quarantine, deletion and recovery. Move only the verified
+   entries into a private same-filesystem quarantine using directory handles
+   without following links. Verify each dataset lock and call
+   `Store::pin_before_root_move` before moving or deleting its directory. On
+   platforms that forbid renaming or removing a directory while a child handle
+   is open, drop the dataset lock immediately before the rename and reacquire
+   and verify it at the new name before committing or removing data. Remove
+   `sparkles.lock` last after clearing the rest of the dataset directory.
+   Record a synced version 1 recovery manifest before moving anything. Block
+   all participating openers while it exists. Before the durable commit marker,
+   roll back moves on failure while holding verified dataset locks. After it,
+   finish cleanup from the manifest under verified dataset locks and never
+   restore a partially deleted tree. Use the same recovery rule for multi-file
+   reset edits. Reject unknown versions or mismatched identities and leave
+   evidence for manual recovery.
 5. Release locks after cleanup and reopen through normal startup with fresh
    capabilities. Report failures and remaining paths. Never claim a clean
    restart while cleanup is pending. Wiping local files makes no guarantee
@@ -559,10 +614,16 @@ In `ui/src`, update `routes/+layout.svelte`, `lib/components/TopBar.svelte`,
 Test the same config directly and through
 `deploy/helm/sparkles/templates/configmap.yaml` with `deploy/test-parity.py`.
 Extend `cli_watch_config.rs` and `crates/sparkles-openapi/tests/spec_parity.rs`.
-Run `mise run ui:test` and `mise run ui:e2e` against two origins with identical
-dataset names. Verify peer filtering, reload rollback, prefix retention, dirty
-edits, keyboard selection, badge visibility, independent login and no request
-or credential leakage to the previous origin.
+Run `mise run ui:test` and `mise run ui:e2e` against two distinct origins with
+identical dataset names, including at least one deployment mounted behind a
+non-root path prefix such as `/graphs`. Verify rejection of same-origin
+path-prefixed peers in `web.publish` and omission when `server.public_url` is
+unset. Verify peer filtering, reload rollback, prefix retention, prefixed
+static assets, API requests, client navigation, login return paths, dirty
+edits, keyboard selection, badge visibility and independent login and logout
+session cookie isolation. Assert that signing in or out on one origin never
+grants or clears a session on the other and sends no request or credential to
+the previous origin.
 
 ### Phase 4. Credentials and launch
 
@@ -592,24 +653,34 @@ existing lock error in `crates/sparkles/src/catalog/mod.rs`.
 
 Run competing processes against one catalog. Check opt-in, revocation,
 simultaneous windows, stale overlays, PID and port reuse, a forged owner,
-crash recovery and a real serving process with its own login. Verify one
-writer throughout. A CLI session cannot save files, reset, wipe or change
-server policy.
+crash recovery and a real serving process with its own login. Run a
+`@desktop/NAME` request while both a nonempty `SPARKLES_TOKEN` and a saved CLI
+login for the same loopback origin are present, and assert that only the
+IPC-negotiated capability token is sent. Verify that a failed IPC capability
+handshake refuses the request without falling back to ambient environment
+variables or saved credentials. Verify one writer throughout. A CLI session
+cannot save files, reset, wipe or change server policy.
 
 ### Phase 6. Local recovery
 
 Build on Phase 5. Add Desktop's `reset.rs` and the workbench component
 `ui/src/lib/components/DangerZone.svelte`. Connect them through `main.rs`,
 `workspace.rs`, `closing.rs` and `server.rs`. Implement the recovery check
-at catalog open in `crates/sparkles/src/catalog/mod.rs` and use the filesystem
-guards in `crates/sparkles/src/catalog/delete_fs.rs`.
+at catalog open in `crates/sparkles/src/catalog/mod.rs`, reusing the verified
+dataset-lock helpers in `crates/sparkles/src/catalog/delete.rs` and the
+filesystem guards in `crates/sparkles/src/catalog/delete_fs.rs`.
 
 Use disposable roots with sentinel files in adjacent workspaces, backups and
 external mounts. Test both cancellation steps, invalid text, plan replay,
-a swapped link, a second owner, a stalled drain and a crash at every move
-and commit boundary. Assert that reset retains all triples and wipe retains
-configuration and leaves one empty main dataset. Direct requests from remote,
-browser and CLI sessions must fail before any filesystem mutation.
+a swapped link, a second catalog owner, a competing direct `--store` opener
+holding `sparkles.lock` on a dataset inside the managed catalog, a busy staged
+entry during recovery, a stalled drain and a crash at every move and commit
+boundary. Assert that the competing direct `--store` opener causes wipe to
+refuse before creating a recovery manifest, moving entries or deleting data,
+and that recovery refuses a busy staged entry without removing its contents.
+Assert that reset retains all triples and wipe retains configuration and
+leaves one empty main dataset. Direct requests from remote, browser and CLI
+sessions must fail before any filesystem mutation.
 
 ## Provenance
 
