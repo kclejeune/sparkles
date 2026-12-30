@@ -166,6 +166,11 @@ and the CLI import named offline packs into `defaults.prefixes` or a dataset's
 prefixes, with optional explicit registry refresh, while respecting
 `server.locked` and `pinned`.
 
+[Model catalog and billing reconciliation](specs/C38-model-catalog-and-billing/README.md)
+adds an offline-first bundled catalog and lock-aware settings picker in v0.1.1
+under item 536, followed by explicit `models.dev` sync, provider discovery,
+per-attempt tiered pricing and billing reconciliation in later releases.
+
 Application and security platforms in Wave G also include the OpenTelemetry,
 eBPF, audit and SBOM threat correlation graph (`1825`,
 [C37](specs/C37-otel-threat-correlation-graph/README.md)) and the self-hosted

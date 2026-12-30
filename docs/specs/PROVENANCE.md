@@ -478,6 +478,10 @@ Read the [design provenance](C36-cdc-and-external-index-sync/SPEC.md#provenance)
 
 Read the [design provenance](C37-otel-threat-correlation-graph/SPEC.md#provenance).
 
+## Model catalog and billing reconciliation
+
+Read the [design provenance](C38-model-catalog-and-billing/SPEC.md#provenance).
+
 ## Self-hosted Nix binary cache (`nimbus`) all-Sparkles backend
 
 Read the [design provenance](A02-nimbus-binary-cache-backend/SPEC.md#provenance).
