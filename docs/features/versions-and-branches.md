@@ -10,7 +10,9 @@ To inspect commits, diff graphs, and merge conflicts in the browser, start `spar
 
 ## Commits and snapshots
 
-Each dataset maintains a monotonic commit sequence (`1, 2, 3, ...`) with timestamps, net quad counts, optional commit messages, and chained SHA-256 digests. Graph Store reads return commit ETags so clients can send `If-Match` for optimistic concurrency control (HTTP 412 on mismatch), and updates accept a dry-run preview that checks write guards and quotas without advancing head.
+Each dataset maintains a monotonic commit sequence (`1, 2, 3, ...`) with timestamps, net quad counts, optional commit messages, and chained SHA-256 digests.
+
+Graph Store reads return commit ETags for `If-Match` optimistic concurrency control (HTTP 412 on mismatch). Updates accept a dry-run preview that checks write guards and quotas without advancing head.
 
 ```http
 POST /{dataset}/update
@@ -64,7 +66,9 @@ Writable servers run history upkeep every minute to drop expired pins, create sc
 
 ## Branches and merges
 
-A branch is a named, writable line of commits forked from any readable commit of another branch. Every dataset starts with `main`. Forking copies no index files: its first generation links directly to the parent base generation and replays only the parent log up to the fork point, building its own index only when compacted. Each branch maintains independent commits, snapshots, write guards, and branch-scoped blank-node IDs.
+A branch is a named, writable line of commits forked from any readable commit of another branch, starting from `main`. Each branch maintains independent commits, snapshots, write guards, and branch-scoped blank-node IDs.
+
+Forking copies no index files: its first generation links directly to the parent base generation and replays only the parent log up to the fork point, building its own index only when compacted.
 
 ```mermaid
 flowchart TD
@@ -136,7 +140,9 @@ POST /api/v1/datasets/{dataset}/git-sync/remotes/{remote}/sync
 
 ### Diffs, history queries, and change feeds
 
-Compare any two readable commits (including across branches) as signed N-Quads, JSON, or RDF Patch, or query quad-level history over the compaction-safe change log. Downstream consumers stream commits from the change feed as JSON or RDF Patch using long polling (up to 60 seconds) or Server-Sent Events with `Last-Event-ID` resume. Inside SPARQL, `SERVICE hist:changes` queries quad and RDF 1.2 reifier history under the caller's grants, and the SPARQL diff route compares query answers across two states.
+Compare any two readable commits (including across branches) as signed N-Quads, JSON, or RDF Patch, or query quad-level history over the compaction-safe change log. Downstream consumers stream commits from the change feed as JSON or RDF Patch via long polling (up to 60 seconds) or Server-Sent Events with `Last-Event-ID` resume.
+
+Inside SPARQL, `SERVICE hist:changes` queries quad and RDF 1.2 reifier history under caller grants, and the SPARQL diff route compares query answers across two states.
 
 ![Single-commit diff graph showing additions in green and removals as dashed ghosts](../images/diff-graph.png)
 
@@ -151,7 +157,9 @@ sparkles dataset archive export --store ./catalog --at snapshot:v1 --output cata
 sparkles dataset archive import --input catalog-v1.spkx --to ./sandbox
 ```
 
-For Git-backed review pipelines, `branch git export` serializes snapshots into deterministic per-graph Turtle or N-Quads files with dataset-wide RDFC-1.0 canonical blank nodes, and `branch git import` (or server Git sync webhooks) imports Git refs onto `git/<remote>/<ref>` tracking branches. Map each dataset to its own repository root with `--git-sync-dataset-root` for tenant isolation, because a shared root exposes every repository beneath it to all datasets.
+For Git-backed review pipelines, `branch git export` serializes snapshots into deterministic per-graph Turtle or N-Quads files with dataset-wide RDFC-1.0 canonical blank nodes. Running `branch git import` or server Git sync webhooks imports Git refs onto `git/<remote>/<ref>` tracking branches.
+
+Map each dataset to its own repository root with `--git-sync-dataset-root` for tenant isolation, because a shared root exposes every repository beneath it to all datasets.
 
 ## Tradeoffs and limits
 

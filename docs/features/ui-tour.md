@@ -17,7 +17,11 @@ The layout adapts from a desktop sidebar to a tablet icon rail and a phone navig
 
 The **Display** menu in the top bar groups entity name rendering (labels, prefixed names, and full IRIs), **Raw RDF**, theme selection, interface density, language preferences, and the keyboard shortcuts dialog while preserving full IRIs on copy.
 
-Values are shown for reading by default. Strings appear without quotes, numbers of five or more digits have digit groups, dates and durations are written in words, and booleans, languages and other datatypes appear as small chips. A value that its datatype does not allow keeps its written form and names the datatype. Hovering over a value shows its exact RDF syntax, and copying always yields that syntax. **Raw RDF** in the **Display** menu switches every value to RDF 1.2 syntax with datatypes and full IRIs. The browser saves the choice, and switching keeps the results, sort order, column widths and scroll position.
+Values display in human-readable form by default, with exact RDF syntax available on hover or copy:
+
+- **Readable formatting:** strings hide quotes, five-digit or larger numbers use digit groups, dates and durations render in words, and booleans, languages, and other datatypes appear as small chips. Ill-typed literals keep their written form and name the datatype.
+- **Hover and copy:** hovering shows exact RDF syntax, and copying always yields that syntax.
+- **Raw RDF toggle:** **Raw RDF** in the **Display** menu switches every value to RDF 1.2 syntax with datatypes and full IRIs. The browser saves the choice while keeping current results, sort order, column widths, and scroll position.
 
 ![Unified Display menu opened over the dataset overview tabs showing entity name rendering, Raw RDF, theme, and density controls](../images/display-menu.png)
 

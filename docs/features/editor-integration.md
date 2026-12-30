@@ -4,7 +4,7 @@ description: Live diagnostics, formatting, quick fixes, and prefix completion in
 
 # Editor integration and LSP
 
-Sparkles integrates with editors through its built-in stdio language server (`sparkles tools lsp`) or standalone formatter (`sparkles tools fmt`). Both tools support SPARQL, Turtle, TriG, N-Triples, N-Quads, JSON-LD, and SHACL Compact Syntax, require the `sparkles` binary on `PATH` (compiled with the default fmt feature), and read the nearest `.sparklesfmt.toml`.
+Sparkles integrates with editors through its built-in stdio language server (`sparkles tools lsp`) or standalone formatter (`sparkles tools fmt`). Both tools support SPARQL, Turtle, TriG, N-Triples, N-Quads, JSON-LD, and SHACL Compact Syntax. They require the `sparkles` binary on `PATH` (built with the default fmt feature) and read the nearest `.sparklesfmt.toml`.
 
 | Mode | Capabilities | Target editors |
 |---|---|---|
@@ -15,9 +15,9 @@ Sparkles integrates with editors through its built-in stdio language server (`sp
 
 The language server speaks LSP over standard input and output (`--stdio` is accepted as a no-op). It detects file syntax from the editor language ID, file extension, or buffer contents, and re-reads `.sparklesfmt.toml` on each request.
 
-- **Minimal-edit formatting:** full-document formatting emits one minimal edit covering changed lines, preserving undo history, folds, and marks; already formatted buffers emit no edit.
-- **Live diagnostics:** syntax errors and formatter warnings publish on open and edit, alongside linter diagnostics (unused prefixes, cartesian products, and embedded SHACL SPARQL checks) respecting `[lint]` severities.
-- **Quick fixes:** code actions and `source.fixAll.sparkles` remove unused prefixes, fix language-tag casing, and strip redundant string datatypes; individual actions insert missing declarations for known prefixes.
+- **Minimal-edit formatting:** emits one minimal edit covering changed lines, preserving undo history, folds, and marks; already formatted buffers emit no edit.
+- **Live diagnostics:** publishes syntax errors, formatter warnings, and linter checks (unused prefixes, cartesian products, and embedded SHACL SPARQL) on open and edit, honoring `[lint]` severities.
+- **Quick fixes:** removes unused prefixes, fixes language-tag casing, and strips redundant string datatypes via code actions or `source.fixAll.sparkles`; individual actions add missing declarations for known prefixes.
 - **Encoding and line endings:** negotiates UTF-16 (default) or UTF-8 positions, accepts all line endings, and writes `\n`.
 
 ## Prefix completion
@@ -36,7 +36,9 @@ server = "https://sparkles.example.org"
 dataset = "production"
 ```
 
-When `[lsp]` is configured, the server fetches remote prefixes once per server and dataset in the background using `SPARKLES_TOKEN` or saved credentials. Plain HTTP is refused outside loopback addresses, and without `[lsp]` the language server makes no network calls. Config lookup stops at the nearest `.sparklesfmt.toml` (falling back to `~/.sparklesfmt.toml`) without merging parent files.
+When `[lsp]` is set, the server fetches remote prefixes once per server and dataset in the background using `SPARKLES_TOKEN` or saved credentials. Plain HTTP is refused outside loopback addresses, and the language server makes no network calls without `[lsp]`.
+
+Config lookup stops at the nearest `.sparklesfmt.toml`, falling back to `~/.sparklesfmt.toml`, without merging parent files.
 
 ## LSP editor setup
 

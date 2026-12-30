@@ -4,9 +4,9 @@ description: Cited PROV-O agent memory without an LLM, review inboxes, Markdown/
 
 # Agent memory, GraphRAG, and ingestion
 
-Unstructured transcripts and documents lose provenance the moment facts are copied into prompts or flat vector chunks. Sparkles stores cited agent facts in per-source graphs with RDF 1.2 PROV-O reifiers, ingests documents into span-verified claims, and summarizes Leiden graph communities for global and local Ask.
+Unstructured transcripts and documents lose provenance when facts are copied into prompts or flat vector chunks. Sparkles stores cited agent facts in per-source graphs with RDF 1.2 PROV-O reifiers, ingests documents into span-verified claims, and summarizes Leiden graph communities for global and local Ask.
 
-To inspect cited facts, supersession timelines, and span-verified passages in the browser without a model or API key, start a server and open `/ui/datasets?demo=ops-demo` or `/ui/datasets?demo=docqa-demo`.
+Start a server and open `/ui/datasets?demo=ops-demo` or `/ui/datasets?demo=docqa-demo` to inspect cited facts, supersession timelines, and span-verified passages without a model or API key.
 
 ## Cited agent memory
 
@@ -48,17 +48,25 @@ The same operations run natively over MCP (`memory` profile) and embedded librar
 
 ### Review inboxes and sync
 
-Dataset memory configuration isolates unreviewed assertions from `reviewedOnly` Ask queries and surfaces pending items in `/ui/memory` and `/api/v1/datasets/{ds}/memory/inbox` for promotion, rejection, relinking, or edits. Consolidation promotes corroborated facts and flags conflicts, retention prunes reviewed graphs, and recall decays older facts by recency.
+Dataset memory settings exclude unreviewed assertions from `reviewedOnly` Ask queries. Pending items appear in `/ui/memory` and `/api/v1/datasets/{ds}/memory/inbox` for promotion, rejection, relinking, or editing. Consolidation promotes corroborated facts and flags conflicts, retention prunes reviewed graphs, and recall weights newer facts higher by recency.
 
-The Memory views show each fact as a card with its predicate in words, its value, its confidence, author, source and time, and whether it is **active**, **disputed**, **superseded** or **retracted**. **Inspect RDF & provenance** opens the RDF 1.2 reifier behind a fact, the source it was derived from, and the intervals in which it held in the world and in the store. The Turtle is written from the recall result, so properties that recall does not return are missing from it. A source or quotation that recall shortened is left out with a comment, and a fact with a shortened term has no RDF to copy. Facts that point at the resource stand on their own cards, marked **incoming**, and each one shows its own subject.
+Memory views render recalled facts as structured cards:
+
+- **Fact cards:** display the predicate in words, value, confidence, author, source, time, and status (**active**, **disputed**, **superseded**, or **retracted**).
+- **Incoming facts:** place facts pointing at the current resource on separate cards marked **incoming**, each showing its own subject.
+- **Inspect RDF & provenance:** opens the RDF 1.2 reifier, derived source, and valid-time and store-time intervals. Because the Turtle comes from the recall payload, omitted properties are absent, shortened sources or quotations appear as comments, and facts with shortened terms omit copyable RDF.
 
 ### Entity matches
 
-**Entity matches** on `/ui/memory` lists the possible matches that wait for a decision under a [matching policy](../API.md#evidence-identities), deferred ones included. **Show decided** adds the accepted and rejected ones. Each card marks the entity that the proposal prefers as **proposed**, lists the other names as aliases, compares the entities attribute by attribute, and counts the shared attributes that agree. The count compares values without regard to case or language and is not a probability. **Accept match**, **Reject match** and **Defer** decide that one proposal. Accepted matches form clusters, so the representative of a cluster can be an entity that another match prefers, and entities whose match was rejected stay joined while other accepted matches connect them. A decision names the commit, policy version and record digest that the reviewer saw, and a later decision supersedes it without editing it. **Underlying RDF links & evidence** shows the proposal and any `owl:sameAs` or `skos:exactMatch` statement that already links the entities. Accepting a match never asserts `owl:sameAs`.
+**Entity matches** on `/ui/memory` lists open and deferred match proposals under a [matching policy](../API.md#evidence-identities). **Show decided** includes accepted and rejected proposals, and **Load more** pages past the first 50.
 
-Listing the matching policies needs `admin` on the dataset. **Load more** reads the matches after the first 50. The review always reads the head of the branch. When the Memory page shows an earlier commit, the view says so and records no decision.
+- **Comparison cards:** mark the preferred entity as **proposed**, list other names as aliases, compare attributes side by side, and count agreeing shared attributes. The count ignores case and language and is not a probability.
+- **Decisions and clusters:** **Accept match**, **Reject match**, and **Defer** act on one proposal. Accepted matches form clusters, so another accepted match can pick a cluster's representative or keep rejected entities connected. Each decision records the commit, policy version, and record digest, and later decisions supersede earlier ones without editing history.
+- **Underlying RDF links & evidence:** shows the proposal alongside any existing `owl:sameAs` or `skos:exactMatch` statements. Accepting a match never asserts `owl:sameAs`.
 
-For local developer workflows, `ai memory import` and `ai memory sync` synchronize Claude Code, Codex, Gemini CLI, Cursor, and Copilot files with redacted episodes into a store.
+Listing matching policies requires `admin` access on the dataset. Reviews always read the branch head; when the Memory page displays an earlier commit, the view says so and records no decision.
+
+For local developer workflows, `ai memory import` and `ai memory sync` import Claude Code, Codex, Gemini CLI, Cursor, and Copilot files with redacted episodes into a store.
 
 ![Explore Memory tab showing cited facts, review status, quotes, and supersession timeline](../images/memory-facts.png)
 
@@ -80,7 +88,16 @@ curl -X POST http://localhost:3030/api/v1/datasets/docs/ai/ingestions \
   -F 'title=Billing Failover Runbook'
 ```
 
-Document conversion runs in an address-space-limited Linux child process, followed by server-side PII and secret redaction (`redact` by default, or `refuse` / `off`) before storage or any model call. The `extract` model role verifies quoted spans, links entities, and writes proposals onto a review branch; spreadsheets generate draft CSVW mappings.
+Document conversion runs in an address-space-limited Linux child process. Server-side redaction (`redact` by default, or `refuse` and `off`) strips PII and secrets before storage or model calls. The `extract` model role verifies quoted spans, links entities, and writes proposals onto a review branch, while spreadsheets generate draft CSVW mappings.
+
+```mermaid
+flowchart LR
+    upload["Upload file"] --> convert["Sandboxed convert"]
+    convert --> redact["PII and secret redaction"]
+    redact --> extract["Extract and verify spans"]
+    extract --> review["Review branch"]
+    review -->|"approve"| main["Target branch"]
+```
 
 ## GraphRAG community reports
 
@@ -101,9 +118,9 @@ curl -X POST http://localhost:3030/api/v1/datasets/docs/ai/graphrag/build \
   -d '{}'
 ```
 
-In `auto` Ask mode, thematic and cross-community questions route to global map-reduce over community reports, while exact lookups and aggregations stay on local SPARQL. Builds respect daily and per-build token budgets and refresh changed communities incrementally when auto-refresh is enabled.
+In `auto` Ask mode, thematic and cross-community questions route to global map-reduce over community reports, while exact lookups and aggregations stay on local SPARQL. Builds honor daily and per-build token budgets and refresh changed communities incrementally when auto-refresh is enabled.
 
-A dataset can define multiple named report configurations (`?config=NAME`) for audiences with separate access grants, projections, and report graphs while sharing one daily token budget.
+A dataset can hold multiple named report configurations (`?config=NAME`) for audiences with separate grants, projections, and report graphs while sharing one daily token budget.
 
 ![Communities tab treemap sized by members and coloured by report status](../images/communities-map.png)
 
@@ -118,7 +135,8 @@ POST /api/v1/datasets/{ds}/claims/withdraw
 POST /api/v1/datasets/{ds}/temporal/select
 ```
 
-Evidence mode locks six managed graph roles (sources, proposals, decisions, supports, identities, and projections) so direct writes return HTTP 409 and changes go only through authenticated proposals, policy reviews, and withdrawals. Valid-time mode records half-open validity intervals alongside server-stamped availability timestamps, serving bounded temporal projections through `/temporal/select`, browser History controls, and embedded `project_validity` handles.
+- **Evidence mode:** locks six managed graph roles (sources, proposals, decisions, supports, identities, and projections) so direct writes return HTTP 409. Changes enter only through authenticated proposals, policy reviews, and withdrawals.
+- **Valid-time mode:** records half-open validity intervals alongside server-stamped availability timestamps. Bounded temporal projections serve through `/temporal/select`, browser History controls, and embedded `project_validity` handles.
 
 ## Tradeoffs and limits
 

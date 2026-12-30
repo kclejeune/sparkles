@@ -20,7 +20,7 @@ sparkles load --create --store ./catalog dataset.nq.zst
 
 Sparkles inspects input size and active write guards to route small writes through the transactional delta and large imports through a parallel bulk generation build. Bulk builds verify temporary runs and quad counts before atomically swapping `CURRENT`, leaving the previous head untouched if loading fails.
 
-On Forge (12 GiB memory cap), `sparkles load` ingests 10.5M synthetic triples in 3.67 s versus 9.35 s for QLever, and loads 1.24B DBpedia lines in 480 s at 6,059 MiB peak RSS versus 1,674 s for QLever ([loading results](../benchmarks/loading/RESULTS.md#bulk-loading)).
+On an Intel Core i5-13500 workstation (12 GiB memory cap), `sparkles load` ingests 10.5M synthetic triples in 3.67 s versus 9.35 s for QLever. It loads 1.24B DBpedia lines in 480 s at 6,059 MiB peak RSS versus 1,674 s for QLever ([loading results](../benchmarks/loading/RESULTS.md#bulk-loading)).
 
 On a running server, stream files into a dataset through the upload or Graph Store routes:
 
@@ -36,13 +36,9 @@ New persistent datasets default to the `partitioned` index layout (Format 6) wit
 
 Import tabular files and structured documents without writing custom ETL scripts. Sparkles supports CSV and TSV (default keys, W3C CSVW metadata, and Tarql) alongside R2RML, RML-Core, and YARRRML mappings over CSV, JSON, Parquet, and SQLite inputs.
 
-RML and YARRRML function maps construct directional literals with
-`urn:x-sparkles:fn:STRLANGDIR`. Its arguments give the text, language tag
-and direction, either `ltr` or `rtl`.
+RML and YARRRML function maps construct directional literals with `urn:x-sparkles:fn:STRLANGDIR`, taking the text, language tag, and direction (`ltr` or `rtl`).
 
-In the same namespace, `LANGDIR` returns the direction or an empty string
-for a literal without one. The predicates `hasLANG` and `hasLANGDIR` test
-for a language tag and a direction, respectively.
+In the same namespace, `LANGDIR` returns the direction or an empty string for a literal without one, while `hasLANG` and `hasLANGDIR` test for a language tag and a direction.
 
 Preview an offline mapping before writing quads, or execute a stored mapping on a running server:
 
@@ -78,7 +74,7 @@ PUT  /api/v1/datasets/{dataset}/settings/quota
 POST /api/v1/datasets/{dataset}/clone
 ```
 
-Storage quotas are enforced before commit and count live WAL, delta vocabulary, annotation, change-log, and sealed-index bytes across a dataset and all of its branches. `sparkles dataset verify` runs read-only against one directory (`--store`) or an entire server data root (`--data-dir`), verifying index checksums, vocabulary consistency, WAL framing, and derived indexes.
+Storage quotas enforce before commit, counting live WAL, delta vocabulary, annotation, change-log, and sealed-index bytes across a dataset and all branches. Offline verification (`sparkles dataset verify`) checks index checksums, vocabulary consistency, WAL framing, and derived indexes read-only on one directory (`--store`) or a full server data root (`--data-dir`).
 
 ## Tradeoffs and limits
 

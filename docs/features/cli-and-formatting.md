@@ -8,7 +8,7 @@ One `sparkles` binary runs the server, queries local or remote datasets, convert
 
 ## Local vs. remote datasets
 
-Dataset subcommands target a local directory (`--store`), a stopped catalog, or a running HTTP server (`--server`). Local writes hold an exclusive `sparkles.lock` on the directory, so live datasets served by `sparkles serve` are queried and updated over HTTP.
+Dataset subcommands target a local directory (`--store`), a stopped catalog, or a running HTTP server (`--server`). Local writes hold an exclusive `sparkles.lock`, so live datasets served by `sparkles serve` accept queries and updates over HTTP.
 
 Load a local file, run a query, and preview an update without committing:
 
@@ -45,7 +45,7 @@ sparkles tools fmt --sort data.nq
 sparkles tools fmt --canonicalize data.nq
 ```
 
-Sorting and canonicalization run as separate modes because `--canonicalize` produces RDFC-1.0 canonical N-Quads, overrides `--sort`, and strips comments. Store shared project formatting and prefix defaults in `.sparklesfmt.toml` at the repository root, and ignore generated files in `.sparklesfmtignore`.
+Sorting and canonicalization run as separate modes. Passing `--canonicalize` emits RDFC-1.0 canonical N-Quads, overrides `--sort`, and strips comments. Store shared project formatting and prefix defaults in `.sparklesfmt.toml` at the repository root, and exclude generated files in `.sparklesfmtignore`.
 
 In CI, fail builds when files need formatting and print a unified diff:
 
@@ -55,14 +55,14 @@ sparkles tools fmt --check --diff queries/ shapes/
 
 ## Semantic linting
 
-The linter inspects SPARQL queries, updates, RDF graphs, and SHACL shapes (including SPARQL embedded inside SHACL query predicates) for common bugs such as unused or undefined prefixes, misspelled variables, cartesian products, and redundant datatypes.
+The linter checks SPARQL queries, updates, RDF graphs, and SHACL shapes, including SPARQL embedded in SHACL query predicates. It flags unused or undefined prefixes, misspelled variables, cartesian products, and redundant datatypes.
 
 ```sh
 sparkles tools lint --fix queries/ shapes/
 sparkles tools lint --strict --format json queries/ shapes/
 ```
 
-Safe automated rewrites run when `--fix` is passed, while `--strict` promotes warnings to build-failing errors. Individual rule severities can be overridden per project in the `[lint]` section of `.sparklesfmt.toml`.
+Safe automated rewrites run with `--fix`, and `--strict` promotes warnings to build-failing errors. Override individual rule severities per project in the `[lint]` section of `.sparklesfmt.toml`.
 
 ## Completions, man pages, and OpenAPI
 

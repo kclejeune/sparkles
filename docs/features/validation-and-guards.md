@@ -74,7 +74,9 @@ Add `dryRun=true` on SPARQL Updates, Graph Store writes, uploads, or patches to 
 
 ### Quality timelines and Explore overlays
 
-Every validated commit records which violations were introduced and resolved. The dataset Quality card plots violation counts over commit history and links each active finding to its introducing commit, while `/api/v1/datasets/{ds}/validation/backfill` validates older commits retroactively. In Explore, the validation overlay badges violating nodes and lets curators preview fixes before committing.
+Every validated commit records which violations were introduced and resolved. The dataset Quality card plots violation counts over commit history and links each finding to its introducing commit, while `/api/v1/datasets/{ds}/validation/backfill` validates older commits retroactively.
+
+In Explore, the validation overlay badges violating nodes and lets curators preview fixes before committing.
 
 ![Explore showing SHACL violation badges, severity legend, and guarded fix preview](../images/validation-overlay.png)
 
@@ -97,7 +99,12 @@ PUT /api/v1/datasets/{ds}/branches/{name}/gate
 GET /api/v1/datasets/{ds}/branches/{name}/gate/runs
 ```
 
-A gate suite combines pinned or inline SHACL shapes, ShEx schemas, SPARQL checks, query lint checks (`chk:LintCheck`), and two OWL checks: `chk:UnsatisfiableClassesCheck` catches newly unsatisfiable classes, and `chk:ConservativityCheck` reports any subsumption, unsatisfiable class, or individual type over the target vocabulary that a merge adds or removes. Merge previews evaluate the suite before publication and record a receipt marked stale if inputs move.
+A gate suite combines pinned or inline SHACL shapes, ShEx schemas, SPARQL checks, query lint checks (`chk:LintCheck`), and two OWL checks:
+
+- **`chk:UnsatisfiableClassesCheck`:** catches newly unsatisfiable classes.
+- **`chk:ConservativityCheck`:** reports any subsumption, unsatisfiable class, or individual type over the target vocabulary that a merge adds or removes.
+
+Merge previews evaluate the suite before publication and record a receipt marked stale if inputs move.
 
 ## Schema discovery
 

@@ -45,13 +45,17 @@ Frame saves support axiom-level merge, live presence badges, SSE updates, and en
 
 ### SKOS thesaurus editor
 
-The **Thesaurus** workspace edits polyhierarchical concept schemes, collections, and SKOS-XL labels on session branches. Drag and drop concepts to reparent them atomically (`Ctrl` or `Alt` adds a second broader concept) with automatic cycle rejection and a two-sided preview. Tabs cover **Labels**, **Relations**, **Members**, **Notes**, and **Validation** against SKOS Reference SHACL shapes, with one-click installation as a write guard.
+The **Thesaurus** workspace edits polyhierarchical concept schemes, collections, and SKOS-XL labels on session branches. Drag and drop concepts to reparent them atomically (`Ctrl` or `Alt` adds a second broader concept), with cycle rejection and a two-sided preview.
+
+Dedicated tabs cover **Labels**, **Relations**, **Members**, **Notes**, and **Validation** against SKOS Reference SHACL shapes, with one-click installation as a write guard.
 
 ![Thesaurus drag-and-drop preview showing an atomic move of Bats under Flying animals](../images/thesaurus-move.png)
 
 ### Visual SHACL shape editor
 
-The **SHACL shapes** workspace edits node and property shapes on the chosen branch and shapes graph, covering SHACL Core, SHACL 1.2 lists, logical operators, and recursive property paths. It retains 30 undo states, preserves unrecognized triples in **Additional RDF**, validates up to 100 sample targets before saving, and draws an interactive **Diagram** linking shapes, property paths, target classes, and live violation badges.
+The **SHACL shapes** workspace edits node and property shapes on the chosen branch and shapes graph. It covers SHACL Core, SHACL 1.2 lists, logical operators, and recursive property paths.
+
+The editor retains 30 undo states, preserves unrecognized triples in **Additional RDF**, validates up to 100 sample targets before saving, and draws an interactive **Diagram** linking shapes, property paths, target classes, and live violation badges.
 
 ![Visual SHACL Employer shape showing property path and target classes](../images/shape-editor.png)
 
@@ -59,11 +63,13 @@ The **SHACL shapes** workspace edits node and property shapes on the chosen bran
 
 ### Stored mappings
 
-The **Mappings** workspace edits R2RML, RML, YARRRML, CSVW, and `CONSTRUCT` mappings shared across a dataset's branches, using version checks so concurrent saves never overwrite unseen edits. **Preview the run** executes a dry run against uploaded input files and lists the first 50 quad changes before **Run and commit** publishes the pinned preview as a cancellable task.
+The **Mappings** workspace edits R2RML, RML, YARRRML, CSVW, and `CONSTRUCT` mappings shared across a dataset's branches, using version checks to prevent overwriting concurrent edits. **Preview the run** runs a dry run against uploaded input files and lists the first 50 quad changes before **Run and commit** publishes the pinned preview as a cancellable task.
 
 ### Shape-driven nested forms
 
-Open a resource form from Explore **Edit** or `/ui/datasets/{name}/edit` to enter or update RDF data through SHACL-generated controls with grouped sections, field ordering, and DASH widgets. Forms render atomic blank-node subforms for nested shapes (`sh:node`), ordered editors for SHACL 1.2 `rdf:List` properties, and **Kind of** selectors for `sh:or` and `sh:xone` alternatives. Every preview and save checks commit ETags and returns HTTP 412 if the branch head moved.
+Open a resource form from Explore **Edit** or `/ui/datasets/{name}/edit` to enter or update RDF data through SHACL-generated controls with grouped sections, field ordering, and DASH widgets.
+
+Forms render atomic blank-node subforms for nested shapes (`sh:node`), ordered editors for SHACL 1.2 `rdf:List` properties, and **Kind of** selectors for `sh:or` and `sh:xone` alternatives. Every preview and save checks commit ETags and returns HTTP 412 if the branch head moved.
 
 ![Nested SKOS label form previewing validated triple changes before saving](../images/forms-nested.png)
 

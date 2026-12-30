@@ -4,7 +4,7 @@ description: Shortest-path search with RDF 1.2 edge weights, CSR graph algorithm
 
 # Paths and graph algorithms
 
-Sparkles answers reachability, shortest-path, centrality, and community-detection questions directly over RDF graphs without exporting data to a separate graph engine. On Forge, bidirectional pair search finds 17-edge paths at 10.5M triples in 3.24 ms, and 4-thread PageRank over 1M nodes completes in 161.6 ms ([graph results](../benchmarks/graph/RESULTS.md)).
+Sparkles answers reachability, shortest-path, centrality, and community-detection questions directly over RDF graphs without exporting to a separate graph engine. On an Intel Core i5-13500 workstation, bidirectional pair search finds 17-edge paths at 10.5M triples in 3.24 ms, and 4-thread PageRank over 1M nodes finishes in 161.6 ms ([graph results](../benchmarks/graph/RESULTS.md)).
 
 To inspect weighted shortest paths and algorithm lenses interactively, start `sparkles serve` and open `/ui/datasets?demo=geo-demo`.
 
@@ -12,7 +12,7 @@ To inspect weighted shortest paths and algorithm lenses interactively, start `sp
 
 Use standard SPARQL property paths such as `foaf:knows+` when only connectivity between endpoints matters. Use `SERVICE path:search` when the query needs the actual connecting hops, shortest paths, k-shortest paths, or RDF 1.2 reifier-weighted costs.
 
-`SERVICE path:search` finds one, all, k-shortest (Yen), or length-bounded paths over selected predicates, all triples, or nested patterns. Unweighted pairs run bidirectional BFS; weighted paths read numeric properties on RDF 1.2 reifiers using Dijkstra or Pareto-pruned search while honoring node exclusions, degree caps, and caller grants:
+Path search (`SERVICE path:search`) finds one, all, k-shortest (Yen), or length-bounded paths over selected predicates, all triples, or nested patterns. Unweighted pairs run bidirectional BFS, while weighted paths read numeric properties on RDF 1.2 reifiers via Dijkstra or Pareto-pruned search, honoring node exclusions, degree caps, and caller grants:
 
 ```sparql
 PREFIX path: <urn:x-sparkles:path#>
@@ -83,7 +83,7 @@ In `/ui/explore`, press `Shift+L` to apply cancellable **Algorithm lenses** that
 
 ## Arrow projection export
 
-Export any grant-filtered CSR projection pinned to a commit as Apache Arrow tables via the export route, from Rust, or from Python helpers that register tables directly in DuckDB or write Parquet files for machine learning pipelines. Export metadata records edge direction, aggregation mode, and weight attributes alongside the node and edge tables.
+Export any grant-filtered CSR projection pinned to a commit as Apache Arrow tables via HTTP, Rust, or Python helpers that register tables in DuckDB or write Parquet files for machine learning pipelines. Export metadata records edge direction, aggregation mode, and weight attributes alongside the node and edge tables.
 
 ## Tradeoffs and limits
 

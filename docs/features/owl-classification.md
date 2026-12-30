@@ -18,16 +18,16 @@ Sparkles selects the lowest consequence-based tier required by the ontology's ax
 | Tier H (Horn-SHIQ) | Inverses, universals, positive cardinality-1 maxima, simple-role minima, property characteristics, OWL 2 DL datatypes. | Bounded memory; falls back to EL (`horn_over_budget`). |
 | Tier D (Disjunctive DL) | Unions, complements, left-hand universals, data restrictions, bounded counting, rooted individuals. | Bounded work and width; falls back to Horn (`dl_over_budget`). |
 
-On quiet `forge` (Intel Core i5-13500), Sparkles classifies ChEBI lite (238,150 classes) in 393 ms at 8 threads versus 2,591 ms for ELK 0.6.0, and finishes 580 common strict ORE 2015 DL ontologies at 4 threads in 184.26 s versus 904.27 s for Konclude 0.7.0-1138 ([OWL 2 EL](../benchmarks/owl-el.md), [OWL 2 DL](../benchmarks/owl-dl.md)).
+On an idle Intel Core i5-13500 workstation, Sparkles classifies ChEBI lite (238,150 classes) in 393 ms at 8 threads versus 2,591 ms for ELK 0.6.0. It finishes 580 common strict ORE 2015 DL ontologies at 4 threads in 184.26 s versus 904.27 s for Konclude 0.7.0-1138 ([OWL 2 EL](../benchmarks/owl-el.md), [OWL 2 DL](../benchmarks/owl-dl.md)).
 
-Classify a local ontology file directly from the command line:
+Classify a local ontology file from the command line:
 
 ```sh
 sparkles graph reason classify ontology.ofn --profile el --format json
 sparkles graph reason classify dl.ofn --timeout 10 --partial --format json
 ```
 
-Responses report whole-input completeness (`complete`) separately from accepted-axiom completeness (`completeForTaken`) and list any excluded axioms or unmapped triples. Strict mode refuses incomplete runs before returning or publishing; partial mode returns proven subsumptions alongside a bounded incomplete set (CLI exit 2).
+Responses report whole-input completeness (`complete`) separately from accepted-axiom completeness (`completeForTaken`), listing excluded axioms or unmapped triples. Strict mode rejects incomplete runs before returning or publishing; partial mode returns proven subsumptions alongside a bounded incomplete set with CLI exit 2.
 
 ## Kept taxonomies and server API
 
@@ -83,11 +83,13 @@ sparkles graph reason dl-query "partOf some Cell" --store ./db
 
 ### Locality modules and imports
 
-Extract bottom, top, or star locality modules to isolate the minimal subset of axioms preserving every OWL 2 DL entailment over a seed signature. Both `graph ontology module` and the HTTP route support an evaluation mode that compares entailment recall against neighborhood slices. Live ontology reads resolve `owl:imports` under the server's outbound URL policy and accept uploaded XML catalog files.
+Bottom, top, and star locality modules isolate the minimal axiom subset preserving every OWL 2 DL entailment over a seed signature. Both `graph ontology module` and the HTTP route include an evaluation mode that compares entailment recall against neighborhood slices.
+
+Live ontology reads resolve `owl:imports` under the server outbound URL policy and accept uploaded XML catalog files.
 
 ### Axiom templates
 
-Preview and atomically apply ROBOT-template or DOSDP/Cellfie parameterized axiom tables against a dataset through the patterns endpoints above. Failed rows abort the batch with HTTP 422 by default, or skip invalid rows when configured with `onError: "skip"`.
+Preview and atomically apply ROBOT-template or DOSDP/Cellfie parameterized axiom tables through the patterns routes above. Failed rows abort the batch with HTTP 422 by default, or skip invalid rows with `onError: "skip"`.
 
 ## ROBOT pipelines and openCAESAR
 

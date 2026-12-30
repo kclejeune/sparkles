@@ -4,7 +4,7 @@ description: Capabilities of Sparkles across the web workbench, storage, version
 
 # Features
 
-Sparkles combines an Apache Jena and Fuseki compatible RDF store with a browser workbench, versioned storage, incremental views, multi-modal search, OWL 2 reasoning, and AI tooling in one binary. For a compact status matrix across every subsystem, open the [feature index](../FEATURES.md).
+Sparkles combines an Apache Jena and Fuseki compatible RDF store with a browser workbench, versioned storage, incremental views, multi-modal search, OWL 2 reasoning, and AI tooling in one binary. See the [feature index](../FEATURES.md) for a compact status matrix across every subsystem.
 
 ## Web workbench
 

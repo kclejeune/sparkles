@@ -19,7 +19,7 @@ Materialization pays rule evaluation cost once at refresh time so later queries 
 | Query-time demand | Execution time for matched patterns. | Frequent writes, ad-hoc queries, or restricted views. |
 | OWL 2 QL rewriting | Query time via union rewrites. | Existential queries over asserted data without materialization. |
 
-On the LUBM(100) workload on quiet `forge` (Intel Core i5-13500, 20 threads), Sparkles materializes 10,907,379 OWL 2 RL triples in 21.08 s versus 305.34 s total wall time for Nemo 0.10.1 (14.5× faster; see [OWL 2 RL and QL benchmarks](../benchmarks/owl-rl-ql.md)).
+On an idle Intel Core i5-13500 workstation (20 threads), Sparkles materializes 10,907,379 OWL 2 RL triples on LUBM(100) in 21.08 s versus 305.34 s total wall time for Nemo 0.10.1 (14.5× faster; see [OWL 2 RL and QL benchmarks](../benchmarks/owl-rl-ql.md)).
 
 ## Materialization
 
@@ -53,11 +53,13 @@ curl -X PUT http://localhost:3030/api/v1/datasets/catalog/settings/reason-auto \
 
 ### Graph vs. layered storage
 
-By default, materialized triples live in a named graph (`urn:x-sparkles:inferred`) alongside asserted data. Layered storage (`storage: "layer"` over HTTP or `--storage layer` on local runs) keeps the same logical graph backed by a canonical-equality index that avoids expanding large `owl:sameAs` cliques on disk. Clear existing inferences before switching storage modes; direct updates to the inferred graph are refused.
+Materialized triples live in the `urn:x-sparkles:inferred` named graph by default. Layered storage (`storage: "layer"` over HTTP or `--storage layer` locally) exposes the same logical graph over a canonical-equality index, avoiding disk expansion for large `owl:sameAs` cliques.
+
+Clear existing inferences before switching storage modes; direct updates to the inferred graph are refused.
 
 ### Custom rules, SWRL, and imports
 
-OWL 2 RL loads DL-safe `swrl:Imp` rules from selected input graphs and resolved `owl:imports` into the same fixpoint, supporting standard SWRL built-ins and inferred equalities. Custom rule files accept Jena forward and backward rules (with `@hybrid jena .` keeping backward rules at query time) and `.decl` Datalog relations with stratified negation:
+OWL 2 RL loads DL-safe `swrl:Imp` rules from selected input graphs and resolved `owl:imports` into the same fixpoint, supporting standard SWRL built-ins and inferred equalities. Custom rule files accept Jena forward and backward rules (`@hybrid jena .` keeps backward rules at query time) and `.decl` Datalog relations with stratified negation:
 
 ```text
 .decl chain(x, h, rest, y)
@@ -124,7 +126,7 @@ sparkles graph reason explain --store DB --why 'ex:tom a ex:Animal'
 
 Explore shows the proof with a one-line summary and a switch between **Plain**, **Manchester** and **Raw RDF**.
 
-Diagnostics run 19 OWL 2 RL inconsistency checks, minimal justifications pinpoint the smallest conflicting axiom set, and entailment diffs compare derived triples across two commits or branches before a write or merge commits. In Explore, pressing `W` opens the Why and Why-not panel on any inferred edge.
+Diagnostics run 19 OWL 2 RL inconsistency checks, minimal justifications isolate the smallest conflicting axiom set, and entailment diffs compare derived triples across commits or branches before a write or merge commits. In Explore, press `W` on any inferred edge to open the Why and Why-not panel.
 
 ![Explore graph highlighting inferred edges with a derivation tree tracing Alice Ng from ex:Manager through ex:Employee to ex:Person](../images/explore-why.png)
 

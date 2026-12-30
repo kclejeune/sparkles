@@ -4,9 +4,11 @@ description: BM25 full-text search, filtered HNSW vector search, hybrid reciproc
 
 # Text, vector, entity, and spatial search
 
-Keyword search, vector similarity, ontology autocomplete, and spatial joins run directly inside SPARQL and HTTP over the same authorized snapshot and commit history as structured graph queries. On Forge, BM25 `text:query` beats Fuseki across all seven queries at 10.5M triples, and filtered HNSW cosine search over 100k 384-d vectors hits 0.9994 recall@10 at `ef=32` in 0.72 ms versus 5.39 ms exact ([full-text results](../benchmarks/full-text/RESULTS.md), [vector results](../benchmarks/vector/RESULTS.md)).
+Keyword search, vector similarity, ontology autocomplete, and spatial joins run inside SPARQL and HTTP over the same authorized snapshot and commit history as structured graph queries.
 
-To try full-text quotes or GeoSPARQL maps in the browser, start `sparkles serve` and open `/ui/datasets?demo=docqa-demo` or `/ui/datasets?demo=geo-demo`.
+On an Intel Core i5-13500 workstation, BM25 `text:query` beats Fuseki across all seven queries at 10.5M triples. Filtered HNSW cosine search over 100k 384-d vectors reaches 0.9994 recall@10 at `ef=32` in 0.72 ms versus 5.39 ms exact ([full-text results](../benchmarks/full-text/RESULTS.md), [vector results](../benchmarks/vector/RESULTS.md)).
+
+To try full-text quotes or GeoSPARQL maps in the browser, start a server and open `/ui/datasets?demo=docqa-demo` or `/ui/datasets?demo=geo-demo`.
 
 ## Text and vector search
 
@@ -47,23 +49,29 @@ SELECT ?doc ?score ?textRank ?vecRank WHERE {
 
 ### Full-text search
 
-The Tantivy-backed text engine implements a BM25 subset of Apache Jena `text:query`, staging writes immediately and committing on the next search or a 1-second timer. Language support covers Snowball stemmers, Lucene analyzers, ICU Thai segmentation, and Kuromoji, Nori, and SmartChinese with custom dictionaries. Optional multi-field `text:entity` ranks subjects with BM25F, and full-text queries work at retained commits and snapshots pinned with `text: true`.
+The Tantivy-backed text engine implements a BM25 subset of Apache Jena `text:query`. Writes stage immediately and commit on the next search or a 1-second timer.
+
+Language support covers Snowball stemmers, Lucene analyzers, ICU Thai segmentation, and Kuromoji, Nori, and SmartChinese with custom dictionaries. Optional multi-field `text:entity` ranks subjects with BM25F, and full-text queries work at retained commits and snapshots pinned with `text: true`.
 
 ### Vector search and embeddings
 
-Store dense vectors as `spk:vector` or `spk:vectorB64` literals with cosine, dot-product, or Euclidean distance. Ordering by similarity with `LIMIT` executes exact scoring, while `spk:vectorSearch` queries memory-mapped filtered HNSW indexes (defaulting to 8-bit scalar quantization with exact rescoring). Background embedding workers embed changed text literals automatically via OpenAI-compatible endpoints or local Candle models (BERT, XLM-RoBERTa, NomicBERT, Qwen3).
+Store dense vectors as `spk:vector` or `spk:vectorB64` literals using cosine, dot-product, or Euclidean distance. Ordering by similarity with `LIMIT` runs exact scoring, while `spk:vectorSearch` queries memory-mapped filtered HNSW indexes with 8-bit scalar quantization and exact rescoring by default.
 
-In `/ui/similar/map`, Sparkles projects vector indexes to 2D via PCA or force layout so analysts can lasso clusters directly into SPARQL queries or Explore graphs.
+Background embedding workers embed changed text literals via OpenAI-compatible endpoints or local Candle models (BERT, XLM-RoBERTa, NomicBERT, Qwen3). In `/ui/similar/map`, Sparkles projects vector indexes to 2D via PCA or force layout so analysts can lasso clusters into SPARQL queries or Explore graphs.
 
 ![Embedding map projecting 6,000 freight shipment vectors to 2D with lasso selection](../images/embedding-map.png)
 
 ## Ontology entity typeahead
 
-Ontology entity search powers interactive typeahead over OWL, RDFS, and SKOS classes, properties, and individuals via the ontology search route and the Python, Node.js, and JVM bindings. The index folds case, diacritics, and punctuation across labels, synonyms, short forms, and definitions, tolerating 1 to 2 Levenshtein edits via prefix-pruning automata with incremental updates and caller grant checks. Persistent branches warm in the background, and passing `inferences=true` includes readable materialized facts.
+Ontology entity search provides interactive typeahead over OWL, RDFS, and SKOS classes, properties, and individuals via the ontology search route and the Python, Node.js, and JVM bindings.
+
+The index folds case, diacritics, and punctuation across labels, synonyms, short forms, and definitions, tolerating 1 to 2 Levenshtein edits via prefix-pruning automata. Updates run incrementally under caller grant checks, persistent branches warm in the background, and `inferences=true` includes readable materialized facts.
 
 ## GeoSPARQL and spatial maps
 
-GeoSPARQL 1.1 and Jena spatial functions run over a checksummed Hilbert R-tree with a live memory overlay (indexing `wgs84_pos:lat` and `long` by default alongside WKT, GeoJSON, GML 3.2, and KML 2.2 literals). Supported coordinate reference systems cover CRS84, CRS84h, EPSG:4326 and 4979, Web Mercator, 120 UTM zones, custom proj4 definitions, and operator-supplied NTv2 or NADCON shift grids.
+GeoSPARQL 1.1 and Jena spatial functions run over a checksummed Hilbert R-tree with a live memory overlay. The index reads `wgs84_pos:lat` and `long` by default alongside WKT, GeoJSON, GML 3.2, and KML 2.2 literals.
+
+Supported coordinate reference systems cover CRS84, CRS84h, EPSG:4326, EPSG:4979, Web Mercator, 120 UTM zones, custom proj4 definitions, and operator-supplied NTv2 or NADCON shift grids.
 
 The R-tree indexes geometry bounds and accelerates exact evaluation of all 24 DE-9IM topological relations, geodesic WGS 84 distance calculations, spatial joins, bounding-box HTTP reads via the geo features route, and nearest-neighbour sorting:
 

@@ -8,7 +8,9 @@ Sparkles pairs an exact SPARQL and GraphQL editor with an interactive graph expl
 
 ## Query and GraphQL editors
 
-The Query workspace at `/ui/query` provides live formatting (`Shift+Alt+F`), semantic lint diagnostics, saved query history, branch and time **Options**, and **Live** WebSocket previews for `SELECT` or `ASK` queries on the main branch. Open the synced **Pattern** pane (`Alt+P`) to build and edit triple patterns, filters, and graph clauses visually while unsupported SPARQL clauses stay locked as text. From any class in Explore, **Build a query** opens the Pattern pane pre-seeded with that class.
+The Query workspace at `/ui/query` provides live formatting (`Shift+Alt+F`), semantic lint diagnostics, saved query history, branch and time **Options**, and **Live** WebSocket previews for `SELECT` or `ASK` queries on `main`.
+
+The synced **Pattern** pane (`Alt+P`) builds and edits triple patterns, filters, and graph clauses visually while unsupported SPARQL clauses stay locked as text. From any class in Explore, **Build a query** opens the Pattern pane seeded with that class.
 
 ![Synced Pattern pane mapping triple patterns to SPARQL and result rows](../images/pattern.png)
 
@@ -18,15 +20,23 @@ During or after execution, **Plan on pattern** maps each physical operator back 
 
 ### Exports and reasoning modes
 
-**Raw** previews up to 500 rows, while format exports (CSV, TSV, JSON-LD, N-Quads, TriG) rerun the query without the display cap at the exact commit so exported files stay consistent with the revision shown on screen. Read queries offer **Dataset default**, **Off**, **Demand**, **Materialized**, and **Auto** reasoning beside **Explain** and the **QL Rewrite Inspector**. Rows that bind a derived triple expose a **Why?** button, and a badge labels any answer that overrides the dataset default.
+**Raw** previews up to 500 rows. Format exports (CSV, TSV, JSON-LD, N-Quads, TriG) rerun the query without the display cap at the exact commit so exported files match the revision shown on screen.
+
+Read queries offer **Dataset default**, **Off**, **Demand**, **Materialized**, and **Auto** reasoning beside **Explain** and the **QL Rewrite Inspector**. Rows that bind a derived triple expose a **Why?** button, and a badge labels any answer overriding the dataset default.
 
 ### GraphQL playground and configuration
 
-The GraphQL workspace at `/ui/graphql` operates on the active dataset and branch. **Playground** offers schema-aware autocompletion, variable JSON editing, tabular or JSON results, and **Show SPARQL** to inspect the generated queries. **Schema** renders and downloads the SDL. **Configuration** lets administrators draft a mapping from SHACL shapes or observed data, toggle generated mutations with **Preview changes**, and inspect stored versions with optimistic concurrency checks.
+The GraphQL workspace at `/ui/graphql` operates on the active dataset and branch:
+
+- **Playground:** offers schema-aware autocompletion, variable JSON editing, tabular or JSON results, and **Show SPARQL** to inspect generated queries.
+- **Schema:** renders and downloads the SDL.
+- **Configuration:** lets administrators draft mappings from SHACL shapes or observed data, toggle generated mutations with **Preview changes**, and inspect stored versions with optimistic concurrency checks.
 
 ## Graph exploration and analysis
 
-Explore at `/ui/explore` opens any resource as an interactive neighbourhood graph alongside its properties and incoming links. **Filters** (`Shift+G`) toggle classes, predicates, and nodes without reloading data. When more than 25 neighbours share a predicate in one direction, Explore collapses them into a dashed group node paged by 100 items with class filters and **Draw this page**.
+Explore at `/ui/explore` opens any resource as an interactive neighbourhood graph alongside its properties and incoming links. **Filters** (`Shift+G`) toggle classes, predicates, and nodes without reloading data.
+
+When more than 25 neighbours share a predicate in one direction, Explore collapses them into a dashed group node paged by 100 items with class filters and **Draw this page**.
 
 Past 1,000 visible nodes, Explore switches automatically from Cytoscape to a sigma.js WebGL canvas with ForceAtlas2 layout, drawing 5,000 nodes by default and holding up to 100,000 nodes. Browsers without WebGL 2 stay on Cytoscape up to 1,000 nodes.
 
@@ -52,7 +62,9 @@ The **Embedding map** at `/ui/similar/map` projects vector indexes to 2D using P
 
 ## Time travel and AI inspection
 
-The time slider (`Shift+H` for the graph, `H` for the selected resource) scrubs Query, Explore, Schema, and Memory across retained commits. Single-commit diff graphs draw additions in green and removals as dashed red ghosts, and multi-commit time-lapses step through changes with running totals. **Scrub** tracks class hierarchy, entailment, and shape violation deltas across history under the current rules and shapes.
+The time slider (`Shift+H` for the graph, `H` for the selected resource) scrubs Query, Explore, Schema, and Memory across retained commits. Single-commit diff graphs draw additions in green and removals as dashed red ghosts, and multi-commit time-lapses step through changes with running totals.
+
+**Scrub** tracks class hierarchy, entailment, and shape violation deltas across history under the current rules and shapes.
 
 ![Single-commit diff graph showing additions in green and removed facts as dashed ghosts](../images/diff-graph.png)
 

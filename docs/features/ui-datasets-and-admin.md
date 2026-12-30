@@ -17,7 +17,7 @@ The catalog at `/ui/datasets` lists readable datasets with quad counts, storage 
 
 ![Load a demo dataset dialog listing the four starter presets](../images/ui-demo-presets-dialog.png)
 
-Opening `/ui/datasets/{name}` organizes dataset operations into **Overview**, **Sources**, **Communities**, and **Settings** tabs. From these screens, owners upload RDF files, monitor and cancel live queries in **Dataset activity**, inspect **Views** with 100-row WebSocket previews, manage durable background jobs and deliveries, configure reasoning imports or **RDFS on read**, and install combined SHACL and ShEx write guards.
+Opening `/ui/datasets/{name}` organizes dataset operations into **Overview**, **Sources**, **Communities**, and **Settings**. Owners upload RDF files, monitor or cancel live queries in **Dataset activity**, inspect **Views** with 100-row WebSocket previews, manage durable background jobs and deliveries, configure reasoning imports or **RDFS on read**, and install combined SHACL and ShEx write guards.
 
 ![Dataset overview page showing statistics, branch controls, and storage actions](../images/dataset.png)
 
@@ -27,19 +27,26 @@ Every dataset overview plots its branch list and commit history graph, including
 
 ### Merge resolver
 
-Opening `/ui/datasets/{name}/merge` previews merging a source branch into a target branch. Conflicts group by graph and subject so reviewers can choose a resolution per triple or per group, inspect the signed N-Quads diff, and enter a commit message. The page sends both displayed branch heads with the merge request; if either branch moved concurrently, the server refuses the merge and the page reloads the new preview.
+Opening `/ui/datasets/{name}/merge` previews merging a source branch into a target branch. Conflicts group by graph and subject so reviewers can resolve them per triple or per group, inspect the signed N-Quads diff, and write a commit message.
+
+The page sends both displayed branch heads with the merge request. If either branch moves before the merge commits, the server rejects the merge and the page reloads a fresh preview.
 
 ![Merge preview showing two conflicts with side-by-side resolution choices](../images/merge.png)
 
 ### Release board
 
-The read-only **Release board** at `/ui/datasets/{name}/releases` compares stored query answers and vocabulary lock proposals between a source branch and target branch before merging. Gate-pinned queries appear separately from remaining stored queries, marked as **Unchanged**, **Changed** (with row and statement diffs), **Blocked**, **Unavailable**, or **Unsupported**. **Vocabulary upgrades** compares old and new version pins and SHA-256 digests, and the board flags itself out of date whenever either branch or suite changes.
+The read-only **Release board** at `/ui/datasets/{name}/releases` compares stored query answers and vocabulary lock proposals between a source branch and target branch before merging:
+
+- **Query checks:** separates gate-pinned queries from other stored queries, marking each **Unchanged**, **Changed** (with row and statement diffs), **Blocked**, **Unavailable**, or **Unsupported**.
+- **Vocabulary upgrades:** compares old and new version pins alongside SHA-256 digests. The board flags itself stale whenever either branch or gate suite changes.
 
 ## Sources catalog and watches
 
 ### Sources and withdrawal previews
 
-The **Sources** catalog at `/ui/sources` manages versioned external vocabularies and datasets, tracks fetched mirrors and storage savings across shared compressed chunks, schedules upstream release checks, and displays licence obligations. Each dataset's **Sources** tab records commit-level provenance manifests and opens a **Withdraw a source** dialog that classifies dependent facts, inferences, and stored queries as **Lost**, **Survives via other support**, or **Unknown or capped** before removal.
+The **Sources** catalog at `/ui/sources` manages versioned external vocabularies and datasets. It tracks fetched mirrors, shared compressed-chunk storage savings, upstream release schedules, and licence obligations.
+
+Each dataset's **Sources** tab records commit-level provenance manifests. Its **Withdraw a source** dialog classifies dependent facts, inferences, and stored queries as **Lost**, **Survives via other support**, or **Unknown or capped** before removal.
 
 ![Sources catalog listing versioned vocabularies, shared storage savings, and licence badges](../images/sources-catalog.png)
 

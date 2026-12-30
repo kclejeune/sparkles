@@ -29,19 +29,21 @@ sparkles serve --mount catalog=./catalog --auth-config ./auth.toml \
 
 MCP profiles scope which tools an agent sees: `all` (default), `explore` (read-only schema, SPARQL, paths, impact, and recommendations), `memory` (cited facts, recall, timelines, and shape templates), or admin subsets.
 
-HTTP MCP executes under the authenticated caller's dataset and graph grants. With `--auth-config`, `--mcp-require-auth` rejects every anonymous MCP request; without authentication configured, the flag has no effect. RFC 9728 OAuth protected-resource metadata is published only when that auth config defines an `[oidc]` provider.
+HTTP MCP executes under the caller's dataset and graph grants. With `--auth-config`, `--mcp-require-auth` rejects anonymous MCP requests; without authentication configured, the flag has no effect. RFC 9728 OAuth protected-resource metadata publishes only when the auth config defines an `[oidc]` provider.
 
 ### Guarded writes and scratch branches
 
-Writes over MCP are disabled by default and require explicit opt-in flags plus write grants. Enabled write tools refuse `LOAD`, enforce active SHACL and ShEx write guards, and accept dry-run previews and `ifHead` preconditions.
+Writes over MCP are disabled by default and require explicit opt-in flags plus write grants. Enabled write tools refuse `LOAD`, enforce active SHACL and ShEx write guards, and support dry-run previews and `ifHead` preconditions.
 
-Setting `agents.<name>.sparqlUpdates` to `"review"` in `memory.json` redirects `main` updates onto a per-agent proposal branch instead of committing directly. Stored updates publish as typed MCP tools with optional ASK or SHACL preconditions, and approved metrics publish as versioned tools that Ask can invoke directly without a model call. Scratch-branch tools create, preview-merge, hand off to reviewers, and expire idle branches automatically via TTL.
+- **Proposal branches:** setting `agents.<name>.sparqlUpdates` to `"review"` in `memory.json` redirects `main` updates onto a per-agent proposal branch.
+- **Typed tools and metrics:** stored updates publish as typed MCP tools with optional ASK or SHACL preconditions, and approved metrics publish as versioned tools Ask can call directly without a model.
+- **Scratch branches:** scratch-branch tools create, preview-merge, hand off to reviewers, and expire idle branches via TTL.
 
 ## Grounded Ask
 
 ### Query execution and citations
 
-Ask pins one dataset snapshot, gathers bounded schema context and entity links visible to the caller, drafts SPARQL through a configured model provider, executes the query, and repairs empty or failing queries before returning an answer with row citations.
+Ask pins one dataset snapshot and gathers bounded schema context and visible entity links. It drafts SPARQL through a configured model provider, runs the query, and repairs empty or failing queries before returning an answer with row citations.
 
 ```http
 POST /api/v1/datasets/{ds}/ai/asks
@@ -75,7 +77,7 @@ In `/ui/ask`, active pages attach their current resource or query as context chi
 
 ## Model providers
 
-Ask, document extraction, and GraphRAG community summaries read ordered provider roles configured through `/api/v1/server/settings/models` or `--model-config`. `GET /api/v1/server/models` is read-only and lists the effective providers and roles.
+Ask, document extraction, and GraphRAG community summaries read ordered provider roles configured through `/api/v1/server/settings/models` or `--model-config`. The read-only `/api/v1/server/models` route lists effective providers and roles.
 
 ```http
 GET /api/v1/server/models

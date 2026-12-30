@@ -38,7 +38,7 @@ curl -X PUT http://localhost:3030/api/v1/datasets/org/views/active-teams \
   -d '{"query":"SELECT ?team ?lead WHERE { ?team <urn:lead> ?lead }","branches":["main"]}'
 ```
 
-Sparkles compiles basic graph patterns, named graphs, filters, bindings, unions, optionals, negation, subqueries, grouping, ordered aggregates, ordered windows, and `+` or `*` property paths into Z-set circuits; unsupported operators fall back to exact whole-query recomputation. Unrelated commits skip the maintenance pass, and identical queries under matching grants share one circuit.
+Sparkles compiles basic graph patterns, named graphs, filters, bindings, unions, optionals, negation, subqueries, grouping, ordered aggregates, ordered windows, and `+` or `*` property paths into Z-set circuits. Unsupported operators fall back to exact whole-query recomputation. Unrelated commits skip maintenance, and identical queries under matching grants share one circuit.
 
 ### Querying views in SPARQL
 
@@ -57,8 +57,8 @@ SELECT ?team ?lead WHERE {
 
 By default, views update asynchronously on a shared worker pool (`--view-threads`). Views also support commit-time updates and derived named graphs:
 
-- **Commit-time maintenance:** set `"maintenance": "commit"` on a fully incremental table view so every reader sees the updated view immediately on commit. Setting `"onFailure": "reject"` refuses writes that exceed the view budget with HTTP 409 instead of suspending the view.
-- **Graph views:** set `"mode": "graph"` on a `CONSTRUCT` view to write its net changes into a reserved named graph (default `urn:x-sparkles:view:{name}`) so ordinary triple patterns, Graph Store reads, and exports see it directly. Under read-restricting policies, graph views require explicit `"declassify": true` (recorded in the audit log) before non-admin readers can read the derived graph.
+- **Commit-time maintenance:** setting `"maintenance": "commit"` on a fully incremental table view exposes updates immediately on commit. Adding `"onFailure": "reject"` rejects writes that exceed the view budget with HTTP 409 instead of suspending the view.
+- **Graph views:** setting `"mode": "graph"` on a `CONSTRUCT` view writes net changes into a reserved named graph (default `urn:x-sparkles:view:{name}`), making them visible to triple patterns, Graph Store reads, and exports. Under read-restricting policies, non-admin readers require explicit `"declassify": true`, recorded in the audit log.
 
 ## SSE and WebSocket live queries
 
@@ -68,7 +68,9 @@ Applications subscribing to live changes connect to the live SSE route or upgrad
 {"id":"teams","query":"SELECT ?team WHERE { ?team a <urn:Team> }","coalesceMs":50}
 ```
 
-Streams send an initial snapshot pinned to a commit, followed by incremental row diffs (including row `position` for ordered queries). A diff that exceeds one page (10,000 rows or 1 MiB, or one wide row up to 8 MiB) triggers an atomic reset. Clients discard partial pages on disconnect and resume from the last completed `Last-Event-ID` or `resume` token. Subscriptions bind to the authorized branch name and UUID, so renaming a branch closes active streams.
+Streams deliver an initial snapshot pinned to a commit, followed by incremental row diffs (with row `position` for ordered queries). A diff above one page triggers an atomic reset; one page holds 10,000 rows or 1 MiB, or one wide row up to 8 MiB.
+
+Clients discard partial pages on disconnect and resume from the last completed `Last-Event-ID` or `resume` token. Subscriptions bind to the authorized branch name and UUID, so renaming a branch closes active streams.
 
 ## Provenance witnesses
 

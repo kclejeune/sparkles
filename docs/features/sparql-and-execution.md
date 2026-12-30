@@ -4,7 +4,7 @@ description: SPARQL 1.0 to 1.2 queries and updates, Jena ARQ extensions, federat
 
 # SPARQL, protocols, and execution
 
-Sparkles compiles SPARQL 1.0 through 1.2 and Apache Jena ARQ queries through one planner to eager or streaming execution over compressed quad indexes. On Forge (12 GiB memory cap, 10.97M triples), Sparkles averages a 4.63 ms WatDiv geometric mean across 20 templates versus 6.97 ms for Fluree and 13.6 ms for Fuseki ([benchmarks](../BENCHMARKS.md)).
+Sparkles compiles SPARQL 1.0 through 1.2 and Apache Jena ARQ queries through one planner to eager or streaming execution over compressed quad indexes. On an Intel Core i5-13500 workstation (12 GiB memory cap, 10.97M triples), Sparkles averages a 4.63 ms WatDiv geometric mean across 20 templates versus 6.97 ms for Fluree and 13.6 ms for Fuseki ([benchmarks](../BENCHMARKS.md)).
 
 ![Query execution pipeline from one planner to collected or streaming results with disk spill](../images/querying-overview.svg)
 
@@ -28,7 +28,9 @@ curl -G http://localhost:3030/org/sparql \
   --data-urlencode 'query=SELECT ?person (COUNT(?team) AS ?teams) WHERE { ?person <urn:memberOf> ?team } GROUP BY ?person'
 ```
 
-Sparkles supports full SPARQL 1.1 query algebra and all 10 update forms, RDF 1.2 triple terms `<<( s p o )>>`, reifiers, annotations, directional literals, and SPARQL 1.2 functions. Apache Jena ARQ extensions are enabled by default, covering lateral joins, counted paths, graph-scoped construct forms, composite datatypes (`cdt:List` and `cdt:Map` with fold and unfold operators), ARQ property functions, statistical aggregates, and configurable `DESCRIBE` modes (CBD, symmetric CBD, outgoing, stored queries, and library callbacks).
+Sparkles supports the full SPARQL 1.1 query algebra, all 10 update forms, RDF 1.2 triple terms `<<( s p o )>>`, reifiers, annotations, directional literals, and SPARQL 1.2 functions.
+
+Apache Jena ARQ extensions are enabled by default. They cover lateral joins, counted paths, graph-scoped construct forms, composite datatypes (`cdt:List` and `cdt:Map` with fold and unfold operators), ARQ property functions, statistical aggregates, and configurable `DESCRIBE` modes (CBD, symmetric CBD, outgoing, stored queries, and library callbacks).
 
 ### Aggregate error modes
 
@@ -72,7 +74,9 @@ One pull executor serves both eager and streamed responses. In `execution=auto` 
 
 Disk spill is enabled by default on the server to keep large sorts, hash-partitioned grouping, distinct operations, and hash or merge joins within query memory budgets. Pass `--spill encrypted` for AES-256-GCM spill frame encryption or `--spill off` to disable disk spill.
 
-Send a query to the explain route to inspect estimated costs, operator trees, and deterministic diagnostics (misestimates, join blowups, late filters, open paths, and budget pressure) without calling an LLM. Sending header `Sparkles-Progress: true` on a query exposes live per-operator row counts, wall time, CPU time, memory, and spilled bytes on the running-query route and in the browser **Plan on pattern** overlay.
+The explain route returns estimated costs, operator trees, and deterministic diagnostics (misestimates, join blowups, late filters, open paths, and budget pressure) without calling an LLM.
+
+Sending header `Sparkles-Progress: true` exposes live per-operator row counts, wall time, CPU time, memory, and spilled bytes on the running-query route and in the browser **Plan on pattern** overlay.
 
 ![Plan on pattern comparing estimated and actual rows beside the execution plan tree](../images/plan-pattern.png)
 
