@@ -11,7 +11,6 @@ import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
-import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardOpenOption
@@ -232,29 +231,44 @@ internal object NativeLoader {
 
     private fun removeStale(dir: Path, user: String) {
         // Closing even a second channel can release this process's locks on POSIX.
-        if (!WINDOWS_DIRECTORY.matches(dir.fileName.toString())) return
+        val name = dir.fileName.toString()
+        if (!WINDOWS_DIRECTORY.matches(name.removeSuffix(RETIRED_SUFFIX))) return
+        val retired = name.endsWith(RETIRED_SUFFIX)
         if (windowsLocks.keys.any { it.fileName == dir.fileName }) return
         val attrs = attributes(dir)
         if (!attrs.isDirectory || attrs.isSymbolicLink || attrs.isOther) return
         if (!Files.getOwner(dir, NOFOLLOW_LINKS).name.substringAfterLast('\\').equals(user, ignoreCase = true)) return
 
         val marker = dir.resolve(LOCK_FILE)
+        // An empty extraction may still be waiting to create .pending. Only a directory
+        // renamed by a sweeper can be removed without first acquiring its marker.
+        if (retired && Files.notExists(marker, NOFOLLOW_LINKS)) {
+            Files.delete(dir)
+            return
+        }
         if (!ordinaryFile(marker)) return
         FileChannel.open(marker, StandardOpenOption.WRITE, NOFOLLOW_LINKS).use { channel ->
             val lock = channel.tryLock() ?: return
             lock.use {
+                // Never rename a directory containing unrelated entries.
                 val dll = dir.resolve(WINDOWS_DLL)
-                try {
-                    if (!ordinaryFile(dll)) return
-                    Files.delete(dll)
-                } catch (_: NoSuchFileException) {
-                    // The owner may have exited before creating the DLL.
+                var hasDll = false
+                Files.newDirectoryStream(dir).use { entries ->
+                    for (entry in entries) {
+                        if (entry == marker) continue
+                        if (retired || entry != dll || !ordinaryFile(entry)) return
+                        hasDll = true
+                    }
                 }
+                if (hasDll) Files.delete(dll)
             }
         }
-        // Windows may keep the marker open until the channel closes.
-        Files.delete(marker)
-        Files.delete(dir)
+        // Another sweeper may still have .lock open on Windows. If that prevents
+        // the rename, the marker stays in place. If it delays deletion, the next
+        // sweep can finish removing the retired directory even after .lock is gone.
+        val cleanup = if (retired) dir else Files.move(dir, dir.resolveSibling(name + RETIRED_SUFFIX))
+        Files.delete(cleanup.resolve(LOCK_FILE))
+        Files.delete(cleanup)
     }
 
     @Synchronized
@@ -277,6 +291,7 @@ internal object NativeLoader {
 
     private const val EXTRACT_PREFIX = "sparkles-native-"
     private const val WINDOWS_PREFIX = "sparkles-ffi-"
+    private const val RETIRED_SUFFIX = ".stale"
     private const val LOCK_FILE = ".lock"
     private const val WINDOWS_DLL = "sparkles_ffi.dll"
     private val WINDOWS_DIRECTORY = Regex("${WINDOWS_PREFIX}[1-9][0-9]*-[0-9]+")

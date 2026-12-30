@@ -110,6 +110,49 @@ class LoaderAndLockTest {
     }
 
     @Test
+    fun windows_cleanup_retries_retired_directories_without_racing_extraction(@TempDir base: Path) {
+        val fresh = extraction(base, 1, withDll = false)
+        val pending = extraction(base, 2, withDll = false)
+        Files.createFile(pending.resolve(".pending"))
+        val stale = extraction(base, 3)
+        // Another sweeper has opened the marker but has not tried to lock it yet.
+        FileChannel.open(Files.createFile(stale.resolve(".lock")), WRITE).use {
+            NativeLoader.cleanStale(base)
+        }
+
+        // Reproduce both interrupted cleanup states even when unlink is immediate.
+        val empty = Files.createDirectory(base.resolve("sparkles-ffi-1-4.stale"))
+        val marked = Files.createDirectory(base.resolve("sparkles-ffi-1-5.stale"))
+        Files.createFile(marked.resolve(".lock"))
+        NativeLoader.cleanStale(base)
+
+        assertTrue(Files.isDirectory(fresh))
+        assertTrue(Files.isRegularFile(pending.resolve(".pending")))
+        assertTrue(Files.notExists(stale))
+        assertTrue(Files.notExists(stale.resolveSibling("${stale.fileName}.stale")))
+        assertTrue(Files.notExists(empty))
+        assertTrue(Files.notExists(marked))
+    }
+
+    @Test
+    fun windows_cleanup_keeps_the_marker_until_the_directory_is_retired(@TempDir base: Path) {
+        val stale = extraction(base, 1)
+        val marker = Files.createFile(stale.resolve(".lock"))
+        // Block the rename on every platform. Cleanup must leave a retryable marker.
+        val occupied = Files.createDirectory(stale.resolveSibling("${stale.fileName}.stale"))
+        val other = Files.createFile(occupied.resolve("unrelated"))
+        NativeLoader.cleanStale(base)
+        assertTrue(Files.isRegularFile(marker))
+        assertTrue(Files.isRegularFile(other))
+
+        Files.delete(other)
+        Files.delete(occupied)
+        NativeLoader.cleanStale(base)
+        assertTrue(Files.notExists(stale))
+        assertTrue(Files.notExists(occupied))
+    }
+
+    @Test
     @DisabledOnOs(OS.WINDOWS)
     fun windows_cleanup_skips_linked_directories_locks_and_libraries(@TempDir base: Path) {
         val outside = Files.createDirectory(base.resolve("outside"))
