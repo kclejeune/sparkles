@@ -256,7 +256,9 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: node-${{ matrix.platform }}
-          path: ${{ matrix.platform == 'linux-x64' && 'packed/sparkles-db-*.tgz' || 'packed/sparkles-db-engine-*-*.tgz' }}
+          # Only linux-x64 supplies shared packages. A wildcard platform also
+          # matches the unqualified engine tarball when its version contains -rc.
+          path: ${{ matrix.platform == 'linux-x64' && 'packed/sparkles-db-*.tgz' || format('packed/sparkles-db-engine-{0}-*.tgz', matrix.platform) }}
           if-no-files-found: error
   # The standalone default-feature server has a different feature graph from the
   # workspace's nextest binary. Reuse only an exact match from this job on main.

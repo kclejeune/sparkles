@@ -192,7 +192,7 @@ def check_jar(path, platforms):
 
 
 def collect(registry, source, out, version):
-    """Reject missing targets and duplicate artifacts before any registry operation."""
+    """Require a complete matrix, allowing only byte-identical npm retries."""
     files = {}
     if registry == "maven":
         for relative in jvm_paths(version):
@@ -211,9 +211,16 @@ def collect(registry, source, out, version):
                     check_sdist(path, version)
                 else:
                     key = wheel_platform(path, version)
+                require(key not in files, f"duplicate {key}")
             else:
+                require(not path.is_symlink() and path.is_file(), f"invalid {path}")
                 key = npm_name(path, version)
-            require(key not in files, f"duplicate {key}")
+                if key in files:
+                    require(
+                        digest(path).digest() == digest(files[key]).digest(),
+                        f"duplicate {key} differs between {files[key]} and {path}",
+                    )
+                    continue
             files[key] = path
         if registry == "pypi":
             require(len(files) == 9 and "sdist" in files, "incomplete Python matrix")

@@ -153,7 +153,7 @@ class Packages(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "conflict"):
                     pub.missing("pypi", self.dist, VERSION)
 
-    def npm(self, version=VERSION):
+    def npm(self, version=VERSION, *, out=None, js=b"js"):
         for name in pub.NPM:
             pkg = name.split("/")[1]
             directory = "engine/npm/" + pkg[7:] if pkg.startswith("engine-") else pkg
@@ -165,8 +165,34 @@ class Packages(unittest.TestCase):
             if pkg.startswith("engine-"):
                 files["package/" + data["main"]] = b"native"
             else:
-                files.update({"package/dist/index.js": b"js", "package/dist/index.d.ts": b"types"})
-            tar(self.build / f"sparkles-db-{pkg}-{version}.tgz", files)
+                files.update({"package/dist/index.js": js, "package/dist/index.d.ts": b"types"})
+            tar((out or self.build) / f"sparkles-db-{pkg}-{version}.tgz", files)
+
+    def test_npm_identical_rerun_contributes_one_checksum(self):
+        self.npm()
+        retry = self.source / "retry"
+        retry.mkdir()
+        engine = self.build / f"sparkles-db-engine-{VERSION}.tgz"
+        (retry / engine.name).write_bytes(engine.read_bytes())
+        self.collect("npm")
+        checksums = (self.dist / "SHA256SUMS").read_text().splitlines()
+        self.assertEqual(len(checksums), len(pub.NPM))
+        self.assertEqual(checksums.count(f"{pub.digest(engine).hexdigest()}  {engine.name}"), 1)
+
+    def test_npm_rejects_conflicting_rerun(self):
+        self.npm()
+        retry = self.source / "retry"
+        retry.mkdir()
+        self.npm(out=retry, js=b"changed")
+        with self.assertRaisesRegex(ValueError, "duplicate @sparkles-db/"):
+            self.collect("npm")
+        self.assertFalse(self.dist.exists())
+
+    def test_npm_rejects_another_version_on_rerun(self):
+        self.npm()
+        self.npm(version="99.0.1")
+        with self.assertRaisesRegex(ValueError, "wrong npm package"):
+            self.collect("npm")
 
     def test_npm_missing_target_and_empty_addon(self):
         self.npm()
