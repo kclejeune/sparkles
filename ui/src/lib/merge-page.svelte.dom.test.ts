@@ -5,6 +5,7 @@ import { mount, unmount } from 'svelte';
 import { afterAll, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 import { setAuthHooks, type ConflictCell, type Resolution } from './api';
 import { toasts } from './app.svelte';
+import { principalKey, type Whoami } from './auth';
 import { auth } from './auth.svelte';
 import {
   choose,
@@ -518,6 +519,7 @@ class LifecycleServer extends SimServer {
   previewSeq = 0;
   deliveredPreviews: PreviewRecord[] = [];
   private nextPreviewMeta: Omit<PreviewRecord, 'ok'> | null = null;
+  reorderedPreviews: { older: PreviewRecord; newer: PreviewRecord }[] = [];
   reorderedSamePairPreviews = 0;
   /** Dry-run requests and delivered responses used to verify unseen-change review requirements. */
   dryRunSeq = 0;
@@ -532,6 +534,7 @@ class LifecycleServer extends SimServer {
     this.fetch = async (path: string, init: RequestInit = {}): Promise<Response> => {
       const url = new URL(path, 'http://localhost');
       const branch = url.pathname === '/api/v1/auth/me' ? url.searchParams.get('branch') : null;
+      const reqPrincipal = branch ? principalKey(auth.who) : null;
       const signal = init.signal;
       const branchEntry = branch ? { branch, signal } : null;
       if (branchEntry) this.pendingBranchReads.push(branchEntry);
@@ -542,13 +545,14 @@ class LifecycleServer extends SimServer {
       try {
         const res = await responsePromise;
         if (branch && res.ok && !signal?.aborted) {
-          const who = (await res.clone().json()) as {
-            branch?: string;
-            principal?: { kind?: string; name?: string };
-            server?: string[];
-            datasets?: Record<string, Grant>;
-          };
-          if (!signal?.aborted && who.branch === branch) {
+          const who = (await res.clone().json()) as Whoami & { branch?: string };
+          if (
+            !signal?.aborted &&
+            who.branch === branch &&
+            reqPrincipal !== null &&
+            principalKey(who) === reqPrincipal &&
+            principalKey(auth.who) === reqPrincipal
+          ) {
             const caller =
               who.principal?.kind === 'user' ? (who.principal.name ?? 'anonymous') : 'anonymous';
             const grant: Grant = who.server?.includes('server-admin')
@@ -558,16 +562,22 @@ class LifecycleServer extends SimServer {
           }
         }
         if (previewMeta) {
-          const hadNewer = this.deliveredPreviews.some(
-            (d) =>
-              d.caller === previewMeta.caller &&
-              d.source === previewMeta.source &&
-              d.target === previewMeta.target &&
-              d.id > previewMeta.id &&
-              (d.sSeq !== previewMeta.sSeq || d.tSeq !== previewMeta.tSeq || d.ok !== res.ok),
-          );
-          if (hadNewer) this.reorderedSamePairPreviews++;
-          this.deliveredPreviews.push({ ...previewMeta, ok: res.ok });
+          const delivered = { ...previewMeta, ok: res.ok };
+          const newer = this.deliveredPreviews
+            .filter(
+              (d) =>
+                d.caller === delivered.caller &&
+                d.source === delivered.source &&
+                d.target === delivered.target &&
+                d.id > delivered.id &&
+                (d.sSeq !== delivered.sSeq || d.tSeq !== delivered.tSeq || d.ok !== delivered.ok),
+            )
+            .reduce<PreviewRecord | null>(
+              (best, cur) => (!best || cur.id > best.id ? cur : best),
+              null,
+            );
+          if (newer) this.reorderedPreviews.push({ older: delivered, newer });
+          this.deliveredPreviews.push(delivered);
         }
         if (dryMeta) {
           this.deliveredDryRuns.push({ ...dryMeta, ok: res.ok });
@@ -1133,6 +1143,8 @@ propTest(
     let prevGrantKey: string | null = null;
     let draftResetPending = false;
     let dirtyDraft = { message: false, rule: false, choices: false };
+    let reorderedSeen = 0;
+    let pendingReordered: { older: PreviewRecord; newer: PreviewRecord }[] = [];
     const assertDraftClean = (src: string, dst: string) => {
       const msgEl = messageInput();
       if (msgEl) expect(msgEl.value, 'draft message must reset on caller/pair change').toBe('');
@@ -1149,7 +1161,12 @@ propTest(
       for (const sel of groupSelects) {
         expect(sel.value, 'group conflict choice must reset on caller/pair change').toBe('');
       }
-      return { msgEl, ruleEl, cellTakes };
+      const hasConflicts = (ls.conflictModes[pairKey(src, dst)] ?? 'none') !== 'none';
+      const inspected =
+        !!shownSummaryHeads() &&
+        !!msgEl &&
+        (!hasConflicts || (!!ruleEl && cellTakes.size > 0 && groupSelects.length > 0));
+      return { msgEl, ruleEl, cellTakes, inspected };
     };
     const isDirty = () => dirtyDraft.message || dirtyDraft.rule || dirtyDraft.choices;
     const isMustRenew = (caller: string, src: string, dst: string, sSeq: number, tSeq: number) => {
@@ -1199,14 +1216,14 @@ propTest(
         if (!page.isMounted()) break;
         const mergesBefore = ls.merges.length;
         const staleBefore = ls.staleRefusals;
-        const reorderedBefore = ls.reorderedSamePairPreviews;
         const beforePreviewSeq = ls.previewSeq;
         let scopeChanged = false;
         let switchedPair = false;
         const checkDraftBeforeEdit = () => {
           if (auth.error === null && draftResetPending) {
-            assertDraftClean(curSrc(), curDst());
-            draftResetPending = false;
+            if (assertDraftClean(curSrc(), curDst()).inspected) {
+              draftResetPending = false;
+            }
           }
         };
 
@@ -1373,11 +1390,11 @@ propTest(
                 'review confirmation must be cleared before fresh confirmation',
               ).toBe(false);
             }
-            if (cb && !cb.checked) {
+            if (cb && !cb.checked && ls.confirmed) {
               cb.click();
               if (cb.checked) {
                 cx.collect('reviewed-confirmed');
-                if (heads && ls.confirmed) {
+                if (heads) {
                   reviewInvalidated = false;
                   reviewConfirmedFor = {
                     caller: ls.confirmed.name,
@@ -1428,11 +1445,11 @@ propTest(
                 'review confirmation must stay unchecked until freshly confirmed',
               ).toBe(false);
             }
-            if (cb && !cb.checked) {
+            if (cb && !cb.checked && ls.confirmed) {
               cb.click();
               if (cb.checked) {
                 cx.collect('reviewed-confirmed');
-                if (heads && ls.confirmed) {
+                if (heads) {
                   reviewInvalidated = false;
                   reviewConfirmedFor = {
                     caller: ls.confirmed.name,
@@ -1467,8 +1484,8 @@ propTest(
 
         if (ls.merges.length > mergesBefore) cx.collect('merged');
         if (ls.staleRefusals > staleBefore) cx.collect('stale-head');
-        if (ls.reorderedSamePairPreviews > reorderedBefore) {
-          cx.collect('reordered-same-pair-preview');
+        while (reorderedSeen < ls.reorderedPreviews.length) {
+          pendingReordered.push(ls.reorderedPreviews[reorderedSeen++]);
         }
 
         if (!page.isMounted()) continue;
@@ -1534,6 +1551,7 @@ propTest(
           shownPreviewId = 0;
         }
         if (nowGrantKey !== null) prevGrantKey = nowGrantKey;
+        pendingReordered = pendingReordered.filter((r) => r.newer.id > previewMinId);
 
         // Scope change invalidates review confirmation until freshly confirmed.
         if (scopeChanged) {
@@ -1548,6 +1566,71 @@ propTest(
             'merge must stay disabled while auth failed',
           ).toBe(true);
           continue;
+        }
+
+        // Verify a newer successful preview remains visible after a stale same-pair preview arrives.
+        if (ls.confirmed && !ls.confirmed.restricted && !unreadable && srcKnown && dstKnown) {
+          const eligible = ls.deliveredPreviews.filter(
+            (p) =>
+              p.id > previewMinId &&
+              p.caller === ls.confirmed!.name &&
+              p.source === src &&
+              p.target === dst,
+          );
+          const latestDelivered = eligible.reduce<PreviewRecord | null>(
+            (best, cur) => (!best || cur.id > best.id ? cur : best),
+            null,
+          );
+          if (latestDelivered) {
+            pendingReordered = pendingReordered.filter(
+              (r) =>
+                !(
+                  r.newer.caller === ls.confirmed!.name &&
+                  r.newer.source === src &&
+                  r.newer.target === dst &&
+                  r.newer.id < latestDelivered.id
+                ),
+            );
+          }
+          const hasPendingPreview = ls.waiting.some((w) => {
+            const b = w.body as {
+              source?: string;
+              target?: string;
+              dryRun?: boolean;
+              changes?: number;
+            } | null;
+            return (
+              w.path === '/api/v1/datasets/wiki/merge' &&
+              b?.dryRun === true &&
+              b?.changes == null &&
+              (b.source ?? '') === src &&
+              (b.target ?? 'main') === dst
+            );
+          });
+          if (!hasPendingPreview && latestDelivered?.ok) {
+            const ready = pendingReordered.filter(
+              (r) =>
+                r.newer.id > previewMinId &&
+                r.newer.caller === ls.confirmed!.name &&
+                r.newer.source === src &&
+                r.newer.target === dst &&
+                r.newer.ok &&
+                r.newer.id === latestDelivered.id,
+            );
+            if (ready.length > 0) {
+              expect(
+                heads,
+                'newer successful preview must remain visible after reordered stale preview',
+              ).not.toBeNull();
+              expect(
+                { source: heads!.source.seq, target: heads!.target.seq },
+                'published heads must match newer delivered preview',
+              ).toEqual({ source: latestDelivered.sSeq, target: latestDelivered.tSeq });
+              ls.reorderedSamePairPreviews += ready.length;
+              cx.collect('reordered-same-pair-preview');
+              pendingReordered = pendingReordered.filter((r) => !ready.includes(r));
+            }
+          }
         }
 
         // Only the current comparison publishes, and stale lower-generation previews cannot overwrite newer heads.
@@ -1641,9 +1724,7 @@ propTest(
 
         // Check draft reset (message, fallback rule, conflict choices) after caller or pair switches.
         if (draftResetPending) {
-          const { msgEl, ruleEl, cellTakes } = assertDraftClean(src, dst);
-          const hasConflicts = conflictCellsOf(src, dst).length > 0;
-          if (heads && msgEl && (!hasConflicts || (ruleEl && cellTakes.size > 0))) {
+          if (assertDraftClean(src, dst).inspected) {
             draftResetPending = false;
           }
         } else if (heads) {
