@@ -90,7 +90,7 @@ behavior.
 
 Authenticated remote-server connections remain open under
 [U14](../U14-unified-connections/README.md) and item 1827. Code signing,
-notarization, shared web and desktop parity checks and the optional Phase 3 GPUI
+notarization, shared web and desktop parity checks and the Phase 3 GPUI
 migration remain open under
 [item 746](../../ROADMAP-DETAILS.md#graph-interaction-ui). Auto-update checking and
 installation remain open under item 1829.

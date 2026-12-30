@@ -15,7 +15,7 @@ The Tauri v2 local-dataset shell has shipped with an in-process Sparkles runtime
 a Linux Nix package named `sparkles-desktop` and platform installers built for
 macOS, Linux and Windows. Remote-server connections remain open under
 [U14](../U14-unified-connections/README.md) and item 1827. Code signing,
-notarization, shared parity checks and the optional GPUI migration remain open under
+notarization, shared parity checks and the GPUI migration remain open under
 item 746. Auto-update checking and installation remain open under item 1829. The
 [desktop guide](../../../desktop/README.md) covers local packaging and operation,
 and the [workbench tour](../../features/ui-tour.md) describes the interface.

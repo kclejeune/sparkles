@@ -14,7 +14,7 @@ work. Original designs are kept as written; where code and design diverge, the c
 [the API reference](../API.md) and [the feature list](../FEATURES.md) describe current
 behaviour, and the Outcome explains the difference.
 
-[ARCHITECTURE.md](../ARCHITECTURE.md) connects the implemented decisions across these
+[System architecture](../reference/architecture/overview.md) connects the implemented decisions across these
 specs with an overview of the library, storage, execution and server boundaries.
 
 ## Spec layout
