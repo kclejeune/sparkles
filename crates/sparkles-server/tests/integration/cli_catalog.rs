@@ -20,15 +20,34 @@ fn ok(dir: &Path, args: &[&str]) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_local_and_remote_search_fetch_install() {
-    use axum::{Json, Router, routing::get};
+    use axum::{
+        Router,
+        http::{HeaderMap, header},
+        routing::get,
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let file = format!("{origin}/data.nt");
-    let registry =
-        json!({"ontologies":[{"id":"x"},{"id":"go","title":"Gene ontology","ontology_purl":file}]});
+    let registry = json!({
+        "@context": "http://obofoundry.github.io/registry/context.jsonld",
+        "ontologies": [{"id":"x"},{"id":"go","title":"Gene Ontology","ontology_purl":file}]
+    });
     let app = Router::new()
         .route("/data.nt", get(|| async { DATA }))
-        .route("/registry", get(move || async move { Json(registry) }));
+        .route(
+            "/registry",
+            get(move |headers: HeaderMap| async move {
+                let accept = headers[header::ACCEPT].to_str().unwrap();
+                assert!(accept.split(',').any(|value| matches!(
+                    value.trim(),
+                    "*/*" | "application/*" | "application/ld+json"
+                )));
+                (
+                    [(header::CONTENT_TYPE, "application/ld+json")],
+                    registry.to_string(),
+                )
+            }),
+        );
     let fixture = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     for remote in [false, true] {
         let temp = tempfile::tempdir().unwrap();
@@ -171,6 +190,7 @@ async fn catalog_local_and_remote_search_fetch_install() {
         assert_eq!(sources["registries"], json!(["test"]));
         let preview = run(&["harvest", "test", "--query", "gene", "--limit", "1"]);
         assert_eq!(preview["candidates"][0]["id"], "go");
+        assert_eq!(preview["candidates"][0]["distributions"][0]["url"], file);
         let plan = run(&["install", "obo-go", "--dataset", "books", "--dry-run"]);
         assert_eq!(
             plan["preview"]["plan"]["files"][0]["graph"],
