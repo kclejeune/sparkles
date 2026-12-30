@@ -197,6 +197,8 @@ async fn plan(State(st): St, Extension(p): Extension<Principal>, body: Bytes) ->
     blocking(move || Ok(Json(load_plan(&st, &view, &recipe)?).into_response())).await
 }
 
+pub(super) const OBO_FOUNDRY_ENDPOINT: &str = "https://obofoundry.org/registry/ontologies.jsonld";
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Harvest {
@@ -218,9 +220,7 @@ impl Harvest {
                 let catalog = st.resources.read()?;
                 let endpoint = match catalog.registries.get(&name) {
                     Some(Registry::OboFoundry { endpoint }) => endpoint.as_str(),
-                    None if name == "obo-foundry" => {
-                        "https://obofoundry.org/registry/ontologies.json"
-                    }
+                    None if name == "obo-foundry" => OBO_FOUNDRY_ENDPOINT,
                     None => return Err(super::invalid("unknown registry").into()),
                 };
                 let (_, document) = load::read_document(

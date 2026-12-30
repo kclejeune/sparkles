@@ -595,7 +595,7 @@ fn obo_registry_is_a_declared_source_in_the_schema_and_plan() {
         "obo-foundry"
     );
     std::fs::write(d.path().join("root.yml"),
-        "version: 1\nsources:\n  registries:\n    obo: {kind: obo-foundry, endpoint: https://obofoundry.org/registry/ontologies.json}\n").unwrap();
+        "version: 1\nsources:\n  registries:\n    obo: {kind: obo-foundry, endpoint: https://obofoundry.org/registry/ontologies.jsonld}\n").unwrap();
     let result = run(
         d.path(),
         &["config", "show", "--effective", "--config", "root.yml"],

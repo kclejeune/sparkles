@@ -731,7 +731,7 @@ connections:
     archive: {kind: s3, bucket: example, auth: {secret: archive}}
 sources:
   registries:
-    obo: {kind: obo-foundry, endpoint: https://obofoundry.org/registry/ontologies.json}
+    obo: {kind: obo-foundry, endpoint: https://obofoundry.org/registry/ontologies.jsonld}
   resources: []
 rateLimits:
   classes:

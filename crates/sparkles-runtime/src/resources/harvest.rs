@@ -453,7 +453,7 @@ fn configured_obo_registry_uses_the_foundry_harvester() {
             "format":1, "registries":{"obo":{"kind":"obo-foundry","endpoint":endpoint}}
         }))
     };
-    let catalog = config("https://obofoundry.org/registry/ontologies.json").unwrap();
+    let catalog = config("https://obofoundry.org/registry/ontologies.jsonld").unwrap();
     let preview = catalog.registries["obo"]
         .preview(
             json!({"ontologies":[{"id":"go","ontology_purl":"https://example.org/go.owl"}]})
@@ -470,4 +470,64 @@ fn configured_obo_registry_uses_the_foundry_harvester() {
     for url in ["file:///etc/registry", "https://user:pass@example.org/"] {
         assert!(config(url).is_err());
     }
+}
+
+#[test]
+fn builtin_obo_foundry_endpoint_parses_jsonld_registry() {
+    use serde_json::json;
+    assert_eq!(
+        super::manager::OBO_FOUNDRY_ENDPOINT,
+        "https://obofoundry.org/registry/ontologies.jsonld"
+    );
+    Registry::OboFoundry {
+        endpoint: super::manager::OBO_FOUNDRY_ENDPOINT.to_owned(),
+    }
+    .validate()
+    .unwrap();
+    let document = json!({
+        "@context": "https://obofoundry.org/registry/obo_context.jsonld",
+        "ontologies": [
+            {
+                "id": "go",
+                "title": "Gene Ontology",
+                "description": "An ontology for describing the function of genes and gene products.",
+                "activity_status": "active",
+                "homepage": "http://geneontology.org/",
+                "ontology_purl": "http://purl.obolibrary.org/obo/go.owl",
+                "license": {
+                    "url": "http://creativecommons.org/licenses/by/4.0/",
+                    "label": "CC BY 4.0"
+                },
+                "products": [
+                    {
+                        "id": "go.owl",
+                        "ontology_purl": "http://purl.obolibrary.org/obo/go.owl"
+                    }
+                ]
+            },
+            {
+                "id": "obsolete-example",
+                "title": "Obsolete Ontology",
+                "activity_status": "inactive",
+                "is_obsolete": true,
+                "ontology_purl": "http://purl.obolibrary.org/obo/obsolete-example.owl"
+            }
+        ]
+    })
+    .to_string();
+    let result = preview(Request {
+        kind: Kind::OboFoundry,
+        document,
+    })
+    .unwrap();
+    assert_eq!(result.candidates.len(), 1);
+    let go = &result.candidates[0];
+    assert_eq!(go.id, "go");
+    assert_eq!(go.title, "Gene Ontology");
+    assert_eq!(go.distributions.len(), 1);
+    assert_eq!(
+        go.distributions[0].url,
+        "http://purl.obolibrary.org/obo/go.owl"
+    );
+    assert!(result.inputs.is_empty());
 }
