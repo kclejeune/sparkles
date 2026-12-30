@@ -130,10 +130,12 @@ def test_ctrl_c_interrupts_a_query_while_another_wakeup_fd_is_set(big: Dataset) 
 
 
 def test_a_signal_whose_handler_returns_lets_the_query_finish(big: Dataset) -> None:
-    calls = []
+    calls: list[int] = []
+    delivered = threading.Event()
 
     def handler(signum: int, frame: FrameType | None) -> None:
         calls.append(signum)
+        delivered.set()
 
     # Windows has no SIGUSR1. A returning SIGINT handler also exercises this path.
     sig = getattr(signal, "SIGUSR1", signal.SIGINT)
@@ -144,11 +146,15 @@ def test_a_signal_whose_handler_returns_lets_the_query_finish(big: Dataset) -> N
             "SELECT (COUNT(*) AS ?n) WHERE { ?a <http://ex.org/p> ?x . ?b <http://ex.org/p> ?y FILTER(?x < ?y) }"
         )
         t.join()
+        # Allow the main thread to run the pending handler before restoring `old`
+        # so the Windows SIGINT fallback cannot pass without observed delivery.
+        deadline = time.monotonic() + 5.0
+        while not delivered.is_set() and time.monotonic() < deadline:
+            time.sleep(0.01)
     finally:
         signal.signal(sig, old)
     assert [row[0].value for row in r] == [str(1500 * 1499 // 2)]
-    # the handler ran, or the signal came after the query
-    assert calls in ([sig], [])
+    assert calls == [sig]
     assert signal.set_wakeup_fd(-1) == -1
 
 

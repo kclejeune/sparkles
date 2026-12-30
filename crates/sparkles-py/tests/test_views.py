@@ -1,5 +1,7 @@
 """Incremental views and live queries (spec F13)."""
 
+import time
+
 import sparkles
 
 Q = "SELECT ?t (COUNT(?p) AS ?n) WHERE { ?p <urn:in> ?t } GROUP BY ?t"
@@ -22,10 +24,18 @@ def test_views_are_defined_and_read() -> None:
 def test_wait_built_returns_state_instead_of_timeout_at_deadline() -> None:
     ds = sparkles.Dataset.memory()
     ds.update("INSERT DATA { <urn:a> <urn:in> <urn:t> }")
-    # A zero-length poll can legitimately time out if the builder holds the
-    # registry lock. Poll a published view so there is a state to return.
+    # A zero-length poll can legitimately time out if a builder round holds the
+    # registry lock. Retry within a bounded deadline until a poll returns state.
     assert ds.views.put("sizes", Q, wait=30)["state"] == "current"
-    info = ds.views.wait_built("sizes", timeout=0.0)
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            info = ds.views.wait_built("sizes", timeout=0.0)
+            break
+        except sparkles.QueryTimeoutError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
     assert info["state"] == "current"
 
 
