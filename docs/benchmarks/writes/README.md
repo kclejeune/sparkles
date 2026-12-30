@@ -6,7 +6,7 @@ description: Methodology for write and update benchmarks covering serial latency
 
 Write benchmarks measure serial commit latency, single-triple churn, group commit throughput, mixed read and write load, maintenance operations, and incremental view updates against the 1.05M and 10.5M synthetic stores under [the reference setup](../reference/README.md).
 
-On the Intel Core i5-13500 reference host, synced 10.5M churn reaches 684 commits/s (versus 26 for synced Fuseki), 16-writer group commit reaches 18,304 tx/s, and 16 concurrent readers beside one writer hold 2,198 reads/s at 1.05M versus 15.7 for Oxigraph. Unsynced Oxigraph commits faster serially (0.549 to 0.929 ms versus 1.075 to 1.284 ms) and during unpaced mixed writes, while its concurrent read rate drops to 12 to 16 reads/s at 1.05M and zero at 10.5M.
+On the Intel Core i5-13500 reference host, synced 10.5M churn reaches 422 commits/s in the drive's slow NVMe sync state (previous fast-state runs reached 684 commits/s; synced Fuseki reaches 26), 16-writer group commit reaches 18,304 tx/s, and 16 concurrent readers beside one writer hold 2,358 reads/s at 1.05M versus 15.7 for Oxigraph. Unsynced Oxigraph commits faster serially (0.549 to 0.929 ms versus 1.075 to 1.284 ms) and during unpaced mixed writes, while its concurrent read rate drops to 12 to 16 reads/s at 1.05M and zero at 10.5M.
 
 The group-commit test sends 50,000 changes from 4 or 16 writers to fresh store copies across six alternating rounds of group commit and individual synchronization on the same Sparkles binary. Both modes synchronize before acknowledging and verify distinct, contiguous commit receipts and final store state. Compare transactions per second alongside p99 latency at the same scale and writer count.
 

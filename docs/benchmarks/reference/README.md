@@ -11,7 +11,7 @@ exception, such as memory caps for full DBpedia, separate hosts, or model evalua
 | Context | Reference setting |
 |---|---|
 | Host | Reference Intel Core i5-13500 host with 6 performance and 8 efficiency cores, 20 threads, 16 GiB RAM, and an NVMe SSD. |
-| Bindings | Embedded binding runs use a second dedicated Intel Core i5-13500 host with the same CPU. |
+| Bindings | The ten-engine 1,052,807-triple bindings run uses the reference Intel Core i5-13500 host. Retained 105k-triple single-thread JNI point-operation baselines used a second dedicated Intel Core i5-13500 host with the same CPU. |
 | OS | Reference runs use NixOS. Each record identifies the kernel. |
 | Sparkles | 0.1.0, release builds with default features, rustc 1.98 and 1.99. |
 | Servers | QLever 0.5.48, Fluree 4.2.2, Oxigraph 0.5.11, and Apache Jena TDB2 6.2.0 with Fuseki 5.1.0. |

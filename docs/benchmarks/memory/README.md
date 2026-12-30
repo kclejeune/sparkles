@@ -6,7 +6,7 @@ description: Methodology for measuring memory and disk usage across index, cache
 
 These measurements separate index size on disk, resident server memory (`VmRSS` and peak `VmHWM`), decoded block-cache budgets, streaming versus eager execution, disk spill, and HTTP and backup compression. Runs use the 1.05M and 10.5M synthetic datasets and full DBpedia under the [reference setup](../reference/README.md#setup). Cache probes run all 28 queries once plus three rounds of 160 concurrent star joins on a fresh server, and spill checks verify identical rows across 16 MiB and 4 MiB budgets ([spill records](records/spill-item-93-2026-10-31/README.md)).
 
-On the Intel Core i5-13500 reference host at 10.5M triples, Sparkles' index takes 287 MiB on disk (QLever 276 MiB) with 780 MiB post-run RSS, and a 256 MiB block cache matches the 1 GiB default within 1%. QLever uses less peak RSS under 16 concurrent readers (939 vs 1,339 MiB), and disabling Sparkles' block cache lowers RSS to 304 MiB at 3.4x latency.
+On the Intel Core i5-13500 reference host at 10.5M triples, Sparkles' index takes 254 MiB on disk (QLever 276 MiB) with 697 MiB post-run RSS, and a 256 MiB block cache matches the 1 GiB default within 1%. QLever uses less peak RSS under 16 concurrent readers (939 vs 1,007 MiB), and disabling Sparkles' block cache lowers RSS to 304 MiB at 3.4x latency.
 
 [Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Harness](../../BENCHMARKING.md#engine-comparison)
 

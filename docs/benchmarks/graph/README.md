@@ -8,4 +8,4 @@ This Sparkles-only suite measures `SERVICE path:search` against SPARQL property 
 
 On the Intel Core i5-13500 reference host, bidirectional pair search finds 17-edge paths at 10.5M triples in 3.24 ms, and 4-thread PageRank over 1M nodes runs in 161.6 ms. No external property-graph engine or standalone graph analytics library is ranked in this suite.
 
-[Manual results](RESULTS.md) · [Empty run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Data generator](../../../scripts/gen-data.py) · [Algorithm test](../../../crates/sparkles-core/tests/integration/graph_algorithms_scale.rs)
+[Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Data generator](../../../scripts/gen-data.py) · [Algorithm test](../../../crates/sparkles-core/tests/integration/graph_algorithms_scale.rs)
