@@ -3,10 +3,11 @@
 `sparkles` binary links (the normal dependencies of sparkles-server with its default
 features, on every platform the flake builds for), from
 `cargo metadata`. Without an OUT
-argument it also writes crates/sparkles-py/THIRD_PARTY_LICENSES.md for the Python wheel and
-jvm/sparkles-jena/THIRD_PARTY_LICENSES.md for the JVM library's native part and
-js/engine/THIRD_PARTY_LICENSES.md for the Node addon, each from its own workspace and
-lock and the targets its release workflow ships.
+argument it also writes crates/sparkles-py/THIRD_PARTY_LICENSES.md for the Python wheel,
+jvm/sparkles-jena/THIRD_PARTY_LICENSES.md for the JVM library's native part,
+js/engine/THIRD_PARTY_LICENSES.md for the Node addon, and
+THIRD_PARTY_LICENSES-DESKTOP.md for the desktop application, each from its own workspace
+and lock and the targets its release workflow ships.
 
 Identical texts are printed once, with the crates that ship them. A crate whose package
 has no license file gets the standard text of its license (of the first of MIT,
@@ -472,6 +473,12 @@ NODE_INTRO = (
     "JavaScript dependencies retain their own license files.\n"
 )
 
+DESKTOP_INTRO = (
+    "The `sparkles-desktop` application (built from `desktop/src-tauri`) links the crates "
+    "below on Linux, macOS and Windows. Their licenses and notices follow, each text once, "
+    "with the crates that ship it.\n"
+)
+
 
 def main():
     args = sys.argv[1:]
@@ -517,6 +524,16 @@ def main():
                 pkgs[package["id"]] = package
         text = render(pkgs.values(), NODE_INTRO, "crates/sparkles-node/Cargo.lock")
         out = os.path.join(ROOT, "js", "engine", "THIRD_PARTY_LICENSES.md")
+        write_or_check(out, text, len(pkgs), check)
+        # The desktop app, from its own workspace and lock.
+        crate = os.path.join(ROOT, "desktop", "src-tauri")
+        pkgs = {}
+        for t in BINDING_TARGETS:
+            meta = metadata(t, os.path.join(crate, "Cargo.toml"), locked=True)
+            for p in linked(meta, "sparkles-desktop"):
+                pkgs[p["id"]] = p
+        text = render(pkgs.values(), DESKTOP_INTRO, "desktop/src-tauri/Cargo.lock")
+        out = os.path.join(ROOT, "THIRD_PARTY_LICENSES-DESKTOP.md")
         write_or_check(out, text, len(pkgs), check)
 
 

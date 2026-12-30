@@ -120,7 +120,8 @@ craneLib.buildPackage (
       install -Dm644 icons/128x128.png $out/share/icons/hicolor/128x128/apps/sparkles-desktop.png
       install -Dm644 icons/128x128@2x.png $out/share/icons/hicolor/256x256/apps/sparkles-desktop.png
       install -Dm644 icons/icon.png $out/share/icons/hicolor/512x512/apps/sparkles-desktop.png
-      install -Dm644 ${../THIRD_PARTY_LICENSES.md} $out/share/doc/sparkles-desktop/THIRD_PARTY_LICENSES.md
+      install -Dm644 ${../LICENSE} $out/share/doc/sparkles-desktop/LICENSE
+      install -Dm644 ${../THIRD_PARTY_LICENSES-DESKTOP.md} $out/share/doc/sparkles-desktop/THIRD_PARTY_LICENSES-DESKTOP.md
       install -Dm644 ${ui}/licenses.txt $out/share/doc/sparkles-desktop/THIRD_PARTY_LICENSES-UI.md
     '';
 

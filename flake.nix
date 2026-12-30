@@ -149,7 +149,7 @@
                 ui = null;
               };
             }
-            // final.lib.optionalAttrs final.stdenv.hostPlatform.isLinux {
+            // prev.lib.optionalAttrs prev.stdenv.hostPlatform.isLinux {
               sparkles-desktop = final.callPackage ./nix/desktop.nix { inherit craneLib ui; };
             };
         };
