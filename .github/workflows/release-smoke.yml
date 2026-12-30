@@ -89,6 +89,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y skopeo
           registries=("ghcr.io/$GITHUB_REPOSITORY")
           if [[ -n "$HUB" ]]; then
+            [[ $HUB =~ ^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$ ]]
             registries=("docker.io/$HUB" "${registries[@]}")
           fi
           for registry in "${registries[@]}"; do

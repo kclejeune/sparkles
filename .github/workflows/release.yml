@@ -236,6 +236,13 @@ jobs:
       VERSION: ${{ needs.installed.outputs.version }}
       IMAGE: ${{ matrix.registry == 'docker.io' && format('docker.io/{0}', vars.DOCKERHUB_IMAGE) || format('ghcr.io/{0}', github.repository) }}
     steps:
+      - name: Validate Docker Hub image name
+        env:
+          HUB: ${{ vars.DOCKERHUB_IMAGE }}
+        run: |
+          if [[ -n $HUB ]]; then
+            [[ $HUB =~ ^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$ ]]
+          fi
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
