@@ -91,6 +91,12 @@ pub(super) fn available(path: &[&str]) -> bool {
     }
 }
 
+fn cmd_profile(cmd: &Command) -> Option<&'static str> {
+    cmd.get_arguments()
+        .any(|a| a.get_id() == "instance-profile")
+        .then_some("--profile NAME")
+}
+
 fn walk<'a>(
     cmd: &'a Command,
     path: &mut Vec<&'a str>,
@@ -112,13 +118,22 @@ fn walk<'a>(
         let experimental = super::routes::ROUTES.iter().any(|(name, _, experimental)| {
             *experimental && name.split_whitespace().eq(path.iter().copied())
         });
-        let item = json!({
+        let mut item = json!({
             "experimental": experimental,
             "version": report::VERSION, "type": "command", "path": path,
             "aliases": aliases, "flags": flags, "available": available(path),
             "about": child.get_about().map(ToString::to_string),
             "nonInteractive": prompt(path).map(Prompt::help),
         });
+        if (flags.contains(&"server") || cmd_profile(child).is_some())
+            && path.first() != Some(&"instance")
+        {
+            item["instanceSelectors"] = json!({
+                "beforeCommand": "--profile NAME",
+                "afterCommand": cmd_profile(child),
+                "remote": flags.contains(&"server").then_some("--server @NAME"),
+            });
+        }
         if lines {
             report::line(out, &item)?;
         } else {

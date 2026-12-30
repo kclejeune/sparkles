@@ -4,8 +4,8 @@ description: Select a target, run the Sparkles CLI, and interpret command output
 
 # CLI reference
 
-`sparkles help --all` lists the installed commands. The standard build has 19 top-level
-commands and 266 operations. Feature selection can reduce that set. Use
+`sparkles help --all` lists the installed commands. The standard build has 21 top-level
+commands and 278 operations. Feature selection can reduce that set. Use
 `sparkles help --search TERM` to find a path and `sparkles help graph mapping apply`
 to inspect its arguments. The [usage guide](../USAGE.md) and
 [CLI guide](../features/cli-and-formatting.md) cover common workflows.
@@ -24,6 +24,7 @@ Select one target for each operation. The command's help lists the targets it ac
 | Stopped catalog | `--data-dir DIR --dataset NAME` | Resolves the registered persistent dataset in the catalog. |
 | Standalone RDF input | `--input FILE` | Reads data into a temporary store for the query. |
 | Live Sparkles server | `--server URL --dataset NAME` | Uses the server's registered dataset and permissions. |
+| [Named instance](../USAGE.md#named-instances) | `--profile NAME` before the command, or `--server @NAME` for a remote. | Resolves the catalog or deployment and its optional dataset. |
 | External SPARQL service | `--endpoint URL` | Sends a query or update to the specified endpoint. |
 
 An explicit local target takes precedence over `SPARKLES_SERVER`. The server and dataset

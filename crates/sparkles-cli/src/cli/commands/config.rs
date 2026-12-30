@@ -3,6 +3,7 @@ use super::serve::{ServeArgs, plan};
 use crate::fuseki_config::{self, UserSource};
 use anyhow::Result;
 use clap::{Args, Subcommand, ValueEnum};
+use sparkles_runtime::config::layout::{Layout, Roots};
 use std::path::PathBuf;
 
 #[derive(Args)]
@@ -115,12 +116,19 @@ pub(crate) fn inspect(mut cli: crate::Cli, m: &clap::ArgMatches) -> Result<()> {
         ConfigCmd::Show { serve, .. } => (serve, false, true),
         _ => return run(args),
     };
+    let mut serve = serve;
+    let mut fallback = Layout::Native;
+    if serve.config.is_empty() && std::env::var_os("SPARKLES_DEPLOYMENT").is_none() {
+        let roots = Roots::discover(Vec::new())?;
+        serve.config = roots.paths;
+        fallback = roots.layout;
+    }
     cli.cmd = crate::Cmd::Serve(serve);
     let output = plan::compile(&mut cli, m, no_preflight, false)?;
     if show {
         println!(
             "{}",
-            serde_json::to_string_pretty(&plan::effective(output))?
+            serde_json::to_string_pretty(&plan::effective(output, fallback)?)?
         );
     }
     Ok(())

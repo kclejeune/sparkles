@@ -227,3 +227,74 @@ fn remote_feature_refusal_precedes_reading_the_update_file() {
     assert!(output.stdout.is_empty());
     assert!(server.finish().is_empty());
 }
+
+#[test]
+fn instance_selection_failures_never_send_an_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = HttpProbe::new(None);
+    let p = dir.path();
+    std::fs::write(
+        p.join("root.json"),
+        serde_json::json!({"version":1,"defaultInstance":"qa","instances":{
+            "qa":{"kind":"remote","environment":"prod","url":server.url,"dataset":"books"},
+            "desk":{"kind":"embedded","environment":"local"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    for extra in [
+        &["--server", "@desk"][..],
+        &["--server", "@unknown"],
+        &["--profile", "qa", "--store", "db"],
+        &["--profile", "desk", "--server", "@qa"],
+        &[
+            "--server",
+            "@qa",
+            "--dataset",
+            "ds@review",
+            "--branch",
+            "main",
+        ],
+    ] {
+        let output = run(
+            p,
+            Some(&server.url),
+            &[&["update", "--config", "root.json"][..], extra, &[INSERT]].concat(),
+        );
+        assert!(!output.status.success(), "{extra:?}");
+        assert!(output.stdout.is_empty());
+    }
+    let bare = run(p, None, &["update", "--config", "root.json", INSERT]);
+    assert!(!bare.status.success());
+    assert!(!p.join("db").exists());
+    assert!(server.finish().is_empty());
+}
+
+#[cfg(feature = "auth")]
+#[test]
+fn explicit_update_profile_selects_only_its_dataset_and_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = HttpProbe::new(Some(("200 OK", r#"{"inserted":1}"#)));
+    let p = dir.path();
+    std::fs::write(p.join("root.yml"),format!("version: 1\ninstances:\n  qa: {{kind: remote, environment: staging, dataset: books, url: '{}'}}\n",server.url)).unwrap();
+    for flags in [&["--profile=qa"][..], &["--server", "@qa"]] {
+        let output = run(
+            p,
+            Some("invalid://ambient"),
+            &[
+                &["update", "--config=root.yml", "--branch", "review"][..],
+                flags,
+                &[INSERT],
+            ]
+            .concat(),
+        );
+        expect(&output, 0);
+    }
+    let requests = server.finish();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.line == "POST /api/v1/datasets/books/update?branch=review HTTP/1.1\r\n")
+    );
+}

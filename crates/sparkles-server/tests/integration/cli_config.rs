@@ -608,3 +608,249 @@ fn obo_registry_is_a_declared_source_in_the_schema_and_plan() {
         "config:root.yml"
     );
 }
+
+#[test]
+fn named_instances_compose_without_loading_server_resources() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    std::fs::create_dir(p.join("team")).unwrap();
+    std::fs::write(p.join("team/desk.yaml"), "version: 1\ninstances:\n  desk:\n    kind: embedded\n    environment: local\n    dataDir: catalog\n").unwrap();
+    std::fs::write(
+        p.join("team.jsonc"),
+        r#"{
+        "version":1, "include":["team/desk.yaml"], "startupInstance":"desk",
+        "connections":{"format":1,"connections":{"db":{"kind":"sqlite","path":"/data/file.db"}}},
+        "storage":{"layout":"xdg"}
+    }"#,
+    )
+    .unwrap();
+    std::fs::write(p.join("root.yml"),"version: 1\ndefaultInstance: qa\ninstances:\n  qa: {kind: remote, environment: staging, url: 'https://EXAMPLE.org:443/graphs/'}\n").unwrap();
+    let roots = ["--config", "root.yml", "--config", "team.jsonc"];
+    let show = run(
+        p,
+        &[&["config", "show", "--effective"][..], &roots].concat(),
+    );
+    assert!(show.status.success(), "{}", err(&show));
+    let v: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(v["instances"]["qa"]["url"], "https://example.org/graphs");
+    assert_eq!(
+        v["instances"]["desk"]["dataDir"],
+        p.join("team/catalog").to_str().unwrap()
+    );
+    assert_eq!(
+        v["provenance"]["instances.desk.dataDir"],
+        "config:team/desk.yaml"
+    );
+    assert_eq!(v["provenance"]["storage.layout"], "config:team.jsonc");
+    assert_eq!(v["provenance"]["defaultInstance"], "config:root.yml");
+    assert_eq!(v["connections"]["connections"]["db"]["kind"], "sqlite");
+    assert!(!p.join("team/catalog").exists());
+    let schema = run(p, &["config", "schema"]);
+    let schema: serde_json::Value = serde_json::from_slice(&schema.stdout).unwrap();
+    assert!(schema["properties"]["instances"]["propertyNames"].is_object());
+    assert!(schema["$defs"]["Instance"]["oneOf"].is_array());
+    assert!(schema["properties"].get("web").is_none());
+
+    let edit = |args: &[&str]| run(p, &[&roots[..], &["instance"], args].concat());
+    assert!(err(&edit(&["set-default", "desk"])).contains("--edit-root"));
+    assert!(err(&edit(&["remove", "desk", "--edit-root", "root.yml"])).contains("team/desk.yaml"));
+    let select = edit(&["set-default", "desk", "--edit-root", "root.yml"]);
+    assert!(select.status.success(), "{}", err(&select));
+    let list = edit(&["list", "--format=json"]);
+    assert!(list.status.success(), "{}", err(&list));
+    let v: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(v["defaultInstance"], "desk");
+    assert_eq!(v["instances"]["desk"]["origin"], "team/desk.yaml");
+
+    std::fs::write(
+        p.join("secrets.json"),
+        r#"{"version":1,"auth":"absent.toml"}"#,
+    )
+    .unwrap();
+    let list = edit(&["list", "--config", "secrets.json"]);
+    assert!(list.status.success(), "{}", err(&list));
+}
+
+#[test]
+fn instance_edits_round_trip_both_syntaxes_and_preserve_comments() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    for (name, source, kept) in [
+        (
+            "root.jsonc",
+            "{\n // untouched\n \"version\":1, \"server\":{\"port\":3030},\n}\n",
+            "\"server\":{\"port\":3030}",
+        ),
+        (
+            "root.yaml",
+            "# untouched\nversion: 1\nserver: {port: 3030}\n",
+            "server: {port: 3030}",
+        ),
+    ] {
+        let path = p.join(name);
+        std::fs::write(&path, source).unwrap();
+        let invoke =
+            |args: &[&str]| run(p, &[&["instance"][..], args, &["--config", name]].concat());
+        let ok = |args: &[&str]| {
+            let o = invoke(args);
+            assert!(o.status.success(), "{args:?} {}", err(&o));
+        };
+        let add = [
+            "add",
+            "desk",
+            "--environment",
+            "local",
+            "--embedded",
+            "--layout",
+            "xdg",
+            "--dataset",
+            "books",
+        ];
+        ok(&add);
+        assert!(!invoke(&add).status.success());
+        ok(&[
+            "add",
+            "qa",
+            "--server",
+            "https://EXAMPLE.org/base/",
+            "--environment",
+            "prod",
+        ]);
+        ok(&["set-default", "qa"]);
+        ok(&["set-startup", "desk"]);
+        for args in [
+            &["remove", "desk"][..],
+            &["remove", "qa"],
+            &["set-default", "absent"],
+        ] {
+            let before = std::fs::read(&path).unwrap();
+            assert!(!invoke(args).status.success());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        ok(&["set-default", "--clear"]);
+        ok(&["set-startup", "--clear"]);
+        ok(&["remove", "desk"]);
+        ok(&["remove", "qa"]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("untouched") && text.contains(kept), "{text}");
+        assert!(
+            run(p, &["config", "check", "--config", name])
+                .status
+                .success()
+        );
+    }
+}
+
+#[test]
+fn instance_edits_refuse_busy_read_only_linked_and_included_documents() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let root = p.join("root.json");
+    let source = r#"{"version":1,"include":["team.yml"]}"#;
+    std::fs::write(&root, source).unwrap();
+    let child = p.join("team.yml");
+    std::fs::write(
+        &child,
+        "version: 1\ninstances:\n  desk: {kind: embedded, environment: local}\n",
+    )
+    .unwrap();
+    let mut permissions = child.metadata().unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&child, permissions).unwrap();
+    let invoke = |root: &str, op: &str| run(p, &["instance", op, "desk", "--config", root]);
+    assert!(err(&invoke("root.json", "remove")).contains("team.yml"));
+    assert!(err(&invoke("team.yml", "remove")).contains("read-only"));
+    let lock = std::fs::File::create(p.join("root.json.lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert!(err(&invoke("root.json", "set-default")).contains("busy"));
+    drop(lock);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&root, p.join("alias.json")).unwrap();
+        assert!(err(&invoke("alias.json", "set-default")).contains("linked"));
+        std::fs::hard_link(&root, p.join("hard.json")).unwrap();
+        assert!(err(&invoke("root.json", "set-default")).contains("linked"));
+    }
+    assert_eq!(std::fs::read_to_string(root).unwrap(), source);
+}
+
+#[test]
+fn instance_config_errors_precede_output_and_redact_the_url() {
+    let d = tempfile::tempdir().unwrap();
+    for url in [
+        "https://user:SECRET@example.org",
+        "https://example.org/?token=SECRET",
+        "https://example.org/SECRET%2Fgraphs",
+        "https://example.org/#SECRET",
+    ] {
+        let file = d.path().join("private.json");
+        std::fs::write(&file,serde_json::json!({"version":1,"instances":{"qa":{"kind":"remote","environment":"prod","url":url}}}).to_string()).unwrap();
+        for args in [
+            &["config", "show", "--effective"][..],
+            &["instance", "list"],
+            &["serve", "--dry-run"],
+        ] {
+            let result = run(d.path(), &[args, &["--config", "private.json"]].concat());
+            assert!(!result.status.success());
+            assert!(result.stdout.is_empty());
+            let diagnostic = err(&result);
+            assert!(
+                diagnostic.contains("private.json")
+                    && diagnostic.contains("url")
+                    && !diagnostic.contains("SECRET"),
+                "{diagnostic}"
+            );
+        }
+    }
+}
+
+#[test]
+fn http_exception_is_local_to_one_invocation_and_never_saved() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let root = p.join("root.json");
+    std::fs::write(&root, r#"{"version":1}"#).unwrap();
+    let instance = |args: &[&str]| {
+        run(
+            p,
+            &[&["--config", "root.json", "instance"][..], args].concat(),
+        )
+    };
+    let add = [
+        "add",
+        "lab",
+        "--environment",
+        "staging",
+        "--server",
+        "http://example.org/graphs",
+    ];
+    assert!(!instance(&add).status.success());
+    let allowed = instance(&[&add[..], &["--insecure-http"]].concat());
+    assert!(allowed.status.success(), "{}", err(&allowed));
+    assert!(!std::fs::read_to_string(&root).unwrap().contains("insecure"));
+    assert!(instance(&["list", "--insecure-http"]).status.success());
+    assert!(!instance(&["list"]).status.success());
+    let check = run(p, &["config", "check", "--deployment", "root.json"]);
+    assert!(err(&check).contains("HTTPS"), "{}", err(&check));
+}
+
+#[test]
+fn instance_discovery_rejects_cyclic_includes_before_an_edit() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    let source = "version: 1\ninclude: [team.jsonc]\n";
+    std::fs::write(p.join("root.yml"), source).unwrap();
+    std::fs::write(
+        p.join("team.jsonc"),
+        r#"{"version":1,"include":["root.yml"]}"#,
+    )
+    .unwrap();
+    for args in [&["list"][..], &["set-default", "--clear"]] {
+        let result = run(
+            p,
+            &[&["instance", "--config", "root.yml"][..], args].concat(),
+        );
+        assert!(err(&result).contains("cycle"), "{}", err(&result));
+    }
+    assert_eq!(std::fs::read_to_string(p.join("root.yml")).unwrap(), source);
+}

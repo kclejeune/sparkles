@@ -22,6 +22,7 @@ pub mod git;
 pub mod history;
 pub mod index;
 pub mod infer;
+pub mod instance;
 pub mod live;
 pub mod load;
 pub mod log;

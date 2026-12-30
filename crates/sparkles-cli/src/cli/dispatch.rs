@@ -11,7 +11,7 @@ use std::{
 
 pub(super) type Args = Vec<OsString>;
 
-fn option(args: &[OsString], flag: &str) -> Option<usize> {
+pub(super) fn option(args: &[OsString], flag: &str) -> Option<usize> {
     args.iter()
         .take_while(|word| *word != "--")
         .position(|word| word == flag)
@@ -50,6 +50,10 @@ fn clap_error(
     super::style::apply_clap_color(cmd.clone(), color).error(kind, message)
 }
 
+pub(super) fn conflict(cmd: &Command, message: &str) -> anyhow::Error {
+    clap_error(cmd, cmd.get_color(), ErrorKind::ArgumentConflict, message).into()
+}
+
 struct CatalogTarget {
     dir: PathBuf,
     name: String,
@@ -58,7 +62,7 @@ struct CatalogTarget {
 
 // Skip option values when deciding whether an ontology file was supplied
 // positionally or a later step of a chain has begun.
-fn positional_indices<'a>(
+pub(super) fn positional_indices<'a>(
     cmd: &'a Command,
     args: &'a [OsString],
 ) -> impl Iterator<Item = usize> + 'a {
@@ -84,6 +88,19 @@ fn positional_indices<'a>(
         });
         None
     })
+}
+
+pub(super) fn file_target(cmd: &Command, path: &str, args: &[OsString]) -> bool {
+    (path.starts_with("graph ontology ")
+        || matches!(
+            path,
+            "graph reason run" | "graph reason classify" | "graph reason dl-query"
+        ))
+        && (option(args, "--file").is_some()
+            || matches!(
+                path,
+                "graph ontology check" | "graph reason run" | "graph reason classify"
+            ) && positional_indices(cmd, args).next().is_some())
 }
 
 fn resolve(
@@ -169,16 +186,7 @@ fn resolve(
         // catalog and look up its current path only after validation succeeds.
         args.extend(["--store".into(), ".".into()]);
     }
-    let file_mode = (path.starts_with("graph ontology ")
-        || matches!(
-            path,
-            "graph reason run" | "graph reason classify" | "graph reason dl-query"
-        ))
-        && (option(args, "--file").is_some()
-            || matches!(
-                path,
-                "graph ontology check" | "graph reason run" | "graph reason classify"
-            ) && positional_indices(cmd, args).next().is_some());
+    let file_mode = file_target(cmd, path, args);
     // An explicit MCP bridge URL already selects the target. Do not translate
     // the ambient server or its dataset into a second set of bridge arguments.
     let bridge_url = path == "ai mcp" && option(args, "--url").is_some();
@@ -642,6 +650,8 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
                 && matches!(
                     key,
                     "--data-dir"
+                        | "--config"
+                        | "--branch"
                         | "--break"
                         | "--color"
                         | "--store"
@@ -743,7 +753,12 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
                 .flat_map(|child| child.get_arguments())
                 .find(|a| {
                     a.get_long() == Some(flag.split('=').next().unwrap())
-                        && (a.is_global_set() || flag == "format")
+                        && (a.is_global_set()
+                            || flag == "format"
+                            || matches!(
+                                a.get_id().as_str(),
+                                "instance-profile" | "instance-config"
+                            ))
                 })
             else {
                 break;
@@ -863,8 +878,28 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
     // a leading positional setting or operation.
     let yes = switch(&mut tail, "--yes");
     let color = take(&mut tail, "--color")?;
+    super::target::expand(cmd, &path, &mut args, &mut tail)?;
     let catalog_target = cmd.get_arguments().any(|a| a.get_id() == "catalog-dir");
-    let catalog = resolve(cmd, &path, catalog_target, &mut handler, &mut tail)?;
+    let mut catalog = resolve(cmd, &path, catalog_target, &mut handler, &mut tail)?;
+    if let Some(target) = &mut catalog
+        && let Some((name, branch)) = target.name.split_once('@')
+    {
+        ensure!(sparkles::branch::valid_name(branch), "invalid branch name");
+        let explicit = [&args, &tail]
+            .into_iter()
+            .find_map(|a| option(a, "--branch").and_then(|i| a.get(i + 1)));
+        if let Some(selected) = explicit {
+            if selected != branch {
+                return Err(conflict(
+                    cmd,
+                    "--dataset and --branch select different branches",
+                ));
+            }
+        } else {
+            tail.extend(["--branch".into(), branch.into()]);
+        }
+        target.name = name.to_owned();
+    }
     let mut typed = Cli::command();
     typed.build();
     let mut typed = super::style::apply_clap_color(typed, clap_color);

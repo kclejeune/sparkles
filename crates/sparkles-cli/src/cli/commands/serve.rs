@@ -48,7 +48,7 @@ pub(crate) const ADVANCED_CONCURRENCY: &str = "Advanced: concurrency and backgro
 #[derive(clap::Args)]
 #[group(skip)]
 pub struct ServeArgs {
-    /// Read a version 1 JSONC or YAML configuration. Repeat for disjoint sections.
+    /// Read a version 1 JSONC or YAML configuration. Repeat for disjoint sections or distinct instance names.
     #[arg(
         long,
         visible_alias = "deployment",

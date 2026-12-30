@@ -1,8 +1,11 @@
 //! Shared configuration ownership and mutation policy. Authorization and token
 //! policy checks still apply to operations admitted by this layer.
 mod document;
+pub mod edit;
+pub mod instances;
+pub mod layout;
 pub use document::Documents;
-pub use document::read_value;
+pub use document::{parse, read_value};
 
 use serde::Serialize;
 use serde_json::Value;

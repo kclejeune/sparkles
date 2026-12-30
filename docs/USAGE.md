@@ -706,9 +706,10 @@ JSON and JSONC allow line and block comments, trailing commas and a string
 tags and multiple documents in one file are refused.
 
 Each file requires `version: 1`. Entries in `include` resolve relative to the including
-file, while other paths resolve relative to the working directory. Except for `version`,
-`include` and `$schema`, each section may appear in only one file across all roots and
-includes; duplicate keys, missing includes and cycles fail validation.
+file, and an embedded instance's `dataDir` resolves relative to its defining file, while
+other paths resolve relative to the working directory. Each domain section belongs to one
+file across all roots and includes. The [instance map](#named-instances) combines distinct
+names. Duplicate keys, missing includes and cycles fail validation.
 
 The default `--preflight` check verifies local references and requires each
 `--source-file-root` to be an existing canonical directory separate from data and dataset
@@ -1297,6 +1298,49 @@ Use one target per invocation. The command lists show alternatives. Replace
 - [Record a change](#record-a-change), [compare revisions](#reading-a-past-state) or [follow a resource](#track-a-resource-across-commits).
 - [Inspect an ontology](#inspect-and-classify-an-ontology), [materialize inferences](#materialize-and-check-inferences), [validate](#validating-with-shacl-and-shex) or [configure a write guard](#managing-the-write-time-guard).
 - [Build search indexes](#build-and-inspect-search-indexes), [index vectors](#building-a-vector-index) or [set quotas](#manage-disk-and-server-settings).
+
+### Named instances
+
+An instance names a catalog or a server. Registering a name leaves its datasets
+and credentials untouched. The following commands register a managed workspace,
+an existing catalog and a remote server.
+
+```sh
+sparkles instance add desk --embedded --environment local --layout xdg --dataset main
+sparkles instance add archive --data-dir /data/archive --environment local
+sparkles instance add test --server https://test.example.org/graphs --environment staging --dataset books
+sparkles instance list --format json
+sparkles instance set-default test
+sparkles instance set-startup desk
+sparkles --profile test query 'ASK {}'
+sparkles query --server @test --dataset books 'ASK {}'
+```
+
+Put `--profile NAME` before the command to select an instance. Commands that have
+no profile of their own also accept it after the command. For example,
+`sparkles --profile desk query --profile owl-rl --reasoning demand 'ASK {}'`
+selects the local catalog and requests OWL RL reasoning. The dataset must exist.
+A server option accepts `@NAME` for a remote instance. Bare hostnames still
+identify hosts.
+
+An explicit target wins. Where ambient selection applies, `SPARKLES_SERVER`
+precedes `defaultInstance`. A query with `--dataset books` can use that default.
+A bare query keeps its in-memory fallback. Local inputs, explicit stores,
+catalogs and external endpoints bypass instance defaults. Health probes keep
+their probe address. Use an explicit target for stored mappings and for writes
+such as `update`. On a remote target, `--dataset` overrides `SPARKLES_DATASET`,
+which overrides the instance dataset. A branch suffix must agree with `--branch`.
+
+The [configuration reference](reference/configuration.md#named-instances)
+describes discovery and layout. Repeat `--config PATH` to compose roots and
+select one with `--edit-root PATH` for edits. Edit included definitions in their
+own files. Clear references before removing a definition.
+
+```sh
+sparkles instance set-default --clear
+sparkles instance set-startup --clear
+sparkles instance remove test
+```
 
 ### Inspect a build
 
@@ -11257,10 +11301,10 @@ these files:
 | `fmt.settings` | `~/.sparklesfmt.toml` | `sparkles tools fmt`, `lint` and `lsp` |
 
 `memory.toml` is written only when `memory.dataset` or `memory.settings` is set.
-`memory.server` defaults to the top-level `server`. The CLI has no general default-server
-file, so `server` only feeds `memory.toml` and the Codex MCP entry described below. Other
-remote commands take `--server`, `SPARKLES_SERVER`, or the default server that
-`sparkles auth login` saves. `memory.settings` takes any other key of
+`memory.server` defaults to the top-level `server`. The Home Manager `server` option
+only feeds `memory.toml` and the Codex MCP entry described below. Other remote
+commands support [named instances](#named-instances) and their usual server
+and login settings. `memory.settings` takes any other key of
 [`memory.toml`](#agent-memory), such as `skip-projects`, `transcripts`, `redact`,
 `claude-dir` or `codex-dir`, and is merged over `server` and `dataset`:
 

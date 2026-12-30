@@ -705,6 +705,8 @@ implementation. Platform adapter selection and license review belong to Phase 4.
 
 ## Outcome
 
-No U14 phase has shipped. The existing Tauri shell and version 1 deployment
-loader are the starting point. [Item 1827](../../ROADMAP-DETAILS.md#graph-interaction-ui)
-tracks all six phases.
+Phase 1 adds named embedded and remote instances to version 1 documents,
+offline CLI edits, per-entry provenance, CLI selection and native and XDG
+paths. The startup selection is stored for later launch support. The web
+object remains reserved. [Item 1827](../../ROADMAP-DETAILS.md#graph-interaction-ui)
+tracks Phases 2 through 6.

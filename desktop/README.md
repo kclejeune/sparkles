@@ -4,6 +4,10 @@ Sparkles opens the [SvelteKit workbench](../ui/README.md) in a Tauri v2 window.
 The first launch creates a persistent `main` dataset under `workspace` in the OS
 application data directory for `io.github.kclejeune.sparkles`. No login is required.
 
+The [CLI instance list](../docs/USAGE.md#named-instances) records a startup
+selection for clients. Desktop still opens its own workspace. Close a window
+that holds a catalog before opening that catalog directly from the CLI.
+
 ## Working with data
 
 **File → Open Data Directory** opens a Sparkles server data directory in a new

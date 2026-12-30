@@ -21,6 +21,10 @@ sparkles update --store ./db --dry-run --file rename-department.ru
 
 Terminal commands also accept `--branch` and `--at` to inspect isolated branches or historical commits directly.
 
+The [instance commands](../USAGE.md#named-instances) register catalogs and remote
+deployments in the unified configuration. Use `sparkles instance list` to check each
+environment and its source file before selecting a target with `--profile NAME`.
+
 ## Offline file tools
 
 Sparkles validates syntax, converts between RDF 1.2 serializations, compares graphs up to blank-node isomorphism, and checks SPARQL query or update syntax without creating a database directory.

@@ -20,22 +20,35 @@ pub struct Documents {
 
 impl Documents {
     pub fn read(paths: &[PathBuf]) -> Result<Self> {
+        Self::read_using(paths, read_value)
+    }
+
+    /// Compose an edit candidate with the same parser and limits as on-disk roots.
+    pub fn read_using(
+        paths: &[PathBuf],
+        mut load: impl FnMut(&Path) -> Result<Value>,
+    ) -> Result<Self> {
         let mut docs = Self::default();
         for path in paths {
-            docs.add(path, &mut Vec::new())?;
+            docs.add(path, &mut Vec::new(), &mut load)?;
         }
         docs.fields.insert("version".into(), json!(1));
         Ok(docs)
     }
 
-    fn add(&mut self, path: &Path, stack: &mut Vec<PathBuf>) -> Result<()> {
+    fn add(
+        &mut self,
+        path: &Path,
+        stack: &mut Vec<PathBuf>,
+        load: &mut impl FnMut(&Path) -> Result<Value>,
+    ) -> Result<()> {
         ensure!(
             !stack.iter().any(|p| p == path) && stack.len() < 64,
             "include cycle or excessive nesting at {}",
             path.display()
         );
         ensure!(self.files.len() < 4096, "too many config files");
-        let value = read_value(path)?;
+        let value = load(path)?;
         let Value::Object(mut fields) = value else {
             bail!("expected object in {}", path.display())
         };
@@ -56,6 +69,39 @@ impl Documents {
             .with_context(|| format!("invalid include in {}", path.display()))?
             .unwrap_or_default();
         for (name, value) in fields {
+            if name == "instances" {
+                let Value::Object(entries) = value else {
+                    bail!("expected instances object in {}", path.display())
+                };
+                let merged = self
+                    .fields
+                    .entry("instances")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .unwrap();
+                for (key, entry) in entries {
+                    ensure!(
+                        super::instances::valid_name(&key),
+                        "invalid or reserved instance name in {}",
+                        path.display()
+                    );
+                    if let Some(old) = self.origins.insert(format!("instances.{key}"), path.into())
+                    {
+                        bail!(
+                            "conflicting instance {key} in {} and {}",
+                            old.display(),
+                            path.display()
+                        );
+                    }
+                    merged.insert(key, entry);
+                }
+                continue;
+            }
+            ensure!(
+                !matches!(name.as_str(), "web" | "sessions") && !name.starts_with("instances."),
+                "unsupported configuration field {name} in {}",
+                path.display()
+            );
             if let Some(old) = self.origins.insert(name.clone(), path.into()) {
                 bail!(
                     "conflicting {name} in {} and {}",
@@ -68,7 +114,11 @@ impl Documents {
         self.files.push(path.into());
         stack.push(path.into());
         for child in includes {
-            self.add(&path.parent().unwrap_or(Path::new("")).join(child), stack)?;
+            self.add(
+                &path.parent().unwrap_or(Path::new("")).join(child),
+                stack,
+                load,
+            )?;
         }
         stack.pop();
         Ok(())
@@ -78,9 +128,13 @@ impl Documents {
 pub fn read_value(path: &Path) -> Result<Value> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading config {}", path.display()))?;
+    parse(path, &text)
+}
+
+pub fn parse(path: &Path, text: &str) -> Result<Value> {
     match path.extension().and_then(|s| s.to_str()) {
-        Some("yaml" | "yml") => yaml(&text),
-        _ => jsonc(&text),
+        Some("yaml" | "yml") => yaml(text),
+        _ => jsonc(text),
     }
     .with_context(|| format!("invalid config {}", path.display()))
 }
@@ -88,6 +142,10 @@ pub fn read_value(path: &Path) -> Result<Value> {
 // Blank out comments and trailing commas without moving parser locations or
 // joining tokens separated by a comment. Leave string escapes to serde_json.
 fn jsonc(text: &str) -> Result<Value> {
+    Ok(serde_json::from_slice::<Unique>(&clean_json(text, |_| {})?)?.0)
+}
+
+pub(super) fn clean_json(text: &str, mut trailing: impl FnMut(usize)) -> Result<Vec<u8>> {
     let mut bytes = text.as_bytes().to_vec();
     let mut i = 0;
     let mut last = None;
@@ -128,6 +186,7 @@ fn jsonc(text: &str) -> Result<Value> {
             if matches!(c, b']' | b'}')
                 && let Some((comma, true)) = last
             {
+                trailing(comma);
                 bytes[comma] = b' ';
             }
             let valid_comma =
@@ -137,7 +196,7 @@ fn jsonc(text: &str) -> Result<Value> {
         }
         i += 1;
     }
-    Ok(serde_json::from_slice::<Unique>(&bytes)?.0)
+    Ok(bytes)
 }
 
 struct Unique(Value);

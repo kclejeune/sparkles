@@ -108,6 +108,7 @@ const NO_STORE_COMMANDS: &[&[&str]] = &[
     &["dataset", "catalog"],
     &["ai", "models"],
     &["config"],
+    &["instance"],
     &["log"],
 ];
 
@@ -611,6 +612,8 @@ pub(crate) enum Cmd {
     Tools(tools::ToolCmd),
     /// Check or inspect a Sparkles configuration, print its schema or import Fuseki.
     Config(commands::config::ConfigArgs),
+    /// Manage named catalogs and remote deployments.
+    Instance(commands::instance::InstanceArgs),
     /// CSV and TSV tables: convert them to RDF without loading, or print the CSVW
     /// metadata of the default mapping
     Csv(commands::csv::CsvCmdArgs),

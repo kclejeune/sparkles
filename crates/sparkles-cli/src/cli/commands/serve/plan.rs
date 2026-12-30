@@ -6,6 +6,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sparkles_runtime::config::{Candidate, Documents, Domain, Provenance, Registry, Resolver};
+use sparkles_runtime::config::{
+    instances::{Instance, Instances},
+    layout::{Layout, StorageLayout},
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(JsonSchema, Deserialize)]
@@ -17,6 +21,17 @@ struct Deployment {
     _schema: Option<String>,
     #[serde(default, rename = "include")]
     _include: Vec<PathBuf>,
+    #[serde(default)]
+    instances: BTreeMap<String, Instance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "StorageLayout")]
+    storage: Option<StorageLayout>,
+    #[serde(default)]
+    #[schemars(with = "String")]
+    default_instance: Option<String>,
+    #[serde(default)]
+    #[schemars(with = "String")]
+    startup_instance: Option<String>,
     settings: Option<Input>,
     models: Option<Input>,
     rate_limits: Option<Input>,
@@ -167,6 +182,11 @@ enum Input {
 
 pub(crate) fn schema() -> Value {
     let mut schema = json!(schemars::schema_for!(Deployment));
+    let name = json!({"type":"string","pattern":"^[a-z][a-z0-9_-]{0,62}$","not":{"enum":["self","desktop"]}});
+    schema["properties"]["instances"]["propertyNames"] = name.clone();
+    for field in ["defaultInstance", "startupInstance"] {
+        schema["properties"][field] = name.clone();
+    }
     schema["title"] = json!("Sparkles configuration");
     schema["properties"]["locked"] = schema["properties"]["pinned"].clone();
     schema["properties"]["locked"]["deprecated"] = json!(true);
@@ -497,23 +517,8 @@ fn validate_files(a: &ServeArgs, generated_auth: bool) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Resolve once before initializing telemetry, opening a store or generating files.
-/// Clap retains the distinction between a default and an explicit equal value.
-pub(crate) fn compile(
-    cli: &mut crate::Cli,
-    m: &clap::ArgMatches,
-    no_preflight: bool,
-    reloading: bool,
-) -> Result<Value> {
-    let crate::Cmd::Serve(a) = &mut cli.cmd else {
-        unreachable!()
-    };
-    if a.config.is_empty()
-        && let Some(path) = std::env::var_os("SPARKLES_DEPLOYMENT")
-    {
-        a.config.push(path.into());
-    }
-    let docs = Documents::read(&a.config)?;
+/// Check the closed document shape without following any server references.
+fn decode(docs: &mut Documents, insecure: bool) -> Result<Deployment> {
     if let (Some(old), Some(new)) = (docs.origins.get("locked"), docs.origins.get("pinned")) {
         bail!(
             "conflicting locked in {} and pinned in {}",
@@ -538,10 +543,46 @@ pub(crate) fn compile(
             );
         }
     }
-    a.config_files = docs.files;
-    let deployment: Deployment = serde_json::from_value(Value::Object(docs.fields))
+    let resolved = Instances::resolve(docs, insecure)?;
+    // The runtime already decoded each entry against its own source path.
+    docs.fields.remove("instances");
+    let fields = std::mem::take(&mut docs.fields);
+    let mut deployment: Deployment = serde_json::from_value(Value::Object(fields))
         .context("invalid deployment configuration")?;
     ensure!(deployment.version == 1, "unsupported deployment version");
+    deployment.instances = resolved.entries;
+    Ok(deployment)
+}
+
+pub(crate) fn client(docs: &mut Documents, insecure: bool) -> Result<Instances> {
+    let d = decode(docs, insecure)?;
+    Ok(Instances {
+        entries: d.instances,
+        default: d.default_instance,
+        startup: d.startup_instance,
+        storage: d.storage,
+    })
+}
+
+/// Resolve once before initializing telemetry, opening a store or generating files.
+/// Clap retains the distinction between a default and an explicit equal value.
+pub(crate) fn compile(
+    cli: &mut crate::Cli,
+    m: &clap::ArgMatches,
+    no_preflight: bool,
+    reloading: bool,
+) -> Result<Value> {
+    let crate::Cmd::Serve(a) = &mut cli.cmd else {
+        unreachable!()
+    };
+    if a.config.is_empty()
+        && let Some(path) = std::env::var_os("SPARKLES_DEPLOYMENT")
+    {
+        a.config.push(path.into());
+    }
+    let mut docs = Documents::read(&a.config)?;
+    let deployment = decode(&mut docs, false)?;
+    a.config_files = docs.files;
     let mut provenance = BTreeMap::new();
     let mut pinned = deployment.pinned.clone();
     let mut s = deployment.server;
@@ -1205,6 +1246,21 @@ pub(crate) fn compile(
             "validate stored data", "resolve runtime secrets"]
     });
     plan["server"].as_object_mut().unwrap().extend(limits);
+    for (field, value) in [
+        ("defaultInstance", json!(deployment.default_instance)),
+        ("startupInstance", json!(deployment.startup_instance)),
+        ("storage", json!(deployment.storage)),
+    ] {
+        if let Some(src) = origin(field) {
+            plan[field] = value;
+            plan["provenance"][field] = json!(src);
+        }
+    }
+    for (name, instance) in deployment.instances {
+        plan["instances"][&name] = json!(instance);
+        let key = format!("instances.{name}");
+        plan["provenance"][&key] = json!(origin(&key));
+    }
     for (name, key) in [
         ("settings", "settings"),
         ("models", "modelConfig"),
@@ -1279,7 +1335,7 @@ pub(crate) fn compile(
 
 /// Retain the flat server keys of the dry-run contract and qualify the
 /// individual members of compound declarations in the inspection command.
-pub(crate) fn effective(mut plan: Value) -> Value {
+pub(crate) fn effective(mut plan: Value, fallback: Layout) -> Result<Value> {
     fn leaves(path: &str, value: &Value, source: &Value, out: &mut Value) {
         let local = out.get(path).cloned();
         let source = local.as_ref().unwrap_or(source);
@@ -1298,6 +1354,27 @@ pub(crate) fn effective(mut plan: Value) -> Value {
         }
     }
     let mut provenance = plan["provenance"].take();
+    // Compute client paths only during inspection. Serving must never depend
+    // on the invoking user's workstation directories.
+    if plan.get("instances").is_some() {
+        if plan.get("storage").is_none() {
+            plan["storage"] = json!({"layout":fallback});
+            provenance["storage"] = json!("default");
+        }
+        let root = plan["storage"].clone();
+        for (name, entry) in plan["instances"].as_object_mut().unwrap() {
+            let key = format!("instances.{name}");
+            if entry.get("storage").is_none() {
+                entry["storage"] = root.clone();
+                provenance[format!("{key}.storage")] = provenance["storage"].clone();
+            }
+            if entry["kind"] == "embedded" && entry.get("dataDir").is_none() {
+                let layout: Layout = serde_json::from_value(entry["storage"]["layout"].clone())?;
+                entry["dataDir"] = json!(layout.workspace(name)?);
+                provenance[format!("{key}.dataDir")] = json!("default");
+            }
+        }
+    }
     for (key, _) in Domain::SECTIONS {
         if key == "server" {
             for (field, v) in plan[key].as_object().unwrap() {
@@ -1318,8 +1395,13 @@ pub(crate) fn effective(mut plan: Value) -> Value {
             leaves(key, v, &src, &mut provenance);
         }
     }
+    for field in ["storage", "instances"] {
+        if let Some(value) = plan.get(field) {
+            leaves(field, value, &json!("default"), &mut provenance);
+        }
+    }
     plan["provenance"] = provenance;
-    plan
+    Ok(plan)
 }
 
 // Compare against the running process, never against the last edited file.

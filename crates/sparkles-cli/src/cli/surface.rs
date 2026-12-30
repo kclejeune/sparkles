@@ -18,6 +18,7 @@ fn about(name: &'static str) -> &'static str {
         "branch" => "Manage branches, merges, snapshots and Git exchange",
         "dataset" => "Create, clone, archive and maintain datasets",
         "index" => "Manage text, spatial and vector indexes",
+        "instance" => "Manage named catalogs and remote deployments",
         "config" => "Inspect and edit server and dataset settings",
         "server" => "Check health, queries, tasks, replication and secrets",
         "auth" => "Sign in and manage access",
@@ -428,7 +429,40 @@ fn leaf(source: &Command, (path, handler, experimental): Route) -> Option<Comman
                 .value_name("MODE"),
         );
     }
+    if !serve
+        && !path.starts_with("instance ")
+        && cmd
+            .get_arguments()
+            .any(|a| matches!(a.get_long(), Some("server" | "data-dir")))
+    {
+        if !cmd.get_arguments().any(|a| a.get_long() == Some("profile")) {
+            cmd = cmd.arg(profile());
+        }
+        if !cmd.get_arguments().any(|a| a.get_long() == Some("config")) {
+            cmd = cmd.arg(config());
+        }
+        cmd = cmd.mut_args(|arg| {
+            if arg.get_long() == Some("server") {
+                arg.value_name("URL|@NAME")
+            } else {
+                arg
+            }
+        });
+    }
     Some(cmd)
+}
+
+fn profile() -> Arg {
+    Arg::new("instance-profile").long("profile").value_name("NAME")
+        .help("Select a named instance. Put this before the command when --profile selects a reasoning profile")
+}
+
+fn config() -> Arg {
+    Arg::new("instance-config")
+        .long("config")
+        .value_name("PATH")
+        .action(ArgAction::Append)
+        .help("Read a version 1 configuration root. Repeat to compose roots")
 }
 
 pub(super) fn command(man: bool) -> Command {
@@ -450,6 +484,8 @@ pub(super) fn command(man: bool) -> Command {
         .arg_required_else_help(true)
         .disable_help_subcommand(man)
         .args(source.get_arguments().cloned())
+        .arg(profile())
+        .arg(config())
         .after_help(
             "Use sparkles help COMMAND, sparkles help --all or sparkles help --search TERM.",
         );
@@ -530,9 +566,9 @@ mod tests {
                         cmd.get_subcommands()
                             .filter(|c| c.get_name() != "help")
                             .count(),
-                        20
+                        21
                     );
-                    assert_eq!(leaves(&cmd), 273);
+                    assert_eq!(leaves(&cmd), 278);
                     for path in super::super::routes::REMOTE_DATASET {
                         let leaf = path
                             .split_whitespace()

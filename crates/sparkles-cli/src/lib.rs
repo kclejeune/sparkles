@@ -145,6 +145,10 @@ unsafe fn run(app: Application) -> Result<ExitCode> {
         commands::config::inspect(cli, &m)?;
         return Ok(ExitCode::SUCCESS);
     }
+    if let Cmd::Instance(args) = cli.cmd {
+        commands::instance::run(args)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     cli.tls.install(cli.non_interactive);
     if let Some(m) = serve_matches {
         // SAFETY: only the command line has been parsed since `run` was entered, and the
@@ -391,7 +395,7 @@ fn run_command(
         Cmd::Man(args) => cli_docs::man(args, cli::man_command()),
         Cmd::Shex(args) => commands::shex::run(args, opts),
         Cmd::Tools(cmd) => tools::run(cmd, opts),
-        Cmd::Config(_) => unreachable!("handled before startup"),
+        Cmd::Config(_) | Cmd::Instance(_) => unreachable!("handled before startup"),
         Cmd::Csv(args) => commands::csv::run(args),
         Cmd::Map(args) => commands::map::run(args, opts),
         Cmd::Load(args) => commands::load::run(

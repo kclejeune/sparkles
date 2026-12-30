@@ -660,3 +660,133 @@ fn dataset_default_applies_only_to_remote_dataset_commands() {
         );
     }
 }
+
+#[test]
+fn embedded_profiles_expand_before_catalog_lookup_and_keep_branches() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let server = HttpProbe::new(None);
+    let invoke = |args: &[&str]| run(p, Some(&server.url), args);
+    std::fs::write(p.join("team.yml"),"version: 1\ninstances:\n  desk: {kind: embedded, environment: local, dataDir: catalog, dataset: books}\n").unwrap();
+    let root = ["--config=team.yml", "--profile=desk"];
+    for args in [
+        &["dataset", "create", "--dataset", "books"][..],
+        &["branch", "create", "review"],
+    ] {
+        expect(&invoke(&[&root[..], args].concat()), 0);
+    }
+    expect(
+        &invoke(&[
+            "update",
+            "--profile",
+            "desk",
+            "--config",
+            "team.yml",
+            "--branch=review",
+            "INSERT DATA { <urn:a> <urn:p> 1 }",
+        ]),
+        0,
+    );
+    let ask = |extra: &[&str]| {
+        invoke(&[&root[..], &["query", "--format", "json"], extra, &[ASK]].concat())
+    };
+    assert_ask(&ask(&[]), false);
+    assert_ask(&ask(&["--dataset", "books@review"]), true);
+    assert!(
+        expect(&ask(&["--dataset=books@review", "--branch=main"]), 2)
+            .contains("different branches")
+    );
+    #[cfg(feature = "reasoning")]
+    assert_ask(
+        &ask(&["--profile", "owl-rl", "--reasoning", "demand"]),
+        false,
+    );
+    assert!(server.finish().is_empty());
+}
+
+#[cfg(feature = "auth")]
+#[test]
+fn named_remote_profiles_keep_deployment_prefixes_and_dataset_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let server = HttpProbe::new(Some(("200 OK", r#"{"boolean":false}"#)));
+    let ambient = HttpProbe::new(Some(("200 OK", r#"{"boolean":false}"#)));
+    std::fs::write(p.join("root.json"),serde_json::json!({"version":1,"defaultInstance":"qa",
+        "instances":{"qa":{"kind":"remote","url":format!("{}/graphs/",server.url),"dataset":"books","environment":"staging"}}}).to_string()).unwrap();
+    let invoke = |flags: &[&str], server: Option<&str>, dataset: Option<&str>| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_sparkles"));
+        cmd.current_dir(p)
+            .env("SPARKLES_CONFIG", "root.json")
+            .env("XDG_CONFIG_HOME", p.join("cfg"))
+            .env_remove("SPARKLES_TOKEN")
+            .env_remove("SPARKLES_SERVER")
+            .env_remove("SPARKLES_DATASET")
+            .env("RUST_LOG", "off")
+            .env("NO_PROXY", "*");
+        if let Some(s) = server {
+            cmd.env("SPARKLES_SERVER", s);
+        }
+        if let Some(d) = dataset {
+            cmd.env("SPARKLES_DATASET", d);
+        }
+        assert_ask(
+            &cmd.args(flags)
+                .args(["--format", "json", ASK])
+                .output()
+                .unwrap(),
+            false,
+        );
+    };
+    invoke(&["--profile", "qa", "query"], Some(&ambient.url), None);
+    invoke(&["query", "--server=@qa"], None, Some("ambient"));
+    invoke(
+        &["query", "--dataset", "chosen@review"],
+        None,
+        Some("ignored"),
+    );
+    invoke(&["query", "--dataset", "other"], Some(&ambient.url), None);
+    invoke(&["query"], None, None);
+    assert_eq!(ambient.finish().len(), 1);
+    let requests = server.finish();
+    assert_eq!(requests.len(), 3);
+    for (request, suffix) in requests.iter().zip([
+        "books/sparql",
+        "ambient/sparql",
+        "chosen/sparql?branch=review",
+    ]) {
+        assert_eq!(
+            request.line,
+            format!("POST /graphs/api/v1/datasets/{suffix} HTTP/1.1\r\n")
+        );
+    }
+}
+
+#[cfg(not(feature = "auth"))]
+#[test]
+fn named_remote_refuses_before_reading_query_in_stripped_builds() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = HttpProbe::new(None);
+    std::fs::write(
+        dir.path().join("root.yml"),
+        format!(
+            "version: 1\ninstances:\n  qa: {{kind: remote, environment: prod, url: '{}'}}\n",
+            server.url
+        ),
+    )
+    .unwrap();
+    let o = run(
+        dir.path(),
+        None,
+        &[
+            "query",
+            "--server",
+            "@qa",
+            "--config",
+            "root.yml",
+            "--file",
+            "missing.rq",
+        ],
+    );
+    assert!(expect(&o, 1).contains("built without the remote client"));
+    assert!(server.finish().is_empty());
+}

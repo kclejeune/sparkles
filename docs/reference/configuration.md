@@ -89,7 +89,7 @@ with the same bounds.
 `.jsonc`) or single-document YAML 1.2 (`.yaml`, `.yml`) files. Duplicate keys, YAML
 anchors, aliases, and custom tags fail validation. Files compose through top-level
 `include` arrays (resolved relative to the including file, cycle-checked) and reject
-overlapping top-level sections across inputs.
+overlapping top-level sections across inputs except for distinct instance names.
 
 Each document carries `version: 1`, optional `$schema`, `include`, `pinned` (server fields
 rejecting conflicting overrides), and up to ten domain sections: `server`, `datasets`,
@@ -116,9 +116,59 @@ Backup restores handle configuration files defensively:
 - **Dataset backups:** capture the fourteen additional runtime configuration files from the placement registry (requiring `dataset-config/1`), reject symlinks, strip embedding providers from active `vector.json`, and quarantine `git-sync.json`, `graphrag.json`, `memory.json`, `ontology-classify.json`, and the original `vector.json` under `restore-paused/`.
 - **Whole-server backups:** record a checked advisory `config-provenance/1` blob (`sparkles backup show RUN --repo REPO --format json`) and quarantine server policies, registrations, notifications, watches, connections, and `models.json` under `restore-paused/`.
 
+### Named instances
+
+A version 1 root can also declare `instances`, `storage.layout`, `defaultInstance`
+and `startupInstance`. These fields describe client targets. The server validates
+them without opening extra catalogs or listeners. The separate `connections`
+section continues to describe data sources such as SQLite.
+
+```yaml
+version: 1
+storage: {layout: native}
+defaultInstance: test
+startupInstance: desk
+instances:
+  desk:
+    kind: embedded
+    environment: local
+    dataDir: ./catalog
+    dataset: main
+  test:
+    kind: remote
+    environment: staging
+    url: https://test.example.org/graphs
+    dataset: books
+```
+
+Names match `[a-z][a-z0-9_-]{0,62}` except for `self` and `desktop`. Each
+definition belongs to one file. Both selections must name declared instances
+after composition. The optional dataset is unqualified. A badge of `local`,
+`staging` or `prod` grants no permissions. Embedded entries require `local`
+and accept a catalog directory relative to their file or an absolute path.
+Remote entries require an HTTP or HTTPS deployment base without credentials,
+a query or a fragment. Outside loopback the CLI requires HTTPS unless the
+command explicitly allows HTTP for that invocation.
+
+[CLI commands](../USAGE.md#named-instances) read explicit roots first, then
+`SPARKLES_CONFIG`. Serve and inspection retain the `SPARKLES_DEPLOYMENT`
+fallback. Serve stops there. Client discovery looks for `sparkles.json`,
+`sparkles.jsonc`, `sparkles.yaml` or `sparkles.yml` in the native application
+config directory for `io.github.kclejeune.sparkles` and in the XDG config
+directory for `sparkles`. Distinct files require an explicit choice.
+
+The native layout follows the application config and data directories. The XDG
+layout uses `$XDG_CONFIG_HOME/sparkles` and `$XDG_DATA_HOME/sparkles`, with
+`~/.config` and `~/.local/share` as the respective base directories when unset
+or empty. Overrides must be absolute. An implicitly discovered XDG root defaults
+to XDG. Other roots default to native. Each instance can override the root
+layout. A managed catalog lives under `workspaces/NAME` in its data directory.
+An explicit `dataDir` wins. Layout changes leave login records and server paths
+in place. Upgrade strict readers before adding these fields.
+
 | File or setting | Format | Reload | Scope and sections |
 |---|---|---|---|
-| `sparkles.json` / `sparkles.yaml` (`--config`) | JSONC / YAML 1.2 | mixed | Version 1 root document with `include`, `pinned`, and disjoint sections (`server`, `datasets`, `settings`, `models`, `rateLimits`, `connections`, `sources`, `auth`, `backup`, `replication`). |
+| `sparkles.json` / `sparkles.yaml` (`--config`) | JSONC / YAML 1.2 | mixed | Version 1 roots compose separate deployment sections and named client instances. Each instance has one defining file. |
 | `settings.json` (`--settings`) | JSON | `live` | `defaults`, per-dataset `datasets.<name>`, and `server.locked` arrays locking assistant, memory, ingest, or model fields against runtime HTTP writes (`409 locked-by-config`). |
 | `auth.toml` (`--auth-config`) | TOML | `live` | `[[users]]`, `[[users.grants]]`, `[roles]`, `[[tokens]]`, `[oidc]`, `[cloudflare_access]`, `[proxy]`, and `[[protections]]` (union semantics across dataset, graph, and triple rules). |
 | `models.json` (`--model-config`) | JSON | `live` | Named LLM and embedding providers (`ollama`, `openai`, `anthropic`, local Candle snapshots), model IDs, endpoints, and secret references. |

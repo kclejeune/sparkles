@@ -148,6 +148,14 @@
       ],
       "type": "object"
     },
+    "Environment": {
+      "enum": [
+        "local",
+        "staging",
+        "prod"
+      ],
+      "type": "string"
+    },
     "GraphRecord": {
       "additionalProperties": false,
       "description": "A graph of a dataset version and the source versions it was built from.",
@@ -167,12 +175,76 @@
       ],
       "type": "object"
     },
+    "Instance": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "dataDir": {
+              "type": "string"
+            },
+            "dataset": {
+              "type": "string"
+            },
+            "environment": {
+              "$ref": "#/$defs/Local"
+            },
+            "kind": {
+              "const": "embedded",
+              "type": "string"
+            },
+            "storage": {
+              "$ref": "#/$defs/StorageLayout"
+            }
+          },
+          "required": [
+            "kind",
+            "environment"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "dataset": {
+              "type": "string"
+            },
+            "environment": {
+              "$ref": "#/$defs/Environment"
+            },
+            "kind": {
+              "const": "remote",
+              "type": "string"
+            },
+            "storage": {
+              "$ref": "#/$defs/StorageLayout"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "environment",
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "Kind": {
       "description": "What a resource is.",
       "enum": [
         "source",
         "vocabulary",
         "dataset"
+      ],
+      "type": "string"
+    },
+    "Layout": {
+      "enum": [
+        "native",
+        "xdg"
       ],
       "type": "string"
     },
@@ -225,6 +297,12 @@
         }
       },
       "type": "object"
+    },
+    "Local": {
+      "enum": [
+        "local"
+      ],
+      "type": "string"
     },
     "Location": {
       "additionalProperties": false,
@@ -1331,6 +1409,18 @@
         }
       ]
     },
+    "StorageLayout": {
+      "additionalProperties": false,
+      "properties": {
+        "layout": {
+          "$ref": "#/$defs/Layout"
+        }
+      },
+      "required": [
+        "layout"
+      ],
+      "type": "object"
+    },
     "Version": {
       "additionalProperties": false,
       "description": "A version as the catalog keeps it.",
@@ -1622,12 +1712,39 @@
       },
       "type": "array"
     },
+    "defaultInstance": {
+      "not": {
+        "enum": [
+          "self",
+          "desktop"
+        ]
+      },
+      "pattern": "^[a-z][a-z0-9_-]{0,62}$",
+      "type": "string"
+    },
     "include": {
       "default": [],
       "items": {
         "type": "string"
       },
       "type": "array"
+    },
+    "instances": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Instance"
+      },
+      "default": {},
+      "propertyNames": {
+        "not": {
+          "enum": [
+            "self",
+            "desktop"
+          ]
+        },
+        "pattern": "^[a-z][a-z0-9_-]{0,62}$",
+        "type": "string"
+      },
+      "type": "object"
     },
     "locked": {
       "default": [],
@@ -1941,6 +2058,19 @@
           "type": "object"
         }
       ]
+    },
+    "startupInstance": {
+      "not": {
+        "enum": [
+          "self",
+          "desktop"
+        ]
+      },
+      "pattern": "^[a-z][a-z0-9_-]{0,62}$",
+      "type": "string"
+    },
+    "storage": {
+      "$ref": "#/$defs/StorageLayout"
     },
     "version": {
       "format": "uint32",

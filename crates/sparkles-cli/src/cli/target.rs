@@ -6,6 +6,199 @@ use std::borrow::Cow;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+/// Expand only target options. The typed handlers retain their normal local,
+/// remote, credential, branch and feature checks.
+pub(super) fn expand(
+    cmd: &clap::Command,
+    path: &str,
+    root: &mut super::dispatch::Args,
+    args: &mut super::dispatch::Args,
+) -> Result<()> {
+    use super::dispatch::{file_target, option, take};
+    use sparkles_runtime::config::{Documents, instances::Instance, layout::Roots};
+
+    let supports = |name: &str| cmd.get_arguments().any(|a| a.get_long() == Some(name));
+    let mut profile = take(root, "--profile")?;
+    let inspection = matches!(path, "serve" | "config check")
+        || path == "config show" && option(args, "--effective").is_some();
+    if path.starts_with("instance ") || inspection {
+        anyhow::ensure!(
+            profile.is_none(),
+            "--profile cannot select a target for {path}"
+        );
+        let mut config = Vec::new();
+        while let Some(i) = option(root, "--config") {
+            anyhow::ensure!(i + 1 < root.len(), "missing --config PATH");
+            config.extend(root.drain(i..i + 2));
+        }
+        args.splice(0..0, config);
+        return Ok(());
+    }
+    if !supports("server") && !supports("data-dir") {
+        anyhow::ensure!(
+            profile.is_none() && option(root, "--config").is_none(),
+            "instance selection is unavailable for {path}"
+        );
+        return Ok(());
+    }
+    // A command-local --config can name a GraphRAG report. Only consume
+    // options introduced for instance selection and the shared config show flag.
+    let mut paths = Vec::new();
+    let leaf_config =
+        path == "config show" || cmd.get_arguments().any(|a| a.get_id() == "instance-config");
+    for options in std::iter::once(root).chain(leaf_config.then_some(&mut *args)) {
+        while let Some(i) = option(options, "--config") {
+            let value = options
+                .get(i + 1)
+                .filter(|v| !v.as_encoded_bytes().starts_with(b"--"))
+                .context("missing --config PATH")?;
+            paths.push(PathBuf::from(value));
+            options.drain(i..i + 2);
+        }
+    }
+    if cmd
+        .get_arguments()
+        .any(|a| a.get_id() == "instance-profile")
+        && let Some(local) = take(args, "--profile")?
+    {
+        anyhow::ensure!(
+            profile.replace(local).is_none(),
+            "duplicate instance --profile"
+        );
+    }
+    let has = |flag| option(args, flag).is_some();
+    let local = [
+        "--store",
+        "--input",
+        "--data-dir",
+        "--endpoint",
+        "--offline",
+        "--parse-only",
+    ]
+    .into_iter()
+    .any(has)
+        || file_target(cmd, path, args)
+        || (path == "ai mcp" && has("--url"));
+
+    if profile.is_some() && (local || has("--server")) {
+        return Err(super::dispatch::conflict(
+            cmd,
+            "--profile conflicts with another explicit target",
+        ));
+    }
+    if local {
+        if option(args, "--server")
+            .and_then(|i| args.get(i + 1))
+            .is_some_and(|s| s.as_encoded_bytes().starts_with(b"@"))
+        {
+            return Err(super::dispatch::conflict(
+                cmd,
+                "--server conflicts with another explicit target",
+            ));
+        }
+        return Ok(());
+    }
+    let ambient = !path.starts_with("graph mapping ")
+        && (super::routes::REMOTE_DATASET.contains(&path)
+            || cmd.get_arguments().any(|a| {
+                a.get_long() == Some("server")
+                    && a.get_env() == Some(std::ffi::OsStr::new("SPARKLES_SERVER"))
+            }));
+    let mut server_only = false;
+    let mut replace = None;
+    if let Some(i) = option(args, "--server") {
+        let Some(name) = args
+            .get(i + 1)
+            .and_then(|v| v.to_str())
+            .and_then(|s| s.strip_prefix('@'))
+        else {
+            return Ok(());
+        };
+        profile = Some(name.into());
+        server_only = true;
+        replace = Some(i + 1);
+    } else if profile.is_none() {
+        if !ambient {
+            return Ok(());
+        }
+        if let Some(server) = std::env::var_os("SPARKLES_SERVER") {
+            let Some(name) = server.to_str().and_then(|s| s.strip_prefix('@')) else {
+                return Ok(());
+            };
+            profile = Some(name.into());
+            server_only = true;
+        } else if matches!(path, "server ready" | "server live")
+            || (path == "query" && !has("--dataset") && !has("--live") && !has("--insecure-http"))
+            || matches!(path, "update" | "patch" | "load")
+        {
+            // A bare query stays in memory. A configured name alone never
+            // supplies consent for a write that needs a target.
+            return Ok(());
+        }
+    }
+    let roots = Roots::discover(paths)?;
+    let mut docs = Documents::read(&roots.paths)?;
+    let instances = super::commands::serve::plan::client(&mut docs, has("--insecure-http"))?;
+    let name = match profile.as_ref() {
+        Some(name) => name.to_str().context("invalid instance name")?,
+        None => match instances.default.as_deref() {
+            Some(name) => name,
+            None => return Ok(()),
+        },
+    };
+    let entry = instances
+        .entries
+        .get(name)
+        .context("unknown instance, see sparkles instance list")?;
+    let dataset = supports("dataset")
+        && !matches!(path, "server live" | "dataset create")
+        && !has("--scope")
+        && !has("--dataset")
+        && !(matches!(path, "dataset delete" | "dataset rename")
+            && super::dispatch::positional_indices(cmd, args)
+                .next()
+                .is_some());
+    match entry {
+        Instance::Remote { url, .. } => {
+            anyhow::ensure!(supports("server"), "{path} cannot select a remote instance");
+            #[cfg(not(feature = "auth"))]
+            {
+                let _ = (url, replace, dataset);
+                super::common::remote_unavailable()
+            }
+            #[cfg(feature = "auth")]
+            {
+                if let Some(i) = replace {
+                    args[i] = url.into();
+                } else {
+                    args.extend(["--server".into(), url.into()]);
+                }
+                if dataset
+                    && let Some(ds) = std::env::var_os("SPARKLES_DATASET")
+                        .or_else(|| entry.dataset().map(Into::into))
+                {
+                    args.extend(["--dataset".into(), ds]);
+                }
+                Ok(())
+            }
+        }
+        Instance::Embedded { .. } => {
+            anyhow::ensure!(
+                !server_only && supports("data-dir"),
+                "embedded instance {name} cannot select a server for {path}"
+            );
+            anyhow::ensure!(!has("--insecure-http"), "--insecure-http requires a server");
+            let fallback = instances.storage.map_or(roots.layout, |s| s.layout);
+            let dir = entry.catalog(name, fallback)?;
+            args.extend(["--data-dir".into(), dir.into_os_string()]);
+            if dataset && let Some(ds) = entry.dataset() {
+                args.extend(["--dataset".into(), ds.into()]);
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(crate) struct Selectors<'a> {
     pub loc: Option<&'a Path>,
     pub server: Option<&'a str>,
