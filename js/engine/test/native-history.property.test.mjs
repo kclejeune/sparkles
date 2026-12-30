@@ -63,12 +63,10 @@ function abortReason(signal, what) {
 
 async function settled(promise, what, ms = 30_000, { signal = null, onLate = null } = {}) {
   if (signal?.aborted) {
-    if (onLate) {
-      Promise.resolve(promise).then(
-        (val) => onLate(val),
-        () => {},
-      );
-    }
+    Promise.resolve(promise).then(
+      (val) => onLate?.(val),
+      () => {},
+    );
     throw abortReason(signal, what);
   }
   let timer;
@@ -106,6 +104,11 @@ async function settled(promise, what, ms = 30_000, { signal = null, onLate = nul
     clearTimeout(timer);
     if (signal && onAbort) signal.removeEventListener('abort', onAbort);
   }
+}
+
+function throwIfErrors(errors, message) {
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, message);
 }
 
 async function rmWithRetry(dir, { attempts = 6, delayMs = 100 } = {}) {
@@ -184,11 +187,6 @@ function sameSet(a, b) {
   if (a.size !== b.size) return false;
   for (const x of a) if (!b.has(x)) return false;
   return true;
-}
-async function readQuads(ds, options = {}) {
-  const res = await ds.select(SELECT, options);
-  const rows = await res.toArray();
-  return sorted(rows.map((row, idx) => valueN(row, `readQuads[${idx}]`)));
 }
 
 const numberGen = gen.int({ min: 0, max: QUADS - 1 });
@@ -349,7 +347,10 @@ class HistoryTrial {
   mainId = null;
   signal = null;
   stopped = false;
-  lateDisposals = [];
+  cleanupDir = null;
+  cleanupDone = false;
+  // Pending resource acquisitions and operations tracked from launch until settled & disposed.
+  pendingAcquisitions = new Set();
   // Every live Dataset handle acquired during the trial (registered immediately on open).
   acquiredHandles = new Set();
   // branchId -> { branchId, seq } origin commit for normalizing inherited commits.
@@ -381,47 +382,141 @@ class HistoryTrial {
     if (this.signal?.aborted) throw abortReason(this.signal, 'history trial');
   }
 
-  trackLateDispose(label, disposeFn) {
-    return (value) => {
-      if (!value) return;
-      const p = Promise.resolve()
-        .then(() => disposeFn(value))
-        .catch((err) => {
-          console.error(`late disposal failed (${label}):`, err);
-        });
-      this.lateDisposals.push(p);
-    };
-  }
-
   settled(promise, what, ms = 30_000, onLate = null) {
     return settled(promise, what, ms, { signal: this.signal, onLate });
   }
 
+  trackDetached(promise, what) {
+    const entry = { label: what, promise: null };
+    entry.promise = Promise.resolve(promise)
+      .catch((err) => {
+        console.error(`detached disposal failed (${what}):`, err);
+      })
+      .finally(() => {
+        this.pendingAcquisitions.delete(entry);
+      });
+    this.pendingAcquisitions.add(entry);
+  }
+
+  async trackPending(promise, what, { ms = 30_000, registerFn = null, disposeFn = null } = {}) {
+    let settledResult = false;
+    let cancelled = false;
+    let disposalPromise = null;
+    const raw = Promise.resolve(promise);
+    const entry = { label: what, promise: null };
+
+    const disposeLate = (value, hadError) => {
+      if (!disposalPromise) {
+        disposalPromise = (async () => {
+          if (!hadError && disposeFn && value) {
+            try {
+              await settled(disposeFn(value), `dispose ${what}`, 30_000);
+            } catch (err) {
+              console.error(`late disposal failed (${what}):`, err);
+            }
+          }
+          if (this.cleanupDone && this.cleanupDir) {
+            try {
+              await rmWithRetry(this.cleanupDir);
+            } catch (err) {
+              console.error(`late directory cleanup failed (${what}):`, err);
+            }
+          }
+        })();
+      }
+      return disposalPromise;
+    };
+
+    entry.promise = raw
+      .then(
+        (val) => {
+          if (cancelled || this.stopped) {
+            return disposeLate(val, false);
+          }
+          settledResult = true;
+          return undefined;
+        },
+        () => {
+          if (cancelled || this.stopped) {
+            return disposeLate(undefined, true);
+          }
+          settledResult = true;
+          return undefined;
+        },
+      )
+      .finally(() => {
+        this.pendingAcquisitions.delete(entry);
+      });
+    this.pendingAcquisitions.add(entry);
+
+    try {
+      const value = await this.settled(raw, what, ms);
+      if (this.stopped) {
+        await disposeLate(value, false);
+        throw new assert.AssertionError({ message: `${what} completed after trial stopped` });
+      }
+      if (registerFn) registerFn(value);
+      return value;
+    } catch (err) {
+      cancelled = true;
+      if (settledResult) {
+        this.pendingAcquisitions.delete(entry);
+      }
+      throw err;
+    } finally {
+      if (settledResult) {
+        this.pendingAcquisitions.delete(entry);
+      }
+    }
+  }
+
   async acquireDataset(promise, what) {
-    const h = await this.settled(
-      promise,
-      what,
-      30_000,
-      this.trackLateDispose(what, (ds) => ds.close()),
-    );
-    this.acquiredHandles.add(h);
-    return h;
+    return this.trackPending(promise, what, {
+      registerFn: (ds) => {
+        this.acquiredHandles.add(ds);
+      },
+      disposeFn: (ds) => ds.close(),
+    });
   }
 
   async acquireRepo(promise, what) {
-    const r = await this.settled(
-      promise,
-      what,
-      30_000,
-      this.trackLateDispose(what, (repo) => repo.close()),
-    );
-    this.repo = r;
-    return r;
+    return this.trackPending(promise, what, {
+      registerFn: (repo) => {
+        this.repo = repo;
+      },
+      disposeFn: (repo) => repo.close(),
+    });
+  }
+
+  async acquireCursor(promise, what, metadata) {
+    const cursor = { ...metadata, result: null, closed: false };
+    await this.trackPending(promise, what, {
+      registerFn: (res) => {
+        cursor.result = res;
+        this.cursors.push(cursor);
+      },
+      disposeFn: (res) => res?.close?.(),
+    });
+    return cursor;
   }
 
   async releaseDataset(h, what) {
     this.acquiredHandles.delete(h);
-    await this.settled(h.close(), what, 30_000);
+    await this.trackPending(h.close(), what);
+  }
+
+  async readQuads(ds, options = {}) {
+    const res = await this.trackPending(ds.select(SELECT, options), 'readQuads.select', {
+      disposeFn: (lateRes) => lateRes?.close?.(),
+    });
+    try {
+      const rows = await this.settled(res.toArray(), 'readQuads.toArray');
+      return sorted(rows.map((row, idx) => valueN(row, `readQuads[${idx}]`)));
+    } catch (err) {
+      const closePromise = Promise.resolve().then(() => res?.close?.());
+      this.trackDetached(closePromise, 'readQuads.close');
+      throw err;
+    }
   }
 
   normalizeCommit(branchId, seq) {
@@ -507,19 +602,30 @@ class HistoryTrial {
     }
   }
 
-  async closeAllHandles() {
+  async closeAllHandles({ signal = null } = {}) {
     const errors = [];
-    const cursors = this.cursors;
-    this.cursors = [];
-    for (const cursor of cursors) {
+    const waitClose = (promise, label) =>
+      signal ? this.trackPending(promise, label) : settled(promise, label, 30_000);
+
+    while (this.cursors.length > 0) {
+      if (signal?.aborted) {
+        errors.push(abortReason(signal, 'close cursor before store close'));
+        break;
+      }
+      const cursor = this.cursors.shift();
       if (!cursor.closed) {
         cursor.closed = true;
         try {
-          await settled(cursor.result.close(), 'close cursor before store close');
+          await waitClose(cursor.result.close(), 'close cursor before store close');
         } catch (err) {
           errors.push(err);
         }
       }
+    }
+
+    if (signal?.aborted) {
+      errors.push(abortReason(signal, 'close dataset handle'));
+      return errors;
     }
 
     const toClose = new Set(this.acquiredHandles);
@@ -532,12 +638,20 @@ class HistoryTrial {
     this.mainDs = null;
 
     const results = await Promise.allSettled(
-      [...toClose].map((h) => settled(h.close(), 'close dataset handle')),
+      [...toClose].map((h) => waitClose(h.close(), 'close dataset handle')),
     );
     for (const r of results) {
       if (r.status === 'rejected') errors.push(r.reason);
     }
     return errors;
+  }
+
+  async closeAllHandlesOrThrow(
+    label = 'close handles before reopen',
+    { signal = this.signal } = {},
+  ) {
+    const errors = await this.closeAllHandles({ signal });
+    throwIfErrors(errors, label);
   }
 
   /** Verify every retained cursor row still reads its exact captured RDF terms. */
@@ -550,7 +664,10 @@ class HistoryTrial {
 
   /** Verify all modeled branches match the persistent store across every open handle. */
   async verifyAllBranches() {
-    const listed = await this.mainDs.branches.list();
+    const listed = await this.settled(
+      this.mainDs.branches.list(),
+      'verifyAllBranches branches.list',
+    );
     assert.deepEqual(
       listed.map((b) => b.name).sort(),
       this.branchList()
@@ -559,12 +676,19 @@ class HistoryTrial {
       'branches.list mismatch',
     );
     for (const branch of this.branches.values()) {
-      const meta = await this.mainDs.branches.get(branch.name);
+      const meta = await this.settled(
+        this.mainDs.branches.get(branch.name),
+        `verifyAllBranches get(${branch.name})`,
+      );
       assert.equal(meta.id, branch.id, `branch ${branch.name} id mismatch`);
       for (const h of this.handles.get(branch.id) ?? []) {
-        assert.equal((await h.info()).head.seq, branch.head, `branch ${branch.name} head mismatch`);
+        assert.equal(
+          (await this.settled(h.info(), `verifyAllBranches info(${branch.name})`)).head.seq,
+          branch.head,
+          `branch ${branch.name} head mismatch`,
+        );
         assert.deepEqual(
-          await readQuads(h),
+          await this.readQuads(h),
           sorted(branch.quads),
           `branch ${branch.name} quads mismatch`,
         );
@@ -574,19 +698,25 @@ class HistoryTrial {
 
   async verifyBranchSnapshots(branch) {
     const h = this.handleFor(branch.id);
-    const listed = await h.snapshots.list();
+    const listed = await this.settled(
+      h.snapshots.list(),
+      `verifyBranchSnapshots list(${branch.name})`,
+    );
     assert.deepEqual(
       listed.map((s) => s.name).sort(),
       [...branch.snapshots.keys()].sort(),
       `snapshots.list mismatch on ${branch.name}`,
     );
     for (const [snapName, snap] of branch.snapshots) {
-      const got = await h.snapshots.get(snapName);
+      const got = await this.settled(
+        h.snapshots.get(snapName),
+        `verifyBranchSnapshots get(${branch.name}, ${snapName})`,
+      );
       assert.ok(got, `snapshot ${snapName} missing on ${branch.name}`);
       assert.equal(got.seq, snap.seq, `snapshot ${snapName} seq drifted`);
-      const rows = await readQuads(h, { at: `snapshot:${snapName}` });
+      const rows = await this.readQuads(h, { at: `snapshot:${snapName}` });
       assert.deepEqual(rows, sorted(snap.quads), `snapshot ${snapName} mutated on ${branch.name}`);
-      const byCommit = await readQuads(h, { at: snap.seq });
+      const byCommit = await this.readQuads(h, { at: snap.seq });
       assert.deepEqual(
         byCommit,
         sorted(snap.quads),
@@ -657,11 +787,11 @@ class HistoryTrial {
         const nextQuads = this.predictWrite(branch.quads, a.writeKind, a.ns, a.n);
         const changed = !sameSet(branch.quads, nextQuads);
 
-        const res = await settled(
+        const res = await this.settled(
           this.executeWrite(h, a.writeKind, a.ns, a.n, { ifHead: prevHead }),
           `writeValid(${a.writeKind})`,
         );
-        const info = await h.info();
+        const info = await this.settled(h.info(), 'writeValid info');
         if (changed) {
           assert.ok(info.head.seq > prevHead, 'mutating write must advance head');
           if (res?.receipt) {
@@ -677,7 +807,7 @@ class HistoryTrial {
         }
         // Check branch isolation: another handle on this branch sees the new state,
         // and other branches did not change.
-        assert.deepEqual(await readQuads(h), sorted(branch.quads));
+        assert.deepEqual(await this.readQuads(h), sorted(branch.quads));
         this.verifyRetainedRows();
         return;
       }
@@ -693,7 +823,7 @@ class HistoryTrial {
               : branch.head + 1n;
         assert.notEqual(stale, branch.head);
 
-        await settled(
+        await this.settled(
           assert.rejects(
             this.executeWrite(h, a.writeKind, a.ns, a.n, { ifHead: stale }),
             ConflictError,
@@ -701,9 +831,13 @@ class HistoryTrial {
           'writeStale',
         );
         // Stale precondition must leave both head and quads completely untouched.
-        const info = await h.info();
+        const info = await this.settled(h.info(), 'writeStale info');
         assert.equal(info.head.seq, branch.head, 'stale ifHead advanced head');
-        assert.deepEqual(await readQuads(h), sorted(branch.quads), 'stale ifHead mutated quads');
+        assert.deepEqual(
+          await this.readQuads(h),
+          sorted(branch.quads),
+          'stale ifHead mutated quads',
+        );
         this.seen('writeStale');
         return;
       }
@@ -712,7 +846,7 @@ class HistoryTrial {
         const source = this.pickBranch(a.branchIdx);
         const existing = this.branchList().find((b) => b.name === a.branchName);
         if (existing) {
-          await settled(
+          await this.settled(
             assert.rejects(
               this.mainDs.branches.create(a.branchName, { from: source.name }),
               SparklesError,
@@ -761,7 +895,7 @@ class HistoryTrial {
         };
         this.branches.set(created.id, model);
         this.recordCommit(created.id, branchHead, [this.commitKey(source.id, baseSeq)], baseQuads);
-        assert.deepEqual(await readQuads(h1), sorted(baseQuads));
+        assert.deepEqual(await this.readQuads(h1), sorted(baseQuads));
         this.seen('createBranch');
         return;
       }
@@ -773,14 +907,14 @@ class HistoryTrial {
         if (desired === target.name) return;
         const conflict = this.branchList().some((b) => b.name === desired);
         if (conflict) {
-          await settled(
+          await this.settled(
             assert.rejects(this.mainDs.branches.rename(target.name, desired), SparklesError),
             'conflicting renameBranch',
           );
           return;
         }
         const oldName = target.name;
-        const renamed = await settled(
+        const renamed = await this.settled(
           this.mainDs.branches.rename(oldName, desired),
           'renameBranch',
         );
@@ -789,11 +923,14 @@ class HistoryTrial {
         target.name = desired;
 
         // Old name is gone; new name resolves; existing handles & fresh handle agree.
-        await assert.rejects(this.mainDs.branches.get(oldName), NotFoundError);
+        await this.settled(
+          assert.rejects(this.mainDs.branches.get(oldName), NotFoundError),
+          'renameBranch old name gone',
+        );
         const fresh = await this.acquireDataset(this.mainDs.branch(desired), 'open renamed branch');
         try {
-          assert.deepEqual(await readQuads(fresh), sorted(target.quads));
-          assert.deepEqual(await readQuads(this.handleFor(target.id)), sorted(target.quads));
+          assert.deepEqual(await this.readQuads(fresh), sorted(target.quads));
+          assert.deepEqual(await this.readQuads(this.handleFor(target.id)), sorted(target.quads));
         } finally {
           await this.releaseDataset(fresh, 'close renamed branch');
         }
@@ -833,12 +970,16 @@ class HistoryTrial {
 
         const targetHandle = this.handleFor(target.id);
         const sourceHandle = this.handleFor(source.id);
-        const afterTargetQuads = new Set(await readQuads(targetHandle));
+        const afterTargetQuads = new Set(await this.readQuads(targetHandle));
         const afterTargetHead = (await this.settled(targetHandle.info(), 'target info after merge'))
           .head.seq;
 
         // Source branch must never be mutated by merging into target.
-        assert.deepEqual(await readQuads(sourceHandle), sorted(srcBefore), 'merge mutated source');
+        assert.deepEqual(
+          await this.readQuads(sourceHandle),
+          sorted(srcBefore),
+          'merge mutated source',
+        );
 
         if (prediction) {
           if (prediction.kind === 'upToDate') {
@@ -903,23 +1044,23 @@ class HistoryTrial {
         const existing = branch.snapshots.get(a.snapName);
         if (existing) {
           if (existing.seq === branch.head) {
-            const res = await settled(h.snapshots.create(a.snapName), 'idempotent snapshot');
+            const res = await this.settled(h.snapshots.create(a.snapName), 'idempotent snapshot');
             assert.equal(res.created, false);
             assert.equal(res.snapshot.seq, existing.seq);
           } else {
-            await settled(
+            await this.settled(
               assert.rejects(h.snapshots.create(a.snapName), ConflictError),
               'conflicting snapshot name',
             );
           }
           return;
         }
-        const res = await settled(h.snapshots.create(a.snapName), 'createSnapshot');
+        const res = await this.settled(h.snapshots.create(a.snapName), 'createSnapshot');
         assert.equal(res.created, true);
         assert.equal(res.snapshot.seq, branch.head);
         branch.snapshots.set(a.snapName, { seq: branch.head, quads: new Set(branch.quads) });
         assert.deepEqual(
-          await readQuads(h, { at: `snapshot:${a.snapName}` }),
+          await this.readQuads(h, { at: `snapshot:${a.snapName}` }),
           sorted(branch.quads),
         );
         this.seen('createSnapshot');
@@ -939,7 +1080,7 @@ class HistoryTrial {
         if (!this.backups.has(a.backupName)) {
           const branch = this.pickBranch(a.branchIdx);
           const h = this.handleFor(branch.id);
-          const created = await settled(
+          const created = await this.trackPending(
             h.backups(this.repo).create(a.backupName, { datasetName: 'hist' }),
             `backup create (${branch.name})`,
           );
@@ -958,7 +1099,7 @@ class HistoryTrial {
         const chosenName = names[a.targetIdx % names.length];
         const expected = this.backups.get(chosenName);
         const freshDir = join(this.rootDir, `restored-${++this.restoreSeq}`);
-        const report = await this.settled(
+        const report = await this.trackPending(
           this.repo.restoreToDir(chosenName, freshDir),
           'restoreToDir',
         );
@@ -981,12 +1122,12 @@ class HistoryTrial {
             assert.equal(report.forkedFrom, null);
           }
           assert.equal(
-            (await restored.info()).head.seq,
+            (await this.settled(restored.info(), 'restored info')).head.seq,
             expected.head,
             `restored backup ${chosenName} head seq mismatch`,
           );
           assert.deepEqual(
-            await readQuads(restored),
+            await this.readQuads(restored),
             sorted(expected.quads),
             `restored backup ${chosenName} quads mismatch`,
           );
@@ -996,8 +1137,12 @@ class HistoryTrial {
             factory.namedNode('urn:p'),
             factory.literal('isolated'),
           );
-          assert.equal(await restored.add(probe), true);
-          assert.equal(await this.mainDs.has(probe), false, 'restored write leaked to live store');
+          assert.equal(await this.settled(restored.add(probe), 'restored probe add'), true);
+          assert.equal(
+            await this.settled(this.mainDs.has(probe), 'mainDs probe has'),
+            false,
+            'restored write leaked to live store',
+          );
         } finally {
           await this.releaseDataset(restored, 'close restored dataset');
         }
@@ -1024,21 +1169,18 @@ class HistoryTrial {
           batchBytes: a.batchBytes,
           ...(customFactory ? { factory: customFactory } : {}),
         };
-        const result = await settled(
+        const cursor = await this.acquireCursor(
           a.cursorKind === 'select'
             ? h.select(SELECT, queryOpts)
             : h.construct(CONSTRUCT, queryOpts),
           `open ${a.cursorKind} cursor`,
+          {
+            kind: a.cursorKind,
+            branchId: branch.id,
+            expected: new Set(branch.quads),
+            seen: new Set(),
+          },
         );
-        const cursor = {
-          result,
-          kind: a.cursorKind,
-          branchId: branch.id,
-          expected: new Set(branch.quads),
-          seen: new Set(),
-          closed: false,
-        };
-        this.cursors.push(cursor);
         // Pull one row immediately to seed retained rows from the first batch.
         await this.pullOne(cursor);
         this.seen('openCursor');
@@ -1051,7 +1193,7 @@ class HistoryTrial {
         const cursor = open[a.cursorIdx % open.length];
         if (a.closeEarly) {
           cursor.closed = true;
-          const ret = await settled(cursor.result.return(), 'cursor early return');
+          const ret = await this.trackPending(cursor.result.return(), 'cursor early return');
           assert.equal(ret.done, true);
           this.seen('cursorEarlyClose');
         } else {
@@ -1063,7 +1205,7 @@ class HistoryTrial {
       }
 
       case 'closeAndReopen': {
-        await this.closeAllHandles();
+        await this.closeAllHandlesOrThrow('close handles before reopen');
         await this.openStore();
         await this.verifyAllBranches();
         for (const branch of this.branches.values()) {
@@ -1078,7 +1220,7 @@ class HistoryTrial {
 
   async pullOne(cursor) {
     if (cursor.closed) return;
-    const step = await settled(cursor.result.next(), `cursor(${cursor.kind}).next`);
+    const step = await this.settled(cursor.result.next(), `cursor(${cursor.kind}).next`);
     if (step.done) {
       cursor.closed = true;
       assert.deepEqual(
@@ -1109,6 +1251,9 @@ class HistoryTrial {
 
 async function cleanupTrial(trial, onUnhandled) {
   trial.stopped = true;
+  if (trial.rootDir && !trial.cleanupDir) {
+    trial.cleanupDir = trial.rootDir;
+  }
   const errors = [];
   try {
     try {
@@ -1125,21 +1270,28 @@ async function cleanupTrial(trial, onUnhandled) {
         errors.push(err);
       }
     }
-    if (trial.lateDisposals.length > 0) {
-      const disposals = trial.lateDisposals;
-      trial.lateDisposals = [];
+    if (trial.pendingAcquisitions.size > 0) {
+      const pending = [...trial.pendingAcquisitions];
       await Promise.allSettled(
-        disposals.map((p) => settled(p, 'late resource disposal', 5_000).catch(() => {})),
+        pending.map((entry) =>
+          settled(entry.promise, `pending ${entry.label}`, 5_000).catch((err) => {
+            console.error(`pending acquisition cleanup timed out (${entry.label}):`, err);
+          }),
+        ),
       );
     }
     if (trial.rootDir) {
       const dir = trial.rootDir;
       trial.rootDir = null;
+      trial.cleanupDir = dir;
+      trial.cleanupDone = true;
       try {
         await rmWithRetry(dir);
       } catch (err) {
         errors.push(err);
       }
+    } else {
+      trial.cleanupDone = true;
     }
     await turn();
     await turn();
@@ -1170,9 +1322,17 @@ propTest(
     let cleanupErrors = [];
 
     try {
-      const createdDir = await mkdtemp(join(tmpdir(), 'sparkles-history-'));
+      trial.checkActive();
+      const createdDir = await trial.trackPending(
+        mkdtemp(join(tmpdir(), 'sparkles-history-')),
+        'mkdtemp',
+        { disposeFn: (dir) => rmWithRetry(dir) },
+      );
       trial.rootDir = createdDir;
-      trial.rootDir = await realpath(createdDir);
+      trial.cleanupDir = createdDir;
+      const resolvedDir = await trial.settled(realpath(createdDir), 'realpath');
+      trial.rootDir = resolvedDir;
+      trial.cleanupDir = resolvedDir;
       trial.storeDir = join(trial.rootDir, 'store');
       trial.repoDir = join(trial.rootDir, 'repo');
 
@@ -1201,7 +1361,7 @@ propTest(
       }
       trial.verifyRetainedRows();
 
-      await trial.closeAllHandles();
+      await trial.closeAllHandlesOrThrow('close handles before final reopen');
       await trial.openStore();
       await trial.verifyAllBranches();
       for (const branch of trial.branches.values()) {
@@ -1218,8 +1378,7 @@ propTest(
       }
     }
 
-    if (cleanupErrors.length === 1) throw cleanupErrors[0];
-    if (cleanupErrors.length > 1) throw new AggregateError(cleanupErrors, 'trial cleanup failed');
+    throwIfErrors(cleanupErrors, 'trial cleanup failed');
     assert.deepEqual(unhandled, [], 'unhandled rejection');
     assert.equal(timers(), beforeTimers, 'leaked timer');
     for (const event of trial.events) cx.collect(event);
@@ -1244,9 +1403,17 @@ test('branch merge oracle regression covers clean merges, conflicts, up-to-date 
   let cleanupErrors = [];
 
   try {
-    const createdDir = await mkdtemp(join(tmpdir(), 'sparkles-merge-reg-'));
+    trial.checkActive();
+    const createdDir = await trial.trackPending(
+      mkdtemp(join(tmpdir(), 'sparkles-merge-reg-')),
+      'mkdtemp',
+      { disposeFn: (dir) => rmWithRetry(dir) },
+    );
     trial.rootDir = createdDir;
-    trial.rootDir = await realpath(createdDir);
+    trial.cleanupDir = createdDir;
+    const resolvedDir = await trial.settled(realpath(createdDir), 'realpath');
+    trial.rootDir = resolvedDir;
+    trial.cleanupDir = resolvedDir;
     trial.storeDir = join(trial.rootDir, 'store');
     trial.repoDir = join(trial.rootDir, 'repo');
 
@@ -1399,9 +1566,7 @@ test('branch merge oracle regression covers clean merges, conflicts, up-to-date 
     }
   }
 
-  if (cleanupErrors.length === 1) throw cleanupErrors[0];
-  if (cleanupErrors.length > 1)
-    throw new AggregateError(cleanupErrors, 'regression cleanup failed');
+  throwIfErrors(cleanupErrors, 'regression cleanup failed');
   assert.deepEqual(unhandled, [], 'unhandled rejection');
   assert.equal(timers(), beforeTimers, 'leaked timer');
 });
