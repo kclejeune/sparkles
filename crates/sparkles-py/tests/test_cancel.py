@@ -98,9 +98,18 @@ def test_ctrl_c_interrupts_a_query(big: Dataset) -> None:
     assert big.ask("ASK { ?s ?p ?o }")
 
 
+def send_signal(signum: int) -> None:
+    # On Windows os.kill(pid, SIGINT) terminates the process with exit code 2.
+    # Raise the signal in this process without broadcasting a console event.
+    if os.name == "nt":
+        signal.raise_signal(signum)
+    else:
+        os.kill(os.getpid(), signum)
+
+
 def test_sigint_interrupts_a_query(big: Dataset) -> None:
     # the signal itself, as a terminal sends it, and not interrupt_main's direct call
-    with ctrl_c_after(0.2, lambda: os.kill(os.getpid(), signal.SIGINT)), pytest.raises(KeyboardInterrupt):
+    with ctrl_c_after(0.2, lambda: send_signal(signal.SIGINT)), pytest.raises(KeyboardInterrupt):
         big.query(ENDLESS)
     assert big.ask("ASK { ?s ?p ?o }")
 
@@ -126,18 +135,20 @@ def test_a_signal_whose_handler_returns_lets_the_query_finish(big: Dataset) -> N
     def handler(signum: int, frame: FrameType | None) -> None:
         calls.append(signum)
 
-    old = signal.signal(signal.SIGUSR1, handler)
+    # Windows has no SIGUSR1. A returning SIGINT handler also exercises this path.
+    sig = getattr(signal, "SIGUSR1", signal.SIGINT)
+    old = signal.signal(sig, handler)
     try:
-        t = later(0.05, lambda: os.kill(os.getpid(), signal.SIGUSR1))
+        t = later(0.05, lambda: send_signal(sig))
         r = big.query(
             "SELECT (COUNT(*) AS ?n) WHERE { ?a <http://ex.org/p> ?x . ?b <http://ex.org/p> ?y FILTER(?x < ?y) }"
         )
         t.join()
     finally:
-        signal.signal(signal.SIGUSR1, old)
+        signal.signal(sig, old)
     assert [row[0].value for row in r] == [str(1500 * 1499 // 2)]
     # the handler ran, or the signal came after the query
-    assert calls in ([signal.SIGUSR1], [])
+    assert calls in ([sig], [])
     assert signal.set_wakeup_fd(-1) == -1
 
 

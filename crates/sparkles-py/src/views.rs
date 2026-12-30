@@ -391,20 +391,27 @@ mod tests {
         assert_eq!(calls, 3);
         assert!(matches!(out.state, ViewState::Current));
 
-        // Returns Ok(Building) once the overall deadline expires.
+        // A zero-time poll returns Building if the registry yielded a snapshot.
         let expired_ctl = sparkles::task::Control {
-            deadline: Some(Instant::now() + Duration::from_millis(15)),
+            deadline: Some(Instant::now()),
             ..sparkles::task::Control::default()
         };
         let mut expired_calls = 0;
         let out = wait_built_loop(&expired_ctl, None, Duration::from_millis(5), |wait| {
             expired_calls += 1;
-            std::thread::sleep(wait);
+            assert_eq!(wait, Duration::ZERO);
             Ok(info(ViewState::Building))
         })
         .unwrap();
-        assert!(expired_calls >= 2);
+        assert_eq!(expired_calls, 1);
         assert!(matches!(out.state, ViewState::Building));
+
+        // A busy registry can leave the same poll without any snapshot.
+        let err = wait_built_loop(&expired_ctl, None, Duration::from_millis(5), |_| {
+            Err(sparkles::Error::Timeout)
+        })
+        .unwrap_err();
+        assert!(matches!(err, sparkles::Error::Timeout));
 
         // Stops with Cancelled when an additional caller flag fires mid-wait.
         let caller = Arc::new(AtomicBool::new(false));

@@ -687,6 +687,11 @@ def test_async_bulk_post_dispatch_cancel_and_timeout(tmp_path: Path) -> None:
                 "id,name\n" + "".join(f"{i},row{i}\n" for i in range(400))
             ).encode("utf-8")
 
+            # Delay the EOF read until most of the budget has elapsed. Dispatch
+            # and CSV parsing share that interval, even on a busy runner.
+            timeout = 1.5
+            read_budget = 1.0
+
             class DelayedCsvStream:
                 def __init__(self) -> None:
                     self._sent = False
@@ -695,9 +700,9 @@ def test_async_bulk_post_dispatch_cancel_and_timeout(tmp_path: Path) -> None:
                 def read(self, _n: int = -1) -> bytes:
                     if self._sent:
                         if self.eof_at is None:
+                            time.sleep(max(0.0, started + read_budget - time.monotonic()))
                             self.eof_at = time.monotonic()
                         return b""
-                    time.sleep(0.20)
                     self._sent = True
                     return slow_csv_bytes
 
@@ -708,15 +713,14 @@ def test_async_bulk_post_dispatch_cancel_and_timeout(tmp_path: Path) -> None:
                     stream,
                     "csv",
                     template=slow_tmpl_path,
-                    timeout=0.30,
+                    timeout=timeout,
                 )
             finished = time.monotonic()
-            # Input reached EOF (and pre-batch ran) well before the 0.30s deadline, and
-            # template evaluation timed out near the original 0.30s absolute deadline
-            # rather than getting a fresh 0.30s relative timeout after the 0.20s read.
+            # EOF must precede the deadline. Allow scheduling slack at completion
+            # while still ruling out a fresh timeout starting at EOF.
             assert stream.eof_at is not None
-            assert (stream.eof_at - started) < 0.28
-            assert (finished - started) < 0.45
+            assert stream.eof_at < started + timeout - 0.1
+            assert started + timeout <= finished < started + timeout + read_budget / 2
             assert await ds.count() == 0
 
             # 5. Failed aio.Transaction.extend after >64 items caught inside transaction

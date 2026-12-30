@@ -22,9 +22,11 @@ def test_views_are_defined_and_read() -> None:
 def test_wait_built_returns_state_instead_of_timeout_at_deadline() -> None:
     ds = sparkles.Dataset.memory()
     ds.update("INSERT DATA { <urn:a> <urn:in> <urn:t> }")
-    ds.views.put("sizes", Q)
+    # A zero-length poll can legitimately time out if the builder holds the
+    # registry lock. Poll a published view so there is a state to return.
+    assert ds.views.put("sizes", Q, wait=30)["state"] == "current"
     info = ds.views.wait_built("sizes", timeout=0.0)
-    assert info["state"] in {"building", "current"}
+    assert info["state"] == "current"
 
 
 def test_live_queries_send_diffs() -> None:

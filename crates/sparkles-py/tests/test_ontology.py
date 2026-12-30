@@ -625,33 +625,32 @@ def test_classify_answers_in_part_under_a_deadline(ds: sparkles.Dataset) -> None
 
 def test_classify_answers_in_part_when_its_token_is_cancelled() -> None:
     import threading
-    import time
 
-    body = f"{PREFIXES} INSERT DATA {{ {cases(300, False)} }}"
-    d = sparkles.Dataset()
-    d.update(body)
-    t = time.perf_counter()
-    d.ontology.classify(threads=1)
-    took = time.perf_counter() - t
-    partial = 0
-    f = 0.02
-    while f < 1.5:
-        fresh = sparkles.Dataset()
-        fresh.update(body)
-        token = sparkles.CancelToken()
-        timer = threading.Timer(took * f, token.cancel)
-        timer.start()
-        try:
-            r = fresh.ontology.classify(partial=True, threads=1, cancel=token)
-        except sparkles.CancelledError:
-            r = None
-        finally:
-            timer.cancel()
-        f *= 1.25
-        if r is not None and r["partial"]:
-            assert not r["complete"]
-            partial += 1
-    assert partial > 0, "no cancellation gave a partial answer"
+    # Only saturation can return a partial answer. If cancellation interrupted
+    # setup, give it more time. If the timer woke too late, widen the saturation
+    # window with more cases. Each attempt needs an unclassified dataset.
+    delay = 0.02
+    for size in (300, 600, 1200, 2400):
+        body = f"{PREFIXES} INSERT DATA {{ {cases(size, False)} }}"
+        while delay <= 5.0:
+            fresh = sparkles.Dataset()
+            fresh.update(body)
+            token = sparkles.CancelToken()
+            timer = threading.Timer(delay, token.cancel)
+            timer.start()
+            try:
+                r = fresh.ontology.classify(partial=True, threads=1, cancel=token)
+            except sparkles.CancelledError:
+                delay *= 1.5
+                continue
+            finally:
+                timer.cancel()
+                timer.join()
+            if r["partial"]:
+                assert token.cancelled and not r["complete"]
+                return
+            break
+    pytest.fail(f"no cancellation gave a partial answer (last delay {delay:.3f}s)")
 
 
 def test_classify_leaves_the_consistency_unknown_when_stopped_early() -> None:
