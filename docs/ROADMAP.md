@@ -181,6 +181,12 @@ notices without in-place overwrites, while Nix store installs disable
 auto-update checks and all builds respect explicit opt-in and air-gapped
 settings.
 
+[Disjoint-key map merging for unified configuration](ROADMAP-DETAILS.md#tier-5-backlog)
+follows in item 1830 for `v0.1.1+` so repeated `--config` and `include` files
+can contribute distinct named entries to configuration maps such as instances,
+datasets, providers, registries, connections and default prefixes. Duplicate keys
+and silent overrides remain rejected.
+
 Application and security platforms in Wave G also include the OpenTelemetry,
 eBPF, audit and SBOM threat correlation graph (`1825`,
 [C37](specs/C37-otel-threat-correlation-graph/README.md)) and the self-hosted
