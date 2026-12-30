@@ -24,7 +24,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
+          HUB: ${{ vars.DOCKERHUB_IMAGE }}
         run: |
+          if [[ -n "$HUB" ]]; then
+            [[ $HUB =~ ^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$ ]]
+          fi
           if [[ -z "$TAG" ]]; then
             TAG=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
               --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
