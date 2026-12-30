@@ -545,7 +545,7 @@ pub(crate) fn open_or_load(
         Some(l) => branch::open_db(&l, opts)?,
         None => {
             if branch::branch().is_some() {
-                bail!("--branch needs a database (--loc)");
+                bail!("--branch needs a database (--store)");
             }
             let s = Store::in_memory(opts);
             let sources = data

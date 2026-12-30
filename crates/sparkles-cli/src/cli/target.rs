@@ -169,7 +169,7 @@ pub(crate) fn remote_dataset(
 
 fn memory_query<'a>(data: &'a [PathBuf], branch: Option<&str>) -> Result<Target<QueryLocal<'a>>> {
     if non_main_branch(branch).is_some() {
-        bail!("--branch needs a database (--loc)");
+        bail!("--branch needs a database (--store)");
     }
     Ok(Target::Local(QueryLocal::Memory(data)))
 }

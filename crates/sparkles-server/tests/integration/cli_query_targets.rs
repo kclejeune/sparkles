@@ -179,7 +179,7 @@ fn non_main_memory_branch_precedes_query_and_data_input() {
     );
     assert_eq!(
         expect(&output, 1),
-        "Error: --branch needs a database (--loc)\n"
+        "Error: --branch needs a database (--store)\n"
     );
     assert!(output.stdout.is_empty());
     assert!(server.finish().is_empty());

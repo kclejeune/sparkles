@@ -1,14 +1,31 @@
 // Run with mise run node:test:client. Tear honors PBT_SEED, PBT_MAX_RUNS and
 // PBT_REPLAY (select the failing property with the reported --test-name-pattern).
+import { AsyncLocalStorage } from 'node:async_hooks';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import test from 'node:test';
 import { gen, property, registerProfile } from '@anomaly/tear/pbt';
-import { propTest } from '@anomaly/tear/pbt/node';
+import { createNodePropTest } from '@anomaly/tear/pbt/node';
 import { withCli } from './fixtures/cli.mjs';
 
 const binary = process.env.SPARKLES_CLIENT_TEST_SERVER_BIN;
+// Tear runs all trials and shrinks inside one node:test callback without passing its context.
+const testSignal = new AsyncLocalStorage();
+const wrapTest = (registrar) => (name, optionsOrFn, maybeFn) => {
+  const fn = typeof optionsOrFn === 'function' ? optionsOrFn : maybeFn;
+  const wrapped = (t) => testSignal.run(t.signal, () => fn(t));
+  return typeof optionsOrFn === 'function'
+    ? registrar(name, wrapped)
+    : registrar(name, optionsOrFn, wrapped);
+};
+const signalTest = wrapTest(test);
+signalTest.skip = wrapTest(test.skip);
+signalTest.only = wrapTest(test.only);
+signalTest.todo = test.todo;
+const propTest = createNodePropTest(signalTest);
 const cliTest = binary ? propTest : propTest.skip;
 registerProfile('cli', { slowCaseMs: null, totalGenerationTimeoutMs: null });
 const options = {
@@ -27,6 +44,56 @@ const insert = (name) => `INSERT DATA { ${triple(name)} }`;
 const select =
   'SELECT ?s ?p ?o ?g WHERE { { ?s ?p ?o } UNION { GRAPH ?g { ?s ?p ?o } } } ORDER BY ?s';
 const iri = (value) => ({ type: 'uri', value: 'urn:' + value });
+
+// Local --format text renders Jena's ASCII table (`tools::table::write_table`).
+function parseLocalTable(stdout) {
+  assert.match(stdout, /\n$/, 'local table output must end with a newline');
+  const lines = stdout.slice(0, -1).split('\n');
+  assert.ok(lines.length >= 4, `expected table frame, got:\n${stdout}`);
+  const border = lines[0];
+  assert.match(border, /^-+$/, `expected top table border, got ${JSON.stringify(border)}`);
+  assert.equal(lines.at(-1), border, 'bottom table border must match top border');
+  assert.equal(lines[2], '='.repeat(border.length), 'header separator must match table width');
+  assert.equal(lines[1].length, border.length, 'header width must match table width');
+  assert.match(lines[1], /^\| \?s\s* \|$/, `unexpected table header ${JSON.stringify(lines[1])}`);
+  const values = [];
+  for (const row of lines.slice(3, -1)) {
+    assert.equal(row.length, border.length, `row width mismatch: ${JSON.stringify(row)}`);
+    const match = /^\| <(urn:[^\s<>]+)>\s* \|$/.exec(row);
+    assert.ok(match, `expected table IRI row, got ${JSON.stringify(row)}`);
+    values.push(match[1]);
+  }
+  return values;
+}
+
+// Remote --format text negotiates SPARQL TSV (`Accept: text/tab-separated-values`).
+function parseRemoteTsv(stdout) {
+  assert.match(stdout, /\n$/, 'remote TSV output must end with a newline');
+  const lines = stdout.slice(0, -1).split('\n');
+  assert.equal(lines[0], '?s', `expected TSV header ?s, got ${JSON.stringify(lines[0])}`);
+  const values = [];
+  for (const row of lines.slice(1)) {
+    const match = /^<(urn:[^\s<>]+)>$/.exec(row);
+    assert.ok(match, `expected TSV IRI row, got ${JSON.stringify(row)}`);
+    values.push(match[1]);
+  }
+  return values;
+}
+
+function parseStats(stdout) {
+  const gen = /^generation\s+(\S+)$/m.exec(stdout);
+  const base = /^\s+base\s+(\d+)$/m.exec(stdout);
+  const delta = /^\s+delta \+\/-\s+(\d+)\s*\/\s*(\d+)$/m.exec(stdout);
+  assert.ok(gen, `missing generation line in stats:\n${stdout}`);
+  assert.ok(base, `missing base line in stats:\n${stdout}`);
+  assert.ok(delta, `missing delta line in stats:\n${stdout}`);
+  return {
+    generation: gen[1],
+    base: Number(base[1]),
+    deltaInserts: Number(delta[1]),
+    deltaDeletes: Number(delta[2]),
+  };
+}
 
 // The model stores subject names. A fixed named graph makes a lost graph name
 // observable even if a dump or restore preserves the number of triples.
@@ -91,6 +158,7 @@ async function catalog(cli, model, n) {
 }
 
 async function step(cli, model, { op, n, served }) {
+  cli.signal?.throwIfAborted();
   const { localRows, remoteRows } = model;
   const target = served ? remote : local;
   const names = served ? remoteRows : localRows;
@@ -133,31 +201,47 @@ async function step(cli, model, { op, n, served }) {
     case 'branch': {
       const dev = 'dev' + n;
       const branch = [...local, '--branch', dev];
+      const branchNames = async (destination) =>
+        (await cli.json(['branch', 'list', ...destination])).map(({ name }) => name);
       const { stderr } = await cli.run(
         ['branch', 'create', ...local, '--server', cli.url, ...remote, dev],
         2,
       );
       assert.match(stderr, /--store/);
       assert.match(stderr, /--server/);
-      for (const destination of [local, remote]) {
-        const branches = await cli.json(['branch', 'list', ...destination]);
-        assert.deepEqual(
-          branches.map(({ name }) => name),
-          ['main'],
-        );
-      }
+      assert.deepEqual(await branchNames(local), ['main']);
+      const remoteBefore = await branchNames(remote);
+      assert.deepEqual(remoteBefore, ['main']);
       await model.checkBoth();
       await cli.run(['branch', 'create', ...local, dev]);
       await cli.run(['update', ...branch, insert(dev)]);
+      assert.deepEqual(await branchNames(remote), remoteBefore);
       await check(cli, branch, new Set([...localRows, dev]));
       await check(cli, local, localRows);
       await cli.run(['branch', 'merge', ...local, dev]);
+      assert.deepEqual(await branchNames(remote), remoteBefore);
       localRows.add(dev);
       break;
     }
-    case 'compact':
-      await cli.run(['dataset', 'compact', ...local]);
+    case 'compact': {
+      const currentPath = join(cli.cwd, 'local', 'CURRENT');
+      const before = (await readFile(currentPath, 'utf8')).trim();
+      assert.match(before, /^gen-\d+$/, `unexpected initial generation ${before}`);
+      const { stderr } = await cli.run(['dataset', 'compact', ...local]);
+      const after = (await readFile(currentPath, 'utf8')).trim();
+      assert.match(after, /^gen-\d+$/, `unexpected compacted generation ${after}`);
+      assert.ok(
+        BigInt(after.slice(4)) > BigInt(before.slice(4)),
+        'compaction must advance the local store generation',
+      );
+      assert.match(stderr, new RegExp(`compacted into ${after}\\b`));
+      const stats = parseStats((await cli.run(['dataset', 'stats', ...local])).stdout);
+      assert.equal(stats.generation, after);
+      assert.equal(stats.base, localRows.size);
+      assert.equal(stats.deltaInserts, 0);
+      assert.equal(stats.deltaDeletes, 0);
       break;
+    }
     case 'reload': {
       const { stdout } = await cli.run(['dump', ...target]);
       await writeFile(join(cli.cwd, 'dump.nq'), stdout);
@@ -169,11 +253,16 @@ async function step(cli, model, { op, n, served }) {
     case 'human': {
       const query = ['query', ...target, 'SELECT ?s WHERE { ?s ?p ?o } ORDER BY ?s'];
       const { results } = await cli.json(query);
+      const jsonValues = results.bindings.map(({ s }) => s.value);
+      const expected = [...names]
+        .filter((name) => name !== 'named')
+        .sort()
+        .map((name) => 'urn:' + name);
       const { stdout } = await cli.run([...query, '--format', 'text']);
-      assert.deepEqual(
-        stdout.match(/urn:\w+/g),
-        results.bindings.map(({ s }) => s.value),
-      );
+      const humanValues = served ? parseRemoteTsv(stdout) : parseLocalTable(stdout);
+      assert.deepEqual(jsonValues, expected, `${target.join(' ')} json`);
+      assert.deepEqual(humanValues, jsonValues, `${target.join(' ')} human vs json`);
+      assert.deepEqual(humanValues, expected, `${target.join(' ')} human vs model`);
       break;
     }
     default:
@@ -204,16 +293,20 @@ cliTest(
   'fresh CLI processes preserve RDF and select exactly one destination',
   options,
   property(number, sequence, async (initial, steps, cx) => {
-    await withCli(binary, async (cli) => {
-      const model = await setup(cli, initial);
-      for (const action of steps) {
-        await step(cli, model, action);
-        await model.checkBoth();
-        cx.collect(action.op);
-        if (['human', 'invalid', 'reload', 'write'].includes(action.op))
-          cx.collect((action.served ? 'remote ' : 'local ') + action.op);
-      }
-    });
+    await withCli(
+      binary,
+      async (cli) => {
+        const model = await setup(cli, initial);
+        for (const action of steps) {
+          await step(cli, model, action);
+          await model.checkBoth();
+          cx.collect(action.op);
+          if (['human', 'invalid', 'reload', 'write'].includes(action.op))
+            cx.collect((action.served ? 'remote ' : 'local ') + action.op);
+        }
+      },
+      { signal: testSignal.getStore() },
+    );
   })
     .cover('concurrent', 0)
     .cover('conflict', 0)
@@ -225,36 +318,182 @@ cliTest(
   'filesystem backups restore the captured RDF and refuse to overwrite a changed destination',
   { ...options, maxRuns: 2 },
   property(number, gen.array(number, { maxLength: 3 }), async (initial, changes, cx) => {
-    await withCli(binary, async (cli) => {
-      const model = await setup(cli, initial);
-      await cli.run(['backup', 'repo', 'add', 'disk', '--path', join(cli.cwd, 'backups')]);
-      for (const n of changes) await step(cli, model, { op: 'write', n, served: false });
-      const snapshot = new Set(model.localRows);
-      const backup = await cli.json([
-        'backup',
-        'create',
-        ...local,
-        '--repo',
-        'disk',
-        '--name',
-        'first',
-      ]);
-      assert.equal(backup.commit.quads, snapshot.size);
-      await cli.run(['update', ...local, insert('later')]);
-      model.localRows.add('later');
-      const restore = ['backup', 'restore', '--yes', '--repo', 'disk', 'first', '--to', 'restored'];
-      const restored = ['--store', 'restored'];
-      await cli.run(restore);
-      await check(cli, restored, snapshot);
-      cx.collect('restore');
-      await cli.run(['update', ...restored, insert('keep')]);
-      const { stderr } = await cli.run(restore, 1);
-      assert.match(stderr, /--replace/);
-      await check(cli, restored, new Set([...snapshot, 'keep']));
-      await model.checkBoth();
-      cx.collect('existing destination');
-    });
+    await withCli(
+      binary,
+      async (cli) => {
+        const model = await setup(cli, initial);
+        await cli.run(['backup', 'repo', 'add', 'disk', '--path', join(cli.cwd, 'backups')]);
+        for (const n of changes) await step(cli, model, { op: 'write', n, served: false });
+        const snapshot = new Set(model.localRows);
+        const backup = await cli.json([
+          'backup',
+          'create',
+          ...local,
+          '--repo',
+          'disk',
+          '--name',
+          'first',
+        ]);
+        assert.equal(backup.commit.quads, snapshot.size);
+        await cli.run(['update', ...local, insert('later')]);
+        model.localRows.add('later');
+        const restore = [
+          'backup',
+          'restore',
+          '--yes',
+          '--repo',
+          'disk',
+          'first',
+          '--to',
+          'restored',
+        ];
+        const restored = ['--store', 'restored'];
+        await cli.run(restore);
+        await check(cli, restored, snapshot);
+        cx.collect('restore');
+        await cli.run(['update', ...restored, insert('keep')]);
+        const { stderr } = await cli.run(restore, 1);
+        assert.match(stderr, /--replace/);
+        await check(cli, restored, new Set([...snapshot, 'keep']));
+        await model.checkBoth();
+        cx.collect('existing destination');
+      },
+      { signal: testSignal.getStore() },
+    );
   })
     .cover('restore', 0)
     .cover('existing destination', 0),
+);
+
+function assertPidExited(pid, label) {
+  assert.throws(
+    () => process.kill(pid, 0),
+    (error) => error && error.code === 'ESRCH',
+    `${label} process ${pid} should have been reaped`,
+  );
+}
+
+test('human output parsers reject JSON payloads', () => {
+  const jsonPayload = JSON.stringify({
+    head: { vars: ['s'] },
+    results: { bindings: [{ s: { type: 'uri', value: 'urn:a' } }] },
+  });
+  assert.throws(() => parseLocalTable(jsonPayload));
+  assert.throws(() => parseLocalTable(jsonPayload + '\n'));
+  assert.throws(() => parseRemoteTsv(jsonPayload));
+  assert.throws(() => parseRemoteTsv(jsonPayload + '\n'));
+  assert.deepEqual(
+    parseLocalTable('-----------\n| ?s      |\n===========\n| <urn:a> |\n-----------\n'),
+    ['urn:a'],
+  );
+  assert.deepEqual(parseRemoteTsv('?s\n<urn:a>\n'), ['urn:a']);
+});
+
+test(
+  'withCli cancellation reaps active child processes and removes tempdirs',
+  { timeout: 10_000 },
+  async () => {
+    const scratch = await mkdtemp(join(tmpdir(), 'sparkles-cli-cancel-'));
+    try {
+      const fakeBin = process.execPath;
+      const serverPidFile = join(scratch, 'server.pid');
+      const startupPidFile = join(scratch, 'startup.pid');
+      const childPidFile = join(scratch, 'child.pid');
+      const fakeCli = `
+import { writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+const [mode, pidFile] = process.argv.slice(1);
+writeFileSync(pidFile, \`\${process.pid}\\n\${process.cwd()}\\n\`);
+if (mode === 'serve') {
+  const server = createServer((req, res) => {
+    res.writeHead(200);
+    res.end('ok');
+  });
+  server.listen(0, '127.0.0.1', () => {
+    const { port } = server.address();
+    process.stdout.write(
+      \`2026-12-30T00:00:00.000Z  INFO sparkles: Sparkles 0.1.0 listening on http://127.0.0.1:\${port}/ (UI at /ui/), opening 0 datasets\\n\`,
+    );
+  });
+  setInterval(() => {}, 60_000);
+} else if (mode === 'hang-start' || mode === 'hang-child') {
+  setInterval(() => {}, 60_000);
+} else {
+  process.exit(2);
+}
+`;
+      const fakeArgs = (mode, file) => ['--input-type=module', '-e', fakeCli, mode, file];
+
+      const readPidAndCwd = async (file) => {
+        const [pidText, dir] = (await readFile(file, 'utf8')).trim().split('\n');
+        return { pid: Number(pidText), dir };
+      };
+
+      // 1. Cancellation during an active CLI child reaps both the server and the CLI child.
+      let activeCwd;
+      const childSignal = AbortSignal.timeout(1000);
+      await assert.rejects(
+        withCli(
+          fakeBin,
+          async (cli) => {
+            activeCwd = cli.cwd;
+            assert.equal(existsSync(activeCwd), true);
+            await cli.run(fakeArgs('hang-child', childPidFile));
+          },
+          { signal: childSignal, serverArgs: fakeArgs('serve', serverPidFile) },
+        ),
+        (error) => error === childSignal.reason && error.name === 'TimeoutError',
+      );
+      const serverInfo = await readPidAndCwd(serverPidFile);
+      const childInfo = await readPidAndCwd(childPidFile);
+      assertPidExited(serverInfo.pid, 'server');
+      assertPidExited(childInfo.pid, 'CLI child');
+      assert.ok(activeCwd);
+      assert.equal(serverInfo.dir, activeCwd);
+      assert.equal(childInfo.dir, activeCwd);
+      assert.equal(existsSync(activeCwd), false, 'trial tempdir should be removed on cancellation');
+
+      // 2. Subsequent trial with the aborted signal fails immediately without spawning.
+      let trialRan = false;
+      await assert.rejects(
+        withCli(
+          fakeBin,
+          async () => {
+            trialRan = true;
+          },
+          { signal: childSignal, serverArgs: fakeArgs('hang-start', startupPidFile) },
+        ),
+        (error) => error === childSignal.reason && error.name === 'TimeoutError',
+      );
+      assert.equal(trialRan, false);
+      assert.equal(
+        existsSync(startupPidFile),
+        false,
+        'aborted signal must not start another server',
+      );
+
+      // 3. Cancellation during server startup reaps the server process and removes the tempdir.
+      const startSignal = AbortSignal.timeout(1000);
+      await assert.rejects(
+        withCli(
+          fakeBin,
+          async () => {
+            assert.fail('trial must not start after startup abort');
+          },
+          { signal: startSignal, serverArgs: fakeArgs('hang-start', startupPidFile) },
+        ),
+        (error) => error === startSignal.reason && error.name === 'TimeoutError',
+      );
+      const startupInfo = await readPidAndCwd(startupPidFile);
+      assertPidExited(startupInfo.pid, 'starting server');
+      assert.ok(startupInfo.dir);
+      assert.equal(
+        existsSync(startupInfo.dir),
+        false,
+        'startup tempdir should be removed on cancellation',
+      );
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
+    }
+  },
 );

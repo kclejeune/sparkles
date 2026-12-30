@@ -90,12 +90,17 @@ function assertRunning(child) {
 export async function stopServer(child, graceMs = 10_000) {
   if (child.pid && child.exitCode === null && child.signalCode === null) {
     const exited = new Promise((resolve) => child.once('exit', resolve));
-    child.kill('SIGTERM');
-    const timer = setTimeout(() => child.kill('SIGKILL'), graceMs);
-    try {
+    if (graceMs <= 0) {
+      child.kill('SIGKILL');
       await exited;
-    } finally {
-      clearTimeout(timer);
+    } else {
+      child.kill('SIGTERM');
+      const timer = setTimeout(() => child.kill('SIGKILL'), graceMs);
+      try {
+        await exited;
+      } finally {
+        clearTimeout(timer);
+      }
     }
   }
   // Drain final diagnostics, with a deadline in case a descendant inherited the pipe.
@@ -120,7 +125,10 @@ export async function waitForReady(child, url, timeout, signal) {
     signal?.throwIfAborted();
     assertRunning(child);
     const ready = await new Promise((resolve) => {
-      const request = get(url, { agent: direct, signal: AbortSignal.timeout(1000) }, (response) => {
+      const requestSignal = signal
+        ? AbortSignal.any([AbortSignal.timeout(1000), signal])
+        : AbortSignal.timeout(1000);
+      const request = get(url, { agent: direct, signal: requestSignal }, (response) => {
         response.resume();
         resolve(response.statusCode === 200);
       });
@@ -129,7 +137,7 @@ export async function waitForReady(child, url, timeout, signal) {
     signal?.throwIfAborted();
     assertRunning(child);
     if (ready) return;
-    await delay(100);
+    await delay(100, undefined, { signal });
   }
   throw new Error(`${url} did not become ready within ${timeout / 1000} s`);
 }
@@ -176,11 +184,12 @@ export async function startServer(bin, args, log, options = {}) {
         await waitForReady(child, url + readyPath, deadline - Date.now(), signal);
         return { child, url };
       }
-      await delay(50);
+      await delay(50, undefined, { signal });
     }
     throw new Error(`did not report its listener within ${timeout / 1000} s`);
   } catch (error) {
-    await stopServer(child);
+    await stopServer(child, signal?.aborted ? 0 : 10_000);
+    signal?.throwIfAborted();
     throw new Error(
       `sparkles serve ${error instanceof Error ? error.message : error}. Log ${log}:\n${serverLogTail(log)}`,
       { cause: error },
