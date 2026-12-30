@@ -5052,8 +5052,10 @@ enables background fetches of missing pinned snapshots under the outbound policy
 `$HF_TOKEN` for gated repositories (`pull` also accepts `--hub-token-file`).
 
 Weights load on first use and unload after ten idle minutes (`idleUnloadSecs`). Each
-model runs on its own pool of two threads by default (`threads`), at lower priority
-than queries, to limit how much large embedding backlogs slow searches.
+model runs on its own pool of two threads by default (`threads`). On every platform,
+query embeddings take priority ahead of document embeddings in the queue, and on Linux
+the pool threads run at lower scheduling priority to limit how much large embedding
+backlogs slow searches.
 
 At startup, the server sets `CANDLE_NUM_THREADS=1` and `CANDLE_CPU_MASK` unless already
 set in the environment, keeping Candle work inside those pools (`CANDLE_NUM_THREADS > 1`
@@ -6636,9 +6638,10 @@ own.
 
 When the server configures an `extract` role model (see
 [Ingesting documents in the server](#ingesting-documents-in-the-server)), setting
-`imports.extract: "server"` or passing `sync --extract server` triggers server extraction
-for every new, edited or renamed memory or instruction file that needs extraction
-(excluding transcripts) and reports task IDs under `extractions`.
+`imports.extract: "server"` or passing `sync --extract server` makes one
+needs-extraction request capped at 200 sources and triggers server extraction only for
+matching new, edited or renamed memory or instruction graphs, excluding transcripts and
+`/sessions/` graphs. Task IDs are reported under `extractions`.
 Extracted facts land unreviewed in the file's graph on `main`; non-main branches reject
 server extraction before writing.
 

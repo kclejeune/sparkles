@@ -42,7 +42,7 @@ Follow the [Quick start](get-started/quick-start.md) for a first run, or read
 
 | Capability | Scope |
 |---|---|
-| [Forward and query-time reasoning](features/reasoning-and-rules.md) | Incremental RDFS, OWL 2 RL, Jena rules, Datalog, DL-safe SWRL, demand derivation, and QL rewriting. |
+| [Forward and query-time reasoning](features/reasoning-and-rules.md) | Incremental RDFS, OWL 2 RL, Jena rules, Datalog, DL-safe SWRL, RDFS on read, demand derivation, and QL rewriting. |
 | [Explanations and entailment diffs](features/reasoning-and-rules.md) | Proof trees (`Why` and `Why not`), minimal inconsistency justifications, and entailment diffs. |
 | [OWL 2 classification and ROBOT](features/owl-classification.md) | Tiered EL, Horn-SHIQ, and bounded DL classification, DL queries, locality modules, and ROBOT chains. |
 | [SHACL, ShEx, and write guards](features/validation-and-guards.md) | Pre-commit SHACL, ShEx 2.2, write guards, dry-run previews, OWL-compiled guards, quality history, and schema discovery. |
