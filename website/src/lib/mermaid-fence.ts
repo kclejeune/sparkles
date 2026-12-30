@@ -116,7 +116,7 @@ const summaries = new Map([
   ["SHACL (targets inside shapes)", "Comparison of SHACL, where target declarations live inside the shapes graph, against ShEx, where one reusable schema pairs with separate ingest and export shape maps."],
   ["Facts and provenance (RDF 1.2)", "Four Semantic Web layers connect facts and provenance to SPARQL queries, logic and inference rules, and SHACL or ShEx validation shapes."],
   ["Same upper-ontology<br/>category?", "Decision tree for choosing an ontology mapping relation from domain predicates and SSSOM metadata up to one-way subclass bridges and vetted OWL equivalence axioms."],
-  ["Redaction (redact / refuse / off)", "Uploaded documents pass through sandboxed conversion, configurable redaction, and span-verified extraction before landing on a review branch or a pending preview awaiting approval into the target branch."],
+  ["Redaction (redact / refuse / off)", "Uploaded documents pass through sandboxed conversion and redaction that masks matches (redact), rejects matching documents before storage or extraction (refuse), or leaves text unchanged (off). Span-verified extracted triples land in the target branch through review-branch merge or preview approval."],
 ]);
 
 // Captions change the rendered HTML even when the Markdown is unchanged.
