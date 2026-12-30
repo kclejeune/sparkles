@@ -307,7 +307,7 @@ This pattern combines three SPARQL features:
 - **Shared-subject semicolon (`;`):** joins both patterns on `?s` without repeating the subject variable.
 - **Optional `WHERE`:** SPARQL grammar allows omitting `WHERE` immediately before the outer `{ ... }` block.
 
-Physical execution depends on how the planner schedules property paths against triple patterns. Planners that run selective paths first probe outgoing triples by subject; engines that plan triple-pattern leaves before paths (such as Sparkles within one BGP) can scan `?s ?p ?o` first. Wrap the selective path in a `SELECT DISTINCT` subquery or add a selective triple pattern when needed, and verify the plan with `EXPLAIN`.
+Physical execution depends on how the planner schedules property paths against triple patterns. Planners that run selective paths first probe outgoing triples by subject, while engines that plan triple-pattern leaves before paths can scan `?s ?p ?o` first. Wrap the selective path in a `SELECT DISTINCT` subquery or add a selective triple pattern when needed, and verify the plan with `EXPLAIN`.
 
 ### Planner optimizations
 
@@ -315,9 +315,9 @@ Cost-based SPARQL planners apply several optimizations automatically:
 
 - **Join reordering:** predicate cardinality and distinct-value statistics run selective patterns first regardless of written order.
 - **Filter pushdown and ID masks:** eligible `FILTER` bounds become sorted index range scans, anchored string prefixes narrow vocabulary lookups, and numeric or date comparisons evaluate directly on encoded IDs.
-- **Directed paths and early stopping:** property paths start from the more selective endpoint (or meet from both ends), while `ASK` and bounded `LIMIT` stop as soon as enough answers arrive.
+- **Directed paths and early stopping:** eligible property paths traverse from the more selective endpoint (or meet from both ends when both are constrained). Eligible `ASK` queries and unordered `LIMIT` pipelines stop once enough answers arrive, whereas `ORDER BY` or whole-input execution prevents early termination.
 - **Subquery and `EXISTS` decorrelation:** eligible `FILTER [NOT] EXISTS` blocks and subqueries rewrite into semi-joins, anti-joins, or batched probes instead of nested per-row loops.
-- **Top-k execution:** eligible `ORDER BY ... LIMIT k` queries read an ordered index or keep a bounded heap (`OFFSET + LIMIT` entries), falling back to external sort under spill pressure or spilling `DISTINCT`.
+- **Top-k execution:** eligible `ORDER BY ... LIMIT k` queries read an ordered index or keep a bounded heap (`OFFSET + LIMIT` entries), falling back to external sort when memory limits or operator requirements prevent bounded buffering.
 
 ### Optimizer limits
 
@@ -336,17 +336,17 @@ Consistent query structure keeps plans predictable across engines:
 - **Bind at least one path endpoint:** constrain the subject or object of `+` and `*` paths whenever targeting a specific subtree.
 - **Prefer explicit negation:** use `FILTER NOT EXISTS` or `MINUS` instead of `OPTIONAL` with `!BOUND`. They differ when variables are disjoint or when inner filters reference outer bindings.
 - **Use `VALUES` for finite lists:** replace long equality disjunctions in `FILTER` with an inline values table when exact RDF term matching fits. Inline tables join by term identity and keep duplicates, whereas `=` compares numeric values across lexical forms.
-- **Check execution plans:** inspect `EXPLAIN` output before rewriting queries by guess. Sparkles `EXPLAIN` prints estimated cardinalities without running the query; run the query or read progress reports for observed row counts.
+- **Check execution plans:** inspect `EXPLAIN` output before rewriting queries by guess. Static `EXPLAIN` output shows estimated cardinalities without running the query; run the query or inspect execution reports for observed row counts.
 
 ## SPARQL Update
 
-Reading a graph and writing changes in two steps risks race conditions and partial updates. **SPARQL Update** expresses graph mutations on the server. W3C requires atomicity per operation (such as `DELETE ... INSERT ... WHERE`), and transactional stores such as Sparkles run each update request atomically under snapshot isolation.
+Reading a graph and writing changes in two steps risks race conditions and partial updates. **SPARQL Update** expresses graph mutations on the server. W3C requires atomicity per operation (such as `DELETE ... INSERT ... WHERE`), and transactional stores run each update request atomically under snapshot isolation.
 
 - **Ground mutations (`INSERT DATA` and `DELETE DATA`):** add or remove explicit triples or quads without evaluating a `WHERE` clause.
 - **Conditional rewrites (`DELETE ... INSERT ... WHERE`):** evaluate `WHERE` against the pre-update graph state, apply all matched deletions, and apply all insertions as one atomic operation.
 - **Graph management (`LOAD`, `CLEAR`, `DROP`, and graph copy/move operations):** manage whole named graphs in bulk.
 
-Replacing a retired database edge (`ops:ledger-db`) with a new dependency (`ops:token-vault`) executes as one atomic operation, and under snapshot isolation in transactional stores such as Sparkles no concurrent reader observes zero database dependencies:
+Replacing a retired database edge (`ops:ledger-db`) with a new dependency (`ops:token-vault`) executes as one atomic operation, and under snapshot isolation no concurrent reader observes zero database dependencies:
 
 ```sparql
 PREFIX ops: <https://ops.example/>
@@ -362,7 +362,11 @@ Together, these operators cover the full operational workflow on `ops-catalog.tr
 
 ## In Sparkles
 
-Sparkles executes SPARQL 1.2 queries and atomic updates over local directories and HTTP endpoints. Its default `DESCRIBE` implementation returns Concise Bounded Descriptions together with attached RDF 1.2 reifiers, and the special IRI `<urn:x-arq:DefaultGraph>` lets a `FROM` clause merge the store's default graph with a named graph such as `ops:telemetry-feed`:
+Sparkles executes SPARQL 1.2 queries and atomic updates over local directories and HTTP endpoints, running each update request atomically under snapshot isolation.
+
+Its planner orders triple-pattern leaves before property paths within one BGP, applies cursor-based early stopping for `LIMIT` only when ordering and whole-input execution do not apply, falls back from top-k heaps to external sort under spill pressure or spilling `DISTINCT`, and prints estimated cardinalities in `EXPLAIN` without executing the query.
+
+Its default `DESCRIBE` implementation returns Concise Bounded Descriptions together with attached RDF 1.2 reifiers, and the special IRI `<urn:x-arq:DefaultGraph>` lets a `FROM` clause merge the store's default graph with a named graph such as `ops:telemetry-feed`:
 
 ```sparql
 PREFIX ops: <https://ops.example/>

@@ -108,7 +108,7 @@ flowchart TD
 BFO subdivides continuants into three disjoint branches separating bearers, attributes, and copyable information:
 
 - **Independent continuant (`BFO_0000004`):** an entity that exists on its own and bears qualities or roles, such as a human organism, a host machine, or a datacenter site.
-- **Specifically dependent continuant (`BFO_0000020`):** an entity that inheres in one specific bearer and ceases to exist if that bearer is destroyed. This branch divides into **qualities** (`BFO_0000019`, such as mass or temperature, exhibited while the quality exists) and **realizable entities**: externally assigned **roles** (`BFO_0000023`, such as a patient or primary replica) and physical **dispositions** (`BFO_0000016`, such as fragility).
+- **Specifically dependent continuant (`BFO_0000020`):** an entity that inheres in one specific bearer and ceases to exist if that bearer is destroyed. This branch divides into **qualities** (`BFO_0000019`, such as mass or temperature, exhibited while the quality exists) and **realizable entities**: externally assigned **roles** (`BFO_0000023`, such as a patient role or primary-replica role) and physical **dispositions** (`BFO_0000016`, such as fragility).
 - **Generically dependent continuant (`BFO_0000031`):** an information artifact that needs some physical bearer at any time yet copies across bearers without losing identity, such as a runbook, support ticket, or clinical report.
 
 Occurrents subdivide into four branches: **processes** (`BFO_0000015`, extended happenings such as an outage or surgical procedure), **process boundaries** (`BFO_0000035`, instantaneous start or end points), **temporal regions** (`BFO_0000008`, one-dimensional time intervals or zero-dimensional instants), and **spatiotemporal regions** (`BFO_0000011`, regions of spacetime occupied by processes).
@@ -308,7 +308,7 @@ PREFIX dcterms: <http://purl.org/dc/terms/>
                 <https://finance.example/ontology/2026-09-20> .
 ```
 
-Long-lived vocabularies also depend on identifier stability. Human-readable IRIs (`ops:BillingApiService`) create pressure to rename terms when teams rebrand concepts, or leave misleading names behind when kept frozen. Consortia such as the [OBO Foundry](https://obofoundry.org/) mint **opaque persistent IRIs** (`ops:OPS_0001042`) and put display names in `rdfs:label` and synonym annotations so wording edits never break external queries.
+Long-lived vocabularies also depend on identifier stability. Human-readable IRIs (`ops:BillingApiService`) create pressure to rename terms when teams rebrand concepts, or leave misleading names behind when kept frozen. Consortia such as the [OBO Foundry](https://obofoundry.org/) mint **opaque persistent IRIs** (`ops:OPS_0001042`) and put display names in `rdfs:label` and synonym annotations so wording edits never break identifier-based queries, though queries matching an exact `rdfs:label` string can still break.
 
 ### Deprecation and replacement
 

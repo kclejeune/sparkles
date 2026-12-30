@@ -4,7 +4,7 @@ description: Learn RDF 1.2 statement metadata from first principles, covering ed
 
 # 2. RDF 1.2, provenance, and time
 
-Plain RDF triples state facts without saying who asserted them, which source backed them, or when they held. Relational audit tables and property-graph edge maps store that metadata outside the main data model, whereas RDF 1.2 embeds provenance directly inside the graph.
+Plain RDF triples state facts without saying who asserted them, which source backed them, or when they held. Relational databases isolate that metadata in separate audit tables, and property graphs attach key-value maps natively to edges; RDF 1.2 instead represents statement metadata as first-class graph data using triple terms and reifiers.
 
 Applied to `ops-catalog.trig` from [Chapter 1](rdf-graphs.md), RDF 1.2 triple terms, PROV-O reifiers, and bitemporal intervals attach architecture reviews to `ops:billing-api` dependencies and keep ownership history without changing live queries.
 

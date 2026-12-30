@@ -213,7 +213,7 @@ Validation cost depends on whether shapes reference each other cyclically and wh
 - **Non-recursive SHACL Core shapes:** checking local property constraints and acyclic nested shapes runs in polynomial time (`PTIME` data complexity), inspecting each focus node's reachable neighborhood deterministically.
 - **Recursive shapes and cyclic negation:** suppose `ops:SafeServiceShape` requires every dependency target to satisfy that same shape, or combines cyclic references with negation (`sh:not` in SHACL or `NOT` in ShEx). Under proposed recursive extensions to SHACL (such as stable-model or supported-model semantics), validating recursive shapes is **NP-complete** in data complexity, and unstratified cyclic negation can yield zero consistent assignments or multiple conflicting ones.
 
-W3C SHACL 1.0 Core leaves recursive shape semantics undefined. ShEx supports recursive validation by restricting cyclic negation to **stratified recursion** for well-defined semantics. Stratification alone does not guarantee polynomial time for general ShEx schemas, because non-deterministic regular bag expressions and disjunctions stay NP-complete unless restricted to deterministic fragments.
+W3C SHACL 1.0 Core leaves recursive shape semantics undefined. ShEx supports recursive validation only for stratified schemas and prohibits dependency cycles that contain a negated reference. Stratification alone does not guarantee polynomial time for general ShEx schemas, because non-deterministic regular bag expressions and disjunctions stay NP-complete unless restricted to deterministic fragments.
 
 ## Write-time guards and release gates
 

@@ -72,7 +72,7 @@ Reasoning algorithms are judged against model-theoretic entailment by three prop
 - **Completeness (*K* ⊨ α ⇒ *K* ⊢ α):** every entailed statement is derived, with no missed answers. Rule engines outside their profile and bounded DL classifiers hitting a time, width, or memory cap keep soundness while trading completeness for predictable latency.
 - **Decidability:** an algorithm finishes with the right yes or no answer on every valid input in finite time. Unrestricted First-Order Logic and OWL 2 Full (RDF-Based Semantics) are undecidable, whereas OWL 2 DL (`SROIQ(D)`) stays decidable.
 
-To make partial results visible, rule routers report outside-profile warnings and counts, and bounded classifiers return `complete: false` (and `completeForTaken`) so callers never treat an incomplete run as proof of non-entailment or consistency.
+To make partial results visible, practical reasoners surface outside-profile warnings and completeness flags so callers never treat an incomplete run as proof of non-entailment or consistency.
 
 OWL 2 DL preserves decidability with two global syntax rules: **regularity** on property chains (ordering properties to prevent cyclic non-regular recursion) and **simple-role restrictions** (forbidding transitive properties and chain superproperties in cardinality, functional, inverse-functional, self, irreflexive, asymmetric, and property-disjointness axioms; a property inside a chain's body may still be simple).
 
@@ -378,8 +378,9 @@ On the running operations platform, these pieces fit together in two layers: an 
 
 Sparkles implements both rule-based ABox reasoning and native Rust TBox classification in one engine, with no JVM required:
 
-- **Rule-based reasoning (RDFS, OWL 2 RL, OWL 2 QL, SWRL, Jena rules, Datalog):** supports forward materialization into `urn:x-sparkles:inferred` (or layered canonical-equality storage), query-time demand derivation, OWL 2 QL rewriting, derivation trees, Why-not diagnostics, and entailment diffs. By default, reasoning reads only the default graph, so multi-graph examples configure named graphs such as `ops:telemetry-feed` explicitly in the reasoning inputs. See [Reasoning and rules](../features/reasoning-and-rules.md).
+- **Rule-based reasoning (RDFS, OWL 2 RL, OWL 2 QL, SWRL, Jena rules, Datalog):** supports forward materialization into `urn:x-sparkles:inferred` (or layered canonical-equality storage), query-time demand derivation, OWL 2 QL rewriting, derivation trees, Why-not diagnostics, and entailment diffs. Rule routers report outside-profile warnings and counts so callers can spot unsupported axioms. By default, reasoning reads only the default graph, so multi-graph examples configure named graphs such as `ops:telemetry-feed` explicitly in the reasoning inputs. See [Reasoning and rules](../features/reasoning-and-rules.md).
 - **Tiered OWL 2 classification (`EL`, `Horn-SHIQ`, `DL`):** selects the lowest required consequence-based tier in native Rust (with bounded memory, work, and width caps and one-way fallbacks on overrun), caches kept taxonomies on disk, answers Manchester DL Queries, extracts locality modules, and isolates minimal unsatisfiability justifications. See [OWL 2 classification](../features/owl-classification.md).
+- **Partial-run reporting:** bounded classification runs set `complete: false` and `completeForTaken` so callers never mistake an incomplete stop for proof of consistency or non-entailment, while rule routers report outside-profile warnings and counts.
 
 In the browser UI, the Explore **Why is this inferred?** drawer traces rule-based derivations step by step on the graph:
 

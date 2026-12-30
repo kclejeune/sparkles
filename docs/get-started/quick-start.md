@@ -8,7 +8,7 @@ Load a service-dependency graph into a local store, start the HTTP server, run a
 
 ## Dataset load and server startup
 
-Write a short Turtle file describing three services, their dependency chain, and a regulated database. Bulk-load it into a fresh directory at `./ops`.
+Write a short Turtle file describing two services, their dependency chain, and a regulated database. Bulk-load it into a fresh directory at `./ops`.
 
 ```sh
 cat > services.ttl <<'TTL'

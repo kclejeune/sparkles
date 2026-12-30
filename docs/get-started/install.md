@@ -104,7 +104,9 @@ cargo build --release --locked -p sparkles-server \
 
 Docker builds accept the same controls through `--build-arg NO_DEFAULT_FEATURES=1` and `--build-arg FEATURES="..."`.
 
-For embedded Rust applications, the `sparkles` crate enables no optional features by default. Enable `full` or individual Cargo features such as reasoning, ontology, search, or backups in `Cargo.toml`; see the [Rust library](../reference/libraries/rust.md) reference for the full list.
+For embedded Rust applications, the `sparkles` crate enables no optional features by default. Use the `full` feature bundle in `Cargo.toml` to enable the standard server feature set.
+
+Alternatively, enable individual Cargo features such as `reasoning`, `ontology`, `text`, or `backup`. See the [Rust library](../reference/libraries/rust.md) reference for the full list.
 
 ## Language libraries
 
