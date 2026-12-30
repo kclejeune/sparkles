@@ -1,12 +1,12 @@
 ---
-description: Learn how semantic reasoners derive implied facts, detect contradictions, and emit proofs, covering model theory, complexity tradeoffs across RDFS and OWL 2 profiles (EL, QL, RL, DL), and engine optimizations.
+description: Learn how semantic reasoners derive implied facts, detect contradictions, and emit proofs, covering model theory, engine optimizations, and complexity tradeoffs across RDFS, OWL 2 profiles (EL, QL, and RL), and full OWL 2 DL.
 ---
 
 # 5. Inference, profiles, and proofs
 
 Writing ontology rules into a graph changes nothing by itself: querying raw triples still misses indirect dependencies, alias matches, and conflicting class tags until a **reasoner** computes their logical consequences. Like a static type checker that deduces implicit types and rejects impossible definitions before deployment, a deterministic reasoner derives implied (entailed) facts, catches contradictions, and emits step-by-step proofs.
 
-Richer logic takes longer to evaluate, so W3C standardized three fast [OWL 2 profiles](https://www.w3.org/TR/owl2-profiles/) (restricted subsets named EL, QL, and RL) beside RDFS and full OWL 2 DL ([OWL 2 Overview](https://www.w3.org/TR/owl2-overview/)). OWL 2 EL classifies large schemas, OWL 2 QL rewrites queries without transitivity or equality, and OWL 2 RL derives a five-rule proof over `ops-catalog.trig` and `ops:telemetry-feed` that `ops:refund-worker` requires human approval.
+Richer logic carries higher worst-case complexity, so W3C standardized three fast [OWL 2 profiles](https://www.w3.org/TR/owl2-profiles/) (restricted subsets named EL, QL, and RL) beside RDFS and full OWL 2 DL ([OWL 2 Overview](https://www.w3.org/TR/owl2-overview/)). OWL 2 EL classifies large schemas, OWL 2 QL rewrites queries without transitivity or equality, and OWL 2 RL derives a five-rule proof over `ops-catalog.trig` and `ops:telemetry-feed` that `ops:refund-worker` requires human approval.
 
 ## Logic foundations
 
@@ -16,7 +16,7 @@ Formal logic defines what a reasoner is allowed to conclude, why open-world onto
 
 An ontology or RDF graph begins as **syntax**: finite strings of axioms and triples stored in a knowledge base *K*. Symbols such as `ops:PiiStore`, `ops:dependsOn`, and `ops:ledger-db` carry no built-in meaning as raw text.
 
-**Semantics** assigns meaning to those symbols through a mathematical **interpretation** *I* = (Δᴵ, ·ᴵ), which pairs a set of objects with a lookup map from symbols to those objects. In Description Logic and OWL 2 Direct Semantics, Δᴵ is a **non-empty** domain of individual elements (kept disjoint from a separate datatype domain for literals), and the mapping function ·ᴵ assigns:
+**Semantics** assigns meaning to those symbols through a mathematical **interpretation** *I* = (Δᴵ, ·ᴵ), which pairs a domain of elements with a mapping that sends individuals to domain elements, classes to subsets of the domain, and properties to binary relations. In Description Logic and OWL 2 Direct Semantics, Δᴵ is a **non-empty** domain of individual elements (kept disjoint from a separate datatype domain for literals), and the mapping function ·ᴵ assigns:
 
 - a subset *C*ᴵ ⊆ Δᴵ to each named class *C* (with `owl:Thing`ᴵ = Δᴵ and `owl:Nothing`ᴵ = ∅);
 - a binary relation *P*ᴵ ⊆ Δᴵ × Δᴵ to each object property *P* (and a relation from Δᴵ into the datatype domain to each datatype property);

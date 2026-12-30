@@ -108,7 +108,7 @@ RDFS keeps its rule set small so closure computation stays fast, leaving several
 1. **Transitivity and inverse edges:** RDFS cannot state that `ops:dependsOn` chains across multiple hops (connecting `ops:checkout` to `ops:ledger-db`), nor that `ops:dependedOnBy` is its exact reverse.
 2. **Multi-predicate property chains:** RDFS cannot compose two distinct predicates into one relationship, such as inferring that a service depending on a component affected by an incident is `ops:impactedBy` that incident.
 3. **Entity identity:** RDFS has no equality primitive (`owl:sameAs`) and no inequality primitive (`owl:differentFrom`), so `ops:payments-gateway` and `ops:billing-api` remain disconnected nodes.
-4. **Mutually exclusive classes and contradictions:** RDFS has no class negation or disjointness, so it cannot forbid overlap between `ops:AutoDeployEligible` and `ops:RequiresHumanApproval`. Outside datatype clashes under D-entailment (RDFS reasoning that checks literal syntax against known datatypes, such as an ill-typed integer), RDFS cannot express contradictions.
+4. **Mutually exclusive classes and contradictions:** RDFS has no class negation or disjointness, so it cannot forbid overlap between `ops:AutoDeployEligible` and `ops:RequiresHumanApproval`. Outside datatype clashes under D-entailment (the semantics of recognized datatypes, including value equality and ill-typed literals, defined independently of RDFS), RDFS cannot express contradictions.
 5. **Intensional class definitions:** RDFS supports only **extensional** membership (explicitly asserting instance types or inheriting up `rdfs:subClassOf`). It cannot define a class by logical conditions on its outgoing edges, such as "every component that depends on at least one sensitive store."
 
 ## SKOS taxonomies vs. OWL classes
@@ -255,7 +255,7 @@ flowchart TD
     sensC -->|"fills"| restr
 ```
 
-Writing the approval rule as a one-way subclass inclusion (`∃ops:dependsOn.ops:SensitiveStore ⊑ ops:RequiresHumanApproval`) keeps the TBox inside the tractable OWL 2 RL profile (a restricted subset guaranteed to finish in polynomial time, covered in [Chapter 5](reasoning-and-proofs.md)). OWL 2 RL allows existential restrictions on the left-hand side of subclass axioms and forbids them on the right-hand side or inside `owl:equivalentClass`.
+Writing the approval rule as a one-way subclass inclusion (`∃ops:dependsOn.ops:SensitiveStore ⊑ ops:RequiresHumanApproval`) keeps the TBox inside the tractable OWL 2 RL profile (a restricted subset with polynomial-time data complexity for fixed rules and queries, covered in [Chapter 5](reasoning-and-proofs.md)). OWL 2 RL allows existential restrictions on the left-hand side of subclass axioms and forbids them on the right-hand side or inside `owl:equivalentClass`.
 
 Nothing in these triples mentions `ops:refund-worker` or `ops:checkout` by name, yet together with `ops-catalog.trig` they entail every indirect exposure and flag conflicting auto-deploy tags. Combining this TBox with the Chapter 1 catalog forms the input for Chapter 5's reasoner.
 

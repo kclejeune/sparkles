@@ -230,7 +230,7 @@ ops:Incident rdfs:subClassOf bfo:BFO_0000015 .
 
 One-way subclass bridging is directional: asserting *A* ⊑ *B* does not by itself entail *B* ⊑ *A*. Every `ops:PiiStore` inherits compliance axioms from `reg:RegulatedDataRepository` without pushing operations constraints onto unrelated compliance classes.
 
-Directional bridges still do **not** guarantee **conservativity** (leaving all existing logical consequences inside each source ontology unchanged).
+Directional bridges still do **not** guarantee **conservativity** (introducing no new logical consequences over the original vocabulary of each source ontology).
 
 If a source ontology states *A* ⊑ *C*, a target ontology states *B* ⊑ *D*, and an upper ontology declares *C* ⊓ *D* ⊑ ⊥, then adding *A* ⊑ *B* entails *A* ⊑ *C* ⊓ *D* and makes *A* unsatisfiable. Subclass bridges therefore need the same classification and conservativity checks as equivalence bridges.
 
