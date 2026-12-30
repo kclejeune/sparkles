@@ -143,14 +143,15 @@ export function serverLogTail(log) {
  * @param {string} bin
  * @param {string[]} args
  * @param {string} log
- * @param {{ timeout?: number, readyPath?: string, echo?: boolean, signal?: AbortSignal }} options
+ * @param {{ timeout?: number, readyPath?: string, echo?: boolean, signal?: AbortSignal, env?: NodeJS.ProcessEnv, cwd?: string }} options
  */
 export async function startServer(bin, args, log, options = {}) {
   const { timeout = 30_000, readyPath = '/api/v1/server/ready', echo = false, signal } = options;
   const out = openSync(log, 'w');
   const child = spawn(bin, args, {
     stdio: ['ignore', echo ? 'inherit' : out, echo ? 'pipe' : out],
-    env: { ...process.env, RUST_LOG: 'info', NO_COLOR: '1' },
+    cwd: options.cwd,
+    env: { ...(options.env ?? process.env), RUST_LOG: 'info', NO_COLOR: '1' },
   });
   let captureLog = echo;
   if (echo) {

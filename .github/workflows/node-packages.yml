@@ -341,6 +341,9 @@ jobs:
         env: &server-env
           SPARKLES_CLIENT_TEST_SERVER_BIN: ${{ github.workspace }}/.artifacts/node-client-server/sparkles
         run: &server-test node --test js/client/test/server.test.mjs js/client/test/live-server.test.mjs js/client/test/server-stateful.property.test.mjs
+      - name: Test CLI persistence and target selection
+        env: *server-env
+        run: node --test js/client/test/cli-persistence.property.test.mjs
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with: {node-version: '22'}
       - name: Test Node 22

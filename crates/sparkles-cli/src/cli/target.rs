@@ -394,11 +394,12 @@ impl clap::FromArgMatches for CheckTargets {
                 "--commit-digests changes a persistent setting and cannot be used with --dry-run",
             ));
         }
-        let local = match name {
-            "dataset" => "data_dir",
-            "ontology" | "reason" if explicit("file") => "file",
-            "reason" if explicit("file_option") => "file_option",
-            _ => "loc",
+        // Match the typed handler's argument ID, but report the public spelling.
+        let (local, selector) = match name {
+            "dataset" => ("data_dir", "--data-dir"),
+            "ontology" | "reason" if explicit("file") => ("file", "--file"),
+            "reason" if explicit("file_option") => ("file_option", "--file"),
+            _ => ("loc", "--store"),
         };
         // These local options would otherwise be silently discarded. Inspect
         // value sources so an explicit default is checked just like any other value.
@@ -480,7 +481,7 @@ impl clap::FromArgMatches for CheckTargets {
                 if explicit(id) && !(local_label && id == "dataset") {
                     return Err(clap::Error::raw(
                         ErrorKind::ArgumentConflict,
-                        format!("--{} conflicts with {flag}", local.replace('_', "-")),
+                        format!("{selector} conflicts with {flag}"),
                     ));
                 }
             }
