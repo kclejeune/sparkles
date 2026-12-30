@@ -6,6 +6,6 @@ description: Methodology for full-text SPARQL query and text index cost benchmar
 
 This suite runs seven BM25 queries over the 1.05M and 10.5M synthetic datasets comparing Sparkles (`text:query`, Tantivy), Fuseki (`jena-text`, Lucene), and QLever (`ql:contains-word`) under the [reference setup](../reference/README.md#setup). Sparkles and Fuseki index `foaf:name`, `ex:title` (with English stemming), and `rdfs:label`, while QLever indexes all literals, joins on predicates, and omits highlighting; see [Index builds](../loading/RESULTS.md#index-builds) for build costs.
 
-On Forge, Sparkles beats Fuseki across all seven queries at 1.05M and 10.5M triples. QLever ties Sparkles within 10% on 10.5M `common-count` (13.5 vs 14.8 ms); the 10.5M run lacked CPU and cgroup isolation, and `common-top10` and `highlight` check hit counts without comparing scores or tie order.
+On the Intel Core i5-13500 reference host, Sparkles beats Fuseki across all seven queries at 1.05M and 10.5M triples. QLever ties Sparkles within 10% on 10.5M `common-count` (13.5 vs 14.8 ms); the 10.5M run lacked CPU and cgroup isolation, and `common-top10` and `highlight` check hit counts without comparing scores or tie order.
 
 [Manual results](RESULTS.md) · [Run catalog](RUNS.json) · [Reference setup](../reference/README.md) · [Harness](../../BENCHMARKING.md#full-text-search)

@@ -6,17 +6,9 @@ description: Reproduce catalog recovery, the two application replays and process
 
 ## Functional replay
 
-Run from the repository root on Linux with Python 3.10 or later, Bash, curl,
-Node 24 and a default-feature server.
-The drivers work with an unpacked [server candidate](../../DEVELOPMENT.md#server-artifact-candidates)
-or a local executable staged under the build lease. Each driver uses temporary
-directories, random credentials and ephemeral loopback ports. Only the test
-servers allow private outbound addresses. No provider account is needed.
+Run from the repository root on Linux with Python 3.10 or later, Bash, `curl`, Node 24, and a default-feature server. The drivers accept an unpacked [server candidate](../../DEVELOPMENT.md#server-artifact-candidates) or a local executable staged under the build lease, using temporary directories, random credentials, and ephemeral loopback ports with no external provider account.
 
-The driver stops at the first failure and writes each result to a fresh
-directory. For an installed release, run the same driver with the installed
-executable and a new output path. The two Rust commands exercise the source
-fixtures separately.
+Each driver stops at the first failure and writes to a fresh directory. For an installed release, pass the installed executable and a new output path. The two Rust test commands exercise the source fixtures separately.
 
 ```sh
 set -eu
@@ -33,91 +25,22 @@ mbx test --locked -p sparkles-server --test integration demo21
 
 ### Catalog recovery
 
-Each dataset has a pinned claim and source revision, a review branch and new
-commits on main after compaction. The driver archives the two frozen review heads
-separately. The default run captures both branches before enabling jobs.
-The second run uses `--capture-after-jobs` and captures both branches after
-enabling jobs on north. Each run saves a one-commit RDF Patch per branch at the
-pinned fork. The stopped whole-server capture includes history and records one
-omitted branch per member. The original catalog goes offline before restore.
+The fixture creates datasets with pinned claim and source revisions, a review branch, and post-compaction commits on `main`, then takes the original catalog offline before restoring it.
 
-The driver checks that standalone manifests omit main's jobs and control
-checkpoint. It runs `backup verify` at restore level and compares each restored
-branch against the source across the default and named graphs. This checks the
-inherited triples, evidence records and branch edit.
-
-The driver recreates the named branches in the restored catalog from their original
-forks and applies the patches. These branches have new identities. This procedure
-covers the fixture's named RDF terms and single edit per branch. It does not
-recreate arbitrary branch trees, metadata or blank-node allocation histories.
-
-The operator supplies the current access file and encryption key separately.
-A token minted before a downgrade must read but cannot write. A former writer
-loses both operations. A second writer commits data that survives restart.
-The driver checks full-text, spatial and HNSW results, resolves record digests
-and reads the evidence pin. A local webhook returns a retryable error before
-backup. The driver checks the pending retry before stopping the source.
-After checking quarantine it restores the notification configuration and
-restarts the server. Both runs and the delivery must stay paused past the retry
-deadline. Explicit release must produce exactly one successful retry with the
-original ID and payload digest while both runs stay paused.
-
-All elapsed times start immediately before offline catalog restore. They include
-standalone verification before startup. Each read and write ends at the first
-successful authorized response for that dataset. Recovery time ends after
-the online checks, before the second restart and retry observation. Replay
-depth is the recovered main head minus the current generation base, measured
-before new writes.
-Branch patches are counted separately. Recovery point loss compares source and
-restored heads at the stopped cut. Zero missing commits implies zero lost time
-for this quiescent fixture. It says nothing about a live backup schedule.
+- **Branch archiving:** the default run captures both frozen review heads before enabling jobs; `--capture-after-jobs` captures them after enabling jobs on `north`. Each run saves a one-commit RDF Patch per branch at the pinned fork, while the stopped whole-server capture includes history and records one omitted branch per member.
+- **Verification and branch recreation:** the driver checks that standalone manifests omit main's jobs and control checkpoint, runs `backup verify` at restore level, and compares each restored branch across default and named graphs. Recreated branches receive new identities and cover the fixture's named RDF terms and single edit per branch (not arbitrary branch trees, metadata, or blank-node allocation histories).
+- **Access, search, and delivery checks:** the operator supplies the current access file and encryption key separately. The driver verifies downgraded and revoked tokens, restart durability for a second writer, full-text, spatial, and HNSW queries, evidence pin digests, and webhook retry quarantine and explicit release (exactly one successful delivery with the original ID and payload digest while paused runs stay paused).
+- **Timing boundaries:** elapsed times start immediately before offline catalog restore (including standalone verification) and end at the first successful authorized response for each dataset, before the second restart. Replay depth equals the recovered main head minus the generation base; zero missing commits at a quiescent cut says nothing about a live backup schedule.
 
 ### Application replays
 
-Demo 2.1 runs the [fixture verifier and walkthroughs](../../../testsuite/memory/agent-memory/README.md)
-against the staged CLI and an authenticated server. The shell, Python and
-TypeScript clients each create their own dataset. The shell must discover
-all three MCP data-change templates. The Rust tests also exercise
-the [shared request fixture](../../../testsuite/memory/demo21-core.json), the
-release replay and the CLI, HTTP and MCP assertions.
-
-Demo 2.4 generates six synthetic
-FHIR Condition records shaped like a Synthea export, fictional counties and a
-small versioned vocabulary using an IDO identifier. It exercises the application
-adapter without downloading a patient corpus or the full IDO distribution.
-
-The replay distinguishes licence refusal from a missing bearer credential.
-A truncated transfer forces a byte-range retry. The driver checks dataset,
-graph, source, version, URL, byte count and digest before and after restart.
-It tests both licensed and public vocabulary lookups through search and OLS4. A separate reviewer approves a protected
-branch after a versioned import lock proposal. The replay checks both versions
-of the root and transitive IDO pins on the review branch and merged main.
-It checks EL classification against the fixture.
-The [incremental ELK comparison](../el-classification/RESULTS.md#incremental-classification-against-elk)
-uses a separate corpus.
-
-A stored GeoSPARQL query counts distinct cases by county for one reporting day.
-The replay reads the original definition at its historical commit and checks
-both endpoints of its half-open validity interval. Only cells with at least
-three cases reach the public dataset. Public answers use a deterministic
-template over those rows. The public principal cannot query or explain the
-underlying cases. A maintained view and an automatic analysis must agree after
-a late correction, a rule revision and withdrawals. The analyst loses access
-to the analysis on demotion. A withdrawal invalidates the result while the
-analyst lacks permission. After reauthorization the scheduler must publish the
-new count with the last authorized run as its predecessor, without a manual
-submission. A permission change alone does not invalidate a current result.
-The [remaining Demo 2.4 checks](../../ROADMAP-DETAILS.md#demo-24-public-health-outbreak-surveillance-wave-f-f8)
-need a larger fixture and independent policy and classification checks.
+- **Demo 2.1 (agent memory):** runs the [fixture verifier and walkthroughs](../../../testsuite/memory/agent-memory/README.md) against the staged CLI and an authenticated server. Shell, Python, and TypeScript clients each create a dataset, and the shell discovers all three MCP data-change templates. The Rust tests also exercise the [shared request fixture](../../../testsuite/memory/demo21-core.json) and release replay.
+- **Demo 2.4 fixture and imports:** generates six synthetic FHIR Condition records (Synthea-shaped), fictional counties, and a small versioned vocabulary using an IDO identifier, avoiding external corpus downloads. The replay tests licence refusal versus missing bearer credentials, byte-range retry on truncated transfer, restart-persistent import metadata, licensed and public search and OLS4 lookups, protected-branch review of versioned IDO pins, and EL classification (the [incremental ELK comparison](../el-classification/RESULTS.md#incremental-classification-against-elk) uses a separate corpus).
+- **Demo 2.4 surveillance and policy:** a stored GeoSPARQL query counts distinct cases by county per reporting day, checking historical commit definitions and half-open validity intervals. Only cells with at least three cases reach the public dataset via a deterministic template, and the public principal cannot query or explain underlying cases. Maintained views and automatic analyses must agree after late corrections, rule revisions, and withdrawals; demoted analysts lose access, withdrawals invalidate stale results during demotion, and reauthorization republishes with the last authorized run as predecessor. [Remaining Demo 2.4 checks](../../ROADMAP-DETAILS.md#demo-24-public-health-outbreak-surveillance-wave-f-f8) require a larger fixture and independent checks.
 
 ## Quiet Intel measurements
 
-Build release artifacts on a build host. Stage the extracted server as
-`bin/sparkles`, its archive as `sparkles.tar.gz`, one Python wheel in `wheels/`
-and the [entity search inputs](../entity-search/README.md) as `go.owl` and
-`chebi_lite.owl` under `.artifacts/f8`. Use GO 2026-07-26 and ChEBI lite 256.
-Build the generated taxonomy probe at the same revision and record the compiler,
-revision, build options and SHA-256 manifest with the staged files.
+Build release artifacts on a build host and stage them under `.artifacts/f8`: the extracted server (`bin/sparkles`), its archive (`sparkles.tar.gz`), one Python wheel (`wheels/`), the [entity search inputs](../entity-search/README.md) (`go.owl` from GO 2026-07-26 and `chebi_lite.owl` from ChEBI lite 256), and the generated taxonomy probe built at the same revision. Record compiler, revision, build options, and a `SHA256SUMS` manifest with the staged files.
 
 ```sh
 PATH="$PWD/scripts:$PATH" mbx sparkles-task -- bash -ec '
@@ -126,9 +49,7 @@ PATH="$PWD/scripts:$PATH" mbx sparkles-task -- bash -ec '
 '
 ```
 
-On the idle measurement host, verify the staged manifest and install the wheel
-offline into a fresh environment. Run once per artifact set with a fresh output
-directory. The measured commands consume only installed files.
+On the idle measurement host, verify the staged manifest, install the wheel offline into a fresh virtual environment, and run once per artifact set into a fresh output directory so measured commands consume only installed files:
 
 ```sh
 set -eu
@@ -153,19 +74,9 @@ systemd-run --user --scope --unit=f8-startup -p MemoryMax=12G -p MemorySwapMax=2
   '
 ```
 
-Cell 12 times process creation through the first checked query on a seeded
-persistent dataset. The write interval ends at acknowledgement. Reopening must
-find the new triple. Each row records package size, process RSS and peak RSS.
-These are process starts with the OS file cache intact. Embedded Python and
-HTTP have separate samples. Comparator engines require their own measurements.
+Each probe isolates one startup or preview contract with the OS file cache intact (local smoke runs do not qualify these items):
 
-Item 657 measures first and repeat searches on main and review after each
-restart. Each sample records the commit and index state. The repeat search
-must report `current` at the same head. The driver records server memory after
-both searches. Repeat with a versioned
-index build when available. Item 707 measures the GO HTTP edit preview in
-a fresh process and repeats the dry run at the same head. Browser rendering
-is outside this interval. Item 736 measures first and repeat ontology summaries
-on ChEBI lite in another process. The generated million-class probe isolates
-reverse mapping and checks every triple was mapped. Local smoke runs do not
-qualify these items.
+- **Cell 12 (startup and write durability):** times process creation through the first checked query on a seeded persistent dataset, ending writes at acknowledgement and verifying the new triple on reopen. Records package size, RSS, and peak RSS separately for embedded Python and HTTP; comparator engines require separate runs.
+- **Item 657 (branch search warm-up):** measures first and repeat searches on `main` and `review` after each restart, recording commit, index state (`current` on repeat), and post-search server memory.
+- **Item 707 (GO edit preview):** measures the GO HTTP edit preview in a fresh process and repeats the dry run at the same head, excluding browser rendering.
+- **Item 736 (ChEBI summaries and cold mapping):** measures first and repeat ontology summaries on ChEBI lite in a separate process; the generated million-class probe isolates reverse mapping and checks every triple was mapped.

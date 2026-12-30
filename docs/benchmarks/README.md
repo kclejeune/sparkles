@@ -4,7 +4,7 @@ description: Index of Sparkles benchmark workloads, linking each suite's methodo
 
 # Benchmarks
 
-[Compare results by task](../BENCHMARKS.md) or check the [shared methods](reference/README.md).
+See the [headline benchmark overview](../BENCHMARKS.md) for cross-suite results and the [reference setup](reference/README.md) for shared hardware, timing, and verification rules.
 
 ## Workloads
 
@@ -12,7 +12,7 @@ description: Index of Sparkles benchmark workloads, linking each suite's methodo
 
 | Workload | Scope |
 |---|---|
-| [Synthetic suite](synthetic/README.md) | 28 HTTP queries over generated people, organisations, and documents at 1.05M and 10.5M triples. |
+| [Synthetic suite](synthetic/README.md) | 28 HTTP queries over generated people, organizations, and documents at 1.05M and 10.5M triples. |
 | [WatDiv](watdiv/README.md) | 20 e-commerce templates (88 queries) covering linear, star, snowflake, and complex joins at 10.97M triples. |
 | [SP²Bench](sp2bench/README.md) | DBLP-style bibliographic queries stressing OPTIONAL, FILTER, UNION, and large joins at 10M triples. |
 | [DBpedia](dbpedia/README.md) | Wikipedia-derived RDF across a 50M slice and the 1.24B-line English release. |
@@ -42,22 +42,17 @@ description: Index of Sparkles benchmark workloads, linking each suite's methodo
 |---|---|
 | [Loading and index builds](loading/README.md) | Bulk loads across suites, compressed inputs, and compaction. |
 | [Writes and updates](writes/README.md) | Durable commits, group commit, mixed load, and incremental views. |
+| [Memory and disk](memory/README.md) | Server RSS, index sizes, block-cache tradeoffs, and spill records. |
+| [Engine features and overheads](engine/README.md) | Query optimizer switches, serialization overhead, and per-request instruction counts. |
 | [Language bindings](bindings/README.md) | Embedded JVM (Jena), Python, and Node.js API comparisons. |
 | [Natural-language questions](natural-language/README.md) | Offline schema grounding, model-assisted SPARQL generation, and GraphRAG answer quality. |
-| [Memory and disk](memory/README.md) | Server RSS, index sizes, block-cache tradeoffs, and spill records. |
-
-[Recovery and startup checks](recovery/README.md) cover an installed catalog,
-the application replays, embedded and HTTP startup and ontology previews.
+| [Web UI at scale](web-ui-scale/README.md) | Browser benchmarks for Workbench trees, individuals paging, and Explore graphs. |
+| [Recovery and startup](recovery/README.md) | Catalog restore, application replays, embedded and HTTP startup, and ontology previews. |
 
 ## Evidence and generated reports
 
-- Manual `RESULTS.md` reports retain original statistics, footnotes and timing contracts
-  unless marked generated. Claims lacking revision, host, durability or answer checks need
-  a fresh run.
-- Immutable `RUNS.json` catalogs index raw runs by SHA-256 of the record bytes. Legacy
-  records stay in place; new runs live under `<workload>/runs/<run-id>/record.json`.
-- Generated [synthetic record tables](synthetic/RECORDS.md) and charts cite explicit hashes
-  and carried-over numbers in [report.json](synthetic/report.json) without replacing
-  manual reports.
+- **Manual reports:** `RESULTS.md` pages retain original statistics, footnotes, and timing contracts unless marked generated. Claims lacking revision, host, durability, or answer checks need a fresh run.
+- **Run catalogs:** immutable `RUNS.json` catalogs index raw runs by the SHA-256 of the record bytes. Legacy records stay in place, and new runs live under `<workload>/runs/<run-id>/record.json`.
+- **Generated reports:** [synthetic record tables](synthetic/RECORDS.md) and charts cite explicit hashes and carried-over numbers in [report.json](synthetic/report.json) without replacing manual reports.
 
 Run `python3 scripts/bench-docs.py --check` to verify catalog hashes and generated output.
