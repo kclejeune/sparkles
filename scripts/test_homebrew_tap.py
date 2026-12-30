@@ -523,7 +523,19 @@ class HomebrewTapTests(unittest.TestCase):
         self.assertIn("contents: write", assets_block)
         self.assertIn("name: sparkles-desktop-ubuntu-24.04", assets_block)
         self.assertIn("name: sparkles-desktop-windows-latest", assets_block)
-        self.assertIn("gh release upload", assets_block)
+        upload_pos = assets_block.index("gh release upload")
+        for check in (
+            "find desktop-dist/linux -type f -name '*.AppImage'",
+            "find desktop-dist/linux -type f -name '*.deb'",
+            "find desktop-dist/windows -type f -name '*.msi'",
+            "find desktop-dist/windows -type f -name '*.exe'",
+            "if (( ${#linux_appimage[@]} == 0 )); then",
+            "if (( ${#linux_deb[@]} == 0 )); then",
+            "if (( ${#windows_msi[@]} == 0 )); then",
+            "if (( ${#windows_exe[@]} == 0 )); then",
+        ):
+            self.assertIn(check, assets_block)
+            self.assertLess(assets_block.index(check), upload_pos)
         self.assertIn("--clobber=false", assets_block)
         self.assertIn("cmp -s", assets_block)
         self.assertNotIn("HOMEBREW_TAP_TOKEN", assets_block)

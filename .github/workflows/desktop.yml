@@ -295,21 +295,35 @@ jobs:
             echo "Expected a vX.Y.Z or vX.Y.Z-rc.N release tag, got: $TAG" >&2
             exit 1
           }
-          mapfile -d '' -t linux_assets < <(
-            find desktop-dist/linux -type f \( -name '*.AppImage' -o -name '*.deb' \) -print0 | LC_ALL=C sort -z
+          mapfile -d '' -t linux_appimage < <(
+            find desktop-dist/linux -type f -name '*.AppImage' -print0 | LC_ALL=C sort -z
           )
-          mapfile -d '' -t windows_assets < <(
-            find desktop-dist/windows -type f \( -name '*.msi' -o -name '*.exe' \) -print0 | LC_ALL=C sort -z
+          mapfile -d '' -t linux_deb < <(
+            find desktop-dist/linux -type f -name '*.deb' -print0 | LC_ALL=C sort -z
           )
-          if (( ${#linux_assets[@]} == 0 )); then
-            echo "Missing Linux desktop installers (.AppImage/.deb) in sparkles-desktop-ubuntu-24.04" >&2
+          mapfile -d '' -t windows_msi < <(
+            find desktop-dist/windows -type f -name '*.msi' -print0 | LC_ALL=C sort -z
+          )
+          mapfile -d '' -t windows_exe < <(
+            find desktop-dist/windows -type f -name '*.exe' -print0 | LC_ALL=C sort -z
+          )
+          if (( ${#linux_appimage[@]} == 0 )); then
+            echo "Missing Linux .AppImage installer in sparkles-desktop-ubuntu-24.04" >&2
             exit 1
           fi
-          if (( ${#windows_assets[@]} == 0 )); then
-            echo "Missing Windows desktop installers (.msi/.exe) in sparkles-desktop-windows-latest" >&2
+          if (( ${#linux_deb[@]} == 0 )); then
+            echo "Missing Linux .deb installer in sparkles-desktop-ubuntu-24.04" >&2
             exit 1
           fi
-          assets=("${linux_assets[@]}" "${windows_assets[@]}")
+          if (( ${#windows_msi[@]} == 0 )); then
+            echo "Missing Windows .msi installer in sparkles-desktop-windows-latest" >&2
+            exit 1
+          fi
+          if (( ${#windows_exe[@]} == 0 )); then
+            echo "Missing Windows .exe installer in sparkles-desktop-windows-latest" >&2
+            exit 1
+          fi
+          assets=("${linux_appimage[@]}" "${linux_deb[@]}" "${windows_msi[@]}" "${windows_exe[@]}")
           declare -A seen_names=()
           for file in "${assets[@]}"; do
             [[ -s "$file" ]] || { echo "Empty desktop installer: $file" >&2; exit 1; }
