@@ -81,5 +81,16 @@ Framework support, licensing and platform constraints remain evaluation work.
 
 ## Outcome
 
-No desktop application has shipped. Initial Tauri or Electron delivery and the later
-GPUI migration remain planned under [item 746](../../ROADMAP-DETAILS.md#graph-interaction-ui).
+The Tauri v2 local-dataset shell has shipped with an in-process Sparkles runtime on
+an ephemeral loopback port, alongside the Linux Nix package `sparkles-desktop` and
+platform bundles for macOS app archive and DMG, Linux AppImage and Debian package,
+and Windows MSI and NSIS installers. The
+[desktop guide](../../../desktop/README.md) documents local packaging and runtime
+behavior.
+
+Authenticated remote-server connections remain open under
+[U14](../U14-unified-connections/README.md) and item 1827. Code signing,
+notarization, shared web and desktop parity checks and the optional Phase 3 GPUI
+migration remain open under
+[item 746](../../ROADMAP-DETAILS.md#graph-interaction-ui). Auto-update checking and
+installation remain open under item 1829.

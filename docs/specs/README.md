@@ -220,7 +220,7 @@ every later extension or compatibility goal is built.
 | [U10](U10-canvas-lenses.md) | Graph canvas lenses for node size, colour, badges, dashed inferred edges, cached F14 algorithm metrics and inferred-edge derivation trees. | implemented (Phases 1–3) |
 | [U11](U11-linked-views.md) | Selection-linked map arcs, server-computed facet histograms and vector-index embedding maps whose brushes and lassos filter the query and graph. | implemented (Phases 1–3) |
 | [U12](U12-ontology-workbench/README.md) | Ontology and thesaurus editing, inferred browsing, DL Query, SHACL editing, vocabulary governance and co-editing. The editable schema diagram remains planned. | implemented in part |
-| [U13](U13-desktop-application/README.md) | Standalone desktop application for local datasets and remote servers, with framework selection gated on performance and web UI parity. | specified |
+| [U13](U13-desktop-application/README.md) | Tauri v2 desktop shell for local datasets with Linux Nix package and platform installers. Remote connections, signing, parity checks and GPUI remain open. | implemented in part |
 | [U14](U14-unified-connections/README.md) | Named instances connect the CLI, web workbench and Desktop to local catalogs and remote servers with shared login storage and local recovery. | specified |
 
 ### Interop and query surfaces
