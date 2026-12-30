@@ -315,7 +315,7 @@ Cost-based SPARQL planners apply several optimizations automatically:
 
 - **Join reordering:** predicate cardinality and distinct-value statistics run selective patterns first regardless of written order.
 - **Filter pushdown and ID masks:** eligible `FILTER` bounds become sorted index range scans, anchored string prefixes narrow vocabulary lookups, and numeric or date comparisons evaluate directly on encoded IDs.
-- **Directed paths and early stopping:** eligible property paths traverse from the more selective endpoint (or meet from both ends when both are constrained). Eligible `ASK` queries and unordered `LIMIT` pipelines stop once enough answers arrive, whereas `ORDER BY` or whole-input execution prevents early termination.
+- **Directed paths and early stopping:** eligible property paths traverse from the more selective endpoint (or meet from both ends when both are constrained). Eligible `ASK` queries and unordered `LIMIT` pipelines stop once enough answers arrive. For ordinary cursor-based `LIMIT` execution, `ORDER BY` or whole-input execution prevents early termination, whereas eligible ordered index scans can stop once unread values cannot improve the top results.
 - **Subquery and `EXISTS` decorrelation:** eligible `FILTER [NOT] EXISTS` blocks and subqueries rewrite into semi-joins, anti-joins, or batched probes instead of nested per-row loops.
 - **Top-k execution:** eligible `ORDER BY ... LIMIT k` queries read an ordered index or keep a bounded heap (`OFFSET + LIMIT` entries), falling back to external sort when memory limits or operator requirements prevent bounded buffering.
 
@@ -340,7 +340,7 @@ Consistent query structure keeps plans predictable across engines:
 
 ## SPARQL Update
 
-Reading a graph and writing changes in two steps risks race conditions and partial updates. **SPARQL Update** expresses graph mutations on the server. W3C requires atomicity per operation (such as `DELETE ... INSERT ... WHERE`), and transactional stores run each update request atomically under snapshot isolation.
+Reading a graph and writing changes in two steps risks race conditions and partial updates. **SPARQL Update** expresses graph mutations on the server. W3C SPARQL 1.1 Update recommends request-level atomicity and leaves concurrency semantics to implementations.
 
 - **Ground mutations (`INSERT DATA` and `DELETE DATA`):** add or remove explicit triples or quads without evaluating a `WHERE` clause.
 - **Conditional rewrites (`DELETE ... INSERT ... WHERE`):** evaluate `WHERE` against the pre-update graph state, apply all matched deletions, and apply all insertions as one atomic operation.
