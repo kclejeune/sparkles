@@ -2,12 +2,12 @@ schema_version = 1
 
 [[entry]]
 baseline = "0.1.0"
-target = "0.1.0-rc.2"
+target = "0.1.0-rc.3"
 surface = "bindings"
 identity = "Dataset.queries.run"
 pointer = "/node"
 rule = "signature-changed"
 severity = "break"
 reason = "The npm scope changed from @sparkles-rdf to @sparkles-db, updating the inline import('@sparkles-rdf/common').QueryOptions annotation on Dataset.queries.run to import('@sparkles-db/common').QueryOptions without changing runtime behavior."
-changelog = "0.1.0-rc.2-compatibility"
+changelog = "0.1.0-rc.3-compatibility"
 disposition = "development"

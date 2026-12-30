@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## [0.1.0-rc.3] - 2026-12-30
+
+### Fixed
+
+- `ui/scripts/precompress.mjs` converts the build directory URL with `fileURLToPath` so Windows desktop builds do not gain a duplicate drive prefix.
+- `scripts/helm-template-test.sh` reads `appVersion` from `Chart.yaml` instead of hardcoding `0.1.0`, so the OCR image assertion matches release-candidate tags.
+- Linux `musllinux` Python wheel builds preserve the `rust-musl-cross` linker when relocating `CARGO_HOME`. Python cancellation, deadline, and view tests handle Windows signals, macOS and ARM64 timing, returning signal handlers, and zero-time view polls.
+- JVM tests resolve real temporary directory paths before storage operations on macOS and flush pending change logs before comparing disk measurements. `sparkles-ffi` builds a file URL for each native load source so Windows path separators and reserved characters produce valid base IRIs.
+- Node.js `musl` builds link the `cdylib` dynamically with `-crt-static`. `sparkles-node` strips Windows verbatim prefixes, handles device namespaces, superscript device names, and UNC working directories, and constructs valid file IRIs. Node.js client and engine tests run portably across macOS and Windows.
+- Linux build and test jobs in the Python, Node.js, and JVM binding workflows use configured Namespace runners for same-repository tags while keeping all `publish` jobs on GitHub-hosted `ubuntu-24.04` and fork pull requests on GitHub-hosted runners.
+
+### Format
+
+No on-disk format changes since `0.1.0-rc.2`.
+
+### Compatibility
+
+There are no compatibility changes since `0.1.0-rc.2`. Compared with the `0.1.0` bootstrap baseline, the npm scope changed from `@sparkles-rdf` to `@sparkles-db`, updating the inline `import('@sparkles-rdf/common').QueryOptions` type annotation on `Dataset.queries.run` in the Node.js bindings to `import('@sparkles-db/common').QueryOptions` without changing runtime behavior.
+
 ## [0.1.0-rc.2] - 2026-12-30
 
 ### Fixed
