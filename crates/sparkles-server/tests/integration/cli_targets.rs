@@ -275,3 +275,144 @@ fn invalid_documents_cannot_turn_offline_mapping_into_remote_access() {
         "{error}"
     );
 }
+
+#[cfg(feature = "auth")]
+fn remote_default(dir: &Path, url: &str) {
+    std::fs::write(dir.join("root.yml"), format!(
+        "version: 1\ndefaultInstance: qa\ninstances:\n  qa: {{kind: remote, environment: local, dataset: books, url: '{url}'}}\n"
+    )).unwrap();
+}
+
+#[cfg(all(feature = "backup", feature = "auth"))]
+#[test]
+fn local_backup_delete_ignores_configured_and_ambient_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let probe = super::cli_update_support::HttpProbe::new(None);
+    remote_default(p, &probe.url);
+    for server in [None, Some("@qa")] {
+        let out = run(
+            p,
+            server,
+            &[
+                "--config",
+                "root.yml",
+                "backup",
+                "delete",
+                "--repo",
+                "local",
+                "sample",
+                "--yes",
+                "--backup-config",
+                "missing.toml",
+            ],
+        );
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains("missing.toml"),
+            "{error}"
+        );
+    }
+    assert!(probe.finish().is_empty());
+}
+
+#[cfg(feature = "auth")]
+#[test]
+fn stored_put_still_requires_an_explicit_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let probe = super::cli_update_support::HttpProbe::new(None);
+    remote_default(p, &probe.url);
+    std::fs::write(p.join("ask.rq"), "ASK {}").unwrap();
+    for server in [None, Some("@qa")] {
+        let out = run(
+            p,
+            server,
+            &[
+                "--config", "root.yml", "graph", "stored", "put", "sample", "--query", "ask.rq",
+            ],
+        );
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains("give --loc DIR or --server"),
+            "{error}"
+        );
+    }
+    assert!(probe.finish().is_empty());
+}
+
+#[cfg(feature = "ontology")]
+#[test]
+fn ontology_chain_keeps_the_check_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("x.ttl"),
+        "<urn:x> a <http://www.w3.org/2002/07/owl#Ontology> .",
+    )
+    .unwrap();
+    let out = run(
+        dir.path(),
+        None,
+        &[
+            "graph",
+            "ontology",
+            "reason",
+            "--input",
+            "x.ttl",
+            "check",
+            "--profile",
+            "el",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("OWL 2 EL"));
+}
+
+#[cfg(feature = "auth")]
+#[test]
+fn token_grants_never_inherit_a_dataset_selector() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let probe = super::cli_update_support::HttpProbe::new(Some(("200 OK", "{}")));
+    remote_default(p, &probe.url);
+    let args = [
+        "--config", "root.yml", "auth", "token", "create", "--name", "probe", "--server", "@qa",
+    ];
+    for grants in [&[][..], &["--dataset", "wiki=read"]] {
+        let out = run(p, None, &[&args[..], grants].concat());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let requests = probe.finish();
+    assert_eq!(requests.len(), 2);
+    let body = |i: usize| serde_json::from_slice::<serde_json::Value>(&requests[i].body).unwrap();
+    assert!(body(0).get("datasets").is_none());
+    assert_eq!(body(1)["datasets"], serde_json::json!({"wiki":"read"}));
+}
+
+#[cfg(all(feature = "backup", feature = "auth"))]
+#[test]
+fn backup_insecure_allows_a_named_http_server_for_one_invocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    remote_default(p, "http://example.invalid");
+    // Invalid repository names fail in the backup handler before any I/O.
+    let args = [
+        "--config", "root.yml", "backup", "list", "--server", "@qa", "--repo", "bad/name",
+    ];
+    let out = run(p, None, &[&args[..], &["--insecure"]].concat());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains("expected a registered repository name"),
+        "{error}"
+    );
+    let refused = run(p, None, &args);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("requires HTTPS"));
+}

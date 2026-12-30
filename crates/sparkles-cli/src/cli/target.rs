@@ -98,12 +98,6 @@ pub(super) fn expand(
         }
         return Ok(());
     }
-    let ambient = !path.starts_with("graph mapping ")
-        && (super::routes::REMOTE_DATASET.contains(&path)
-            || cmd.get_arguments().any(|a| {
-                a.get_long() == Some("server")
-                    && a.get_env() == Some(std::ffi::OsStr::new("SPARKLES_SERVER"))
-            }));
     let mut server_only = false;
     let mut replace = None;
     if let Some(i) = option(args, "--server") {
@@ -118,7 +112,7 @@ pub(super) fn expand(
         server_only = true;
         replace = Some(i + 1);
     } else if profile.is_none() {
-        if !ambient {
+        if !super::dispatch::accepts_ambient_server(cmd, path) {
             return Ok(());
         }
         if let Some(server) = std::env::var_os("SPARKLES_SERVER") {
@@ -138,7 +132,8 @@ pub(super) fn expand(
     }
     let roots = Roots::discover(paths)?;
     let mut docs = Documents::read(&roots.paths)?;
-    let instances = super::commands::serve::plan::client(&mut docs, has("--insecure-http"))?;
+    let insecure = has("--insecure-http") || (supports("insecure") && has("--insecure"));
+    let instances = super::commands::serve::plan::client(&mut docs, insecure)?;
     let name = match profile.as_ref() {
         Some(name) => name.to_str().context("invalid instance name")?,
         None => match instances.default.as_deref() {
@@ -150,8 +145,12 @@ pub(super) fn expand(
         .entries
         .get(name)
         .context("unknown instance, see sparkles instance list")?;
-    let dataset = supports("dataset")
-        && !matches!(path, "server live" | "dataset create")
+    // The token command spells its grant list --dataset too. Only target
+    // selectors, including the source of a dataset clone, take defaults.
+    let dataset = cmd.get_arguments().any(|a| {
+        a.get_long() == Some("dataset")
+            && matches!(a.get_id().as_str(), "dataset" | "remote-dataset" | "source")
+    }) && !matches!(path, "server live" | "dataset create")
         && !has("--scope")
         && !has("--dataset")
         && !(matches!(path, "dataset delete" | "dataset rename")
@@ -187,7 +186,7 @@ pub(super) fn expand(
                 !server_only && supports("data-dir"),
                 "embedded instance {name} cannot select a server for {path}"
             );
-            anyhow::ensure!(!has("--insecure-http"), "--insecure-http requires a server");
+            anyhow::ensure!(!insecure, "insecure HTTP requires a server");
             let fallback = instances.storage.map_or(roots.layout, |s| s.layout);
             let dir = entry.catalog(name, fallback)?;
             args.extend(["--data-dir".into(), dir.into_os_string()]);

@@ -84,6 +84,9 @@ rpassword = { workspace = true, optional = true }
 libc.workspace = true
 rustix.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
 sparkles = { workspace = true, features = ["failpoints"] }
 reqwest = { workspace = true, features = ["http2"] }

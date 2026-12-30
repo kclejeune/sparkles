@@ -103,6 +103,22 @@ pub(super) fn file_target(cmd: &Command, path: &str, args: &[OsString]) -> bool 
             ) && positional_indices(cmd, args).next().is_some())
 }
 
+fn forwards_server(path: &str) -> bool {
+    path.starts_with("graph validate ")
+        || path.starts_with("graph reason ")
+        || path.starts_with("graph ontology ")
+}
+
+/// A dataset option alone says nothing about how the handler selects a server.
+/// Some handlers read the environment themselves, others rely on resolve().
+pub(super) fn accepts_ambient_server(cmd: &Command, path: &str) -> bool {
+    cmd.get_arguments().any(|a| {
+        a.get_long() == Some("server") && a.get_env() == Some(OsStr::new("SPARKLES_SERVER"))
+    }) || matches!(path, "query" | "update" | "log" | "diff")
+        || (super::routes::REMOTE_DATASET.contains(&path)
+            && (forwards_server(path) || super::native::supports(path) || path == "ai mcp"))
+}
+
 fn resolve(
     cmd: &Command,
     path: &str,
@@ -197,7 +213,8 @@ fn resolve(
         && option(args, "--effective").is_none()
         && option(args, "--scope").is_none()
         && super::routes::REMOTE_DATASET.contains(&path)
-        && (option(args, "--server").is_some() || std::env::var_os("SPARKLES_SERVER").is_some());
+        && (option(args, "--server").is_some()
+            || accepts_ambient_server(cmd, path) && std::env::var_os("SPARKLES_SERVER").is_some());
     if remote
         && option(args, "--dataset").is_none()
         && let Some(dataset) = std::env::var_os("SPARKLES_DATASET")
@@ -205,9 +222,7 @@ fn resolve(
         args.extend(["--dataset".into(), dataset]);
     }
     if remote
-        && (path.starts_with("graph validate ")
-            || path.starts_with("graph reason ")
-            || path.starts_with("graph ontology "))
+        && forwards_server(path)
         && option(args, "--server").is_none()
         && let Some(server) = std::env::var_os("SPARKLES_SERVER")
     {
@@ -860,6 +875,9 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
             .into());
         }
     }
+    // Each subsequent step owns its flags, including its reasoning profile.
+    // Keep them out of first-step target selection and option translation.
+    let chain = args.split_off(step_end);
     let mut tail = inherited;
     tail.extend(args.split_off(end));
     args.truncate(first);
@@ -952,6 +970,7 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
     }
     args.extend(tail);
     args.extend(operands);
+    args.extend(chain);
     let mut matches = typed.try_get_matches_from_mut(&args)?;
     let mut guard = None;
     if let Some(CatalogTarget { dir, name, acquire }) = catalog {

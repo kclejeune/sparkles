@@ -7,8 +7,8 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
-    fs::{self, File, Metadata},
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
 };
@@ -68,38 +68,73 @@ impl Change {
     }
 }
 
+#[cfg(windows)]
+fn windows_info(
+    file: &File,
+) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the borrowed file keeps its handle open for the call, and info
+    // is writable storage for exactly one BY_HANDLE_FILE_INFORMATION.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+#[derive(PartialEq)]
+struct Stamp {
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(windows)]
+    identity: (u32, u32, u32),
+}
+
 struct Input {
     text: String,
-    metadata: Option<Metadata>,
+    stamp: Option<Stamp>,
 }
 
 impl Input {
     fn read(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
         let mut file = File::open(path)?;
         let metadata = file.metadata()?;
         ensure!(metadata.is_file(), "expected a regular file");
+        #[cfg(windows)]
+        let info = windows_info(&file)?;
+        let stamp = Stamp {
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+            #[cfg(windows)]
+            identity: (
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+            ),
+        };
         let mut text = String::new();
         file.read_to_string(&mut text)?;
         Ok(Self {
             text,
-            metadata: Some(metadata),
+            stamp: Some(stamp),
         })
     }
 
     fn unchanged(&self, path: &Path) -> Result<bool> {
-        let Some(before) = &self.metadata else {
+        if self.stamp.is_none() {
             return Ok(!path.try_exists()? && !path.is_symlink());
-        };
-        let current = Self::read(path)?;
-        let after = current.metadata.unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
-                return Ok(false);
-            }
         }
-        Ok(before.modified()? == after.modified()? && self.text == current.text)
+        let current = Self::read(path)?;
+        Ok(self.stamp == current.stamp && self.text == current.text)
     }
 }
 
@@ -115,11 +150,34 @@ fn writable(root: &Path) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
         ensure!(meta.nlink() == 1, "linked config {}", root.display());
     }
-    File::options().write(true).open(root)?;
+    let file = File::options().write(true).open(root)?;
+    #[cfg(windows)]
+    ensure!(
+        windows_info(&file)?.nNumberOfLinks == 1,
+        "linked config {}",
+        root.display()
+    );
+    drop(file);
     Ok(())
 }
 
-/// Lock a stable sibling across replacement. An implicit first edit publishes
+fn lock(root: &Path) -> Result<File> {
+    let mut lock_path = root.as_os_str().to_owned();
+    lock_path.push(".lock");
+    let mut options = File::options();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock = options.open(lock_path)?;
+    lock.try_lock()
+        .with_context(|| format!("config edit busy at {}", root.display()))?;
+    Ok(lock)
+}
+
+/// Lock stable siblings across replacement. An implicit first edit publishes
 /// with no-clobber semantics so a newly created document always wins.
 pub fn commit(
     paths: &[PathBuf],
@@ -143,24 +201,29 @@ pub fn commit(
     } else {
         writable(root)?;
     }
-    let mut lock_path = root.as_os_str().to_owned();
-    lock_path.push(".lock");
-    let mut options = File::options();
-    options.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let lock = options.open(lock_path)?;
-    lock.try_lock()
-        .with_context(|| format!("config edit busy at {}", root.display()))?;
     let mut inputs = BTreeMap::<PathBuf, Input>::new();
+    let mut files = BTreeSet::new();
     let mut docs = Documents::read_using(paths, |path| {
-        let input = if create && path == root {
+        let creating = create && path == root;
+        let canonical = if creating {
+            parent
+                .canonicalize()?
+                .join(root.file_name().context("missing root name")?)
+        } else {
+            path.canonicalize()
+                .with_context(|| format!("reading {}", path.display()))?
+        };
+        // An edit must replace exactly one occurrence in the composed document,
+        // including roots also reached through an include or a path alias.
+        ensure!(
+            files.insert(canonical),
+            "duplicate config input {}",
+            path.display()
+        );
+        let input = if creating {
             Input {
                 text: "{\n  \"version\": 1\n}\n".into(),
-                metadata: None,
+                stamp: None,
             }
         } else {
             Input::read(path).with_context(|| format!("reading {}", path.display()))?
@@ -169,6 +232,12 @@ pub fn commit(
         inputs.insert(path.into(), input);
         Ok(value)
     })?;
+    // Discover includes first, then take all locks in canonical path order.
+    // Recheck the snapshot under these locks and retain them through publish.
+    let _locks = files
+        .iter()
+        .map(|path| lock(path))
+        .collect::<Result<Vec<_>>>()?;
     let source = &inputs
         .get(root)
         .context("edit target is not a loaded root")?
@@ -432,6 +501,96 @@ fn block_yaml(
 mod tests {
     use super::*;
 
+    fn validate(docs: &mut Documents) -> Result<()> {
+        super::super::instances::Instances::resolve(docs, false).map(drop)
+    }
+
+    #[test]
+    fn removing_an_instance_excludes_selection_in_another_root() {
+        let d = tempfile::tempdir().unwrap();
+        let entries = d.path().join("entries.yaml");
+        let selection = d.path().join("selection.yaml");
+        fs::write(
+            &entries,
+            "version: 1\ninstances:\n  desk: {kind: embedded, environment: local}\n",
+        )
+        .unwrap();
+        fs::write(&selection, "version: 1\n").unwrap();
+        let paths = [entries.clone(), selection.clone()];
+        commit(
+            &paths,
+            &entries,
+            false,
+            Change::Remove("desk".into()),
+            |docs| {
+                validate(docs)?;
+                if docs.fields["instances"].as_object().unwrap().is_empty() {
+                    // Pause removal during candidate validation while a second
+                    // editor attempts the opposite change in reverse root order.
+                    let result = std::thread::scope(|s| {
+                        s.spawn(|| {
+                            commit(
+                                &[selection.clone(), entries.clone()],
+                                &selection,
+                                false,
+                                Change::Select("defaultInstance", Some("desk".into())),
+                                validate,
+                            )
+                        })
+                        .join()
+                        .unwrap()
+                    });
+                    assert!(result.unwrap_err().to_string().contains("busy"));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        let mut docs = Documents::read(&paths).unwrap();
+        validate(&mut docs).unwrap();
+        assert!(!docs.fields.contains_key("defaultInstance"));
+        assert!(docs.fields["instances"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn aliased_edit_inputs_are_rejected_before_publication() {
+        let d = tempfile::tempdir_in(".").unwrap();
+        let absolute = d.path().canonicalize().unwrap().join("root.json");
+        let relative = Path::new(d.path().file_name().unwrap()).join("root.json");
+        let text = r#"{"version":1}"#;
+        fs::write(&absolute, text).unwrap();
+        let change = Change::Add(
+            "desk".into(),
+            json!({"kind":"embedded","environment":"local"}),
+        );
+        let result = commit(
+            &[relative.clone(), absolute.clone()],
+            &relative,
+            false,
+            change,
+            validate,
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(absolute).unwrap(), text);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn hard_linked_roots_cannot_be_replaced() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("root.json");
+        let text = r#"{"version":1}"#;
+        fs::write(&root, text).unwrap();
+        fs::hard_link(&root, d.path().join("alias.json")).unwrap();
+        let change = Change::Add(
+            "desk".into(),
+            json!({"kind":"embedded","environment":"local"}),
+        );
+        let result = commit(std::slice::from_ref(&root), &root, false, change, validate);
+        assert!(result.unwrap_err().to_string().contains("linked"));
+        assert_eq!(fs::read_to_string(root).unwrap(), text);
+    }
+
     #[test]
     fn edits_recheck_other_inputs_even_when_only_the_identity_changes() {
         let d = tempfile::tempdir().unwrap();
@@ -449,7 +608,13 @@ mod tests {
             if docs.fields.contains_key("instances") {
                 let tmp = d.path().join("other");
                 fs::copy(&child, &tmp)?;
+                let modified = child.metadata()?.modified()?;
+                File::options()
+                    .write(true)
+                    .open(&tmp)?
+                    .set_modified(modified)?;
                 fs::rename(tmp, &child)?;
+                assert_eq!(child.metadata()?.modified()?, modified);
             }
             Ok(())
         });
