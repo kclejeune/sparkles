@@ -399,74 +399,102 @@ class HistoryTrial {
   }
 
   async trackPending(promise, what, { ms = 30_000, registerFn = null, disposeFn = null } = {}) {
-    let settledResult = false;
+    let hasValue = false;
+    let hasError = false;
+    let resolvedValue;
+    let transferred = false;
     let cancelled = false;
+    let entryRemoved = false;
     let disposalPromise = null;
+    let finishEntry;
     const raw = Promise.resolve(promise);
-    const entry = { label: what, promise: null };
+    const entry = {
+      label: what,
+      promise: new Promise((resolve) => {
+        finishEntry = resolve;
+      }),
+    };
+    const removeEntry = () => {
+      if (entryRemoved) return;
+      entryRemoved = true;
+      this.pendingAcquisitions.delete(entry);
+      finishEntry();
+    };
 
     const disposeLate = (value, hadError) => {
       if (!disposalPromise) {
         disposalPromise = (async () => {
-          if (!hadError && disposeFn && value) {
-            try {
-              await settled(disposeFn(value), `dispose ${what}`, 30_000);
-            } catch (err) {
-              console.error(`late disposal failed (${what}):`, err);
+          try {
+            if (!hadError && disposeFn && value != null) {
+              try {
+                await settled(disposeFn(value), `dispose ${what}`, 30_000);
+              } catch (err) {
+                console.error(`late disposal failed (${what}):`, err);
+              }
             }
-          }
-          if (this.cleanupDone && this.cleanupDir) {
-            try {
-              await rmWithRetry(this.cleanupDir);
-            } catch (err) {
-              console.error(`late directory cleanup failed (${what}):`, err);
+            if (this.cleanupDone && this.cleanupDir) {
+              try {
+                await rmWithRetry(this.cleanupDir);
+              } catch (err) {
+                console.error(`late directory cleanup failed (${what}):`, err);
+              }
             }
+          } finally {
+            removeEntry();
           }
         })();
       }
       return disposalPromise;
     };
 
-    entry.promise = raw
-      .then(
-        (val) => {
-          if (cancelled || this.stopped) {
-            return disposeLate(val, false);
-          }
-          settledResult = true;
-          return undefined;
-        },
-        () => {
-          if (cancelled || this.stopped) {
-            return disposeLate(undefined, true);
-          }
-          settledResult = true;
-          return undefined;
-        },
-      )
-      .finally(() => {
-        this.pendingAcquisitions.delete(entry);
-      });
     this.pendingAcquisitions.add(entry);
+    raw.then(
+      (val) => {
+        hasValue = true;
+        resolvedValue = val;
+        if (!transferred && (cancelled || this.stopped || this.signal?.aborted)) {
+          void disposeLate(val, false);
+        }
+      },
+      () => {
+        hasError = true;
+        if (cancelled || this.stopped || this.signal?.aborted) {
+          void disposeLate(undefined, true);
+        } else {
+          removeEntry();
+        }
+      },
+    );
 
     try {
-      const value = await this.settled(raw, what, ms);
-      if (this.stopped) {
+      const value = await this.settled(raw, what, ms, (lateVal) => {
+        cancelled = true;
+        hasValue = true;
+        resolvedValue = lateVal;
+        void disposeLate(lateVal, false);
+      });
+      if (this.stopped || this.signal?.aborted) {
+        cancelled = true;
         await disposeLate(value, false);
+        if (this.signal?.aborted) {
+          throw abortReason(this.signal, what);
+        }
         throw new assert.AssertionError({ message: `${what} completed after trial stopped` });
       }
       if (registerFn) registerFn(value);
+      transferred = true;
+      removeEntry();
       return value;
     } catch (err) {
       cancelled = true;
-      if (settledResult) {
-        this.pendingAcquisitions.delete(entry);
+      if (!transferred) {
+        if (hasValue) {
+          await disposeLate(resolvedValue, false);
+        } else if (hasError && (this.stopped || this.signal?.aborted)) {
+          await disposeLate(undefined, true);
+        }
       }
       throw err;
-    } finally {
-      if (settledResult) {
-        this.pendingAcquisitions.delete(entry);
-      }
     }
   }
 
@@ -1569,4 +1597,81 @@ test('branch merge oracle regression covers clean merges, conflicts, up-to-date 
   throwIfErrors(cleanupErrors, 'regression cleanup failed');
   assert.deepEqual(unhandled, [], 'unhandled rejection');
   assert.equal(timers(), beforeTimers, 'leaked timer');
+});
+
+test('trackPending disposes resource and stays tracked when abort and resolve occur in the same turn', async () => {
+  const unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on('unhandledRejection', onUnhandled);
+  const beforeTimers = timers();
+
+  try {
+    for (const order of ['abort-first', 'resolve-first']) {
+      const controller = new AbortController();
+      const trial = new HistoryTrial(controller.signal);
+      let resolveAcq;
+      const acquisition = new Promise((resolve) => {
+        resolveAcq = resolve;
+      });
+      let finishDispose;
+      let disposeCalls = 0;
+      let registered = false;
+      let pendingDuringDispose = 0;
+      const fakeResource = { id: order, disposed: false };
+
+      const wait = trial.trackPending(acquisition, `same-turn-${order}`, {
+        registerFn: () => {
+          registered = true;
+        },
+        disposeFn: async (res) => {
+          disposeCalls += 1;
+          pendingDuringDispose = trial.pendingAcquisitions.size;
+          await new Promise((resolve) => {
+            finishDispose = resolve;
+          });
+          res.disposed = true;
+        },
+      });
+
+      const reason = new Error(`aborted ${order}`);
+      if (order === 'abort-first') {
+        controller.abort(reason);
+        resolveAcq(fakeResource);
+      } else {
+        resolveAcq(fakeResource);
+        controller.abort(reason);
+      }
+
+      // Let microtasks enter `disposeFn`, verifying the entry stays tracked until disposal finishes.
+      await turn();
+      assert.equal(registered, false, `${order}: resource ownership must not transfer`);
+      assert.equal(disposeCalls, 1, `${order}: resource disposal must start exactly once`);
+      assert.equal(
+        pendingDuringDispose,
+        1,
+        `${order}: acquisition must remain in pendingAcquisitions while disposing`,
+      );
+      assert.equal(
+        trial.pendingAcquisitions.size,
+        1,
+        `${order}: pendingAcquisitions must not drop entry before disposal completes`,
+      );
+
+      finishDispose();
+      await assert.rejects(wait, (err) => err === reason);
+      assert.equal(fakeResource.disposed, true, `${order}: resource must be disposed`);
+      assert.equal(disposeCalls, 1, `${order}: resource must be disposed exactly once`);
+      assert.equal(
+        trial.pendingAcquisitions.size,
+        0,
+        `${order}: pendingAcquisitions must drain cleanly`,
+      );
+    }
+
+    await turn();
+    assert.deepEqual(unhandled, [], 'unhandled rejection');
+    assert.equal(timers(), beforeTimers, 'leaked timer');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
 });
