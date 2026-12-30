@@ -651,6 +651,11 @@ describe("escapeCurrencyDollars", () => {
         "Budget is \\$12 and \\$-0.05 delta, whereas subsets number $2^{|V|}$ and monomials read $2xy$.",
       ],
       [
+        "spaced two-letter variable product",
+        "$2 xy + 1$",
+        "$2 xy + 1$",
+      ],
+      [
         "currency followed by emphasized inline math",
         "Pay $12 for *$n$ items*.",
         "Pay \\$12 for *$n$ items*.",

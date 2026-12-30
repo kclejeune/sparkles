@@ -232,7 +232,8 @@ function isNumericInlineMathContent(content: string): boolean {
     MATH_FUNCTION_WORDS.has(word) ? " + " : word,
   );
   if (/[A-Za-z]{2,}\s+[A-Za-z]{2,}/.test(withoutMathFunctions)) return false;
-  if (/\d\s+[A-Za-z]{2,}/.test(withMathFunctionMarkers)) return false;
+  if (/\d\s+[A-Za-z]{3,}/.test(withMathFunctionMarkers)) return false;
+  if (/[*+/=<>-]\s*$/.test(content)) return false;
   return true;
 }
 
