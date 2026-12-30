@@ -1,19 +1,19 @@
 ---
-description: Learn closed-world RDF validation from first principles, covering why open-world ontologies need closed-world shapes, composing inference with validation, SHACL, ShEx, recursive complexity, and write-time guards.
+description: Learn how to enforce required fields, datatypes, and cardinality contracts on RDF graphs using SHACL and ShEx shapes, combining open-world inference with closed-world write guards.
 ---
 
 # 6. Validation with SHACL and ShEx
 
-Production systems need hard data contracts: every published record must have required fields, valid datatypes, and bounded counts, and malformed writes must fail before commit. RDFS and OWL 2 do not enforce those contracts because the **Open-World Assumption (OWA)** treats missing triples as unknown and **No Unique-Name Assumption (No-UNA)** leaves distinct IRIs open to merging.
+A production service catalog breaks quickly if an automated pipeline publishes a service with no runbook, a misspelled numeric target, or two conflicting owners. RDFS and OWL 2 do not reject those writes: under the **Open-World Assumption (OWA)** a missing triple is merely unknown, and under **No Unique-Name Assumption (No-UNA)** two distinct IRIs might still name the same entity.
 
-Checking a concrete graph snapshot against structural rules (the role SQL `NOT NULL` and JSON Schema fill) requires a separate **closed-world validation** layer. In [Chapter 5](reasoning-and-proofs.md), OWL 2 RL inferred that `ops:refund-worker` requires human approval while leaving its missing `ops:runbook` unreported. SHACL and ShEx close that gap, checking both asserted records and OWL-inferred classes before non-conforming writes enter the store.
+Enforcing required fields, datatypes, and counts (like SQL `NOT NULL` or JSON Schema) requires a separate **closed-world validation** layer. In [Chapter 5](reasoning-and-proofs.md), OWL 2 RL inferred that `ops:refund-worker` needs human approval yet left its missing `ops:runbook` unreported. Two shape languages, **SHACL** (Shapes Constraint Language) and **ShEx** (Shape Expressions), close that gap by checking asserted and inferred triples before commit.
 
 ## Inference vs. validation
 
 Ontologies and shape languages answer opposite questions about the same RDF dataset:
 
 - **Open-world reasoning (RDFS / OWL 2):** treats the graph as an incomplete description of the world. A missing `ops:runbook` triple is unknown, and two distinct owner IRIs might refer to the same team via `owl:sameAs`.
-- **Closed-world validation (SHACL / ShEx):** treats a concrete graph snapshot as complete for the contract being checked, and treats distinct RDF terms as distinct values (Closed-World Assumption plus Unique-Name Assumption). A missing `ops:runbook` fails immediately with a structured violation naming the offending focus node and property path.
+- **Closed-world validation (SHACL / ShEx):** treats a concrete graph snapshot as complete for the contract being checked, and treats distinct RDF terms as distinct values (Closed-World Assumption plus Unique-Name Assumption). A missing `ops:runbook` fails immediately with a structured violation naming the offending focus node (the graph node being validated) and property path.
 
 | Task | Engine | Missing `ops:runbook` |
 |---|---|---|
@@ -41,7 +41,9 @@ Validating the entailed graph turns indirect logical facts into enforceable cont
 
 ## SHACL
 
-**[SHACL](https://www.w3.org/TR/shacl/)** (Shapes Constraint Language) is the W3C Recommendation for validating RDF graphs. A SHACL **shapes graph** is itself encoded in RDF triples and evaluated against a **data graph** to produce a structured **validation report** containing a boolean conformance flag and one result entry per violation (identifying the focus node, property path, failing constraint component, and severity).
+**[SHACL](https://www.w3.org/TR/shacl/)** (Shapes Constraint Language) is the W3C Recommendation for validating RDF graphs.
+
+A SHACL **shapes graph** is itself encoded in RDF triples and evaluated against a **data graph** to produce a structured **validation report** containing a boolean conformance flag and one result entry per violation (identifying the focus node, property path, failing constraint component, and severity).
 
 ### Node and property shapes
 
@@ -119,7 +121,9 @@ shape ops:ServiceShape -> ops:Service {
 }
 ```
 
-SHACL Core handles direct property-pair comparisons on the same node (such as `sh:lessThanOrEquals` between a creation date and a review date). For multi-hop or arithmetic business rules that core constraint components cannot express (such as verifying that a service's `ops:sloTarget` does not exceed the `ops:sloTarget` of its dependencies), **SHACL-SPARQL** embeds a SPARQL `SELECT` query directly inside a shape to flag matching violations.
+SHACL Core handles direct property-pair comparisons on the same node (such as `sh:lessThanOrEquals` between a creation date and a review date).
+
+For multi-hop or arithmetic business rules that core constraint components cannot express (such as verifying that a service's `ops:sloTarget` does not exceed the `ops:sloTarget` of its dependencies), **SHACL-SPARQL** embeds a SPARQL `SELECT` query directly inside a shape to flag matching violations.
 
 ## ShEx
 
@@ -221,9 +225,13 @@ Choose **SHACL** when validation contracts live inside the RDF dataset beside th
 Validation cost depends on whether shapes reference each other cyclically and whether triple expressions require non-deterministic choice.
 
 - **Non-recursive SHACL Core shapes:** checking local property constraints and acyclic nested shapes runs in polynomial time (`PTIME` data complexity), inspecting each focus node's reachable neighborhood deterministically.
-- **Recursive shapes and cyclic negation:** suppose `ops:SafeServiceShape` requires every dependency target to satisfy that same shape, or combines cyclic references with negation (`sh:not` in SHACL or `NOT` in ShEx). Under proposed recursive extensions to SHACL (such as stable-model or supported-model semantics), validating recursive shapes is **NP-complete** in data complexity, and unstratified cyclic negation can yield zero consistent assignments or multiple conflicting ones.
+- **Recursive shapes and cyclic negation:** suppose `ops:SafeServiceShape` requires every dependency target to satisfy that same shape, or combines cyclic references with negation (`sh:not` in SHACL or `NOT` in ShEx).
 
-W3C SHACL 1.0 Core leaves recursive shape semantics undefined. ShEx supports recursive validation only for stratified schemas and prohibits dependency cycles that contain a negated reference. Stratification alone does not guarantee polynomial time for general ShEx schemas, because non-deterministic regular bag expressions and disjunctions stay NP-complete unless restricted to deterministic fragments.
+  Under proposed recursive extensions to SHACL (such as stable-model or supported-model semantics, logic-programming rules for cyclic constraints), validating recursive shapes is **NP-complete** in data complexity, and unstratified cyclic negation (cycles that pass through negation) can yield zero consistent assignments or multiple conflicting ones.
+
+W3C SHACL 1.0 Core leaves recursive shape semantics undefined. ShEx supports recursive validation only for **stratified** schemas (where shapes can be ordered into layers so no dependency cycle crosses a negation) and prohibits dependency cycles that contain a negated reference.
+
+Stratification alone does not guarantee polynomial time for general ShEx schemas, because non-deterministic regular bag expressions (patterns over unordered multisets of edges) and disjunctions stay NP-complete unless restricted to deterministic fragments.
 
 ## Write-time guards and release gates
 

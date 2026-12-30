@@ -1,18 +1,20 @@
 ---
-description: Learn SPARQL 1.2 from first principles, covering graph homomorphisms, joins, three-valued filter logic, OPTIONAL versus MINUS, property paths, named graphs, aggregates, all four query forms, and atomic updates.
+description: Learn SPARQL 1.2 from first principles, covering graph pattern matching, joins, missing fields, variable-depth paths, named graphs, aggregates, all four query forms, and atomic updates.
 ---
 
 # 3. Querying and updating with SPARQL
 
-Querying a multi-source RDF dataset means walking variable-depth paths, matching optional fields on incomplete records, scoping reads to named graphs, and inspecting statement annotations. **SPARQL** ([SPARQL 1.2 Query Language](https://www.w3.org/TR/sparql12-query/) and [SPARQL 1.2 Update](https://www.w3.org/TR/sparql12-update/)) evaluates declarative graph patterns directly against the dataset without hand-coded SQL joins or recursive CTEs.
+Answering a routine operations question, such as which services reach a sensitive database three hops away or lack a runbook, quickly turns into brittle recursive SQL when records are incomplete and spread across feeds. **SPARQL** ([SPARQL 1.2 Query](https://www.w3.org/TR/sparql12-query/) and [SPARQL 1.2 Update](https://www.w3.org/TR/sparql12-update/)) matches declarative graph patterns directly against an RDF dataset, handling multi-hop paths, optional fields, named graphs, and atomic edits in one language.
 
-Against `ops-catalog.trig` from [Chapter 1](rdf-graphs.md), the `ops:billing-api` review annotation from [Chapter 2](statements-and-provenance.md), and `ops:telemetry-feed`, SPARQL queries walk transitive dependencies, read provenance metadata, aggregate exposure counts, and migrate edges atomically.
+Against `ops-catalog.trig` from [Chapter 1](rdf-graphs.md), the `ops:billing-api` review annotation from [Chapter 2](statements-and-provenance.md), and `ops:telemetry-feed`, SPARQL queries trace multi-hop dependencies, read provenance annotations, count exposed services, and replace edges atomically.
 
 ## Basic graph patterns and homomorphisms
 
 The atomic building block of SPARQL is a **triple pattern**: a triple in which any position (subject, predicate, or object) may be replaced by a query **variable** starting with `?` or `$`. A set of triple patterns inside `WHERE { ... }` forms a **basic graph pattern (BGP)**.
 
-Evaluating a BGP against an RDF graph searches for every **graph homomorphism** mapping the pattern's variables to RDF terms in the graph so that substituting the mapping into every triple pattern produces triples present in the graph. Each valid mapping `μ` is called a **solution mapping**, and the query returns a multiset (bag) of solution mappings.
+To evaluate a BGP, the engine finds every way to fill in the pattern's variables with RDF terms from the graph so that every resulting triple exists in the graph. In graph theory, this structure-preserving match is a **graph homomorphism**.
+
+Each valid variable assignment `μ` is called a **solution mapping**, and the query returns a **multiset** (a bag that allows duplicate rows, like SQL results without `DISTINCT`).
 
 ```mermaid
 flowchart TD
@@ -21,11 +23,11 @@ flowchart TD
     pat -->|"μ3"| match3["?service → billing-api<br/>?dep → ledger-db"]
 ```
 
-Because SPARQL uses **homomorphisms** instead of graph isomorphisms, two distinct variables in one pattern can bind to the same RDF node if the graph contains a self-loop or converging edges. Queries that require distinct endpoints state that explicitly with a filter such as `FILTER(?a != ?b)`.
+Because SPARQL uses **homomorphisms** instead of graph isomorphisms (one-to-one matches that forbid two variables from sharing a node), two distinct variables in one pattern can bind to the same RDF node if the graph contains a self-loop or converging edges. Queries that require distinct endpoints state that explicitly with a filter such as `FILTER(?a != ?b)`.
 
 ## Shared-variable joins
 
-Repeating the same variable name across multiple triple patterns requires `μ` to assign that variable one identical RDF term everywhere it appears. Shared variables therefore express relational **inner equijoins** with no explicit `JOIN ... ON` clause:
+Repeating the same variable name across multiple triple patterns requires `μ` to assign that variable one identical RDF term everywhere it appears. Shared variables therefore express relational **inner equijoins** (keeping only rows where both patterns match the same value) with no explicit `JOIN ... ON` clause:
 
 ```sparql
 PREFIX ops:  <https://ops.example/>
@@ -177,15 +179,19 @@ ORDER BY ?service
 
 Both `ops:billing-api` (one hop) and `ops:checkout` (two hops) match `ops:ledger-db`.
 
-Path semantics control runtime cost. Fixed operators (`/` and `|`) expand into joins and unions that keep path multiplicity. Arbitrary-length operators (`+` and `*`) compute **reachability** (each reachable pair once) in polynomial time (`O(|V| + |E|)` per start node), because counting every walk across a cycle would be infinite or exponential.
+Path semantics control runtime cost. Fixed operators (`/` and `|`) expand into joins and unions that keep path multiplicity. Arbitrary-length operators (`+` and `*`) compute **reachability** (each reachable pair once) in polynomial time (`O(|V| + |E|)` per start node, proportional to the vertices and edges visited), because counting every walk across a cycle would be infinite or exponential.
 
-Evaluating a fixed BGP join has polynomial **data complexity** in the graph size. Combined complexity (varying both query and graph) is NP-complete for conjunctive BGPs and PSPACE-complete with deeply nested `OPTIONAL` blocks. Query planners avoid blowups by running selective patterns first and grouping star joins on shared subjects.
+Query cost scales differently along two axes: **data complexity** holds the query fixed as the graph grows, whereas **combined complexity** lets both the query and the graph grow together.
+
+Evaluating a fixed BGP join has polynomial data complexity in the graph size. Combined complexity is NP-complete for conjunctive BGPs and PSPACE-complete when `OPTIONAL` blocks nest deeply, meaning worst-case runtime can grow exponentially with query size. Query planners avoid blowups by running selective patterns first and grouping star joins on shared subjects.
 
 ## Named graphs and RDF 1.2 annotations
 
 Every SPARQL query runs against an **RDF dataset** containing one active default graph and zero or more named graphs. Plain triple patterns inspect only the default graph, so the query above cannot see `ops:telemetry-feed`.
 
-Even after merging `ops:telemetry-feed` into the active default graph, `ops:dependsOn+` still misses `ops:refund-worker` because SPARQL treats `owl:sameAs` as an ordinary predicate. Under W3C [SPARQL 1.1 Entailment Regimes](https://www.w3.org/TR/sparql11-entailment/#PropertyPathsLimitations), arbitrary-length property paths run directly on the active graph, so crossing aliases needs either path alternation or a materialized OWL closure ([Chapter 5](reasoning-and-proofs.md)).
+Even after merging `ops:telemetry-feed` into the active default graph, `ops:dependsOn+` still misses `ops:refund-worker` because SPARQL treats `owl:sameAs` as an ordinary predicate.
+
+Under W3C [SPARQL 1.1 Entailment Regimes](https://www.w3.org/TR/sparql11-entailment/#PropertyPathsLimitations), arbitrary-length property paths run directly on the active graph, so crossing aliases needs either path alternation or a materialized OWL closure (precomputed implied facts, covered in [Chapter 5](reasoning-and-proofs.md)).
 
 ### Querying named graphs
 
@@ -325,9 +331,10 @@ Cost-based SPARQL planners apply several optimizations automatically:
 
 - **Join reordering:** predicate cardinality and distinct-value statistics run selective patterns first regardless of written order.
 - **Filter pushdown and ID masks:** eligible `FILTER` bounds become sorted index range scans, anchored string prefixes narrow vocabulary lookups, and numeric or date comparisons evaluate directly on encoded IDs.
-- **Directed paths and early stopping:** eligible property paths traverse from the more selective endpoint (or meet from both ends when both are constrained). Eligible `ASK` queries and unordered `LIMIT` pipelines stop once enough answers arrive. For ordinary cursor-based `LIMIT` execution, `ORDER BY` or whole-input execution prevents early termination, whereas eligible ordered index scans can stop once unread values cannot improve the top results.
-- **Subquery and `EXISTS` decorrelation:** eligible `FILTER [NOT] EXISTS` blocks and subqueries rewrite into semi-joins, anti-joins, or batched probes instead of nested per-row loops.
-- **Top-k execution:** eligible `ORDER BY ... LIMIT k` queries read an ordered index or keep a bounded heap (`OFFSET + LIMIT` entries), falling back to external sort when memory limits or operator requirements prevent bounded buffering.
+- **Directed paths:** eligible property paths traverse from the more selective endpoint, or meet from both ends when both are constrained.
+- **Early stopping:** eligible `ASK` queries and unordered `LIMIT` pipelines stop once enough answers arrive. For ordinary cursor-based `LIMIT` execution, `ORDER BY` or whole-input execution prevents early termination, whereas eligible ordered index scans can stop once unread values cannot improve the top results.
+- **Subquery and `EXISTS` decorrelation:** eligible `FILTER [NOT] EXISTS` blocks and subqueries rewrite into semi-joins (filtering by matches without duplicating rows), anti-joins (filtering out matches), or batched probes instead of nested per-row loops.
+- **Top-k execution:** eligible `ORDER BY ... LIMIT k` queries read an ordered index or keep a bounded heap (`OFFSET + LIMIT` entries), falling back to external sort (spilling sorted chunks to disk) when memory limits or operator requirements prevent bounded buffering.
 
 ### Optimizer limits
 
@@ -335,8 +342,8 @@ Some query shapes create work that join reordering cannot remove:
 
 - **Disconnected Cartesian products:** two patterns sharing no variable multiply their row counts (`|A| × |B|`), often caused by a misspelled variable name.
 - **Leading-wildcard regular expressions:** patterns such as `REGEX(?label, ".*vault")` defeat prefix scans and inspect every candidate literal.
-- **Deep `OPTIONAL` chains:** stacking optional blocks over multi-valued predicates multiplies rows and blocks reordering because left outer joins are non-associative.
-- **Fully open transitive closures:** unbounded paths like `?x :p* ?y` with both endpoints free can enumerate quadratic pairs across dense components.
+- **Deep `OPTIONAL` chains:** stacking optional blocks over multi-valued predicates multiplies rows and blocks reordering because left outer joins are non-associative (reordering them can change which rows keep unbound variables).
+- **Fully open transitive closures:** unbounded paths like `?x :p* ?y` with both endpoints free can enumerate quadratic pairs (up to every pair of nodes in a dense component).
 
 ### Query design practices
 
@@ -356,7 +363,7 @@ Reading a graph and writing changes in two steps risks race conditions and parti
 - **Conditional rewrites (`DELETE ... INSERT ... WHERE`):** evaluate `WHERE` against the pre-update graph state, apply all matched deletions, and apply all insertions as one atomic operation.
 - **Graph management (`LOAD`, `CLEAR`, `DROP`, and graph copy/move operations):** manage whole named graphs in bulk.
 
-Replacing a retired database edge (`ops:ledger-db`) with a new dependency (`ops:token-vault`) executes as one atomic operation, and under snapshot isolation no concurrent reader observes zero database dependencies:
+Replacing a retired database edge (`ops:ledger-db`) with a new dependency (`ops:token-vault`) executes as one atomic operation, and under snapshot isolation (where concurrent readers keep seeing a consistent point-in-time view) no concurrent reader observes zero database dependencies:
 
 ```sparql
 PREFIX ops: <https://ops.example/>

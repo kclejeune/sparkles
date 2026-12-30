@@ -1,20 +1,20 @@
 ---
-description: Learn RDF from first principles, covering global IRIs, triples as directed labeled graphs, literals, existential blank nodes, Turtle syntax, named graphs, and shared vocabularies.
+description: Learn how RDF merges facts across separate systems using web-style global identifiers, subject-predicate-object triples, typed values, unnamed blank nodes, Turtle syntax, and named graphs.
 ---
 
 # 1. Graphs, IRIs, and triples
 
-Software systems scatter facts about the same entities across separate stores. A service catalog records ownership, an architecture registry tracks database dependencies, and a telemetry pipeline streams incidents and host aliases. Merging those feeds in SQL or JSON requires mapping local numeric keys (`service_id = 42` in one store means something else in another) and running migrations whenever a new field appears.
+Software systems scatter facts about the same entities across separate stores. A service catalog records ownership, an architecture registry tracks database dependencies, and a telemetry pipeline streams incidents and host aliases. Merging those feeds in SQL or JSON requires mapping local numeric keys (`service_id = 42` in one store means something else in another) and running schema migrations whenever a new field appears.
 
-The **Resource Description Framework (RDF)**, defined in [W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/), merges facts across teams without a central schema or key registry. Global IRIs, triple sets, typed literals, blank nodes, and named graphs connect the checkout service, billing API, and customer ledger into one dataset while isolating live telemetry in its own named graph.
+The **Resource Description Framework (RDF)** ([W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/)) merges facts across teams without a central schema or shared ID table, using web-style global identifiers, three-part edges, typed values, and named graphs. Those pieces connect a checkout service, billing API, and customer ledger into one dataset while isolating live telemetry in its own graph.
 
 ## Global identity and IRIs
 
 Local primary keys fail across system boundaries because two independent databases assign the same integer or short string to different entities. Calling a service `"billing"` in a catalog and `"billing-api"` in telemetry leaves no mechanical way to tell whether two records describe one system or two.
 
-RDF replaces local keys with **IRIs** (Internationalized Resource Identifiers), a Unicode generalization of URLs defined by RFC 3987. Because DNS domains and URN namespaces are already delegated globally, two teams minting identifiers under their own domains avoid accidental collisions without central coordination.
+RDF replaces local keys with **IRIs** (Internationalized Resource Identifiers), a Unicode generalization of URLs defined by RFC 3987. Because DNS domains and Uniform Resource Name (URN) namespaces are already delegated globally, two teams minting identifiers under their own domains avoid accidental collisions without central coordination.
 
-- **Opaque names:** an RDF processor treats `<https://ops.example/billing-api>` as an identifier string for equality comparison. Loading or querying RDF never performs an HTTP request to dereference an IRI.
+- **Opaque names:** an RDF processor treats `<https://ops.example/billing-api>` as an identifier string for equality comparison. Loading or querying RDF never performs an HTTP request to fetch a web page for an IRI (dereference it).
 - **IRIs as edge labels:** relationships carry IRIs in the same way entities do. Because `<https://ops.example/dependsOn>` is an IRI, another graph can attach human labels, documentation, or logical rules directly to the relationship itself.
 
 ## Triples and directed labeled graphs
@@ -38,7 +38,7 @@ Written without any syntactic shorthand (a line-oriented format called **[N-Trip
 
 The object of the second triple and the subject of the third triple are the same IRI, `<https://ops.example/billing-api>`. That shared identifier joins the two independent lines into a single two-hop path without foreign keys or join tables.
 
-Because graphs are sets of globally named edges, merging two RDF graphs whose publishers share IRIs is plain **set union** (up to blank-node renaming, defined below). If a security team publishes a separate file classifying `<https://ops.example/ledger-db>` as a PII store, taking the union of both files attaches the new classification directly to the existing node without altering any table definition.
+Because graphs are sets of globally named edges, merging two RDF graphs whose publishers share IRIs is plain **set union** (up to blank-node renaming, defined below). If a security team publishes a separate file classifying `<https://ops.example/ledger-db>` as a PII (personally identifiable information) store, taking the union of both files attaches the new classification directly to the existing node without altering any table definition.
 
 ## Graph databases, ontologies, and knowledge graphs
 
@@ -62,7 +62,7 @@ RDF graphs identify named entities and relationships with global IRIs and allow 
 
 ### Application object models vs. formal ontologies
 
-Some enterprise platforms call an application object layer an *ontology* when it maps relational tables to typed objects, links, and actions. Those layers enforce closed-world schemas tied to one platform's tables. A formal Semantic Web ontology (RDFS or OWL 2) is a portable, open-world logical theory whose entailments and consistency rules any compliant reasoner can check.
+Some enterprise platforms call an application object layer an *ontology* when it maps relational tables to typed objects, links, and actions. Those layers enforce closed-world schemas tied to one platform's tables. A formal Semantic Web ontology (RDFS or OWL 2) is a portable logical theory whose implied facts (entailments) and consistency rules any compliant reasoner can check, even when data is incomplete (open-world, covered in [Chapter 4](vocabularies-and-ontologies.md)).
 
 ## RDF 1.2 term kinds
 
@@ -81,8 +81,8 @@ An IRI names a persistent resource that other graphs, queries, or external syste
 A **literal** represents a scalar value such as text, a number, a boolean, or a calendar date. Every literal consists of a **lexical form** (a Unicode string) paired with a **datatype IRI** (commonly from XML Schema Datatypes `xsd:` or RDF core, though any IRI may identify a datatype):
 
 - **Plain strings:** `"Sunday"` has datatype `xsd:string`.
-- **Language-tagged strings:** `"Checkout API"@en` carries a BCP 47 language tag with datatype `rdf:langString`. RDF 1.2 adds directional language strings (such as right-to-left Arabic tags with datatype `rdf:dirLangString`) for bidirectional text.
-- **Explicit typed literals:** `"2026-09-15"^^xsd:date` and `"2026-09-15T12:00:00Z"^^xsd:dateTime` bind a lexical string to a formal value space.
+- **Language-tagged strings:** `"Checkout API"@en` carries a BCP 47 language tag (a standard language code like en for English) with datatype `rdf:langString`. RDF 1.2 adds directional language strings (such as right-to-left Arabic tags with datatype `rdf:dirLangString`) for bidirectional text.
+- **Explicit typed literals:** `"2026-09-15"^^xsd:date` and `"2026-09-15T12:00:00Z"^^xsd:dateTime` bind a lexical string to a formal value space (the actual typed values those strings represent, such as calendar dates or numbers).
 
 Separating lexical form from value space explains a subtle property of RDF literals: distinct lexical strings can denote the same typed value during query comparisons while remaining distinct RDF terms inside a graph.
 
@@ -111,7 +111,7 @@ _:win1 ops:durationMinutes 30 .
 
 The label `_:win1` is a serialization handle scoped to one parsed document or dataset (inside a single TriG dataset file, the same label can span graphs within that dataset, whereas separate files never share blank nodes). Existential semantics govern how blank nodes behave across files:
 
-- **No cross-file identity:** if two separate files both use the label `_:win1`, parsing and merging them standardizes the labels apart so they denote two distinct nodes. Re-loading the same file twice mints fresh blank nodes each time instead of updating the original node.
+- **No cross-file identity:** if two separate files both use the label `_:win1`, parsing and merging them renames their labels apart (standardizing them apart) so they denote two distinct nodes. Re-loading the same file twice mints fresh blank nodes each time instead of updating the original node.
 - **No external references:** another system cannot point to a blank node from outside the dataset, because it has no global IRI.
 
 Blank nodes fit small, self-contained composite structures (such as an address record, a maintenance window, or an anonymous OWL class expression) that no outside graph needs to reference. Mint a stable IRI for any entity that another query, feed, or audit log will link to later.
@@ -210,8 +210,8 @@ flowchart TD
 
 The operations dataset (`ops-catalog.trig`) below is the running example for Chapters 1 through 6:
 
-- **Default graph:** records four services (checkout, billing API, refund worker, and status page) with owners, SLO targets, and runbooks, plus a customer ledger PII store and a session cache. `ops:refund-worker` depends on `ops:payments-gateway` and intentionally omits a runbook.
-- **Named graph (`ops:telemetry-feed`):** equates `ops:payments-gateway` to `ops:billing-api` using OWL's `owl:sameAs` ([Chapter 4](vocabularies-and-ontologies.md)) and records an incident affecting the billing API.
+- **Default graph:** records four services (checkout, billing API, refund worker, and status page) with owners, service-level objective (SLO) targets, and runbooks, plus a customer ledger PII store and a session cache. `ops:refund-worker` depends on `ops:payments-gateway` and intentionally omits a runbook.
+- **Named graph (`ops:telemetry-feed`):** equates `ops:payments-gateway` to `ops:billing-api` as two names for the same service using OWL's `owl:sameAs` ([Chapter 4](vocabularies-and-ontologies.md)) and records an incident affecting the billing API.
 
 ```trig
 PREFIX ops:  <https://ops.example/>
@@ -281,8 +281,8 @@ Global IRIs prevent accidental collisions, while shared **vocabularies** create 
 Each data model makes different structural tradeoffs:
 
 - **Global identity:** relational tables and labeled property graphs rely on database-local keys, whereas RDF assigns global IRIs so separate stores merge by set union without key translation.
-- **Schema evolution:** adding a new edge kind in SQL requires DDL migrations and join tables, whereas RDF adds triples with a new predicate IRI immediately.
-- **Edge metadata:** relational schemas isolate edge attributes in bridge tables and property graphs attach flat key-value maps to edges, whereas RDF 1.2 attaches arbitrary nested graphs to statements through reifiers.
+- **Schema evolution:** adding a new edge kind in SQL requires schema (DDL) migrations and join tables, whereas RDF adds triples with a new predicate IRI immediately.
+- **Edge metadata:** relational schemas isolate edge attributes in bridge tables and property graphs attach flat key-value maps to edges, whereas RDF 1.2 attaches arbitrary nested graphs to statements through reifiers (nodes representing individual statements, covered in [Chapter 2](statements-and-provenance.md)).
 - **Co-located definitions:** RDF represents vocabularies, ontology axioms, and validation shapes in the same triple model as instance data, so queries inspect schemas and data together.
 
 Relational tables fit uniform transactional records under one application schema. Property graphs fit single-database traversals that never merge across organizations. RDF fits knowledge that crosses team or vendor boundaries, carries provenance, or depends on shared formal definitions.

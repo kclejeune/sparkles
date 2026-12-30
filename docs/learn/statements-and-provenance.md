@@ -1,12 +1,12 @@
 ---
-description: Learn RDF 1.2 statement metadata from first principles, covering edge provenance limits, classic reification, triple terms, reifiers, annotation syntax, PROV-O, and bitemporal modeling.
+description: Learn how to attach sources, audit reviews, and effective dates to individual RDF statements using RDF 1.2 triple terms, reifiers, annotation syntax, PROV-O lineage, and bitemporal timelines.
 ---
 
 # 2. RDF 1.2, provenance, and time
 
-Plain RDF triples state facts without saying who asserted them, which source backed them, or when they held. Relational databases isolate that metadata in separate audit tables, and property graphs attach key-value maps natively to edges; RDF 1.2 instead represents statement metadata as first-class graph data using triple terms and reifiers.
+When an auditor asks which design review approved a database dependency, or which team owned a service last Monday, a plain RDF triple has no slot for the answer. Relational databases push that metadata into separate audit tables, and property graphs attach flat key-value maps to edges. RDF 1.2 instead keeps statement metadata inside the graph itself, turning statements into values that other triples can cite and timestamp.
 
-Applied to `ops-catalog.trig` from [Chapter 1](rdf-graphs.md), RDF 1.2 triple terms, PROV-O reifiers, and bitemporal intervals attach architecture reviews to `ops:billing-api` dependencies and keep ownership history without changing live queries.
+Applied to `ops-catalog.trig` from [Chapter 1](rdf-graphs.md), RDF 1.2 statement annotations, standard provenance links, and separate real-world and commit timelines attach architecture reviews to `ops:billing-api` dependencies and preserve ownership history without altering live queries.
 
 ## Per-edge metadata limits
 
@@ -33,7 +33,9 @@ Every outgoing edge shares the same subject node, so a query cannot determine wh
 
 ## Classic RDF reification
 
-RDF 1.0 **standard reification** models a statement as an intermediate `rdf:Statement` resource with three structural edges pointing to its subject, predicate, and object. Recording that architecture review `ops:review-42` verified the billing API's dependency on the ledger database from a design document (via `prov:wasDerivedFrom` from W3C PROV-O) takes seven triples:
+In RDF, **reification** means turning a triple into a resource of its own so other triples can make statements about it. RDF 1.0 **standard reification** models a statement as an intermediate `rdf:Statement` resource with three structural edges pointing to its subject, predicate, and object.
+
+Recording that architecture review `ops:review-42` verified the billing API's dependency on the ledger database from a design document (via `prov:wasDerivedFrom` from W3C PROV-O, the Provenance Ontology introduced below) takes seven triples:
 
 ```turtle
 PREFIX ops:  <https://ops.example/>
@@ -154,7 +156,7 @@ ops:billing-api ops:dependsOn ops:ledger-db ~ ops:review-42
 
 ## Source provenance with PROV-O
 
-W3C **[PROV-O](https://www.w3.org/TR/prov-o/)** (`http://www.w3.org/ns/prov#`) models provenance around **entities** (artifacts or claims), **activities** (reviews, pipelines, migrations), and **agents** (people, teams, automated services). Core predicates capture claim audit trails:
+W3C **[PROV-O](https://www.w3.org/TR/prov-o/)** (Provenance Ontology, `http://www.w3.org/ns/prov#`) models provenance around **entities** (artifacts or claims), **activities** (reviews, pipelines, migrations), and **agents** (people, teams, automated services). Core predicates capture claim audit trails:
 
 - **Source derivation (`prov:wasDerivedFrom`):** links a claim reifier to its supporting document, ticket, or passage.
 - **Attribution (`prov:wasAttributedTo`):** identifies the person, team, or pipeline that produced the claim.
@@ -184,7 +186,7 @@ Live queries for `ops:billing-api ops:owner ?team` return only `ops:team-payment
 
 ## Valid time and transaction time
 
-Time-varying graphs separate two independent timelines. Collapsing them into one `updatedAt` timestamp breaks retroactive corrections and compliance audits.
+Time-varying graphs separate two independent timelines, an approach called **bitemporal modeling**. Collapsing them into one `updatedAt` timestamp breaks retroactive corrections and compliance audits.
 
 | Timeline | Meaning | Mutability |
 |---|---|---|
@@ -198,7 +200,9 @@ Suppose an ownership transfer takes effect Monday morning (`2026-09-07T00:00:00Z
 
 ![Two-dimensional bitemporal plane plotting valid time against transaction time, showing Monday noon queries returning team-core at Commit 1 and team-payments after Commit 2 backdates the change](../images/learn-bitemporal-plane.svg)
 
-Valid-time modeling attaches start and end timestamps to claim reifiers as **half-open intervals** `[validFrom, validUntil)` with explicit UTC offsets. Half-open bounds avoid transition overlap: `2026-09-07T00:00:00Z` belongs solely to the new interval. When a domain needs structured temporal entities or interval relations such as overlap or containment, W3C [OWL-Time](https://www.w3.org/TR/owl-time/) supplies standard classes and properties.
+Valid-time modeling attaches start and end timestamps to claim reifiers as a **half-open interval** `[validFrom, validUntil)` (including its start timestamp and excluding its end timestamp) with explicit UTC offsets. Half-open bounds avoid transition overlap: `2026-09-07T00:00:00Z` belongs solely to the new interval.
+
+When a domain needs structured temporal entities or interval relations such as overlap or containment, W3C [OWL-Time](https://www.w3.org/TR/owl-time/) supplies standard classes and properties.
 
 Keep an omitted `validUntil` (still open-ended) distinct from an explicit unknown marker so queries never treat incomplete historical records as active forever.
 

@@ -1,14 +1,12 @@
 ---
-description: Learn semantic reasoning from first principles, covering logic foundations, core reasoner tasks, Description Logic complexity, worked examples of RDFS and OWL 2 EL, QL, RL, and DL, modern reasoner optimizations, fundamental limits, and proofs.
+description: Learn how semantic reasoners derive implied facts, detect contradictions, and emit proofs, covering model theory, complexity tradeoffs across RDFS and OWL 2 profiles (EL, QL, RL, DL), and engine optimizations.
 ---
 
 # 5. Inference, profiles, and proofs
 
-Ontological axioms from [Chapter 4](vocabularies-and-ontologies.md) carry no operational effect as passive triples until a **reasoner** computes their logical consequences. Like a static type checker that deduces implicit types and rejects impossible definitions before deployment, a deterministic reasoner derives entailed facts under a chosen profile, detects contradictions, and emits inspectable proof trees.
+Writing ontology rules into a graph changes nothing by itself: querying raw triples still misses indirect dependencies, alias matches, and conflicting class tags until a **reasoner** computes their logical consequences. Like a static type checker that deduces implicit types and rejects impossible definitions before deployment, a deterministic reasoner derives implied (entailed) facts, catches contradictions, and emits step-by-step proofs.
 
-Expressive power trades against worst-case complexity, so W3C standardized three tractable [OWL 2 profiles](https://www.w3.org/TR/owl2-profiles/) (EL, QL, and RL) alongside RDFS and full OWL 2 DL ([OWL 2 Overview](https://www.w3.org/TR/owl2-overview/)).
-
-Each profile targets a different workload. OWL 2 EL classifies large schemas, OWL 2 QL rewrites queries without transitivity or equality, and OWL 2 RL derives a five-rule proof over `ops-catalog.trig` and `ops:telemetry-feed` that `ops:refund-worker` requires human approval.
+Richer logic takes longer to evaluate, so W3C standardized three fast [OWL 2 profiles](https://www.w3.org/TR/owl2-profiles/) (restricted subsets named EL, QL, and RL) beside RDFS and full OWL 2 DL ([OWL 2 Overview](https://www.w3.org/TR/owl2-overview/)). OWL 2 EL classifies large schemas, OWL 2 QL rewrites queries without transitivity or equality, and OWL 2 RL derives a five-rule proof over `ops-catalog.trig` and `ops:telemetry-feed` that `ops:refund-worker` requires human approval.
 
 ## Logic foundations
 
@@ -18,7 +16,7 @@ Formal logic defines what a reasoner is allowed to conclude, why open-world onto
 
 An ontology or RDF graph begins as **syntax**: finite strings of axioms and triples stored in a knowledge base *K*. Symbols such as `ops:PiiStore`, `ops:dependsOn`, and `ops:ledger-db` carry no built-in meaning as raw text.
 
-**Semantics** assigns meaning to those symbols through a mathematical **interpretation** *I* = (Δᴵ, ·ᴵ). In Description Logic and OWL 2 Direct Semantics, Δᴵ is a **non-empty** domain of individual elements (kept disjoint from a separate datatype domain for literals), and the mapping function ·ᴵ assigns:
+**Semantics** assigns meaning to those symbols through a mathematical **interpretation** *I* = (Δᴵ, ·ᴵ), which pairs a set of objects with a lookup map from symbols to those objects. In Description Logic and OWL 2 Direct Semantics, Δᴵ is a **non-empty** domain of individual elements (kept disjoint from a separate datatype domain for literals), and the mapping function ·ᴵ assigns:
 
 - a subset *C*ᴵ ⊆ Δᴵ to each named class *C* (with `owl:Thing`ᴵ = Δᴵ and `owl:Nothing`ᴵ = ∅);
 - a binary relation *P*ᴵ ⊆ Δᴵ × Δᴵ to each object property *P* (and a relation from Δᴵ into the datatype domain to each datatype property);
@@ -26,7 +24,9 @@ An ontology or RDF graph begins as **syntax**: finite strings of axioms and trip
 
 RDF 1.2 Semantics follows the same structure over a non-empty universe of resources, mapping IRIs to resources and properties to binary relation extensions.
 
-An interpretation *I* **satisfies** an axiom α (written *I* ⊨ α) when its sets and relations obey the axiom's condition: *C* ⊑ *D* holds when *C*ᴵ ⊆ *D*ᴵ, a type assertion `a rdf:type C` holds when *a*ᴵ ∈ *C*ᴵ, and a property assertion `a P b` holds when (*a*ᴵ, *b*ᴵ) ∈ *P*ᴵ. An interpretation that satisfies every axiom in *K* is a **model** of *K* (*I* ⊨ *K*).
+An interpretation *I* **satisfies** an axiom α (written *I* ⊨ α, read "*I* models α") when its sets and relations obey the axiom's condition: *C* ⊑ *D* holds when *C*ᴵ ⊆ *D*ᴵ, a type assertion `a rdf:type C` holds when *a*ᴵ ∈ *C*ᴵ, and a property assertion `a P b` holds when (*a*ᴵ, *b*ᴵ) ∈ *P*ᴵ.
+
+An interpretation that satisfies every axiom in *K* is a **model** of *K* (*I* ⊨ *K*).
 
 Consider a minimal knowledge base *K* with two statements: `ops:PiiStore rdfs:subClassOf ops:SensitiveStore` and `ops:ledger-db a ops:PiiStore`. Three candidate interpretations show how satisfaction works:
 
@@ -41,15 +41,17 @@ Consider a minimal knowledge base *K* with two statements: `ops:PiiStore rdfs:su
 Model theory separates mathematical truth from mechanical computation:
 
 - **Entailment (*K* ⊨ α):** *K* entails α when α holds in **every** model of *K* (every interpretation *I* with *I* ⊨ *K* also satisfies *I* ⊨ α). In the example above, every model of *K* satisfies *ledger-db*ᴵ ∈ *PiiStore*ᴵ ⊆ *SensitiveStore*ᴵ, so *K* ⊨ `ops:ledger-db a ops:SensitiveStore`.
-- **Derivation (*K* ⊢ α):** a reasoner derives α from *K* when a finite sequence of inference rules or search steps produces α from the written axioms of *K*.
+- **Derivation (*K* ⊢ α, read "*K* derives α"):** a reasoner derives α from *K* when a finite sequence of inference rules or search steps produces α from the written axioms of *K*.
 
-Entailment quantifies over all possible models (often infinitely many), while derivation executes a finite algorithm that emits an inspectable proof. That distinction explains the **Open-World Assumption (OWA)** directly. Because `ops-catalog.trig` omits any `ops:runbook` triple for `ops:refund-worker`, *K* admits models where that service has an outgoing runbook edge and models where it has none. Neither presence nor absence holds in every model, so *K* entails neither statement.
+Entailment quantifies over all possible models (often infinitely many), while derivation executes a finite algorithm that emits an inspectable proof.
+
+That distinction explains the **Open-World Assumption (OWA)** directly. Because `ops-catalog.trig` omits any `ops:runbook` triple for `ops:refund-worker`, *K* admits models where that service has an outgoing runbook edge and models where it has none. Neither presence nor absence holds in every model, so *K* entails neither statement.
 
 ### Satisfiability, consistency, and explosion
 
 Model existence defines two distinct health checks over an ontology:
 
-- **Class satisfiability:** a class *C* is **satisfiable** under *K* when some model *I* has *C*ᴵ ≠ ∅, and **unsatisfiable** (*C* ≡ ⊥, equivalent to `owl:Nothing`) when *C*ᴵ = ∅ in every model. An unsatisfiable class leaves *K* consistent as long as no assertion or axiom (such as `⊤ ⊑ ∃R.C`) forces an instance into *C*.
+- **Class satisfiability:** a class *C* is **satisfiable** under *K* when some model *I* has *C*ᴵ ≠ ∅, and **unsatisfiable** (*C* ≡ ⊥, equivalent to `owl:Nothing`) when *C*ᴵ = ∅ in every model. An unsatisfiable class leaves *K* consistent as long as no assertion or axiom (such as `⊤ ⊑ ∃R.C`, where `⊤` is `owl:Thing`) forces an instance into *C*.
 - **Consistency and logical explosion:** a knowledge base *K* is **consistent** when it has at least one model and **inconsistent** when it has zero models. With zero models, *K* ⊨ α holds vacuously for **every** statement α, a collapse called **logical explosion** (*ex falso quodlibet*).
 
 For example, making a class a subclass of both disjoint classes `ops:AutoDeployEligible` and `ops:RequiresHumanApproval` renders that class unsatisfiable without making *K* inconsistent on its own. Asserting `ops:refund-worker a ops:AutoDeployEligible` once it also requires human approval eliminates all models and makes *K* inconsistent.
@@ -70,11 +72,14 @@ Reasoning algorithms are judged against model-theoretic entailment by three prop
 
 - **Soundness (*K* ⊢ α ⇒ *K* ⊨ α):** every derived statement is entailed by *K*, with no false positives. Production reasoners treat soundness as mandatory.
 - **Completeness (*K* ⊨ α ⇒ *K* ⊢ α):** every entailed statement is derived, with no missed answers. Rule engines outside their profile and bounded DL classifiers hitting a time, width, or memory cap keep soundness while trading completeness for predictable latency.
-- **Decidability:** an algorithm finishes with the right yes or no answer on every valid input in finite time. Unrestricted First-Order Logic and OWL 2 Full (RDF-Based Semantics) are undecidable, whereas OWL 2 DL (`SROIQ(D)`) stays decidable.
+- **Decidability:** an algorithm finishes with the right yes or no answer on every valid input in finite time. Unrestricted First-Order Logic and OWL 2 Full (RDF-Based Semantics) are undecidable, whereas OWL 2 DL (grounded in the Description Logic `SROIQ(D)`, where each letter names a feature such as inverses, property chains, and qualified counting, plus `(D)` for datatypes) stays decidable.
 
 To make partial results visible, practical reasoners surface outside-profile warnings and completeness flags so callers never treat an incomplete run as proof of non-entailment or consistency.
 
-OWL 2 DL preserves decidability with two global syntax rules: **regularity** on property chains (ordering properties to prevent cyclic non-regular recursion) and **simple-role restrictions** (forbidding transitive properties and chain superproperties in cardinality, functional, inverse-functional, self, irreflexive, asymmetric, and property-disjointness axioms; a property inside a chain's body may still be simple).
+OWL 2 DL preserves decidability with two global syntax rules:
+
+- **Regularity on property chains:** orders properties to prevent cyclic non-regular recursion.
+- **Simple-role restrictions:** forbids transitive properties and chain superproperties in cardinality, functional, inverse-functional, self, irreflexive, asymmetric, and property-disjointness axioms (a property inside a chain's body may still be simple).
 
 ## Reasoning tasks
 
@@ -94,13 +99,17 @@ Complexity in knowledge representation is measured along two dimensions: **data 
 
 RDFS, the OWL 2 profiles, and full OWL 2 DL occupy four data- and combined-complexity regimes:
 
-- **AC⁰ data complexity (OWL 2 QL):** for a fixed query and TBox ontology, answering conjunctive queries lies in `AC⁰` (the class of problems solvable by constant-depth, polynomial-size Boolean circuits as the ABox grows). In database terms, the reasoner rewrites the query into a finite union of conjunctive queries (a non-recursive first-order, SQL, or SPARQL query) evaluated directly against asserted triples without materialization.
-- **PTIME data complexity (RDFS and OWL 2 RL):** forward-chaining Datalog rules derive new triples strictly among individuals already named in the ABox. Because rules never invent new anonymous individuals, the total number of derivable triples is polynomially bounded by the ABox size and the fixpoint terminates in polynomial time.
+- **AC⁰ data complexity (OWL 2 QL):** for a fixed query and TBox ontology, answering conjunctive queries lies in `AC⁰` (the class of problems solvable by constant-depth, polynomial-size Boolean circuits as the ABox grows).
+
+  In database terms, the reasoner rewrites the query into a finite union of conjunctive queries (a non-recursive first-order, SQL, or SPARQL query) evaluated directly against asserted triples without materialization.
+- **PTIME (polynomial-time) data complexity (RDFS and OWL 2 RL):** forward-chaining Datalog rules (declarative `if-then` rules applied repeatedly until no new triples appear, called a **fixpoint**) derive new triples strictly among individuals already named in the ABox.
+
+  Because rules never invent new anonymous individuals, the total number of derivable triples is polynomially bounded by the ABox size and the fixpoint terminates in polynomial time.
 - **PTIME combined complexity (OWL 2 EL):** completion rules propagate existential links and subsumptions deterministically across TBox classes without branching. Every rule fires monotonically over a polynomial set of class pairs.
 - **N2ExpTime-complete combined complexity for core OWL 2 DL decision problems (`SROIQ(D)`):** deciding ontology consistency, class satisfiability, and class subsumption in full OWL 2 DL is complete for non-deterministic doubly exponential time because three expressive constructs interact combinatorially:
-  1. **Disjunction (*A* ⊔ *B*) and negation force case-splitting:** when an individual belongs to *A* ⊔ *B*, a tableaux reasoner cannot tell which branch holds and must split search into separate candidate worlds, backtracking on contradictions. Stacking *k* independent disjunctions spawns up to 2^*k* branches.
+  1. **Disjunction (*A* ⊔ *B*) and negation force case-splitting:** when an individual belongs to *A* ⊔ *B*, a tableaux reasoner (a search algorithm that builds candidate models step by step to test consistency) cannot tell which branch holds and must split search into separate candidate worlds, backtracking on contradictions. Stacking *k* independent disjunctions spawns up to 2^*k* branches.
   2. **Interacting existential (∃), universal (∀), and inverse (*P*⁻) chains create unbounded models:** if every service depends on a component whose inverse parent must depend on another service, tableaux search generates an infinite chain of anonymous nodes unless **blocking** rules detect repeating label patterns to terminate.
-  3. **Qualified cardinality (≥ *n P*.*C*, ≤ *n P*.*C*) and nominals (`owl:oneOf`) add combinatorial counting:** enforcing exact counts of distinct individuals under No-UNA forces guessing which targets merge via `owl:sameAs` and which stay separate via `owl:differentFrom`.
+  3. **Qualified cardinality (≥ *n P*.*C*, ≤ *n P*.*C*) and nominals (`owl:oneOf`, classes defined by listing named individuals) add combinatorial counting:** enforcing exact counts of distinct individuals under No-UNA forces guessing which targets merge via `owl:sameAs` and which stay separate via `owl:differentFrom`.
 
 Because `N2ExpTime` is intractable on arbitrary inputs, W3C standardized **three tractable OWL 2 profiles** (EL, QL, and RL) beside RDFS and full OWL 2 DL. Each profile deletes the exact constructs that trigger intractability for its target workload.
 
@@ -116,7 +125,9 @@ RDFS provides lightweight vocabulary inheritance through `rdfs:subClassOf`, `rdf
 
 On the operations dataset, asserting `ops:ledger-db a ops:PiiStore` alongside `ops:PiiStore rdfs:subClassOf ops:SensitiveStore` entails `ops:ledger-db a ops:SensitiveStore` in linear-to-polynomial time.
 
-RDFS omits transitivity, inverse properties, property chains, `owl:sameAs`, disjointness, and class restrictions. It can never connect `ops:refund-worker` across `ops:payments-gateway` to `ops:ledger-db`, and outside recognized datatype clashes under D-entailment it cannot detect logical contradictions. Choose RDFS for self-describing vocabularies and basic class/property hierarchies where ontological consistency checking and multi-hop rules are unneeded.
+RDFS omits transitivity, inverse properties, property chains, `owl:sameAs`, disjointness, and class restrictions. It can never connect `ops:refund-worker` across `ops:payments-gateway` to `ops:ledger-db`, and outside recognized datatype clashes under D-entailment it cannot detect logical contradictions.
+
+Choose RDFS for self-describing vocabularies and basic class/property hierarchies where ontological consistency checking and multi-hop rules are unneeded.
 
 ### OWL 2 EL
 
@@ -154,7 +165,9 @@ ops:RegulatedComponent owl:equivalentClass [
 
 An OWL 2 EL classifier chains the two existential restrictions through the property chain and proves `ops:PaymentModule rdfs:subClassOf ops:RegulatedComponent` purely at the schema level, without a single instance of `ops:PaymentModule` existing in the graph.
 
-To keep classification polynomial, OWL 2 EL omits disjunction (*A* ⊔ *B*), complements (¬*A*), universal restrictions (∀*P*.*C*), inverse properties, and cardinality maxima (≤ *n*). Removing disjunction and negation eliminates case-splitting; removing inverses and universals prevents backward propagation across existential links. Every remaining inference follows deterministic Horn completion rules in `PTIME` combined complexity.
+To keep classification polynomial, OWL 2 EL omits disjunction (*A* ⊔ *B*), complements (¬*A*), universal restrictions (∀*P*.*C*), inverse properties, and cardinality maxima (≤ *n*).
+
+Removing disjunction and negation eliminates case-splitting; removing inverses and universals prevents backward propagation across existential links. Every remaining inference follows deterministic **Horn** completion rules (rules with no `OR` branching on the right-hand side) in `PTIME` combined complexity.
 
 Choose OWL 2 EL when classifying large, deeply nested taxonomies driven by intersections, existential restrictions, and part-whole property chains.
 
@@ -192,7 +205,9 @@ SELECT ?x WHERE {
 
 Similarly, an existential test (`ASK { ops:refund-worker ops:owner ?t }`) rewrites to match either an explicit `ops:owner` triple or `ops:refund-worker a ops:Service`, answering `true` even if the owner triple was omitted, because the TBox guarantees an owner exists.
 
-To guarantee finite rewrites, OWL 2 QL omits `owl:TransitiveProperty`, property chains, `owl:sameAs`, functional properties, and left-hand intersections (*A* ⊓ *B* ⊑ *C*). Transitive properties and property chains require unbounded recursion, which cannot be unfolded into a *finite* union of conjunctive queries. Keeping rewrites finite preserves `AC⁰` data complexity, allowing direct translation into non-recursive first-order queries such as plain SPARQL unions or SQL queries.
+To guarantee finite rewrites, OWL 2 QL omits `owl:TransitiveProperty`, property chains, `owl:sameAs`, functional properties, and left-hand intersections (*A* ⊓ *B* ⊑ *C*).
+
+Transitive properties and property chains require unbounded recursion, which cannot be unfolded into a *finite* union of conjunctive queries. Keeping rewrites finite preserves `AC⁰` data complexity, allowing direct translation into non-recursive first-order queries such as plain SPARQL unions or SQL queries.
 
 Choose OWL 2 QL when instance data is huge or mutates constantly, materialization is undesirable, and the ontology stays within hierarchies, inverses, disjointness, and right-hand existentials.
 
@@ -207,7 +222,9 @@ An inverse property unfolds in one fixed step (`{ ?x q ?y } UNION { ?y p ?x }`),
 
 ### OWL 2 RL
 
-**OWL 2 RL** (Rule Language) supports **forward-chaining rule execution over instance graphs** where operational data drives entailment. W3C standardizes the OWL 2 RL/RDF ruleset, a partial axiomatization of the OWL 2 RDF-Based Semantics expressed as first-order Datalog rules covering `owl:sameAs`, transitivity, inverses, symmetry, property chains, functional properties, existential restrictions on the left-hand side of subclass axioms, and disjointness contradiction checks.
+**OWL 2 RL** (Rule Language) supports **forward-chaining rule execution over instance graphs** where operational data drives entailment.
+
+W3C standardizes the OWL 2 RL/RDF ruleset, a partial axiomatization of the OWL 2 RDF-Based Semantics expressed as first-order Datalog rules. Those rules cover `owl:sameAs`, transitivity, inverses, symmetry, property chains, functional properties, existential restrictions on the left-hand side of subclass axioms, and disjointness contradiction checks.
 
 Applying OWL 2 RL to `ops-catalog.trig` (default graph plus `ops:telemetry-feed`) and the operations ontology from [Chapter 4](vocabularies-and-ontologies.md) derives `ops:refund-worker a ops:RequiresHumanApproval` in five deterministic rule applications, linking the worker to `ops:ledger-db` through the blank-node restriction `_:r1`:
 
@@ -242,7 +259,9 @@ ORDER BY ?service
 
 If a stale automation script later asserts `ops:refund-worker a ops:AutoDeployEligible`, OWL 2 RL's disjointness rule (`cax-dw`) fires immediately and flags a contradiction against `ops:RequiresHumanApproval`.
 
-To guarantee termination in forward chaining, OWL 2 RL forbids **right-hand existential restrictions** (*Service* ⊑ ∃*owner*.*Team*) and **right-hand disjunctions** (*A* ⊑ *B* ⊔ *C*). Forward chaining materializes concrete triples, so a right-hand existential forces the engine to mint a fresh blank node ("some anonymous team"). When two existential rules form a cycle (every team has a lead who belongs to a team), forward chaining mints blank nodes forever.
+To guarantee termination in forward chaining, OWL 2 RL forbids **right-hand existential restrictions** (*Service* ⊑ ∃*owner*.*Team*) and **right-hand disjunctions** (*A* ⊑ *B* ⊔ *C*).
+
+Forward chaining materializes concrete triples, so a right-hand existential forces the engine to mint a fresh blank node ("some anonymous team"). When two existential rules form a cycle (every team has a lead who belongs to a team), forward chaining mints blank nodes forever.
 
 Forbidding right-hand existentials and disjunctions guarantees a finite fixpoint in `PTIME` data complexity. That is why Chapter 4 writes `∃ops:dependsOn.ops:SensitiveStore ⊑ ops:RequiresHumanApproval` as a one-way `rdfs:subClassOf` axiom instead of `owl:equivalentClass`, which would add a forbidden right-hand existential in reverse.
 
@@ -324,10 +343,12 @@ Although core OWL 2 DL decision problems (consistency, satisfiability, and subsu
 
 Worst-case complexity measures adversarial inputs. Real engineering and biomedical ontologies are overwhelmingly Horn-shaped (intersections, existentials, and hierarchies) with sparse islands of disjunction or counting. Modern reasoners exploit that structure with several optimizations:
 
-- **Tiered and hybrid classification (Konclude, Sparkles):** pair fast consequence-based saturation with fallback DL reasoning so Horn-shaped axioms finish without disjunctive branching. Konclude couples adapted saturation with tableau reasoning, while Sparkles selects the lowest consequence-based tier the axioms require (polynomial-time OWL 2 EL saturation, then Horn-SHIQ saturation, before invoking bounded disjunctive DL rules on non-Horn axioms).
-- **General Concept Inclusion (GCI) absorption:** rewrite general axioms (*C* ⊑ *D*) into definitions attached directly to named classes whenever possible. Without absorption, every GCI behaves like a global disjunction (¬*C* ⊔ *D*) that forces a tableaux reasoner to branch on every single node in the model.
+- **Tiered and hybrid classification (Konclude, Sparkles):** pair fast consequence-based saturation with fallback DL reasoning so Horn-shaped axioms finish without disjunctive branching.
+
+  Konclude couples adapted saturation with tableau reasoning, while Sparkles selects the lowest consequence-based tier the axioms require (polynomial-time OWL 2 EL saturation, then Horn-SHIQ saturation, before invoking bounded disjunctive DL rules on non-Horn axioms).
+- **General Concept Inclusion (GCI) absorption:** rewrite general axioms (*C* ⊑ *D*, where the left-hand side *C* is a complex class expression instead of a simple named class) into definitions attached directly to named classes whenever possible. Without absorption, every GCI behaves like a global disjunction (¬*C* ⊔ *D*) that forces a tableaux reasoner to branch on every single node in the model.
 - **Hypertableaux and anywhere blocking (HermiT, Konclude):** hypertableaux replace blind binary disjunction splitting with hyperresolution rules that prune redundant branches, while anywhere blocking stops existential node expansion as soon as an identical label pattern appears anywhere in the candidate model.
-- **Locality-based module extraction:** before running expensive checks for a target class or query, extract the minimal syntactic locality module of axioms that preserves every OWL 2 DL entailment over that signature, discarding unrelated parts of a huge ontology.
+- **Locality-based module extraction:** before running expensive checks for a target class or query, extract the minimal syntactic locality module of axioms that preserves every OWL 2 DL entailment over that signature ([Chapter 7](ontology-alignment.md#syntactic-locality-module-extraction)), discarding unrelated parts of a huge ontology.
 - **Told-subsumer and known-non-subsumption pruning:** classifying *n* classes naively tests *O*(*n*²) pairs. Reasoners harvest asserted superclasses and cache counter-models found during satisfiability checks to eliminate almost all pairwise tests before invoking search.
 - **Parallel saturation (ELK, Konclude, Sparkles):** consequence-based EL and Horn saturation partitions class contexts across CPU cores so independent subsumption derivations run concurrently.
 - **Incremental maintenance:** tracking axiom dependencies lets small ontology or ABox edits update only affected contexts or derived triples instead of reclassifying the entire graph from scratch.
@@ -380,7 +401,9 @@ Retracting `ops:telemetry-feed` removes the `owl:sameAs` premise and invalidates
 
 ### Minimal justifications for contradictions
 
-When a TBox contains an unsatisfiable class or an ABox triggers a contradiction (such as asserting `ops:refund-worker a ops:AutoDeployEligible`), scanning thousands of ontology axioms by hand is impractical. A **minimal justification** isolates an inclusion-minimal subset of axioms that still entails the contradiction (removing any single axiom breaks the entailment, though another justification with a different axiom count may exist), pinpointing the exact conflicting definitions so authors can repair the root cause.
+When a TBox contains an unsatisfiable class or an ABox triggers a contradiction (such as asserting `ops:refund-worker a ops:AutoDeployEligible`), scanning thousands of ontology axioms by hand is impractical.
+
+A **minimal justification** isolates an inclusion-minimal subset of axioms that still entails the contradiction (removing any single axiom breaks the entailment, though another justification with a different axiom count may exist), pinpointing the exact conflicting definitions so authors can repair the root cause.
 
 On the running operations platform, these pieces fit together in two layers: an OWL 2 EL or DL classifier audits the TBox schema for unsatisfiable classes before release, while OWL 2 RL closes the catalog and `ops:telemetry-feed` ABox so `ops:RequiresHumanApproval` derivations and `ops:AutoDeployEligible` contradictions come with inspectable proofs.
 
@@ -388,7 +411,9 @@ On the running operations platform, these pieces fit together in two layers: an 
 
 Sparkles implements both rule-based ABox reasoning and native Rust TBox classification in one engine, with no JVM required:
 
-- **Rule-based reasoning (RDFS, OWL 2 RL, OWL 2 QL, SWRL, Jena rules, Datalog):** supports forward materialization into `urn:x-sparkles:inferred` (or layered canonical-equality storage), query-time demand derivation, OWL 2 QL rewriting, derivation trees, Why-not diagnostics, and entailment diffs. Rule routers report outside-profile warnings and counts so callers can spot unsupported axioms. By default, reasoning reads only the default graph, so multi-graph examples configure named graphs such as `ops:telemetry-feed` explicitly in the reasoning inputs. See [Reasoning and rules](../features/reasoning-and-rules.md).
+- **Rule-based reasoning (RDFS, OWL 2 RL, OWL 2 QL, SWRL, Jena rules, Datalog):** supports forward materialization into `urn:x-sparkles:inferred` (or layered canonical-equality storage), query-time demand derivation, OWL 2 QL rewriting, derivation trees, Why-not diagnostics, and entailment diffs.
+
+  Rule routers report outside-profile warnings and counts so callers can spot unsupported axioms. By default, reasoning reads only the default graph, so multi-graph examples configure named graphs such as `ops:telemetry-feed` explicitly in the reasoning inputs. See [Reasoning and rules](../features/reasoning-and-rules.md).
 - **Tiered OWL 2 classification (`EL`, `Horn-SHIQ`, `DL`):** selects the lowest required consequence-based tier in native Rust (with bounded memory, work, and width caps and one-way fallbacks on overrun), caches kept taxonomies on disk, answers Manchester DL Queries, extracts locality modules, and isolates minimal unsatisfiability justifications. See [OWL 2 classification](../features/owl-classification.md).
 - **Partial-run reporting:** a stopped partial classification run sets both `complete` and `completeForTaken` to false, whereas a finished run with excluded axioms reports `complete: false` and `completeForTaken: true`, so callers never mistake an incomplete stop or exclusion for proof of consistency or non-entailment.
 
