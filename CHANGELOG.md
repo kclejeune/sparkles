@@ -6243,6 +6243,11 @@ subcommands:
   `sparkles-mcp` dependency from `sparkles-py` and `sparkles-node`), and Rust and
   language bindings map engine errors through canonical
   `sparkles::error_class::ErrorCategory`.
+- The npm scope changes from `@sparkles-rdf` to `@sparkles-db` (`@sparkles-db/common`,
+  `@sparkles-db/client`, `@sparkles-db/engine` and its platform packages), and the PyPI
+  package name changes from `sparkles-rdf` to `sparkles-db`. In Node.js,
+  `Dataset.queries.run` updates its inline `import('@sparkles-rdf/common').QueryOptions`
+  type annotation to `import('@sparkles-db/common').QueryOptions`.
 
 ### Added
 
