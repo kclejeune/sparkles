@@ -186,6 +186,60 @@ function pageLinkLabel(page: DocPage): string {
   return page.title ?? page.label;
 }
 
+const CURRENCY_DOLLAR_RE =
+  /(?<![\\$])\$(?=\d+(?:,\d{3})*\.\d+(?:\/[A-Za-z]+)?(?:[\s),.;:*|]|$)|\d+(?:,\d{3})*\s+(?:cap|hard\s+cap|budget)\b)/g;
+
+/**
+ * Escape literal USD currency amounts outside fenced code blocks and inline
+ * code spans so single-dollar TeX math parsing (`features: { math: true }`)
+ * never turns paired prices like `($0.0032)` and `($0.0029)` into a formula.
+ * Only used for `mode === "render"`; Markdown exports keep the original text.
+ */
+export function escapeCurrencyDollars(markdown: string): string {
+  if (!markdown.includes("$")) return markdown;
+  const lines = markdown.split("\n");
+  let fence: { char: string; len: number } | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const fenceMatch = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (fenceMatch && fenceMatch[1]![0] === fence.char && fenceMatch[1]!.length >= fence.len && !fenceMatch[2]!.trim()) {
+        fence = null;
+      }
+      continue;
+    }
+    if (fenceMatch && !(fenceMatch[1]![0] === "`" && fenceMatch[2]!.includes("`"))) {
+      fence = { char: fenceMatch[1]![0]!, len: fenceMatch[1]!.length };
+      continue;
+    }
+    if (!line.includes("$")) continue;
+    // Skip inline code spans (matching backtick runs) while escaping currency `$` in prose.
+    let out = "";
+    let pos = 0;
+    while (pos < line.length) {
+      const tick = line.indexOf("`", pos);
+      if (tick === -1) {
+        out += line.slice(pos).replace(CURRENCY_DOLLAR_RE, "\\$");
+        break;
+      }
+      out += line.slice(pos, tick).replace(CURRENCY_DOLLAR_RE, "\\$");
+      let runEnd = tick;
+      while (runEnd < line.length && line[runEnd] === "`") runEnd++;
+      const ticks = line.slice(tick, runEnd);
+      const close = line.indexOf(ticks, runEnd);
+      if (close === -1) {
+        out += ticks;
+        pos = runEnd;
+      } else {
+        out += line.slice(tick, close + ticks.length);
+        pos = close + ticks.length;
+      }
+    }
+    lines[i] = out;
+  }
+  return lines.join("\n");
+}
+
 /** Split a file into its YAML frontmatter block (with delimiters) and its Markdown. */
 export function splitFrontmatter(source: string): { frontmatter: string; markdown: string } {
   const match = FRONTMATTER.exec(source);
@@ -996,7 +1050,7 @@ export function createDocsSite(options: DocsSiteOptions = {}) {
     kept.sort((a, b) => b.start - a.start || b.end - a.end);
     let out = markdown;
     for (const e of kept) out = out.slice(0, e.start) + e.text + out.slice(e.end);
-    return out;
+    return mode === "render" ? escapeCurrencyDollars(out) : out;
   }
 
   /** Read and prepare one manifest page. */

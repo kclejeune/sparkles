@@ -2,7 +2,7 @@
 description: Learn how to connect independent vocabularies without breaking reasoning, covering category collisions, upper ontologies like BFO, soft mappings with SKOS and SSSOM, modular imports, clash debugging, and vocabulary governance.
 ---
 
-# 7. Ontology alignment
+# 8. Ontology alignment
 
 Independent teams rarely coordinate schemas before building knowledge graphs: platform models outages, finance models support tickets, and compliance publishes audit categories. Merging those RDF graphs succeeds syntactically, yet reasoning breaks once matching labels hide conflicting categories, such as equating an outage event with a support-ticket document because both carry the label `"Incident"`.
 
@@ -10,7 +10,7 @@ Independent teams rarely coordinate schemas before building knowledge graphs: pl
 
 The examples below align the operations, vendor billing, and compliance vocabularies:
 
-- **Operations ontology (`ops:`, `https://ops.example/`):** carried forward from Chapters 1 through 6, where `ops:Service` denotes a deployed software component and `ops:Incident` denotes an active outage process.
+- **Operations ontology (`ops:`, `https://ops.example/`):** carried forward from Chapters 1 through 7, where `ops:Service` denotes a deployed software component and `ops:Incident` denotes an active outage process.
 - **Vendor billing ontology (`fin:`, `https://finance.example/`):** models commercial contracts (`fin:Service`) and customer support ticket records (`fin:Incident`).
 - **Compliance vocabulary (`reg:`, `https://compliance.example/`):** defines regulated data repositories (`reg:PersonalDataRepository` and `reg:RegulatedDataRepository`) used in audit reporting.
 
@@ -33,7 +33,7 @@ Deeper collisions stem from **ontological category mismatches**, where two teams
 
 ### Equivalence and property clashes
 
-Faced with matching labels, a hasty integration links the two vocabularies directly using `owl:equivalentClass` (for classes) or `owl:sameAs` (for individuals). Both axioms are bidirectional equivalence relations: class equivalence asserts both *A* ⊑ *B* and *B* ⊑ *A*, while individual equality merges every asserted and inferred property of two individuals in both directions.
+Faced with matching labels, a hasty integration links the two vocabularies directly using `owl:equivalentClass` (for classes) or `owl:sameAs` (for individuals). Both axioms are bidirectional equivalence relations: class equivalence asserts both $A \sqsubseteq B$ and $B \sqsubseteq A$, while individual equality merges every asserted and inferred property of two individuals in both directions.
 
 Suppose `ops:` declares outages as events disjoint from documents, `fin:` declares support tickets as documents, and a naive alignment bridge equates the two `"Incident"` classes:
 
@@ -56,7 +56,7 @@ ops:Incident owl:equivalentClass fin:Incident .
 
 The bidirectional equivalence forces every `ops:Incident` to be a `fin:Incident`, hence an `ops:Document`, while also remaining an `ops:Event`. Because events and documents are mutually disjoint, no individual can satisfy both constraints simultaneously.
 
-An OWL 2 classifier immediately marks both incident classes **unsatisfiable** (equivalent to `owl:Nothing`, written ⊥). If the ABox contains even one asserted incident such as `ops:inc-77 a ops:Incident`, the entire merged knowledge base becomes **inconsistent** and entails every statement by logical explosion.
+An OWL 2 classifier immediately marks both incident classes **unsatisfiable** (equivalent to `owl:Nothing`, written $\bot$). If the ABox contains even one asserted incident such as `ops:inc-77 a ops:Incident`, the entire merged knowledge base becomes **inconsistent** and entails every statement by logical explosion.
 
 Even without explicit disjointness, careless `owl:sameAs` links trigger cascading merges across datasets. Equating a running database cluster with its billing line item merges server CPU metrics with invoice approval dates, and transitivity spreads that conflation to every third dataset linked to either IRI.
 
@@ -228,11 +228,11 @@ ops:PiiStore rdfs:subClassOf reg:RegulatedDataRepository .
 ops:Incident rdfs:subClassOf bfo:BFO_0000015 .
 ```
 
-One-way subclass bridging is directional: asserting *A* ⊑ *B* does not by itself entail *B* ⊑ *A*. Every `ops:PiiStore` inherits compliance axioms from `reg:RegulatedDataRepository` without pushing operations constraints onto unrelated compliance classes.
+One-way subclass bridging is directional: asserting $A \sqsubseteq B$ does not by itself entail $B \sqsubseteq A$. Every `ops:PiiStore` inherits compliance axioms from `reg:RegulatedDataRepository` without pushing operations constraints onto unrelated compliance classes.
 
 Directional bridges still do **not** guarantee **conservativity** (introducing no new logical consequences over the original vocabulary of each source ontology).
 
-If a source ontology states *A* ⊑ *C*, a target ontology states *B* ⊑ *D*, and an upper ontology declares *C* ⊓ *D* ⊑ ⊥, then adding *A* ⊑ *B* entails *A* ⊑ *C* ⊓ *D* and makes *A* unsatisfiable. Subclass bridges therefore need the same classification and conservativity checks as equivalence bridges.
+If a source ontology states $A \sqsubseteq C$, a target ontology states $B \sqsubseteq D$, and an upper ontology declares $C \sqcap D \sqsubseteq \bot$, then adding $A \sqsubseteq B$ entails $A \sqsubseteq C \sqcap D$ and makes $A$ unsatisfiable. Subclass bridges therefore need the same classification and conservativity checks as equivalence bridges.
 
 ### Equivalence and classification gates
 
@@ -241,7 +241,7 @@ Full logical equivalence (`owl:equivalentClass` for classes, `owl:sameAs` for in
 - **Intensional definitions inside one ontology:** defining a named class by necessary and sufficient logical conditions (such as defining a cardiac disorder as any disorder located in the heart in [Biomedical ontologies](use-cases/biomedical-ontology.md)) so a classifier places matching subclasses automatically.
 - **Co-extensive cross-ontology identity:** merging two classes or individuals whose maintainers agree they share the same domain scope and extension under every intended model.
 
-Before landing any logical bridge (`rdfs:subClassOf`, `owl:equivalentClass`, or `owl:sameAs`), classify the union of both source ontologies and the bridge. Verify that no class becomes unsatisfiable (`⊥`) and no new subsumptions appear among existing named classes in either source ontology.
+Before landing any logical bridge (`rdfs:subClassOf`, `owl:equivalentClass`, or `owl:sameAs`), classify the union of both source ontologies and the bridge. Verify that no class becomes unsatisfiable ($\bot$) and no new subsumptions appear among existing named classes in either source ontology.
 
 That named-class check is fast and actionable, though narrower than full logical conservativity (which forbids any new entailment over a source signature, including complex class expressions or property axioms).
 
@@ -249,8 +249,8 @@ That named-class check is fast and actionable, though narrower than full logical
 |---|---|---|---|
 | SSSOM record | None until promoted. | Stale unreviewed mappings. | Mapping TSV or review metadata graph. |
 | SKOS mapping (`closeMatch`, `broadMatch`) | OWL object properties (symmetry, inverse, disjointness); no class equivalence. | Mistaking `exactMatch` for `owl:sameAs` or class equivalence. | Cross-scheme thesaurus or browse layer. |
-| One-way `rdfs:subClassOf` bridge | Directional inheritance (`A ⊑ B`). | Non-conservative clashes or overly broad parents. | Dedicated bridge graph or bridge ontology. |
-| `owl:equivalentClass` / `owl:sameAs` | Bidirectional identity (`A ≡ B`). | Cascading disjointness clashes or conflation. | Vetted release ontology after classification. |
+| One-way `rdfs:subClassOf` bridge | Directional inheritance ($A \sqsubseteq B$). | Non-conservative clashes or overly broad parents. | Dedicated bridge graph or bridge ontology. |
+| `owl:equivalentClass` / `owl:sameAs` | Bidirectional identity ($A \equiv B$). | Cascading disjointness clashes or conflation. | Vetted release ontology after classification. |
 
 ## Modular imports and debugging
 
@@ -262,9 +262,9 @@ Mature reference ontologies such as ChEBI or SNOMED CT contain hundreds of thous
 
 A naive shortcut extracts a 1-hop or 2-hop graph neighborhood around the twenty target IRIs. That heuristic is **logically unsound**: omitting an intermediate property chain, an equivalence definition, or a disjointness axiom three hops away silently drops valid entailments or hides contradictions.
 
-**Syntactic Locality Module Extraction (SLME)** slices an ontology with a formal guarantee (see [Del Vescovo et al.](https://ceur-ws.org/Vol-875/regular_paper_4.pdf)). Given an ontology *O* and a **seed signature** Σ of relevant IRIs, SLME extracts a subset *M* ⊆ *O* preserving every OWL 2 DL entailment built from Σ: for any axiom α over Σ, *M* ⊨ α if and only if *O* ⊨ α.
+**Syntactic Locality Module Extraction (SLME)** slices an ontology with a formal guarantee (see [Del Vescovo et al.](https://ceur-ws.org/Vol-875/regular_paper_4.pdf)). Given an ontology $\mathcal{O}$ and a **seed signature** $\Sigma$ of relevant IRIs, SLME extracts a subset $\mathcal{M} \subseteq \mathcal{O}$ preserving every OWL 2 DL entailment built from $\Sigma$: for any axiom $\alpha$ over $\Sigma$, $\mathcal{M} \models \alpha$ if and only if $\mathcal{O} \models \alpha$.
 
-SLME runs in polynomial time without a full DL reasoner by checking each axiom's syntax. Under **bottom locality** (`⊥`), classes and properties outside the module signature are treated as empty sets; under **top locality** (`⊤`), they are treated as universal sets (named individuals are never substituted).
+SLME runs in polynomial time without a full DL reasoner by checking each axiom's syntax. Under **bottom locality** ($\bot$), classes and properties outside the module signature are treated as empty sets; under **top locality** ($\top$), they are treated as universal sets (named individuals are never substituted).
 
 An axiom is dropped only when the syntactic test proves it is a tautology (always trivially true regardless of the remaining terms) under that substitution, keeping every axiom that could affect a seed entailment.
 
@@ -272,26 +272,26 @@ An axiom is dropped only when the syntactic test proves it is a tautology (alway
 
 Three module variants serve distinct alignment jobs:
 
-- **BOT (`⊥`-locality) module:** preserves axioms that subsume seed entities (upward superclasses, existential restrictions, and disjointness). Use BOT when importing a small slice of a large upstream ontology so local subclasses inherit upstream definitions.
-- **TOP (`⊤`-locality) module:** preserves axioms subsumed by seed entities (downward subclasses and specializations). Use TOP when importing a grouping class together with its descendants.
-- **STAR (`⊤⊥*`-locality) module:** alternates BOT and TOP passes to a fixed point, yielding a subset of both that preserves every entailment and justification over the seed signature.
+- **BOT ($\bot$-locality) module:** preserves axioms that subsume seed entities (upward superclasses, existential restrictions, and disjointness). Use BOT when importing a small slice of a large upstream ontology so local subclasses inherit upstream definitions.
+- **TOP ($\top$-locality) module:** preserves axioms subsumed by seed entities (downward subclasses and specializations). Use TOP when importing a grouping class together with its descendants.
+- **STAR ($\top\bot^*$-locality) module:** alternates BOT and TOP passes to a fixed point, yielding a subset of both that preserves every entailment and justification over the seed signature.
 
-Because syntactic locality is a sufficient test, `STAR` is not always globally minimal: an ontology containing only *A* ≡ *B* with seed {*A*} retains *A* ≡ *B* even though the empty ontology preserves every consequence over {*A*}.
+Because syntactic locality is a sufficient test, `STAR` is not always globally minimal: an ontology containing only $A \equiv B$ with seed $\{A\}$ retains $A \equiv B$ even though the empty ontology preserves every consequence over $\{A\}$.
 
 | Module | Preserved direction | Relative size | Use case |
 |---|---|---|---|
-| `BOT` (`⊥`) | Upward (superclasses and upward axioms). | Moderate. | Importing upstream definitions for local terms. |
-| `TOP` (`⊤`) | Downward (subclasses and specializations). | Often large for high-level roots. | Pulling a branch of descendants beneath a seed. |
-| `STAR` (`⊤⊥*`) | Alternating BOT/TOP fixed point over seed signature. | Smallest of the three locality variants (not always globally minimal). | Compact self-contained import and justification slicing. |
+| `BOT` ($\bot$) | Upward (superclasses and upward axioms). | Moderate. | Importing upstream definitions for local terms. |
+| `TOP` ($\top$) | Downward (subclasses and specializations). | Often large for high-level roots. | Pulling a branch of descendants beneath a seed. |
+| `STAR` ($\top\bot^*$) | Alternating BOT/TOP fixed point over seed signature. | Smallest of the three locality variants (not always globally minimal). | Compact self-contained import and justification slicing. |
 
 ### Unsatisfiable classes and justifications
 
-When two aligned ontologies clash, the classifier reports unsatisfiable classes (`C ⊑ ⊥`) or an inconsistent knowledge base. Resolving those errors efficiently depends on separating root defects from cascading noise. Suppose the operations ontology also defines `ops:OutageIncident` as a specialized subclass of `ops:Incident` and uses `ops:triggeredBy` to link an automated alert to the incident that caused it:
+When two aligned ontologies clash, the classifier reports unsatisfiable classes ($C \sqsubseteq \bot$) or an inconsistent knowledge base. Resolving those errors efficiently depends on separating root defects from cascading noise. Suppose the operations ontology also defines `ops:OutageIncident` as a specialized subclass of `ops:Incident` and uses `ops:triggeredBy` to link an automated alert to the incident that caused it:
 
-- **Root versus derived unsatisfiability:** if `ops:Incident` becomes unsatisfiable, every subclass such as `ops:OutageIncident` collapses to ⊥, along with any class constrained by an existential restriction such as ∃*ops:triggeredBy*.*ops:Incident*, because an existential restriction requires at least one filler.
+- **Root versus derived unsatisfiability:** if `ops:Incident` becomes unsatisfiable, every subclass such as `ops:OutageIncident` collapses to $\bot$, along with any class constrained by an existential restriction such as $\exists \text{triggeredBy}.\text{Incident}$, because an existential restriction requires at least one filler.
 
-  A universal restriction alone (∀*ops:triggeredBy*.*ops:Incident*) remains satisfiable because an individual with no matching edges satisfies it vacuously. Always repair **root unsatisfiable classes** first, because fixing one root often restores dozens of derived classes at once.
-- **Justifications and MUPS:** a **justification**, also called a **Minimal Unsatisfiability-Preserving Subset (MUPS)** for an unsatisfiable class `C`, is an inclusion-minimal subset of axioms *J* ⊆ *O* such that *J* ⊨ `C ⊑ ⊥` and removing any single axiom from *J* makes `C` satisfiable again.
+  A universal restriction alone ($\forall \text{triggeredBy}.\text{Incident}$) remains satisfiable because an individual with no matching edges satisfies it vacuously. Always repair **root unsatisfiable classes** first, because fixing one root often restores dozens of derived classes at once.
+- **Justifications and MUPS:** a **minimal justification**, also called a **Minimal Unsatisfiability-Preserving Subset (MUPS)** for an unsatisfiable class $C$, is an inclusion-minimal subset of axioms $\mathcal{J} \subseteq \mathcal{O}$ such that $\mathcal{J} \models C \sqsubseteq \bot$ and removing any single axiom from $\mathcal{J}$ makes $C$ satisfiable again.
 
 For the colliding `ops:Incident` and `fin:Incident` example aligned to BFO above, a classifier extracts one six-axiom justification pinning down the conflict:
 
@@ -305,7 +305,7 @@ Justification 1 for ops:Incident SubClassOf owl:Nothing (6 axioms):
   6. EquivalentClasses(ops:Incident fin:Incident)     [faulty bridge]
 ```
 
-Every axiom in the list is required to derive `⊥`, and removing axiom 6 (the faulty bridge) breaks the contradiction while keeping both domain alignments intact. An unsatisfiable class can have **multiple** distinct justifications when several independent paths contradict, so teams reclassify after each edit until no unsatisfiable classes remain.
+Every axiom in the list is required to derive $\bot$, and removing axiom 6 (the faulty bridge) breaks the contradiction while keeping both domain alignments intact. An unsatisfiable class can have **multiple** distinct justifications when several independent paths contradict, so teams reclassify after each edit until no unsatisfiable classes remain.
 
 ## Lifecycle and governance
 
@@ -426,4 +426,4 @@ In the browser Ontology Workbench, the **Diff** tab marks newly inferred supercl
 
 See [OWL 2 classification](../features/owl-classification.md), [Ontology and schema workbench](../features/ui-ontology-workbench.md), [SHACL, ShEx, and write guards](../features/validation-and-guards.md), and [Versions and branches](../features/versions-and-branches.md) for full CLI, HTTP, and workbench workflows.
 
-Continue to [Chapter 8: Applied use cases](use-cases/README.md) to see how RDF 1.2, SPARQL, OWL 2 reasoning, SHACL/ShEx validation, and ontology alignment combine across five end-to-end engineering architectures.
+Continue to [Chapter 9: Applied use cases](use-cases/README.md) to see how RDF 1.2, SPARQL, OWL 2 reasoning, SHACL/ShEx validation, and ontology alignment combine across five end-to-end engineering architectures.

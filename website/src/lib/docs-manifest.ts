@@ -310,13 +310,14 @@ const LEARN: TopSection = {
     page("learn/statements-and-provenance", "2. RDF 1.2, provenance, and time", "learn/statements-and-provenance.md"),
     page("learn/sparql", "3. Querying and updating with SPARQL", "learn/sparql.md"),
     page("learn/vocabularies-and-ontologies", "4. Vocabularies, RDFS, and OWL", "learn/vocabularies-and-ontologies.md"),
-    page("learn/reasoning-and-proofs", "5. Inference, profiles, and proofs", "learn/reasoning-and-proofs.md"),
-    page("learn/validation-and-shapes", "6. Validation with SHACL and ShEx", "learn/validation-and-shapes.md"),
-    page("learn/ontology-alignment", "7. Ontology alignment", "learn/ontology-alignment.md"),
+    page("learn/logic-foundations", "5. Logic foundations", "learn/logic-foundations.md"),
+    page("learn/reasoning-and-proofs", "6. Inference, profiles, and proofs", "learn/reasoning-and-proofs.md"),
+    page("learn/validation-and-shapes", "7. Validation with SHACL and ShEx", "learn/validation-and-shapes.md"),
+    page("learn/ontology-alignment", "8. Ontology alignment", "learn/ontology-alignment.md"),
   ],
   groups: [
     {
-      label: "8. Applied use cases",
+      label: "9. Applied use cases",
       collapsed: true,
       overview: page("learn/use-cases/index", "Applied use cases", "learn/use-cases/README.md"),
       pages: [

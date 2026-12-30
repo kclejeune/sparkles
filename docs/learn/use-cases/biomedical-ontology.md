@@ -4,7 +4,7 @@ description: Curate OWL 2 biomedical ontologies with tiered classification, Manc
 
 # Biomedical ontologies
 
-A single misplaced logical axiom in a disease or anatomy ontology silently drops conditions from clinical cohorts and drug-safety queries. Sparkles combines native OWL 2 classification ([Chapter 5](../reasoning-and-proofs.md)), Manchester DL Query, SHACL metadata validation ([Chapter 6](../validation-and-shapes.md)), and ROBOT-compatible release chains in one versioned store.
+A single misplaced logical axiom in a disease or anatomy ontology silently drops conditions from clinical cohorts and drug-safety queries. Sparkles combines native OWL 2 classification ([Chapter 6](../reasoning-and-proofs.md)), Manchester DL Query, SHACL metadata validation ([Chapter 7](../validation-and-shapes.md)), and ROBOT-compatible release chains in one versioned store.
 
 ## Problem and graph model
 

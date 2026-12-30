@@ -8,7 +8,7 @@ Software teams scatter facts about the same entities across databases, APIs, spr
 
 ## Chapters
 
-Start at Chapter 1 for the fundamentals and read straight through to follow the running example. Readers who already know RDF and SPARQL may jump to Chapter 4 for ontologies and reasoning, Chapter 6 for validation, or Chapter 8 for applied architectures.
+Start at Chapter 1 for the fundamentals and read straight through to follow the running example. Readers who already know RDF and SPARQL may jump to Chapter 4 for ontologies, Chapter 5 for formal logic, Chapter 7 for validation, or Chapter 9 for applied architectures.
 
 | Chapter | Topics |
 |---|---|
@@ -16,10 +16,11 @@ Start at Chapter 1 for the fundamentals and read straight through to follow the 
 | 2. [RDF 1.2, provenance, and time](statements-and-provenance.md) | Tracking who stated each fact, where it came from, and when it applied. |
 | 3. [Querying and updating with SPARQL](sparql.md) | Matching graph patterns, following multi-hop paths, aggregating results, and updating data atomically. |
 | 4. [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) | Defining shared categories, relationships, and domain rules directly inside the graph. |
-| 5. [Inference, profiles, and proofs](reasoning-and-proofs.md) | Computing implied facts automatically, trading expressiveness for speed, and inspecting step-by-step proofs. |
-| 6. [Validation with SHACL and ShEx](validation-and-shapes.md) | Checking required fields, types, and counts to block invalid writes before commit. |
-| 7. [Ontology alignment](ontology-alignment.md) | Connecting independent vocabularies safely across teams without breaking shared definitions or versions. |
-| 8. [Applied use cases](use-cases/README.md) | Applying the stack to agent memory, document QA, operations, biomedicine, and geospatial data. |
+| 5. [Logic foundations](logic-foundations.md) | Grounding ontologies in model theory, entailment vs. derivation, soundness, completeness, and complexity regimes. |
+| 6. [Inference, profiles, and proofs](reasoning-and-proofs.md) | Computing implied facts across RDFS and OWL 2 profiles, optimizing reasoners, and inspecting proofs. |
+| 7. [Validation with SHACL and ShEx](validation-and-shapes.md) | Checking required fields, types, and counts to block invalid writes before commit. |
+| 8. [Ontology alignment](ontology-alignment.md) | Connecting independent vocabularies safely across teams without breaking shared definitions or versions. |
+| 9. [Applied use cases](use-cases/README.md) | Applying the stack to agent memory, document QA, operations, biomedicine, and geospatial data. |
 
 ## Stack overview
 
@@ -28,9 +29,9 @@ Every layer operates on the same graph model. When reasoning is enabled and the 
 ```mermaid
 flowchart TD
     facts["Facts and provenance (Ch. 1-2)"] --> queries["Queries and updates (Ch. 3)"]
-    facts --> rules["Rules and inference (Ch. 4-5)"]
+    facts --> rules["Logic and inference (Ch. 4-6)"]
     rules -->|"derived facts"| queries
-    facts --> shapes["Validation shapes (Ch. 6)"]
+    facts --> shapes["Validation shapes (Ch. 7)"]
     rules -->|"inferred types"| shapes
 ```
 
@@ -48,4 +49,4 @@ Each core standard parallels a familiar database or schema tool and extends it f
 
 ## Running the examples
 
-Chapters 1 through 6 share one software operations dataset of services, data stores, runbooks, incidents, and a telemetry feed. The examples use standard W3C syntax, though the RDF 1.2, SPARQL 1.2, reasoning, and ShEx examples require a store that implements those features. Chapters 1 through 7 each end with an **In Sparkles** section linking to the matching feature guide. See [Install](../get-started/install.md) to set up Sparkles and run the examples locally.
+Chapters 1 through 7 share one software operations dataset of services, data stores, runbooks, incidents, and a telemetry feed. The examples use standard W3C syntax, though the RDF 1.2, SPARQL 1.2, reasoning, and ShEx examples require a store that implements those features. Chapters 1 through 8 each end with an **In Sparkles** section linking to the matching feature guide. See [Install](../get-started/install.md) to set up Sparkles and run the examples locally.

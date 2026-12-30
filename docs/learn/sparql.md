@@ -14,7 +14,7 @@ The atomic building block of SPARQL is a **triple pattern**: a triple in which a
 
 To evaluate a BGP, the engine finds every way to fill in the pattern's variables with RDF terms from the graph so that every resulting triple exists in the graph. In graph theory, this structure-preserving match is a **graph homomorphism**.
 
-Each valid variable assignment `μ` is called a **solution mapping**, and the query returns a **multiset** (a bag that allows duplicate rows, like SQL results without `DISTINCT`).
+Each valid variable assignment $\mu$ is called a **solution mapping**, and the query returns a **multiset** (a bag that allows duplicate rows, like SQL results without `DISTINCT`).
 
 ```mermaid
 flowchart TD
@@ -27,7 +27,7 @@ Because SPARQL uses **homomorphisms** instead of graph isomorphisms (one-to-one 
 
 ## Shared-variable joins
 
-Repeating the same variable name across multiple triple patterns requires `μ` to assign that variable one identical RDF term everywhere it appears. Shared variables therefore express relational **inner equijoins** (keeping only rows where both patterns match the same value) with no explicit `JOIN ... ON` clause:
+Repeating the same variable name across multiple triple patterns requires $\mu$ to assign that variable one identical RDF term everywhere it appears. Shared variables therefore express relational **inner equijoins** (keeping only rows where both patterns match the same value) with no explicit `JOIN ... ON` clause:
 
 ```sparql
 PREFIX ops:  <https://ops.example/>
@@ -179,11 +179,11 @@ ORDER BY ?service
 
 Both `ops:billing-api` (one hop) and `ops:checkout` (two hops) match `ops:ledger-db`.
 
-Path semantics control runtime cost. Fixed operators (`/` and `|`) expand into joins and unions that keep path multiplicity. Arbitrary-length operators (`+` and `*`) compute **reachability** (each reachable pair once) in polynomial time (`O(|V| + |E|)` per start node, proportional to the vertices and edges visited), because counting every walk across a cycle would be infinite or exponential.
+Path semantics control runtime cost. Fixed operators (`/` and `|`) expand into joins and unions that keep path multiplicity. Arbitrary-length operators (`+` and `*`) compute **reachability** (each reachable pair once) in polynomial time ($O(|V| + |E|)$ per start node, proportional to the vertices and edges visited), because counting every walk across a cycle would be infinite or exponential.
 
 Query cost scales differently along two axes: **data complexity** holds the query fixed as the graph grows, whereas **combined complexity** lets both the query and the graph grow together.
 
-Evaluating a fixed BGP join has polynomial data complexity in the graph size. Combined complexity is NP-complete for conjunctive BGPs and PSPACE-complete when `OPTIONAL` blocks nest deeply, meaning worst-case runtime can grow exponentially with query size. Query planners avoid blowups by running selective patterns first and grouping star joins on shared subjects.
+Evaluating a fixed BGP join has polynomial data complexity in the graph size. Combined complexity is $\text{NP}$-complete for conjunctive BGPs and $\text{PSPACE}$-complete when `OPTIONAL` blocks nest deeply, meaning worst-case runtime can grow exponentially with query size. Query planners avoid blowups by running selective patterns first and grouping star joins on shared subjects.
 
 ## Named graphs and RDF 1.2 annotations
 
@@ -191,7 +191,7 @@ Every SPARQL query runs against an **RDF dataset** containing one active default
 
 Even after merging `ops:telemetry-feed` into the active default graph, `ops:dependsOn+` still misses `ops:refund-worker` because SPARQL treats `owl:sameAs` as an ordinary predicate.
 
-Under W3C [SPARQL 1.1 Entailment Regimes](https://www.w3.org/TR/sparql11-entailment/#PropertyPathsLimitations), arbitrary-length property paths run directly on the active graph, so crossing aliases needs either path alternation or a materialized OWL closure (precomputed implied facts, covered in [Chapter 5](reasoning-and-proofs.md)).
+Under W3C [SPARQL 1.1 Entailment Regimes](https://www.w3.org/TR/sparql11-entailment/#PropertyPathsLimitations), arbitrary-length property paths run directly on the active graph, so crossing aliases needs either path alternation or a materialized OWL closure (precomputed implied facts, covered in [Chapter 6](reasoning-and-proofs.md)).
 
 ### Querying named graphs
 
@@ -340,7 +340,7 @@ Cost-based SPARQL planners apply several optimizations automatically:
 
 Some query shapes create work that join reordering cannot remove:
 
-- **Disconnected Cartesian products:** two patterns sharing no variable multiply their row counts (`|A| × |B|`), often caused by a misspelled variable name.
+- **Disconnected Cartesian products:** two patterns sharing no variable multiply their row counts ($|A| \times |B|$), often caused by a misspelled variable name.
 - **Leading-wildcard regular expressions:** patterns such as `REGEX(?label, ".*vault")` defeat prefix scans and inspect every candidate literal.
 - **Deep `OPTIONAL` chains:** stacking optional blocks over multi-valued predicates multiplies rows and blocks reordering because left outer joins are non-associative (reordering them can change which rows keep unbound variables).
 - **Fully open transitive closures:** unbounded paths like `?x :p* ?y` with both endpoints free can enumerate quadratic pairs (up to every pair of nodes in a dense component).

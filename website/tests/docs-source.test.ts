@@ -13,7 +13,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { DOC_PAGES, routeOf, type DocPage } from "../src/lib/docs-manifest.ts";
 import { docsLoader } from "../src/lib/docs-loader.ts";
 import { docsPages } from "../src/lib/docs-markdown.ts";
-import { createDocsSite, DOCS_DIR, docsSite, isRawMarkdownFilenameLabel, PublicationBoundaryError, SITE, workloadLinks } from "../src/lib/docs-source.ts";
+import { createDocsSite, DOCS_DIR, docsSite, escapeCurrencyDollars, isRawMarkdownFilenameLabel, PublicationBoundaryError, SITE, workloadLinks } from "../src/lib/docs-source.ts";
 
 const CANARY = "PRIVATE-CANARY-7f3a";
 const roots: string[] = [];
@@ -569,5 +569,30 @@ describe("check-dist", () => {
     const run = spawnSync(process.execPath, [script, path.join(repoRoot, "dist")], { encoding: "utf8" });
     assert.equal(run.status, 1);
     assert.match(run.stderr, /\/guide\/index\.md:5: image https:\/\/github\.com\/o\/r\/blob\/main\/docs\/images\/graph\.png serves GitHub's HTML viewer/);
+  });
+});
+
+describe("escapeCurrencyDollars", () => {
+  test("escapes USD currency amounts while preserving inline and display TeX math and code", () => {
+    const input = [
+      "Cost was $0.0032/correct and $51.72 under a $45 cap (table cell: **$0.31**).",
+      "Inline math: $\\mathcal{I} = (\\Delta^{\\mathcal{I}}, \\cdot^{\\mathcal{I}})$ and $2^k$ branches.",
+      "Code span: `echo $51.72` stays untouched.",
+      "```sh",
+      "echo $51.72",
+      "```",
+      "$$",
+      "\\mathcal{K} \\models \\alpha",
+      "$$",
+    ].join("\n");
+    const escaped = escapeCurrencyDollars(input);
+    assert.ok(escaped.includes("\\$0.0032/correct"));
+    assert.ok(escaped.includes("\\$51.72 under a \\$45 cap"));
+    assert.ok(escaped.includes("**\\$0.31**"));
+    assert.ok(escaped.includes("$\\mathcal{I} = (\\Delta^{\\mathcal{I}}, \\cdot^{\\mathcal{I}})$"));
+    assert.ok(escaped.includes("$2^k$"));
+    assert.ok(escaped.includes("`echo $51.72`"));
+    assert.ok(escaped.includes("```sh\necho $51.72\n```"));
+    assert.ok(escaped.includes("$$\n\\mathcal{K} \\models \\alpha\n$$"));
   });
 });

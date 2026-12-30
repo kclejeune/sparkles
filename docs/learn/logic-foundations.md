@@ -1,0 +1,191 @@
+---
+description: Learn the formal logic behind RDF and OWL 2, covering model theory, interpretations, entailment vs. derivation, soundness, completeness, satisfiability, monotonicity, Description Logic syntax, and complexity regimes.
+---
+
+# 5. Logic foundations
+
+Engineers who write their first OWL 2 ontology often hit three surprises in quick succession. Omitting a required `ops:runbook` triple raises no error, asserting one conflicting `ops:AutoDeployEligible` tag causes every logical check to collapse, and adding a handful of disjunctions and counting rules slows classification from milliseconds to a timeout.
+
+Formal logic explains all three behaviors from first principles. Separating **syntax** (the triples written in a file) from **semantics** (the mathematical worlds in which those triples hold true) fixes what a **reasoner** (software that computes implied facts, class hierarchies, and contradictions from data and ontology rules) is allowed to conclude, why open-world ontologies tolerate missing data, and why certain combinations of axioms cross into intractable search.
+
+## Syntax, interpretations, and models
+
+An ontology or RDF graph begins as **syntax**: finite strings of axioms and triples stored in a knowledge base $\mathcal{K}$. As raw text, symbols such as `ops:PiiStore`, `ops:dependsOn`, and `ops:ledger-db` carry no built-in meaning.
+
+In [Description Logic](https://arxiv.org/abs/1201.4089) (the formal logic underlying [OWL 2](https://www.w3.org/TR/owl2-primer/)), a knowledge base $\mathcal{K}$ groups its axioms into three conceptual parts, even when all three live together as RDF triples:
+
+- **TBox (Terminological Box):** schema-level axioms defining classes and how categories relate, such as declaring every `ops:PiiStore` to be an `ops:SensitiveStore`.
+- **RBox (Role Box):** schema-level axioms about properties (called *roles*), such as declaring `ops:dependsOn` transitive or composing a property chain. Many introductions fold the RBox into the TBox.
+- **ABox (Assertional Box):** instance-level facts asserting which concrete individuals belong to which classes or link to one another, such as `ops:ledger-db a ops:PiiStore`.
+
+**Semantics** assigns precise meaning to those symbols through a mathematical **interpretation** $\mathcal{I} = (\Delta^{\mathcal{I}}, \cdot^{\mathcal{I}})$, defined in [W3C OWL 2 Direct Semantics](https://www.w3.org/TR/owl2-direct-semantics/). An interpretation pairs a **non-empty domain** of individual elements $\Delta^{\mathcal{I}}$ (kept disjoint from a separate datatype domain $\Delta_{\mathcal{D}}$ for literals) with an interpretation function $\cdot^{\mathcal{I}}$ that maps every symbol to a set, relation, or element:
+
+$$
+C^{\mathcal{I}} \subseteq \Delta^{\mathcal{I}}, \qquad
+P^{\mathcal{I}} \subseteq \Delta^{\mathcal{I}} \times \Delta^{\mathcal{I}}, \qquad
+a^{\mathcal{I}} \in \Delta^{\mathcal{I}}
+$$
+
+- **Classes:** each named class $C$ maps to a subset $C^{\mathcal{I}} \subseteq \Delta^{\mathcal{I}}$, with the universal class `owl:Thing` fixed to $\top^{\mathcal{I}} = \Delta^{\mathcal{I}}$ and the empty class `owl:Nothing` fixed to $\bot^{\mathcal{I}} = \emptyset$.
+- **Properties:** each object property $P$ maps to a binary relation $P^{\mathcal{I}} \subseteq \Delta^{\mathcal{I}} \times \Delta^{\mathcal{I}}$ of ordered pairs, while each datatype property maps into $\Delta^{\mathcal{I}} \times \Delta_{\mathcal{D}}$.
+- **Individuals:** each named individual $a$ maps to a domain element $a^{\mathcal{I}} \in \Delta^{\mathcal{I}}$. Under No-UNA, two distinct IRIs may map to the same element ($a^{\mathcal{I}} = b^{\mathcal{I}}$).
+
+[W3C RDF 1.2 Semantics](https://www.w3.org/TR/rdf12-semantics/) follows the same structure over a non-empty universe of resources, mapping IRIs to resources and predicates to binary relation extensions.
+
+An interpretation $\mathcal{I}$ **satisfies** an axiom $\alpha$, written $\mathcal{I} \models \alpha$ (read "$\mathcal{I}$ models $\alpha$"), when its sets and relations obey the axiom's condition:
+
+- A subclass axiom $C \sqsubseteq D$ holds in $\mathcal{I}$ when $C^{\mathcal{I}} \subseteq D^{\mathcal{I}}$.
+- A class assertion $C(a)$ (`a rdf:type C`) holds in $\mathcal{I}$ when $a^{\mathcal{I}} \in C^{\mathcal{I}}$.
+- A property assertion $P(a, b)$ (`a P b`) holds in $\mathcal{I}$ when $(a^{\mathcal{I}}, b^{\mathcal{I}}) \in P^{\mathcal{I}}$.
+
+An interpretation that satisfies every axiom in $\mathcal{K}$ simultaneously is a **model** of $\mathcal{K}$, written $\mathcal{I} \models \mathcal{K}$.
+
+Consider a minimal knowledge base $\mathcal{K}$ drawn from `ops-catalog.trig` with two statements: `ops:PiiStore rdfs:subClassOf ops:SensitiveStore` and `ops:ledger-db a ops:PiiStore`. Three candidate interpretations show how satisfaction separates models from non-models:
+
+- **Model $\mathcal{I}_1$:** sets $\text{ledger-db}^{\mathcal{I}_1} = d_1$, $\text{PiiStore}^{\mathcal{I}_1} = \{d_1\}$, and $\text{SensitiveStore}^{\mathcal{I}_1} = \{d_1\}$. Both axioms hold.
+- **Model $\mathcal{I}_2$:** keeps those assignments and adds an extra element $d_2$ so $\text{SensitiveStore}^{\mathcal{I}_2} = \{d_1, d_2\}$. Both axioms still hold.
+- **Non-model $\mathcal{I}_3$:** sets $\text{ledger-db}^{\mathcal{I}_3} = d_1$, $\text{PiiStore}^{\mathcal{I}_3} = \{d_1\}$, and $\text{SensitiveStore}^{\mathcal{I}_3} = \emptyset$. This violates the subclass inclusion $\text{PiiStore}^{\mathcal{I}_3} \subseteq \text{SensitiveStore}^{\mathcal{I}_3}$.
+
+![Two-panel diagram showing interpretations I1, I2, and I3 of K beside concentric interpretation sets illustrating entailment, monotonic model shrinking, and zero-model inconsistency](../images/learn-model-entailment.svg)
+
+## Entailment vs. derivation
+
+Model theory separates mathematical consequence from mechanical computation using two distinct turnstile symbols:
+
+- **Entailment ($\mathcal{K} \models \alpha$):** semantic consequence. Knowledge base $\mathcal{K}$ entails $\alpha$ when $\alpha$ holds in **every** model of $\mathcal{K}$ (every interpretation $\mathcal{I}$ with $\mathcal{I} \models \mathcal{K}$ also satisfies $\mathcal{I} \models \alpha$). In the two-axiom example above, every model of $\mathcal{K}$ forces $\text{ledger-db}^{\mathcal{I}} \in \text{PiiStore}^{\mathcal{I}} \subseteq \text{SensitiveStore}^{\mathcal{I}}$, so $\mathcal{K} \models \text{SensitiveStore}(\text{ledger-db})$.
+- **Derivation ($\mathcal{K} \vdash \alpha$, read "$\mathcal{K}$ derives $\alpha$"):** syntactic output. A reasoner derives $\alpha$ from $\mathcal{K}$ when a finite sequence of inference rules or search steps produces $\alpha$ from the written axioms of $\mathcal{K}$.
+
+Entailment quantifies over all possible interpretations (often infinitely many), independent of any algorithm. Derivation executes a concrete finite procedure that emits an inspectable proof.
+
+This definition explains both open-world principles from [Chapter 4](vocabularies-and-ontologies.md) directly:
+
+- **Open-World Assumption (OWA):** because `ops-catalog.trig` omits any `ops:runbook` triple for `ops:refund-worker`, $\mathcal{K}$ admits models where $\text{refund-worker}^{\mathcal{I}}$ has an outgoing `ops:runbook` pair and models where it has none. Neither presence nor absence holds in every model, so $\mathcal{K}$ entails neither statement.
+- **No Unique-Name Assumption (No-UNA):** before `ops:telemetry-feed` enters the graph, $\mathcal{K}$ admits models where $\text{payments-gateway}^{\mathcal{I}} = \text{billing-api}^{\mathcal{I}}$ and models where they map to distinct elements. Asserting `owl:sameAs` eliminates all models where they differ; asserting `owl:differentFrom` eliminates all models where they coincide.
+
+> **Check your intuition:** The operations catalog $\mathcal{K}$ contains `ops:refund-worker a ops:Service` and no `ops:runbook` triple for `ops:refund-worker`. Does $\mathcal{K}$ entail that `ops:refund-worker` has no runbook?
+
+<details>
+<summary>Reveal answer</summary>
+
+No. Entailment ($\mathcal{K} \models \alpha$) requires $\alpha$ to hold in every model of $\mathcal{K}$. Because $\mathcal{K}$ admits at least one model $\mathcal{I}_1$ where `ops:refund-worker` links to a runbook and another model $\mathcal{I}_2$ where it does not, neither having a runbook nor lacking one holds in all models.
+
+</details>
+
+## Satisfiability, consistency, and monotonicity
+
+Counting how many models satisfy an ontology defines two health checks and governs what happens as new triples arrive.
+
+### Satisfiability and consistency
+
+Ontology diagnostics separate a broken class definition from a broken dataset:
+
+- **Class satisfiability:** a class $C$ is **satisfiable** under $\mathcal{K}$ when at least one model $\mathcal{I}$ of $\mathcal{K}$ puts an element inside it ($C^{\mathcal{I}} \neq \emptyset$). When $C^{\mathcal{I}} = \emptyset$ in every model, $C$ is **unsatisfiable** ($C \equiv \bot$, equivalent to `owl:Nothing`). An unsatisfiable class signals a bug in the TBox yet leaves $\mathcal{K}$ consistent as long as no assertion or axiom (such as $\top \sqsubseteq \exists R.C$) forces an instance into $C$.
+- **Consistency and logical explosion:** a knowledge base $\mathcal{K}$ is **consistent** when at least one model satisfies all its axioms simultaneously, and **inconsistent** when zero models exist. With zero models, the universal quantifier "in every model of $\mathcal{K}$" holds vacuously, so $\mathcal{K} \models \alpha$ becomes true for **every** statement $\alpha$. That collapse is called **logical explosion** (*ex falso quodlibet*).
+
+For example, defining a class as a subclass of both disjoint classes `ops:AutoDeployEligible` and `ops:RequiresHumanApproval` makes that class unsatisfiable while keeping $\mathcal{K}$ consistent if no service is tagged with it. Once the reasoner derives `ops:refund-worker a ops:RequiresHumanApproval`, asserting `ops:refund-worker a ops:AutoDeployEligible` eliminates every remaining model and renders $\mathcal{K}$ inconsistent.
+
+> **Check your intuition:** A TBox declares `ops:AutoDeployEligible` and `ops:RequiresHumanApproval` disjoint, and defines a new class `ops:FastTrackSensitiveService` as a subclass of both. The ABox contains zero instances of `ops:FastTrackSensitiveService`. Is the knowledge base consistent or inconsistent?
+
+<details>
+<summary>Reveal answer</summary>
+
+Consistent, though `ops:FastTrackSensitiveService` is unsatisfiable ($\equiv \bot$). Models still exist by assigning $\text{FastTrackSensitiveService}^{\mathcal{I}} = \emptyset$. The knowledge base turns inconsistent only if an assertion (or another axiom) forces at least one individual into that empty class.
+
+</details>
+
+### Monotonicity vs. non-monotonicity
+
+An entailment relation is **monotonic** when adding new facts or axioms never invalidates or retracts a previously entailed conclusion:
+
+$$
+\mathcal{K} \models \alpha \quad \text{and} \quad \mathcal{K} \subseteq \mathcal{K}' \implies \mathcal{K}' \models \alpha
+$$
+
+Every model of the enlarged knowledge base $\mathcal{K}'$ also satisfies the smaller $\mathcal{K}$, so adding axioms only shrinks the set of models. Shrinking the model set can create new entailments or drop the count to zero (inconsistency), and can never introduce a counter-model to an earlier consequence.
+
+Open-world RDFS and OWL 2 entailment are strictly monotonic, which lets independent teams merge graphs without invalidating existing proofs.
+
+Closed-world checks are **non-monotonic** because adding one triple can reverse a prior result. In SHACL and ShEx ([Chapter 7](validation-and-shapes.md)), adding a missing `ops:runbook` triple on `ops:refund-worker` flips a validation violation into a pass.
+
+SQL `NOT EXISTS`, SPARQL `FILTER NOT EXISTS`, and SPARQL `MINUS` are also non-monotonic (while differing on disjoint variables, as [Chapter 3](sparql.md) explains).
+
+## Soundness, completeness, and decidability
+
+Reasoning algorithms are judged against model-theoretic entailment by three guarantees:
+
+- **Soundness ($\mathcal{K} \vdash \alpha \implies \mathcal{K} \models \alpha$):** every conclusion the reasoner derives holds in all valid models, meaning zero false positives. Production reasoners treat soundness as mandatory.
+- **Completeness ($\mathcal{K} \models \alpha \implies \mathcal{K} \vdash \alpha$):** every conclusion logically entailed by $\mathcal{K}$ can be derived by the reasoner, meaning zero missed truths. Rule engines encountering outside-profile axioms, or bounded classifiers hitting a time, width, or memory cap, preserve soundness while sacrificing completeness for predictable latency.
+- **Decidability:** an algorithm is guaranteed to halt in finite time with the correct yes or no answer on every finite valid input.
+
+To prevent silent mistakes, reasoners expose outside-profile warnings and completeness flags so callers never treat an incomplete run as proof of non-entailment or consistency.
+
+Unrestricted First-Order Logic and OWL 2 Full ([W3C OWL 2 RDF-Based Semantics](https://www.w3.org/TR/owl2-rdf-based-semantics/)) are **undecidable**: no single algorithm can answer every entailment query in finite time. OWL 2 DL stays decidable by restricting axioms to the Description Logic $\mathcal{SROIQ}(\mathcal{D})$ ([Horrocks, Kutz, and Sattler, 2006](https://www.cs.ox.ac.uk/ian.horrocks/Publications/download/2006/HoKS06a.pdf)), where each letter names a logical feature (such as inverses, property chains, and qualified counting) and $(\mathcal{D})$ adds concrete datatypes.
+
+OWL 2 DL enforces two global structural constraints to preserve decidability:
+
+- **Regularity on property chains:** orders properties to forbid cyclic non-regular chain recursion.
+- **Simple-role restrictions:** forbids transitive properties and property-chain superproperties inside cardinality, functional, inverse-functional, self, irreflexive, asymmetric, and property-disjointness axioms (a property inside a chain's body may still be simple).
+
+## Description Logic syntax and constructors
+
+[A Description Logic Primer](https://arxiv.org/abs/1201.4089) introduces a compact mathematical notation for OWL 2 axioms. Reading this shorthand makes ontology specifications, reasoner logs, and profile rules much easier to follow.
+
+On the operations dataset from [Chapter 4](vocabularies-and-ontologies.md), the core policy axioms read directly in Description Logic notation:
+
+- **Class inclusion:** $\text{PiiStore} \sqsubseteq \text{SensitiveStore}$ states that every PII store is a sensitive store.
+- **Existential approval rule:** $\exists \text{dependsOn}.\text{SensitiveStore} \sqsubseteq \text{RequiresHumanApproval}$ classifies any component with at least one sensitive dependency.
+- **Disjointness:** $\text{AutoDeployEligible} \sqcap \text{RequiresHumanApproval} \sqsubseteq \bot$ forbids any individual from belonging to both classes.
+- **Property chain (RBox):** $\text{dependsOn} \circ \text{affectedBy} \sqsubseteq \text{impactedBy}$ composes two predicates into one incident-impact relation.
+
+Every Description Logic constructor maps to an OWL 2 keyword and a set-theoretic interpretation rule over $\mathcal{I} = (\Delta^{\mathcal{I}}, \cdot^{\mathcal{I}})$:
+
+| Construct | DL syntax | OWL 2 keyword | Interpretation semantics |
+|---|---|---|---|
+| Top / bottom | $\top$, $\bot$ | `owl:Thing`, `owl:Nothing` | $\Delta^{\mathcal{I}}$, $\emptyset$ |
+| Subclass | $C \sqsubseteq D$ | `rdfs:subClassOf` | $C^{\mathcal{I}} \subseteq D^{\mathcal{I}}$ |
+| Equivalence | $C \equiv D$ | `owl:equivalentClass` | $C^{\mathcal{I}} = D^{\mathcal{I}}$ |
+| Intersection | $C \sqcap D$ | `owl:intersectionOf` | $C^{\mathcal{I}} \cap D^{\mathcal{I}}$ |
+| Union | $C \sqcup D$ | `owl:unionOf` | $C^{\mathcal{I}} \cup D^{\mathcal{I}}$ |
+| Complement | $\neg C$ | `owl:complementOf` | $\Delta^{\mathcal{I}} \setminus C^{\mathcal{I}}$ |
+| Existential | $\exists R.C$ | `owl:someValuesFrom` | $\{x \mid \exists y.\,(x,y) \in R^{\mathcal{I}} \land y \in C^{\mathcal{I}}\}$ |
+| Universal | $\forall R.C$ | `owl:allValuesFrom` | $\{x \mid \forall y.\,(x,y) \in R^{\mathcal{I}} \implies y \in C^{\mathcal{I}}\}$ |
+| Cardinality | ${\ge}\,n\,R.C$, ${\le}\,n\,R.C$ | `owl:minQualifiedCardinality`, `owl:maxQualifiedCardinality` | $\{x \mid \#\{y \in C^{\mathcal{I}} \mid (x,y) \in R^{\mathcal{I}}\} \ge n \text{ or } \le n\}$ |
+| Inverse role | $R^-$ | `owl:inverseOf` | $\{(y,x) \mid (x,y) \in R^{\mathcal{I}}\}$ |
+| Role chain | $R \circ S \sqsubseteq T$ | `owl:propertyChainAxiom` | $R^{\mathcal{I}} \circ S^{\mathcal{I}} \subseteq T^{\mathcal{I}}$ |
+
+## Reasoning tasks and complexity regimes
+
+Description Logic reasoners solve five core tasks over a knowledge base $\mathcal{K}$:
+
+- **Consistency checking:** decides whether $\mathcal{K}$ has at least one model satisfying every TBox, RBox, and ABox axiom simultaneously.
+- **Satisfiability checking:** tests whether a named class $C$ can contain at least one element in some model ($C^{\mathcal{I}} \neq \emptyset$).
+- **Classification (TBox entailment):** computes the full inferred subsumption hierarchy ($C \sqsubseteq D$) and equivalence classes ($C \equiv D$) across all named classes, even when the ABox is empty.
+- **Realization (ABox entailment):** computes the classes to which each individual belongs and answers queries over asserted plus inferred triples.
+- **Justification and proof extraction:** isolates a **minimal justification** (an inclusion-minimal subset of asserted axioms that still entails a conclusion or contradiction, where removing any single axiom breaks the entailment) or emits a step-by-step derivation tree.
+
+Computational complexity in knowledge representation is measured along two axes:
+
+- **Data complexity:** holds the TBox ontology and query fixed and measures cost as the ABox grows to millions of triples.
+- **Combined complexity:** measures cost as both the TBox axioms and the ABox grow together.
+
+RDFS, the three [W3C OWL 2 profiles](https://www.w3.org/TR/owl2-profiles/), and full OWL 2 DL fall into four complexity regimes:
+
+- **$\text{AC}^0$ data complexity (OWL 2 QL):** for a fixed query and TBox, answering conjunctive queries runs in constant-depth, polynomial-size Boolean circuits as the ABox grows. A reasoner rewrites the query into a finite union of non-recursive queries evaluated directly over asserted triples without materialization.
+- **$\text{PTIME}$ data complexity (RDFS and OWL 2 RL):** forward-chaining Datalog rules (declarative `if-then` rules applied repeatedly until no new triples appear, called a **fixpoint**) derive new triples strictly among individuals already named in the ABox. Because rules never invent fresh anonymous individuals, the derivable triples are polynomially bounded by ABox size.
+- **$\text{PTIME}$ combined complexity (OWL 2 EL):** deterministic **Horn completion rules** (inference rules with no `OR` branching on the right-hand side) propagate subsumptions and existential links monotonically over a polynomial number of class pairs.
+- **$\text{N2ExpTime}$-complete combined complexity (full OWL 2 DL, $\mathcal{SROIQ}(\mathcal{D})$):** deciding consistency, class satisfiability, and class subsumption reaches non-deterministic doubly exponential time because three expressive constructs interact combinatorially:
+  1. **Disjunction ($A \sqcup B$) and negation ($\neg A$) force case-splitting:** when an individual belongs to $A \sqcup B$, a **tableaux** reasoner (a search algorithm that builds a candidate model step by step from the axioms, branching on `OR` choices and backtracking on contradictions) must test separate candidate worlds. Stacking $k$ independent disjunctions spawns up to $2^k$ branches.
+  2. **Interacting existential ($\exists$), universal ($\forall$), and inverse ($R^-$) chains build unbounded models:** if every service depends on a component whose inverse parent must depend on another service, tableaux expansion creates an infinite chain of anonymous nodes unless **blocking** rules detect repeating label patterns to stop.
+  3. **Qualified cardinality (${\ge}\,n\,R.C$, ${\le}\,n\,R.C$) and nominals (`owl:oneOf`) add combinatorial counting:** enforcing exact counts of distinct elements under No-UNA forces guessing which targets merge via `owl:sameAs` and which stay separate via `owl:differentFrom`.
+
+Because $\text{N2ExpTime}$ is intractable on adversarial inputs, W3C standardized three tractable OWL 2 profiles (EL, QL, and RL) beside RDFS and full OWL 2 DL. Each profile drops the exact constructs that trigger intractability for its target workload.
+
+![Expressivity lattice showing RDFS branching into OWL 2 QL, RL, and EL before converging into OWL 2 DL below the decidability ceiling of OWL 2 Full](../images/learn-owl-complexity-lattice.svg)
+
+These foundations resolve all three surprises from the opening operations catalog. Missing `ops:runbook` triples raise no contradiction because models exist both with and without them under OWA. Tagging `ops:refund-worker` as `ops:AutoDeployEligible` beside `ops:RequiresHumanApproval` eliminates every model and triggers logical explosion. Keeping operational policies inside tractable Horn or rule fragments avoids exponential tableaux branching.
+
+## In Sparkles
+
+Sparkles enforces soundness across its rule engine and native Rust OWL 2 classifier, surfacing outside-profile warnings and completeness flags (`complete` and `completeForTaken`) whenever an axiom falls outside the selected profile or a bounded DL run hits a resource limit. Pass `--strict` to `graph reason classify` when incomplete runs must fail closed instead of returning partial taxonomies. See [Reasoning and rules](../features/reasoning-and-rules.md) and [OWL 2 classification](../features/owl-classification.md).
+
+Continue to [Chapter 6: Inference, profiles, and proofs](reasoning-and-proofs.md) to see how RDFS, OWL 2 EL, QL, RL, and DL reasoners execute these logic foundations on real ontologies and datasets, how modern classifiers beat worst-case complexity, and how derivation trees and minimal justifications audit every conclusion.

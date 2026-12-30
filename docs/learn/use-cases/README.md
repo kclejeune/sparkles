@@ -2,7 +2,7 @@
 description: Five worked knowledge-graph blueprints tying RDF 1.2, SPARQL, OWL 2 reasoning, SHACL validation, and versioned snapshots together.
 ---
 
-# 8. Applied use cases
+# 9. Applied use cases
 
 These five domain architectures combine RDF 1.2 provenance, SPARQL, OWL 2 reasoning, SHACL validation, and ontology alignment for workloads where schema drift, multi-hop paths, or auditability break flat tables and chunk-only vector stores.
 

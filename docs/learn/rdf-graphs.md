@@ -50,7 +50,7 @@ Engineering teams frequently use the terms *graph database*, *ontology*, and *kn
 | Ontology | Formal, reusable, machine-readable model of a domain. | Defines classes, properties, and optional logical axioms (such as OWL disjointness) independently of any single dataset. |
 | Knowledge graph | Graph of real-world facts linking entities and relationships across sources. | Holds instances, relationships, and optional provenance or schema terms; often paired with ontologies and hosted in a graph database. |
 
-A knowledge graph does not require a formal ontology or a dedicated graph database, though production systems often combine all three. A **graph database** stores triples and runs queries, **ontologies** define shared meaning, and a **knowledge graph** holds domain facts. When a reasoner is enabled, queries read asserted and inferred edges together.
+A knowledge graph does not require a formal ontology or a dedicated graph database, though production systems often combine all three. A **graph database** stores triples and runs queries, **ontologies** define shared meaning, and a **knowledge graph** holds domain facts. When a **reasoner** (software that computes implied facts, class hierarchies, and contradictions from data and ontology rules) is enabled, queries read asserted and inferred edges together.
 
 In the operations catalog, the triples linking checkout, billing API, and the customer ledger form a knowledge graph. Paired with an ontology and a reasoner inside a graph database, they derive policy classifications. For a full survey of knowledge graph models, reasoning, and architectures, see [Hogan et al., *Knowledge Graphs*](https://arxiv.org/abs/2003.02320).
 
@@ -99,7 +99,7 @@ Yes. An RDF graph is a set of triples, and those two literals are distinct RDF t
 
 A **blank node** is an unnamed node scoped to an RDF dataset. A single blank node can appear across multiple graphs within the same dataset, though it has no global identity outside that dataset. Engineers arriving from SQL often mistake a blank node for an auto-increment primary key, which leads to broken data designs.
 
-In [RDF 1.2 Semantics](https://www.w3.org/TR/rdf12-semantics/), a blank node is an **existentially quantified variable** (`∃x`): writing a blank node asserts "there exists some entity with these properties" without assigning it a global name. Consider a recurring maintenance window attached to the checkout service:
+In [RDF 1.2 Semantics](https://www.w3.org/TR/rdf12-semantics/), a blank node is an **existentially quantified variable** ($\exists x$): writing a blank node asserts "there exists some entity with these properties" without assigning it a global name. Consider a recurring maintenance window attached to the checkout service:
 
 ```turtle
 PREFIX ops: <https://ops.example/>
@@ -208,7 +208,7 @@ flowchart TD
 
 **[TriG](https://www.w3.org/TR/rdf12-trig/)** extends Turtle with `GRAPH` blocks so one file populates both the default graph and named graphs.
 
-The operations dataset (`ops-catalog.trig`) below is the running example for Chapters 1 through 6:
+The operations dataset (`ops-catalog.trig`) below is the running example for Chapters 1 through 7:
 
 - **Default graph:** records four services (checkout, billing API, refund worker, and status page) with owners, service-level objective (SLO) targets, and runbooks, plus a customer ledger PII store and a session cache. `ops:refund-worker` depends on `ops:payments-gateway` and intentionally omits a runbook.
 - **Named graph (`ops:telemetry-feed`):** equates `ops:payments-gateway` to `ops:billing-api` as two names for the same service using OWL's `owl:sameAs` ([Chapter 4](vocabularies-and-ontologies.md)) and records an incident affecting the billing API.
@@ -291,7 +291,7 @@ Together, these primitives build the base operations dataset (`ops-catalog.trig`
 
 ## In Sparkles
 
-Sparkles stores RDF 1.2 quads in compressed sorted permutation indexes and parses Turtle, TriG, N-Triples, N-Quads, RDF/XML, and JSON-LD directly. Load `ops-catalog.trig` into a local store directory to run the examples across Chapters 1 through 6:
+Sparkles stores RDF 1.2 quads in compressed sorted permutation indexes and parses Turtle, TriG, N-Triples, N-Quads, RDF/XML, and JSON-LD directly. Load `ops-catalog.trig` into a local store directory to run the examples across Chapters 1 through 7:
 
 ```sh
 sparkles load --create --store ./ops-book ops-catalog.trig
