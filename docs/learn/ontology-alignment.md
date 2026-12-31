@@ -8,12 +8,12 @@ Domain ontologies authored independently rarely share class hierarchies or model
 
 **Ontology alignment** connects overlapping vocabularies without breaking entailments or introducing unsatisfiable classes. Safe alignment grounds domain classes beneath a shared upper ontology, selects the weakest sufficient mapping relation, imports logically preserving locality modules instead of full upstream files, isolates clashes with minimal justifications, and governs persistent identifiers across versions.
 
-The worked examples below align four software supply-chain and vulnerability vocabularies (grounded in [SPDX 3.0](https://spdx.dev/), [CycloneDX](https://cyclonedx.org/), and [OSV](https://osv.dev/) / [NVD](https://nvd.nist.gov/) concepts) that illustrate these clashes:
+The worked examples below align four teaching vocabularies modeled after [SPDX 3.0.1](https://spdx.dev/), [CycloneDX](https://cyclonedx.org/) VEX, and [OSV](https://osv.dev/) / [NVD](https://nvd.nist.gov/) concepts. Classes such as `cdx:Disclosure`, `spdx:VulnerablePackage`, and `osv:CriticalComponent` are illustrative local teaching extensions under `example.org` and are not official normative classes in SPDX 3.0.1, CycloneDX VEX, or OSV:
 
 - **Supply-chain ontology (`sbom:`, `https://example.org/sbom#`):** carried forward from the earlier guides, where `sbom:ReleaseArtifact` denotes a built software package and `sbom:Disclosure` denotes a coordinated vulnerability disclosure process unfolding over time.
-- **CycloneDX VEX vocabulary (`cdx:`, `https://example.org/cyclonedx#`):** models structured vulnerability disclosure and exploitability documents (`cdx:Disclosure`, a VEX advisory document published by a vendor) and compliance auditor roles.
-- **SPDX 3.0 vocabulary (`spdx:`, `https://example.org/spdx#`):** models software packages (`spdx:SoftwarePackage`), build metadata, and regulated vulnerability tiers (`spdx:VulnerablePackage`).
-- **NVD / OSV advisory vocabulary (`osv:`, `https://example.org/osv#`):** models external vulnerability records, affected component severities (`osv:CriticalComponent`), and maintainer records.
+- **Illustrative CycloneDX VEX vocabulary (`cdx:`, `https://example.org/cyclonedx#`):** defines local teaching classes for structured VEX advisory documents (`cdx:Disclosure`, an illustrative extension outside the normative CycloneDX VEX schema) and compliance auditor roles.
+- **Illustrative SPDX 3.0.1 vocabulary (`spdx:`, `https://example.org/spdx#`):** defines local teaching classes for software packages (`spdx:SoftwarePackage`), build metadata, and regulated vulnerability tiers (`spdx:VulnerablePackage`, an illustrative extension outside normative SPDX 3.0.1).
+- **Illustrative NVD / OSV advisory vocabulary (`osv:`, `https://example.org/osv#`):** defines local teaching classes for external vulnerability records, affected component severities (`osv:CriticalComponent`, an illustrative extension outside the normative OSV schema), and maintainer records.
 
 ## Ontology collisions
 
@@ -63,7 +63,7 @@ Even without explicit disjointness, careless `owl:sameAs` links trigger cascadin
 
 Property reuse can trigger collisions without any equivalence axiom at all. In RDFS and OWL, multiple domain or range declarations on the same property intersect instead of taking a union, inferring membership in every declared class.
 
-Suppose both vocabularies reuse one review property (`sbom:reviewedBy`): the supply-chain ontology declares it from operational processes to incident response teams, CycloneDX declares it from documents to compliance auditors, and an assertion links disclosure `sbom:disc-4102` to `sbom:team-secops`:
+Suppose both vocabularies reuse one review property (`sbom:reviewedBy`): the supply-chain ontology declares it from operational processes to incident response teams, CycloneDX declares it from documents to compliance auditors, and an assertion links disclosure `sbom:disc-4102` to `sbom:secops-team`:
 
 ```turtle
 PREFIX sbom: <https://example.org/sbom#>
@@ -75,10 +75,10 @@ sbom:reviewedBy rdfs:domain sbom:OperationalProcess ;
 sbom:reviewedBy rdfs:domain sbom:Document ;
                 rdfs:range cdx:ComplianceAuditor .
 
-sbom:disc-4102 sbom:reviewedBy sbom:team-secops .
+sbom:disc-4102 sbom:reviewedBy sbom:secops-team .
 ```
 
-Asserting that single triple infers `sbom:disc-4102` as both an operational process and a document, while inferring `sbom:team-secops` as both an incident response team and a compliance auditor. RDFS alone derives those intersecting types silently; once paired with the earlier OWL disjointness axiom between `sbom:OperationalProcess` and `sbom:Document`, an OWL classifier marks the merged graph inconsistent immediately.
+Asserting that single triple infers `sbom:disc-4102` as both an operational process and a document, while inferring `sbom:secops-team` as both an incident response team and a compliance auditor. RDFS alone derives those intersecting types silently; once paired with the earlier OWL disjointness axiom between `sbom:OperationalProcess` and `sbom:Document`, an OWL classifier marks the merged graph inconsistent immediately.
 
 ## Upper ontologies and BFO
 
@@ -102,11 +102,11 @@ BFO subdivides continuants and occurrents into disjoint branches separating bear
 | BFO branch | BFO IRI | Category | Supply-chain alignment |
 |---|---|---|---|
 | Independent continuant | `BFO_0000004` | Bearer existing on its own, including material entity (`BFO_0000040`). | Build runner host, hardware security module, deployed server. |
-| Specifically dependent continuant | `BFO_0000020` | Inheres in one specific bearer. | Quality (`BFO_0000019`), role (`BFO_0000023`), disposition (`BFO_0000016`). |
+| Specifically dependent continuant | `BFO_0000020` | Inheres in one or more specific independent continuants, including relational qualities with multiple bearers. | Quality (`BFO_0000019`), role (`BFO_0000023`), disposition (`BFO_0000016`). |
 | Generically dependent continuant | `BFO_0000031` | Copyable information artifact. | Advisory document (`cdx:Disclosure`), SBOM manifest, software package artifact. |
 | Process | `BFO_0000015` | Extended occurrent unfolding in time. | Disclosure event (`sbom:Disclosure`), CI build run. |
-| Process boundary | `BFO_0000035` | Instantaneous temporal boundary of a process. | Advisory publication instant, build completion. |
-| Temporal region | `BFO_0000008` | Instants, intervals, and disconnected collections of them, such as a temporal instant (`BFO_0000203`) or temporal interval (`BFO_0000202`). | Disclosure instant, patch SLA window. |
+| Process boundary | `BFO_0000035` | Instantaneous boundary of a process, distinct from the temporal instant (`BFO_0000203`) it occupies. | Advisory publication boundary, build completion boundary. |
+| Temporal region | `BFO_0000008` | Instants, intervals, and disconnected collections of them, such as a temporal instant (`BFO_0000203`) or temporal interval (`BFO_0000202`). | Publication timestamp instant, patch SLA window. |
 | Spatiotemporal region | `BFO_0000011` | Part of spacetime, including extents occupied by a process or an instantaneous process boundary. | Spacetime extent of a build run on a host. |
 
 Because `bfo:Continuant` (`BFO_0000002`) and `bfo:Occurrent` (`BFO_0000003`) are disjoint, any domain ontology that aligns its core classes beneath BFO inherits a built-in type checker across organizations that have never coordinated directly.
@@ -212,11 +212,12 @@ PREFIX spdx: <https://example.org/spdx#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
 # One-way bridge axioms in a dedicated alignment graph
+# (spdx:VulnerablePackage is an illustrative local teaching extension under example.org)
 sbom:AffectedArtifact rdfs:subClassOf spdx:VulnerablePackage .
 sbom:Disclosure rdfs:subClassOf bfo:BFO_0000015 .
 ```
 
-One-way subclass bridging is directional: asserting $A \sqsubseteq B$ does not by itself entail $B \sqsubseteq A$. Every `sbom:AffectedArtifact` inherits compliance axioms from `spdx:VulnerablePackage` without pushing internal release-gate constraints onto unrelated SPDX package classes.
+One-way subclass bridging is directional: asserting $A \sqsubseteq B$ does not by itself entail $B \sqsubseteq A$. Every `sbom:AffectedArtifact` inherits compliance axioms from the illustrative local `spdx:VulnerablePackage` class without pushing internal release-gate constraints onto unrelated SPDX package classes.
 
 Directional bridges still do **not** guarantee **conservativity** (introducing no new logical consequences over the original vocabulary of each source ontology).
 

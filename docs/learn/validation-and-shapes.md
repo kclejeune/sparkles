@@ -121,7 +121,7 @@ shape sbom:AffectedArtifactShape -> sbom:AffectedArtifact {
 
 **SHACL Core** (the built-in declarative vocabulary of constraint components in W3C SHACL) handles direct property-pair comparisons on the same node (such as `sh:lessThanOrEquals` between an advisory's disclosure date and its remediation deadline).
 
-For multi-hop or arithmetic domain rules that core constraint components cannot express (such as verifying that no transitive dependency of a release artifact carries an `sbom:cvssScore` above the policy ceiling without an exception waiver), **[SHACL-SPARQL](https://www.w3.org/TR/shacl/#sparql-constraints)** embeds a SPARQL `SELECT` query directly inside a shape to flag matching violations.
+For aggregate arithmetic or correlated cross-path comparisons that core constraint components cannot express (such as verifying that the summed binary size across a release artifact's transitive dependencies stays within a deployment budget, or that a release's security sign-off timestamp is newer than the latest disclosure date across its upstream advisories), **[SHACL-SPARQL](https://www.w3.org/TR/shacl/#sparql-constraints)** embeds a SPARQL `SELECT` query directly inside a shape to flag matching violations.
 
 ## ShEx
 
@@ -169,7 +169,7 @@ ShEx with external shape maps. Because a ShEx schema defines structural blueprin
 
 ### ShEx Compact Syntax
 
-Here is the release artifact, dependency component, and affected artifact contract (`sbom:ReleaseArtifactShape`, `sbom:ComponentShape`, and `sbom:AffectedArtifactShape`) written in **[ShEx Compact Syntax](https://shex.io/shex-semantics/#shexc)** (`sbom-schema.shex`):
+Here is the release artifact, dependency component, security advisory, and affected artifact contract written in **[ShEx Compact Syntax](https://shex.io/shex-semantics/#shexc)** (`sbom-schema.shex`):
 
 ```text
 PREFIX sbom: <https://example.org/sbom#>
@@ -187,6 +187,10 @@ sbom:ReleaseArtifactShape EXTRA a {
 
 sbom:ComponentShape {
   rdfs:label rdf:langString * ;
+  sbom:affectedBy @sbom:SecurityAdvisoryShape *
+}
+
+sbom:SecurityAdvisoryShape {
   sbom:cvssScore xsd:decimal ?
 }
 
@@ -199,11 +203,13 @@ Each triple constraint uses regular-expression cardinality markers: omitted mean
 
 The modifier `EXTRA a` lets a release artifact hold additional `rdf:type` values (such as inferred `sbom:AffectedArtifact`) while still matching the shape.
 
-The nested `@sbom:ComponentShape` reference is **acyclic** (pointing from release artifacts to direct dependencies, not back) and checks component labels as language-tagged strings alongside optional decimal CVSS scores. Zero-or-more label cardinality allows unlabelled aliases such as `sbom:libasn1-legacy` before alias reasoning merges them.
+The nested `@sbom:ComponentShape` and `@sbom:SecurityAdvisoryShape` references are **acyclic**, traversing from release artifacts to direct dependencies and from components along `sbom:affectedBy` to linked security advisories.
+
+Zero-or-more label cardinality allows unlabelled aliases such as `sbom:libasn1-legacy` before alias reasoning merges them, while the advisory shape checks optional `sbom:cvssScore` values as `xsd:decimal`.
 
 Like `sbom-shapes.ttl`, this schema accepts all three release artifacts under `sbom:ReleaseArtifactShape` and rejects `sbom:auth-proxy` under `sbom:AffectedArtifactShape` on the entailed graph for its missing `sbom:reviewTicket`.
 
-It also checks `rdf:langString` datatypes, optional `xsd:decimal` CVSS scores, and nested component shapes, while omitting SHACL's `sh:uniqueLang true` (which core ShEx does not express natively).
+It also checks `rdf:langString` datatypes, nested component and advisory shapes, and optional `xsd:decimal` CVSS scores on linked advisories, while omitting SHACL's `sh:uniqueLang true` (which core ShEx does not express natively).
 
 ## SHACL vs. ShEx
 
@@ -242,9 +248,13 @@ Across the full release pipeline, RDF 1.2 stores the supply-chain knowledge base
 
 ## In Sparkles
 
-Sparkles validates local stores and live HTTP datasets against SHACL Turtle, SHACL Compact Syntax (`.shaclc`), and ShEx schemas with shape maps. Validate the local `./sbom-book` store created in [Graphs, IRIs, and triples](rdf-graphs.md) after closing OWL 2 RL entailments over `sbom-kb.trig` and `sbom:advisory-feed`:
+Sparkles validates local stores and live HTTP datasets against SHACL Turtle, SHACL Compact Syntax (`.shaclc`), and ShEx schemas with shape maps. Load the supply-chain ontology from [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) into the `./sbom-book` store created in [Graphs, IRIs, and triples](rdf-graphs.md), materialize OWL 2 RL inferences across the default graph and `sbom:advisory-feed` so `sbom:AffectedArtifactShape` has focus nodes, and validate the entailed graph:
 
 ```sh
+sparkles load --store ./sbom-book sbom-ontology.ttl
+sparkles graph reason run --store ./sbom-book --profile owl-rl \
+  --data-graph default \
+  --data-graph 'https://example.org/sbom#advisory-feed'
 sparkles graph validate shacl --store ./sbom-book --shapes sbom-shapes.ttl --format text
 ```
 

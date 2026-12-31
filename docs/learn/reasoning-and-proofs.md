@@ -18,7 +18,7 @@ RDFS provides lightweight vocabulary inheritance through `rdfs:subClassOf`, `rdf
 
 On the supply-chain dataset, asserting `sbom:asn1-parser a sbom:CriticalVulnComponent` alongside `sbom:CriticalVulnComponent rdfs:subClassOf sbom:VulnerableComponent` entails `sbom:asn1-parser a sbom:VulnerableComponent` in $\text{PTIME}$ data complexity.
 
-RDFS omits transitivity, inverse properties, property chains, `owl:sameAs`, disjointness, and class restrictions. It can never connect `sbom:auth-proxy` across `sbom:libasn1-legacy` to `sbom:cve-2026-4102`, and outside recognized datatype clashes under D-entailment it cannot detect logical contradictions.
+RDFS omits transitivity, inverse properties, property chains, `owl:sameAs`, disjointness, and class restrictions. It can never connect `sbom:auth-proxy` across `sbom:libasn1-legacy` to `sbom:adv-example-1`, and outside recognized datatype clashes under D-entailment it cannot detect logical contradictions.
 
 Choose RDFS for self-describing vocabularies and basic class/property hierarchies where ontological consistency checking and multi-hop rules are unneeded.
 
@@ -76,7 +76,7 @@ Choose OWL 2 EL when classifying large, deeply nested taxonomies driven by inter
 
 **OWL 2 QL** (Query Language, grounded in $\text{DL-Lite}_{\mathcal{R}}$) supports **query rewriting over large ABoxes** without materialization. Writes stay fast and storage holds only asserted triples, while queries receive complete answers under the TBox.
 
-Suppose a lightweight supply-chain TBox declares that every `sbom:ReleaseArtifact` has at least one `sbom:hasAttestation` link to a `sbom:BuildAttestation` (a right-hand existential restriction, $\text{ReleaseArtifact} \sqsubseteq \exists \text{hasAttestation}.\text{BuildAttestation}$), and declares `sbom:requiredBy` as the inverse of dependency links ($\text{requiredBy} \equiv \text{dependsOn}^-$):
+Suppose a lightweight supply-chain TBox declares that every `sbom:ReleaseArtifact` has at least one `sbom:hasAttestation` link to a `sbom:BuildAttestation` (a right-hand existential restriction, $\text{ReleaseArtifact} \sqsubseteq \exists \text{hasAttestation}.\text{BuildAttestation}$), and declares `sbom:dependedOnBy` as the inverse of dependency links ($\text{dependedOnBy} \equiv \text{dependsOn}^-$):
 
 ```turtle
 PREFIX sbom: <https://example.org/sbom#>
@@ -89,16 +89,16 @@ sbom:ReleaseArtifact rdfs:subClassOf [
     owl:someValuesFrom sbom:BuildAttestation
 ] .
 
-sbom:requiredBy owl:inverseOf sbom:dependsOn .
+sbom:dependedOnBy owl:inverseOf sbom:dependsOn .
 ```
 
-When a caller asks which components `sbom:gateway-api` requires via the inverse predicate (`SELECT ?x WHERE { ?x sbom:requiredBy sbom:gateway-api }`), an OWL 2 QL reasoner does not materialize inverse edges across the store. It rewrites the query at execution time into a **finite union of conjunctive queries (UCQ)** over asserted triples:
+When a caller asks which components `sbom:gateway-api` depends on via the inverse predicate (`SELECT ?x WHERE { ?x sbom:dependedOnBy sbom:gateway-api }`), an OWL 2 QL reasoner does not materialize inverse edges across the store. It rewrites the query at execution time into a **finite union of conjunctive queries (UCQ)** over asserted triples:
 
 ```sparql
 PREFIX sbom: <https://example.org/sbom#>
 
 SELECT ?x WHERE {
-  { ?x sbom:requiredBy sbom:gateway-api }
+  { ?x sbom:dependedOnBy sbom:gateway-api }
   UNION
   { sbom:gateway-api sbom:dependsOn ?x }
 }
@@ -127,16 +127,16 @@ An inverse property unfolds in one fixed step (`{ ?x q ?y } UNION { ?y p ?x }`),
 
 W3C standardizes the OWL 2 RL/RDF ruleset, a partial axiomatization of the OWL 2 RDF-Based Semantics expressed as first-order Datalog rules. Those rules cover `owl:sameAs`, transitivity, inverses, symmetry, property chains, functional properties, existential restrictions on the left-hand side of subclass axioms, and disjointness contradiction checks.
 
-Applying OWL 2 RL to `sbom-kb.trig` (default graph plus `sbom:advisory-feed`) and the supply-chain ontology from [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) derives `sbom:auth-proxy a sbom:AffectedArtifact` in six deterministic rule applications, linking the release artifact to `sbom:cve-2026-4102` through the anonymous existential restriction and class intersection:
+Applying OWL 2 RL to `sbom-kb.trig` (default graph plus `sbom:advisory-feed`) and the supply-chain ontology from [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) derives `sbom:auth-proxy a sbom:AffectedArtifact` in six deterministic rule applications, linking the release artifact to `sbom:adv-example-1` through the anonymous existential restriction and class intersection:
 
 ```mermaid
 flowchart TD
     a1["sbom:auth-proxy<br/>sbom:dependsOn<br/>sbom:libasn1-legacy"] --> s1["[eq-rep-o]<br/>auth-proxy<br/>dependsOn asn1-parser"]
     a2["sbom:libasn1-legacy<br/>owl:sameAs<br/>sbom:asn1-parser"] --> s1
-    s1 --> s2["[prp-spo2]<br/>auth-proxy<br/>affectedBy cve-2026-4102"]
-    a3["sbom:asn1-parser<br/>sbom:affectedBy<br/>sbom:cve-2026-4102"] --> s2
+    s1 --> s2["[prp-spo2]<br/>auth-proxy<br/>affectedBy adv-example-1"]
+    a3["sbom:asn1-parser<br/>sbom:affectedBy<br/>sbom:adv-example-1"] --> s2
     t1["affectedBy chain:<br/>dependsOn ∘ affectedBy"] --> s2
-    a4["sbom:cve-2026-4102<br/>a sbom:SecurityAdvisory"] --> s3["[cax-sco]<br/>cve-2026-4102 a<br/>Advisory"]
+    a4["sbom:adv-example-1<br/>a sbom:SecurityAdvisory"] --> s3["[cax-sco]<br/>adv-example-1 a<br/>Advisory"]
     a5["sbom:SecurityAdvisory<br/>rdfs:subClassOf<br/>sbom:Advisory"] --> s3
     s2 --> s4["[cls-svf1]<br/>auth-proxy<br/>a _:r1"]
     s3 --> s4
@@ -163,20 +163,20 @@ ORDER BY ?artifact
 
 If a stale scan import later asserts `sbom:auth-proxy a sbom:VerifiedClean`, OWL 2 RL's disjointness rule (`cax-dw`) fires immediately and flags a contradiction against `sbom:AffectedArtifact`.
 
-To guarantee termination in forward chaining, OWL 2 RL forbids **right-hand existential restrictions** ($\text{ReleaseArtifact} \sqsubseteq \exists \text{hasAttestation}.\text{BuildAttestation}$) and **right-hand disjunctions** ($A \sqsubseteq B \sqcup C$).
+To guarantee termination in forward chaining, OWL 2 RL forbids **right-hand existential restrictions** and **right-hand disjunctions** ($A \sqsubseteq B \sqcup C$).
 
-Forward chaining materializes concrete triples, so without an existing witness a right-hand existential can cause naïve forward chaining to mint a fresh blank node for an anonymous build attestation. Although a finite model can satisfy cyclic existential rules when existing individuals already witness both restrictions, naïve forward chaining can generate unbounded fresh witnesses and loses any general termination guarantee for rule-based materialization in OWL 2 RL.
+Consider a concrete cyclic pair of right-hand existentials: every signed package has a build attestation ($\text{SignedPackage} \sqsubseteq \exists \text{hasAttestation}.\text{BuildAttestation}$), and every build attestation is signed by a key belonging to a signed package ($\text{BuildAttestation} \sqsubseteq \exists \text{signedByKeyOf}.\text{SignedPackage}$). That pair does not require an infinite model (a single signed package and attestation linking back to one another satisfy both axioms in a finite model), yet naïve forward chaining that invents a fresh blank-node witness whenever a rule fires keeps alternating new attestations and new signed packages without terminating.
 
-Forbidding right-hand existentials and disjunctions guarantees a finite fixpoint in $\text{PTIME}$ data complexity. That is why [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) writes $\text{ReleaseArtifact} \sqcap \exists \text{affectedBy}.\text{Advisory} \sqsubseteq \text{AffectedArtifact}$ as a one-way `rdfs:subClassOf` axiom instead of `owl:equivalentClass`, which would add a forbidden right-hand existential in reverse.
+Because unrestricted existential witness generation breaks termination guarantees for Datalog-style materialization, right-hand existentials fall outside OWL 2 RL. Forbidding right-hand existentials and disjunctions guarantees a finite fixpoint in $\text{PTIME}$ data complexity. That is why [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) writes $\text{ReleaseArtifact} \sqcap \exists \text{affectedBy}.\text{Advisory} \sqsubseteq \text{AffectedArtifact}$ as a one-way `rdfs:subClassOf` axiom instead of `owl:equivalentClass`, which would add a forbidden right-hand existential in reverse.
 
 Choose OWL 2 RL for software supply-chain graphs, entity resolution with `owl:sameAs`, transitive dependency chains, and rule-based exposure checks over instance data.
 
-> **Check your intuition:** Why does OWL 2 RL forbid right-hand existential restrictions such as stating that every release artifact has some build attestation?
+> **Check your intuition:** Why does OWL 2 RL forbid right-hand existential restrictions such as stating that every signed package has a build attestation whose signing key belongs to a signed package?
 
 <details>
 <summary>Reveal answer</summary>
 
-Forward chaining materializes concrete triples in the ABox. Even though a finite model can exist when existing individuals already satisfy the restrictions, naïve forward chaining over right-hand existentials can generate unbounded fresh witnesses, preventing a general termination guarantee in a finite $\text{PTIME}$ Datalog fixpoint.
+Even though a finite cyclic model satisfies both axioms, forward chaining materializes concrete triples in the ABox. Unrestricted witness generation over cyclic right-hand existentials can mint fresh blank-node attestations and signed packages indefinitely, so OWL 2 RL excludes right-hand existentials to preserve a finite $\text{PTIME}$ Datalog fixpoint.
 
 </details>
 
@@ -193,7 +193,7 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
 
 # Covering axiom using disjunction: every component is vetted or unvetted
-sbom:Component rdfs:subClassOf [
+sbom:SoftwareComponent rdfs:subClassOf [
     a owl:Class ;
     owl:unionOf ( sbom:VettedComponent sbom:UnvettedComponent )
 ] .
@@ -217,7 +217,7 @@ sbom:ProductionApprovedRelease owl:equivalentClass [
 ] .
 ```
 
-Different axioms drive distinct DL inferences here. Proving $\text{Component} \sqsubseteq \text{CatalogedComponent}$ forces **case-splitting over the covering union** ($\text{VettedComponent} \sqcup \text{UnvettedComponent}$) to verify that both branches entail `sbom:CatalogedComponent`, and deducing that any non-unvetted component must belong to `sbom:VettedComponent` relies on that same disjunction.
+Different axioms drive distinct DL inferences here. Proving $\text{SoftwareComponent} \sqsubseteq \text{CatalogedComponent}$ forces **case-splitting over the covering union** ($\text{VettedComponent} \sqcup \text{UnvettedComponent}$) to verify that both branches entail `sbom:CatalogedComponent`, and deducing that any non-unvetted component must belong to `sbom:VettedComponent` relies on that same disjunction.
 
 Separately, proving that a class combining `sbom:ProductionApprovedRelease` with a dependency edge to `sbom:UnvettedComponent` is **unsatisfiable** ($\equiv \bot$) applies universal propagation ($\forall \text{dependsOn}.\text{VettedComponent}$) together with `owl:disjointWith`.
 
@@ -291,16 +291,16 @@ derivation 1 of 1 (depth 5):
       sbom:auth-proxy a _:r1                                 [cls-svf1]
         _:r1 owl:onProperty sbom:affectedBy                  (TBox)
         _:r1 owl:someValuesFrom sbom:Advisory                (TBox)
-        sbom:cve-2026-4102 a sbom:Advisory                   [cax-sco]
+        sbom:adv-example-1 a sbom:Advisory                   [cax-sco]
           sbom:SecurityAdvisory rdfs:subClassOf sbom:Advisory (TBox)
-          sbom:cve-2026-4102 a sbom:SecurityAdvisory         (default)
-        sbom:auth-proxy sbom:affectedBy sbom:cve-2026-4102   [prp-spo2]
+          sbom:adv-example-1 a sbom:SecurityAdvisory         (default)
+        sbom:auth-proxy sbom:affectedBy sbom:adv-example-1   [prp-spo2]
           sbom:affectedBy owl:propertyChainAxiom
             ( sbom:dependsOn sbom:affectedBy )               (TBox)
           sbom:auth-proxy sbom:dependsOn sbom:asn1-parser    [eq-rep-o]
             sbom:libasn1-legacy owl:sameAs sbom:asn1-parser  (advisory-feed)
             sbom:auth-proxy sbom:dependsOn sbom:libasn1-legacy (default)
-          sbom:asn1-parser sbom:affectedBy sbom:cve-2026-4102 (default)
+          sbom:asn1-parser sbom:affectedBy sbom:adv-example-1 (default)
 ```
 
 Retracting `sbom:advisory-feed` removes the `owl:sameAs` premise and invalidates the proof. Conversely, a **Why-not** diagnosis reports which candidate rules matched partially and which exact missing premise prevented an expected triple from deriving.
