@@ -10,9 +10,15 @@ on:
   # The server release and the publish jobs of the Python, JVM and npm packages wait for
   # this scan.
   workflow_call:
+    inputs:
+      dependencies-only:
+        description: Scan Cargo and npm dependencies without server images
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths: &paths
+      - '.github/workflows/release-tag.yml'
       - 'Cargo.lock'
       - 'crates/sparkles-ffi/Cargo.lock'
       - 'crates/sparkles-py/Cargo.lock'
@@ -38,9 +44,15 @@ permissions:
   contents: read
 
 jobs:
+  release-tag:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/release-tag.yml
+
   # Debian can publish a fix for one architecture before the other, so the packages of both
   # released images are scanned, each on a runner that builds it without emulation.
   image:
+    needs: release-tag
+    if: ${{ !cancelled() && !inputs.dependencies-only && needs.release-tag.outputs.tagged != 'true' }}
     name: Scan image packages (${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -65,7 +77,11 @@ jobs:
           retention-days: 90
 
   scan:
-    needs: image
+    needs: [release-tag, image]
+    # Only package publishers may omit the two image inventories.
+    if: >-
+      ${{ !cancelled() && needs.release-tag.outputs.tagged != 'true' &&
+          (inputs.dependencies-only || needs.image.result == 'success') }}
     name: Scan shipped dependencies
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -81,8 +97,12 @@ jobs:
         with:
           node-version: 24
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: ${{ !inputs.dependencies-only }}
         with: {pattern: 'advisories-image-*', path: .artifacts/images, merge-multiple: true}
-      - run: python3 scripts/advisories.py --images .artifacts/images
+      - if: inputs.dependencies-only
+        run: python3 scripts/advisories.py --dependencies-only
+      - if: ${{ !inputs.dependencies-only }}
+        run: python3 scripts/advisories.py --images .artifacts/images
       # The report names the age of each database and the date of each query.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()

@@ -236,6 +236,7 @@ WORKFLOW_UNMAPPED = {
     "server-artifacts.yml",
     "release.yml",
     "release-smoke.yml",
+    "release-tag.yml",
     "package-smoke.yml",
     "nix.yml",
     "codeql.yml",

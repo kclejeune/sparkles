@@ -70,7 +70,7 @@ def debian(state="fixed", package="libssl3", kind="deb", distro="debian"):
 
 # The workflows that publish a package, an image or a release, and those they call.
 PUBLISHING = ["python-wheels", "jvm-bindings", "node-packages", "release", "server-artifacts",
-              "package-smoke", "release-smoke", "advisories"]
+              "package-smoke", "release-smoke", "advisories", "release-tag"]
 
 
 class Advisories(unittest.TestCase):
@@ -306,8 +306,28 @@ class Advisories(unittest.TestCase):
         image, scan = workflow.split("\n  image:\n")[1].split("\n  scan:\n")
         self.assertEqual(re.findall(r"\{arch: (\w+), runner: ([\w.-]+)\}", image), released)
         self.assertIn("advisories.py --image-only\n", image)
-        self.assertIn("    needs: image\n", scan)
-        self.assertRegex(scan, r"advisories\.py --images \S+\n")
+        self.assertRegex(workflow, r"dependencies-only:\n +description: .*\n +type: boolean\n +default: false")
+        self.assertIn("!inputs.dependencies-only", image)
+        self.assertIn("    needs: [release-tag, image]\n", scan)
+        self.assertIn("inputs.dependencies-only || needs.image.result == 'success'", scan)
+        self.assertIn("if: ${{ !inputs.dependencies-only }}\n        with: {pattern: 'advisories-image-*'", scan)
+        self.assertIn("if: ${{ !inputs.dependencies-only }}\n        run: python3 scripts/advisories.py --images ", scan)
+        self.assertIn("if: inputs.dependencies-only\n        run: python3 scripts/advisories.py --dependencies-only", scan)
+
+    def test_package_scan_still_rejects_dependency_findings_without_building_an_image(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            (root / ".github").mkdir()
+            (root / advisories.EXCEPTIONS).write_text(POLICY)
+            found = advisories.cargo_findings(cargo([row("RUSTSEC-2026-0001")]), "Cargo.lock")
+            with (mock.patch.object(advisories, "scan_cargo", return_value=(found, {})) as rust,
+                  mock.patch.object(advisories, "scan_npm", return_value=([], {})) as node,
+                  mock.patch.object(advisories, "scan_image") as image):
+                self.assertEqual(self.main(root, advisories.scan, "--dependencies-only"), 1)
+                rust.assert_called_once()
+                node.assert_called_once()
+                image.assert_not_called()
+                self.assertEqual(found[0]["status"], "fail")
 
     def test_a_mislabeled_inventory_is_refused(self):
         for packages, why in (

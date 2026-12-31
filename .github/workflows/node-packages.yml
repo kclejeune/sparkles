@@ -8,6 +8,7 @@ on:
     branches: [main]
     tags: ['v*', 'node-v*']
     paths: &paths
+      - '.github/workflows/release-tag.yml'
       - 'scripts/ci-rust-volume.sh'
       - '.github/actions/linux-release/**'
       - ".github/actions/binding-tools/**"
@@ -89,7 +90,7 @@ on:
         default: false
 permissions:
   contents: read
-# Every matching main push tests the full development configuration at HEAD.
+# Untagged main pushes test the development configuration at HEAD.
 # Keep the running push and replace only its queued successor. Manual and
 # tag runs each get their own group, including dispatches from main.
 concurrency:
@@ -109,7 +110,13 @@ env:
   # be published.
   NODE_PROFILE: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'dev' || 'release' }}
 jobs:
+  release-tag:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/release-tag.yml
+
   native:
+    needs: release-tag
+    if: ${{ !cancelled() && needs.release-tag.outputs.tagged != 'true' }}
     timeout-minutes: 150
     # Pushes to main and pull requests build and test linux-x64 only. Tags and manual runs
     # build every platform.
@@ -263,6 +270,8 @@ jobs:
   # The standalone default-feature server has a different feature graph from the
   # workspace's nextest binary. Reuse only an exact match from this job on main.
   client-server:
+    needs: release-tag
+    if: ${{ !cancelled() && needs.release-tag.outputs.tagged != 'true' }}
     name: Remote client against a server
     timeout-minutes: 60
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
@@ -414,6 +423,8 @@ jobs:
   advisories:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     uses: ./.github/workflows/advisories.yml
+    with:
+      dependencies-only: true
 
   publish:
     needs: [collect, advisories]

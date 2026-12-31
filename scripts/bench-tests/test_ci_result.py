@@ -13,6 +13,7 @@ spec.loader.exec_module(ci_result)
 def needs(selected):
     outputs = {group: str(group in selected).lower() for group in ci_result.GROUPS}
     states = {"changes": {"result": "success", "outputs": outputs}, "checks": {"result": "success"}}
+    states["release-tag"] = {"result": "skipped"}
     states["rust"] = {"result": "success" if selected & set(ci_result.RUST_GROUPS) else "skipped"}
     states["clippy"] = {"result": "success" if "clippy" in selected else "skipped"}
     return states
@@ -31,6 +32,12 @@ class ResultTest(unittest.TestCase):
                     state["result"] = actual
                     self.assertEqual(ci_result.problems(states), [f"{job}: {actual} instead of {expected}"])
                 state["result"] = expected
+
+    def test_main_push_requires_a_completed_tag_lookup(self):
+        states = needs(set())
+        self.assertEqual(ci_result.problems(states, main_push=True), ["release-tag: skipped instead of success"])
+        states["release-tag"]["result"] = "success"
+        self.assertEqual(ci_result.problems(states, main_push=True), [])
 
     def test_rejects_missing_or_invalid_outputs_and_jobs(self):
         for group in ci_result.GROUPS:
@@ -55,7 +62,7 @@ class WorkflowTest(unittest.TestCase):
         jobs = set(re.findall(r"^  ([a-z][a-z0-9-]*):$", text[text.index("\njobs:\n"):], re.M))
         block = text[text.index("\n  result:\n"):]
         listed = set(re.search(r"needs: \[([^\]]*)\]", block).group(1).split(", "))
-        self.assertEqual(listed, {*ci_result.ALWAYS, "rust", "clippy"})
+        self.assertEqual(listed, {*ci_result.ALWAYS, "release-tag", "rust", "clippy"})
         rust = text.split("\n  rust:\n")[1].split("\n    steps:", 1)[0]
         condition = " || ".join(f"needs.changes.outputs.{g} == 'true'" for g in ci_result.RUST_GROUPS)
         self.assertIn(f"if: {condition}\n", rust)

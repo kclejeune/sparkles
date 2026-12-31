@@ -1085,6 +1085,7 @@ The workflow in `.github/workflows/ci.yml` runs on pushes to `main`, tags matchi
 
 | Job | What it runs |
 |---|---|
+| Release tag | On a push to `main`, the workflow skips the remaining jobs if a [release tag](#releases) already points to the commit. |
 | Changes | The selector finds affected Rust checks and the trusted base for the API inventory. |
 | Checks | The job checks formatting, scripts, documentation paths, licenses, API compatibility and generated clients. It builds and tests the UI. |
 | Rust | The job runs nextest, doctests, PKCS#11 handshakes and Jena clients. |
@@ -1230,10 +1231,10 @@ commit of the RustSec database, the time of each registry query and the versions
 Debian packages. The workflow keeps the report, the image inventories and the scanners' own
 output as artifacts for 90 days.
 
-A server release waits for the scan before it builds anything. The publish jobs of
-`python-wheels.yml`, `jvm-bindings.yml` and `node-packages.yml` also wait for it, so a
-finding without a decision stops every registry upload. The scan of a tag runs beside the
-builds of those three workflows.
+The server release scans both image architectures alongside the candidate builds.
+Publishing images requires a clean scan of the images and dependencies. Each Python,
+JVM and Node.js workflow runs its own Cargo and npm scan with `--dependencies-only`
+alongside the package builds. A failed scan blocks publication to that registry.
 
 The `owner` in `.github/advisory-exceptions.toml` (`[policy]`) triages failed scans by
 updating dependencies across all affected lockfiles first.
@@ -1435,6 +1436,19 @@ Crane dependency artifacts and Nix binary caches. The dev profile keeps line tab
 workspace crates and disables dependency debug information.
 
 ## Releases
+
+Push the release commit and its tag together so that both refs are visible when
+the workflows start. Replace `vX.Y.Z` with the local release tag.
+
+```sh
+git push --atomic origin HEAD:refs/heads/main refs/tags/vX.Y.Z
+```
+
+When a remote `v*` tag points to the pushed commit, the tag runs full CI, server
+candidate builds, binding builds and advisory scans. The corresponding `main` runs
+skip that work. A later tag push can duplicate builds that already started on
+`main`. If the tag lookup fails, the `main` builds run as usual. Nix still warms
+the cache on matching pushes to `main`.
 
 ### Language packages
 
@@ -1638,9 +1652,8 @@ A manual `release.yml` run defaults to a dry run. A stable `vX.Y.Z` tag must nam
 a commit on `main`. The workspace, binding manifests and chart must agree with the
 tag. The matching `CHANGELOG.md` entry needs `Format` and `Compatibility` sections.
 The [server release preflight](../scripts/server_preflight.py) checks these inputs
-before the builds. The [advisory scan](#dependency-advisories) must also pass before the
-builds start. Binding publication uses its own workflows, whose publish jobs wait for the
-same scan.
+before the builds. The [advisory scan](#dependency-advisories) runs alongside the
+candidate builds and must pass before the workflow publishes images.
 
 Set the repository variables `SERVER_PUBLISH=true`, `DOCKERHUB_IMAGE` to the
 Docker Hub namespace and image name, and `DOCKERHUB_USERNAME` to the publisher.

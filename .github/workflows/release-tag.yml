@@ -1,0 +1,38 @@
+name: Check release tag
+
+on:
+  workflow_call:
+    outputs:
+      tagged:
+        description: A release tag on the remote points to this commit
+        value: ${{ jobs.lookup.outputs.tagged }}
+
+permissions:
+  contents: read
+
+jobs:
+  lookup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      tagged: ${{ steps.tags.outputs.tagged }}
+    steps:
+      - id: tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Include peeled annotated tags (^{}) and lightweight tags. Like the
+          # v* push filter, exclude names containing a slash. On error, build.
+          remote="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          tagged=false
+          if refs=$(timeout 30 git -c credential.helper='!gh auth git-credential' ls-remote --tags "$remote" 'refs/tags/v*'); then
+            while read -r sha ref; do
+              if [[ $sha == "$GITHUB_SHA" && $ref =~ ^refs/tags/v[^/]*$ ]]; then
+                tagged=true
+                break
+              fi
+            done <<< "$refs"
+          else
+            echo "::warning::Could not check release tags. Running the main build."
+          fi
+          echo "tagged=$tagged" >> "$GITHUB_OUTPUT"

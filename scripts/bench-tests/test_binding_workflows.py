@@ -2,6 +2,7 @@
 import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -14,6 +15,68 @@ WORKFLOWS = ROOT / ".github/workflows"
 JVM = (WORKFLOWS / "jvm-bindings.yml").read_text()
 NODE = (WORKFLOWS / "node-packages.yml").read_text()
 PYTHON = (WORKFLOWS / "python-wheels.yml").read_text()
+
+
+class ReleaseTag(unittest.TestCase):
+    def test_remote_tag_lookup(self):
+        workflow = (WORKFLOWS / "release-tag.yml").read_text()
+        command = textwrap.dedent(workflow.split("run: |\n", 1)[1])
+        head, other = "a" * 40, "b" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            git = root / "git"
+            git.write_text("""#!/bin/bash
+[[ $* == *'ls-remote --tags https://example.invalid/owner/repo.git refs/tags/v*' ]] || exit 1
+echo "$REFS"
+exit "$STATUS"
+""")
+            git.chmod(0o755)
+            output = root / "output"
+            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", GITHUB_SHA=head,
+                       GITHUB_SERVER_URL="https://example.invalid", GITHUB_REPOSITORY="owner/repo",
+                       GITHUB_OUTPUT=str(output))
+            for refs, status, tagged in [
+                ("", 0, False),
+                (f"{other}\trefs/tags/v1", 0, False),
+                (f"{head}\trefs/tags/py-v1", 0, False),
+                (f"{head}\trefs/tags/v1/nested", 0, False),
+                (f"{head}\trefs/tags/v1", 0, True),
+                (f"{other}\trefs/tags/v1\n{head}\trefs/tags/v1^{{}}", 0, True),
+                (f"{head}\trefs/tags/v1", 1, False),
+            ]:
+                with self.subTest(refs=refs, status=status):
+                    output.write_text("")
+                    subprocess.run(["bash", "-eo", "pipefail", "-c", command], cwd=root, check=True,
+                                   env=dict(env, REFS=refs, STATUS=str(status)), capture_output=True)
+                    self.assertEqual(output.read_text(), f"tagged={str(tagged).lower()}\n")
+
+    def test_only_main_pushes_check_for_duplicate_builds(self):
+        for name, roots in {
+            "ci": ["changes", "result"],
+            "server-artifacts": ["production-ui", "windows-validation"],
+            "python-wheels": ["linux"],
+            "node-packages": ["native", "client-server"],
+            "jvm-bindings": ["natives"],
+            "advisories": ["image", "scan"],
+        }.items():
+            workflow = (WORKFLOWS / f"{name}.yml").read_text()
+            jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  \S|\Z)", workflow.split("\njobs:\n")[1]))
+            with self.subTest(name=name):
+                self.assertIn("if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n",
+                              jobs["release-tag"])
+                self.assertIn("uses: ./.github/workflows/release-tag.yml", jobs["release-tag"])
+                for job in roots:
+                    self.assertRegex(jobs[job], r"    needs: \[?release-tag\b")
+                    self.assertIn("needs.release-tag.outputs.tagged != 'true'", jobs[job])
+                    # The lookup is skipped on every other event.
+                    self.assertIn("always()" if job == "result" else "!cancelled()", jobs[job])
+        self.assertNotIn("release-tag", (WORKFLOWS / "nix.yml").read_text())
+
+    def test_only_binding_publishers_request_dependency_scans_without_images(self):
+        for workflow in (PYTHON, NODE, JVM):
+            scan = workflow.split("\n  advisories:\n")[1].split("\n  publish:\n")[0]
+            self.assertIn("uses: ./.github/workflows/advisories.yml\n    with:\n      dependencies-only: true", scan)
+        self.assertNotIn("dependencies-only", (WORKFLOWS / "release.yml").read_text())
 
 
 class BindingWorkflows(unittest.TestCase):

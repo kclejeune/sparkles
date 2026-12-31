@@ -8,6 +8,7 @@ on:
     branches: [main]
     tags: ['v*', "jvm-v*"]
     paths: &paths
+      - '.github/workflows/release-tag.yml'
       - 'scripts/ci-rust-volume.sh'
       - '.github/actions/linux-release/**'
       - ".github/actions/binding-tools/**"
@@ -76,7 +77,7 @@ on:
 permissions:
   contents: read
 
-# Every matching main push tests the full development configuration at HEAD.
+# Untagged main pushes test the development configuration at HEAD.
 # Keep the running push and replace only its queued successor. Manual and
 # tag runs each get their own group, including dispatches from main.
 concurrency:
@@ -98,7 +99,13 @@ env:
   JVM_PROFILE: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'dev' || 'release' }}
 
 jobs:
+  release-tag:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/release-tag.yml
+
   natives:
+    needs: release-tag
+    if: ${{ !cancelled() && needs.release-tag.outputs.tagged != 'true' }}
     timeout-minutes: 150
     # Pushes to main and pull requests build and test linux-x86_64 only. Tags and manual
     # runs build every platform, which the release jars need.
@@ -315,6 +322,8 @@ jobs:
   advisories:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     uses: ./.github/workflows/advisories.yml
+    with:
+      dependencies-only: true
 
   publish:
     needs: [staged, compatibility, advisories]

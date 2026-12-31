@@ -50,8 +50,14 @@ env:
   NEXTEST_VERSION: "0.9.146"
 
 jobs:
+  release-tag:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/release-tag.yml
+
   # A passing API inventory alone cannot authorize skipping a Rust build.
   changes:
+    needs: release-tag
+    if: ${{ !cancelled() && needs.release-tag.outputs.tagged != 'true' }}
     name: Changes
     timeout-minutes: 5
     runs-on: ubuntu-24.04
@@ -603,8 +609,8 @@ jobs:
   # run was skipped, failed or was cancelled.
   result:
     name: CI result
-    needs: [changes, checks, rust, clippy]
-    if: ${{ always() }}
+    needs: [release-tag, changes, checks, rust, clippy]
+    if: ${{ always() && needs.release-tag.outputs.tagged != 'true' }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04
     permissions:

@@ -9,6 +9,7 @@ on:
     branches: [main]
     tags: ['v*', "py-v*"]
     paths: &paths
+      - '.github/workflows/release-tag.yml'
       - 'scripts/ci-rust-volume.sh'
       - ".github/actions/binding-tools/**"
       - "scripts/package_publish.py"
@@ -70,7 +71,7 @@ on:
 permissions:
   contents: read
 
-# Every matching main push tests the full development configuration at HEAD.
+# Untagged main pushes test the development configuration at HEAD.
 # Keep the running push and replace only its queued successor. Manual and
 # tag runs each get their own group, including dispatches from main.
 concurrency:
@@ -88,7 +89,13 @@ env:
   PROFILE_ARG: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && '--profile dev' || '--release' }}
 
 jobs:
+  release-tag:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/release-tag.yml
+
   linux:
+    needs: release-tag
+    if: ${{ !cancelled() && needs.release-tag.outputs.tagged != 'true' }}
     timeout-minutes: 150
     name: Linux ${{ matrix.libc }} ${{ matrix.target }}
     # arm64 builds and tests natively on arm64 runners
@@ -326,6 +333,8 @@ jobs:
   advisories:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     uses: ./.github/workflows/advisories.yml
+    with:
+      dependencies-only: true
 
   publish:
     needs: [collect, advisories]

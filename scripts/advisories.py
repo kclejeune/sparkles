@@ -10,7 +10,8 @@ and the accepted findings are in `.github/advisory-exceptions.toml`.
 
 A run scans the image of the architecture that its host builds. The workflow runs
 `--image-only` on a host of each released architecture and gives the results to one full
-scan with `--images`, so that both are judged together.
+scan with `--images`, so that both are judged together. Language package publishers use
+`--dependencies-only` to omit server images.
 
 The exit status is 0 when nothing needs a decision, 1 for a finding or an exception that
 does, and 2 when a scan could not run. The report, the scanners' own output and the age
@@ -554,10 +555,13 @@ def scan_image(root, out, images=None):
     return image_findings(paths)
 
 
-def scan(root, out, images=None):
+def scan(root, out, images=None, dependencies_only=False):
     """Every finding of what a release ships, and where the advisories came from."""
     findings, sources = [], {}
-    for part, args in ((scan_cargo, ()), (scan_npm, ()), (scan_image, (images,))):
+    scans = [(scan_cargo, ()), (scan_npm, ())]
+    if not dependencies_only:
+        scans.append((scan_image, (images,)))
+    for part, args in scans:
         found, origin = part(root, out, *args)
         findings += found
         sources.update(origin)
@@ -584,10 +588,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--check-policy", action="store_true",
                         help="check the exception file and its dates without a scan or the network")
-    parser.add_argument("--image-only", action="store_true",
-                        help="only write the inventory of this host's image to .artifacts/advisories/images")
-    parser.add_argument("--images", type=pathlib.Path, metavar="DIR",
-                        help="read the image inventories of every released architecture from DIR")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dependencies-only", action="store_true",
+                      help="scan Cargo and npm dependencies without server images")
+    mode.add_argument("--image-only", action="store_true",
+                      help="only write the inventory of this host's image to .artifacts/advisories/images")
+    mode.add_argument("--images", type=pathlib.Path, metavar="DIR",
+                      help="read the image inventories of every released architecture from DIR")
     args = parser.parse_args(argv)
     today = datetime.datetime.now(datetime.timezone.utc).date()
     try:
@@ -604,14 +611,14 @@ def main(argv=None):
         if args.image_only:
             print(image_inventory(ROOT, out))
             return 0
-        findings, sources = scan(ROOT, out, args.images)
+        findings, sources = scan(ROOT, out, args.images, args.dependencies_only)
     except PolicyError as e:
         print(f"advisories: {EXCEPTIONS}: {e}", file=sys.stderr)
         return 1
     except ScanError as e:
         print(f"advisories: the scan did not run: {e}", file=sys.stderr)
         return 2
-    # an exception for another architecture's image is not stale
+    # Only a complete image scan can identify stale image exceptions.
     problems = judge(findings, policy, exceptions, today, () if args.images else (IMAGE,))
     report = {"scannedAt": now(), "owner": policy["owner"], "sources": sources,
               "problems": problems, "findings": findings}

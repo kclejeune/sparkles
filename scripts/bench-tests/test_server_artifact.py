@@ -832,7 +832,7 @@ class ReleasePreflight(unittest.TestCase):
                 self.assertIn(f"target: {target}", jobs[name])
         self.assertIn("needs: [installed, installed-arm, installed-musl-x64, installed-musl-arm, "
                       "desktop, windows-validation]", jobs["collect"])
-        self.assertNotIn("needs:", jobs["windows-validation"])
+        self.assertIn("needs: release-tag\n", jobs["windows-validation"])
         for command in ("mbx check --locked --workspace", "--lib -- store:: disk::", "--lib catalog::",
                         "-p sparkles-backup --lib"):
             self.assertIn(command, jobs["windows-validation"])

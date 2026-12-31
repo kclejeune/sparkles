@@ -10,10 +10,11 @@ GROUPS = ("tests", "doctests", "clippy")
 RUST_GROUPS = ("tests", "doctests")
 
 
-def problems(needs):
+def problems(needs, *, main_push=False):
     outputs = needs.get("changes", {}).get("outputs", {})
     found = []
     expected = dict.fromkeys(ALWAYS, "success")
+    expected["release-tag"] = "success" if main_push else "skipped"
     for group in GROUPS:
         value = outputs.get(group)
         if value not in ("true", "false"):
@@ -30,7 +31,8 @@ def problems(needs):
 
 
 def main():
-    found = problems(json.loads(os.environ["NEEDS"]))
+    main_push = os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/main"
+    found = problems(json.loads(os.environ["NEEDS"]), main_push=main_push)
     for line in found:
         print(line, file=sys.stderr)
     return 1 if found else 0
