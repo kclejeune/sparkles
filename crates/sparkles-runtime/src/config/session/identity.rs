@@ -200,8 +200,20 @@ fn check_handles(pid: u32, lock: &Path, addr: SocketAddr, ipc: u16) -> Result<()
 
 #[cfg(windows)]
 fn query(pid: u32, script: &str) -> Result<String> {
-    let out = std::process::Command::new(PathBuf::from(std::env::var_os("SystemRoot").context("missing system directory")?).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
-        .args(["-NoProfile","-NonInteractive","-Command",&format!("$ErrorActionPreference='Stop';$p=Get-Process -Id {pid};$owner=Invoke-CimMethod -InputObject (Get-CimInstance Win32_Process -Filter 'ProcessId={pid}') -MethodName GetOwnerSid;if($owner.Sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value){{exit 1}};{script}")]).output()?;
+    let command = format!(
+        r"
+$ErrorActionPreference='Stop'
+$env:PSModulePath=$PSHOME+'\Modules'
+$p=Get-Process -Id {pid}
+$owner=Invoke-CimMethod -InputObject (Get-CimInstance Win32_Process -Filter 'ProcessId={pid}') -MethodName GetOwnerSid
+if ($owner.Sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {{exit 1}}
+{script}"
+    );
+    let root = std::env::var_os("SystemRoot").context("missing system directory")?;
+    let exe = PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let out = std::process::Command::new(exe)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &command])
+        .output()?;
     ensure!(out.status.success(), "cannot verify local process");
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }

@@ -7,44 +7,72 @@ use std::{
 
 #[cfg(windows)]
 fn acl(path: &Path, create: bool) -> io::Result<()> {
-    // Use the system ACL provider with a literal path passed as data. A new
-    // directory is empty until its inheritable, protected DACL is installed.
+    // Only exclusively created, still-empty objects may start out owned by
+    // the token's default owner (e.g. Administrators for an elevated user).
+    // Always verify the user SID so the same account can reopen without elevation.
     let script = r#"
 $ErrorActionPreference='Stop'
 # A pwsh parent can put incompatible PowerShell 7 modules ahead of the
 # Windows PowerShell modules that supply Get-Acl, Set-Acl and Get-Item.
 $env:PSModulePath=$PSHOME+'\Modules'
 $p=$env:SPARKLES_ACL_PATH
-$id=[Security.Principal.WindowsIdentity]::GetCurrent().User
+$item=Get-Item -Force -LiteralPath $p
+if ($item.LinkType -or $item.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {exit 1}
+$identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+$id=$identity.User
+$sid=[Security.Principal.SecurityIdentifier]
 $a=Get-Acl -LiteralPath $p
-if ($a.GetOwner([Security.Principal.SecurityIdentifier]) -ne $id) {exit 1}
+$owner=$a.GetOwner($sid)
 if ($env:SPARKLES_ACL_CREATE -eq '1') {
-  $a.SetAccessRuleProtection($true,$false)
-  $a.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new($id,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
-  Set-Acl -LiteralPath $p -AclObject $a
-  $a=Get-Acl -LiteralPath $p
+  if ($owner -ne $id) {
+    if ($owner -ne $identity.Owner) {exit 1}
+    $a.SetOwner($id)
+  }
+  if ($item.PSIsContainer) {
+    $a.SetAccessRuleProtection($true,$false)
+    foreach ($r in $a.GetAccessRules($true,$false,$sid)) { $a.PurgeAccessRules($r.IdentityReference) }
+    $a.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new($id,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+  }
+  if ($item.PSIsContainer -or $owner -ne $id) {
+    Set-Acl -LiteralPath $p -AclObject $a
+    $a=Get-Acl -LiteralPath $p
+  }
 }
-$rules=$a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+if ($a.GetOwner($sid) -ne $id) {exit 1}
+$rules=$a.GetAccessRules($true,$true,$sid)
 if (!$rules.Count) {exit 1}
 foreach ($r in $rules) {if ($r.IdentityReference -ne $id) {exit 1}}
-$item=Get-Item -Force -LiteralPath $p
-if ($item.LinkType) {exit 1}
 "#;
-    let status = std::process::Command::new(
-        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?)
-            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-    )
-    .args(["-NoProfile", "-NonInteractive", "-Command", script])
-    .env("SPARKLES_ACL_PATH", path)
-    .env("SPARKLES_ACL_CREATE", if create { "1" } else { "0" })
-    .status()?;
+    let status = powershell()?
+        .arg(script)
+        .env("SPARKLES_ACL_PATH", path)
+        .env("SPARKLES_ACL_CREATE", if create { "1" } else { "0" })
+        .status()?;
     if !status.success() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(())
 }
 
-fn check(path: &Path, m: &fs::Metadata, dir: bool) -> io::Result<()> {
+#[cfg(windows)]
+fn powershell() -> io::Result<std::process::Command> {
+    let root = std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?;
+    let exe =
+        std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut command = std::process::Command::new(exe);
+    command.args(["-NoProfile", "-NonInteractive", "-Command"]);
+    Ok(command)
+}
+
+enum Entry {
+    Directory,
+    File,
+    NewDirectory,
+    NewFile,
+}
+
+fn check(path: &Path, m: &fs::Metadata, entry: Entry) -> io::Result<()> {
+    let dir = matches!(entry, Entry::Directory | Entry::NewDirectory);
     let mut valid = if dir { m.is_dir() } else { m.is_file() };
     #[cfg(unix)]
     {
@@ -58,7 +86,7 @@ fn check(path: &Path, m: &fs::Metadata, dir: bool) -> io::Result<()> {
         use std::os::windows::fs::MetadataExt;
         valid &= m.file_attributes() & 0x400 == 0;
         if valid {
-            acl(path, false)?;
+            acl(path, matches!(entry, Entry::NewDirectory | Entry::NewFile))?;
         }
     }
     if !valid {
@@ -72,16 +100,14 @@ fn check(path: &Path, m: &fs::Metadata, dir: bool) -> io::Result<()> {
 
 /// Create a new private directory without adopting an existing path.
 pub fn create_directory(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        fs::DirBuilder::new().mode(0o700).create(path)?;
     }
-    builder.create(path)?;
-    #[cfg(windows)]
-    acl(path, true)?;
-    check(path, &fs::symlink_metadata(path)?, true)
+    #[cfg(not(unix))]
+    fs::create_dir(path)?;
+    check(path, &fs::symlink_metadata(path)?, Entry::NewDirectory)
 }
 
 pub fn directory(path: &Path) -> io::Result<()> {
@@ -92,18 +118,30 @@ pub fn directory(path: &Path) -> io::Result<()> {
             result => return result,
         }
     }
-    check(path, &fs::symlink_metadata(path)?, true)
+    check(path, &fs::symlink_metadata(path)?, Entry::Directory)
 }
 
 fn open(path: &Path, create: bool) -> io::Result<File> {
-    check(
-        path.parent().ok_or(io::ErrorKind::InvalidInput)?,
-        &fs::symlink_metadata(path.parent().unwrap())?,
-        true,
-    )?;
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    check(dir, &fs::symlink_metadata(dir)?, Entry::Directory)?;
     match fs::symlink_metadata(path) {
-        Ok(m) => check(path, &m, false)?,
-        Err(e) if create && e.kind() == io::ErrorKind::NotFound => (),
+        Ok(m) => check(path, &m, Entry::File)?,
+        Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+            // Publish a Windows lock only after it has the user's SID. Two
+            // concurrent creators must never replace each other's lock.
+            #[cfg(windows)]
+            {
+                let tmp = tempfile::NamedTempFile::new_in(dir)?;
+                check(tmp.path(), &tmp.as_file().metadata()?, Entry::NewFile)?;
+                match tmp.persist_noclobber(path) {
+                    Ok(file) => return Ok(file),
+                    Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => {
+                        check(path, &fs::symlink_metadata(path)?, Entry::File)?;
+                    }
+                    Err(e) => return Err(e.error),
+                }
+            }
+        }
         Err(e) => return Err(e),
     }
     let mut opts = OpenOptions::new();
@@ -113,8 +151,10 @@ fn open(path: &Path, create: bool) -> io::Result<File> {
         opts.mode(0o600)
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
-    let file = opts.read(true).write(create).create(create).open(path)?;
-    check(path, &file.metadata()?, false)?;
+    #[cfg(not(windows))]
+    opts.create(create);
+    let file = opts.read(true).write(create).open(path)?;
+    check(path, &file.metadata()?, Entry::File)?;
     Ok(file)
 }
 
@@ -209,14 +249,80 @@ fn replace_with(
     create: impl FnOnce(&Path) -> io::Result<tempfile::NamedTempFile>,
 ) -> io::Result<()> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    check(dir, &fs::symlink_metadata(dir)?, true)?;
+    check(dir, &fs::symlink_metadata(dir)?, Entry::Directory)?;
     if let Ok(m) = fs::symlink_metadata(path) {
-        check(path, &m, false)?;
+        check(path, &m, Entry::File)?;
     }
     let mut tmp = create(dir)?;
-    check(tmp.path(), &tmp.as_file().metadata()?, false)?;
+    check(tmp.path(), &tmp.as_file().metadata()?, Entry::NewFile)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
     sync_directory(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_files_and_locks_reopen_after_creation() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("private [test]");
+        create_directory(&dir)?;
+        directory(&dir)?;
+        let path = dir.join("state");
+        replace(&path, b"first")?;
+        replace_login(&path, b"second")?;
+        assert_eq!(read(&path)?.unwrap(), b"second");
+
+        let path = dir.join("sender.lock");
+        let held = try_lock(&path)?;
+        assert!(is_locked(&path)?);
+        assert_eq!(
+            try_lock(&path).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(held);
+        assert!(!is_locked(&path)?);
+        drop(lock(&path)?);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn existing_permissions_are_never_repaired() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("private");
+        directory(&dir)?;
+        let path = dir.join("state");
+        replace(&path, b"original")?;
+        let grant_everyone_read = |path: &Path| -> io::Result<()> {
+            let script = r#"
+$ErrorActionPreference='Stop'
+$env:PSModulePath=$PSHOME+'\Modules'
+$p=$env:SPARKLES_ACL_PATH
+$a=Get-Acl -LiteralPath $p
+if ($a.GetOwner([Security.Principal.SecurityIdentifier]) -ne [Security.Principal.WindowsIdentity]::GetCurrent().User) {exit 1}
+$everyone=[Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+$a.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($everyone,'Read','Allow'))
+Set-Acl -LiteralPath $p -AclObject $a
+"#;
+            let status = powershell()?
+                .arg(script)
+                .env("SPARKLES_ACL_PATH", path)
+                .status()?;
+            assert!(status.success());
+            Ok(())
+        };
+        grant_everyone_read(&path)?;
+        let denied = io::ErrorKind::PermissionDenied;
+        assert_eq!(try_lock(&path).unwrap_err().kind(), denied);
+        assert_eq!(replace(&path, b"changed").unwrap_err().kind(), denied);
+        assert_eq!(read(&path).unwrap_err().kind(), denied);
+        assert_eq!(fs::read(&path)?, b"original");
+        grant_everyone_read(&dir)?;
+        assert_eq!(directory(&dir).unwrap_err().kind(), denied);
+        Ok(())
+    }
 }
