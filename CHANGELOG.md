@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## [0.1.0-rc.4] - 2026-12-31
+
+### Connections and local recovery
+
+- The CLI and Desktop share named local and remote instances, storage discovery, saved logins and a workbench launcher. Servers can publish selected peers so browser users can switch workbenches.
+- The CLI verifies the process that owns a running local catalog. Desktop can grant temporary access to that workspace with explicit consent.
+- Desktop previews changes and requires typed confirmation before resetting preferences or wiping a workspace it created. Reopening the workspace recovers an interrupted wipe.
+
+### Packaging and documentation
+
+- Release checks compare the Kustomize base with the Helm chart. Prereleases leave rolling image tags and Homebrew taps unchanged. Maven Central publication splits artifacts into bounded bundles and checks each deployment on retry.
+- Release bindings strip local symbols and retain the metadata UniFFI needs.
+- The redesigned documentation landing page offers starting points by task. The learning guides use a shared software bill of materials dataset.
+
+### Format
+
+The store and catalog formats are unchanged since `0.1.0-rc.3`. Named instances use version 1 configuration. New versioned records track saved logins, local sharing, workspace ownership and recovery.
+
+### Compatibility
+
+Desktop's private save and view routes moved to a separate listener. Compared with the `0.1.0` bootstrap baseline, the Node.js type annotation for `Dataset.queries.run` imports `QueryOptions` from `@sparkles-db/common` in place of `@sparkles-rdf/common`. Runtime behavior is unchanged.
+
 ## [0.1.0-rc.3] - 2026-12-30
 
 ### Fixed
