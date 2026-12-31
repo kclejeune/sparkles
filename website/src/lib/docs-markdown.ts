@@ -312,12 +312,49 @@ export function themedScreenshots(options: ThemedScreenshotsOptions = {}): HastP
   };
 }
 
+const MATH_SCROLL_LABEL = "Scrollable math formula";
+
+const MATH_SPACE_UNITS_TO_EM: Record<string, number> = {
+  em: 1,
+  rem: 1,
+  ch: 0.6,
+  ex: 0.5,
+  px: 1 / 16,
+  mu: 1 / 18,
+  pt: 1 / 12,
+  pc: 1,
+  in: 6,
+  cm: 96 / 2.54 / 16,
+  mm: 96 / 25.4 / 16,
+};
+
 function visibleMathText(node: HastNode): string {
   if (node.type === "text") return node.value ?? "";
   if (node.type === "element" && (node.tagName === "annotation" || node.tagName === "annotation-xml")) {
     return "";
   }
   return (node.children ?? []).map(visibleMathText).join("");
+}
+
+function parseMathLengthEm(raw: unknown): number {
+  if (typeof raw !== "string") return 0;
+  const match = /^\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*([a-z%]+)?\s*$/i.exec(raw);
+  if (!match) return 0;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const unit = (match[2] ?? "").toLowerCase();
+  const scale = MATH_SPACE_UNITS_TO_EM[unit];
+  return scale ? value * scale : 0;
+}
+
+function mathSpaceEm(node: HastNode): number {
+  if (node.type !== "element") return 0;
+  if (node.tagName === "annotation" || node.tagName === "annotation-xml") return 0;
+  let total = node.tagName === "mspace" ? parseMathLengthEm(node.properties?.width) : 0;
+  for (const child of node.children ?? []) {
+    total += mathSpaceEm(child);
+  }
+  return total;
 }
 
 function hasMathTag(node: HastNode, tagName: string): boolean {
@@ -330,14 +367,15 @@ function hasMathTag(node: HastNode, tagName: string): boolean {
 }
 
 export interface MathScrollOptions {
-  /** Minimum visible Unicode code points before wrapping an inline `<math>`. Default 20. */
+  /** Minimum effective character width (visible code points plus `<mspace>` width) before wrapping an inline `<math>`. Default 20. */
   minChars?: number;
 }
 
 /**
- * Sätteri HTML plugin that wraps wide inline `<math>` formulas in an HTML
- * `<span class="sp-math-scroll">` scroll container so they scroll internally
- * instead of expanding mobile viewports. Must run after `math()`.
+ * Sätteri HTML plugin that wraps wide inline `<math>` formulas in a
+ * keyboard-accessible `<span class="sp-math-scroll">` scroll container and
+ * adds matching keyboard-scroll accessibility attributes to `.nb-math` display
+ * math containers. Must run after `math()`.
  *
  * MathML `<math>` elements do not create CSS horizontal scroll containers in
  * WebKit or Firefox, so an HTML wrapper is required for cross-browser mobile
@@ -351,10 +389,29 @@ export function mathScroll(options: MathScrollOptions = {}): HastPluginDefinitio
   return {
     name: "sparkles:math-scroll",
     element: {
-      filter: ["math"],
+      filter: ["div", "math"],
       visit(node, ctx) {
         const el = node as HastNode;
         const classes = classNames(el);
+
+        if (el.tagName === "div") {
+          if (!classes.includes("nb-math")) return;
+          const props = el.properties ?? {};
+          const hasTabIndex = props.tabIndex !== undefined || props.tabindex !== undefined;
+          const hasRole = props.role !== undefined;
+          const hasLabel = props.ariaLabel !== undefined || props["aria-label"] !== undefined;
+          if (hasTabIndex && hasRole && hasLabel) return;
+          return {
+            ...el,
+            properties: {
+              ...props,
+              ...(hasTabIndex ? {} : { tabIndex: 0 }),
+              ...(hasRole ? {} : { role: "group" }),
+              ...(hasLabel ? {} : { ariaLabel: MATH_SCROLL_LABEL }),
+            },
+          } as never;
+        }
+
         if (el.properties?.display === "block" || classes.includes("tml-display")) return;
 
         let ancestor = ctx.parent(node) as HastNode | undefined;
@@ -372,13 +429,20 @@ export function mathScroll(options: MathScrollOptions = {}): HastPluginDefinitio
         }
 
         const visible = visibleMathText(el).replace(/\s+/g, "").trim();
-        const codePoints = [...visible].length;
-        if (codePoints < minChars && !hasMathTag(el, "mtable")) return;
+        // Treat 12em (~192px) of explicit <mspace> as 20 character-widths so
+        // wide spaced formulas like `$A\hspace{30em}B$` are wrapped too.
+        const effectiveChars = [...visible].length + (mathSpaceEm(el) * 20) / 12;
+        if (effectiveChars < minChars && !hasMathTag(el, "mtable")) return;
 
         return {
           type: "element",
           tagName: "span",
-          properties: { className: ["sp-math-scroll"] },
+          properties: {
+            className: ["sp-math-scroll"],
+            tabIndex: 0,
+            role: "group",
+            ariaLabel: MATH_SCROLL_LABEL,
+          },
           children: [el],
         } as never;
       },

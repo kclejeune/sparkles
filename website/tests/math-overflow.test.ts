@@ -24,8 +24,13 @@ async function renderMath(source: string, minChars?: number): Promise<string> {
   return typeof result === "string" ? result : (result as { html: string }).html;
 }
 
+const INLINE_SCROLL_OPEN =
+  '<span class="sp-math-scroll" tabindex="0" role="group" aria-label="Scrollable math formula">';
+const DISPLAY_SCROLL_OPEN =
+  '<div class="nb-math" tabindex="0" role="group" aria-label="Scrollable math formula">';
+
 describe("mathScroll HAST plugin", () => {
-  test("wraps wide inline formulas while leaving short inline formulas untouched", async () => {
+  test("wraps wide inline formulas with keyboard scroll accessibility while leaving short inline formulas untouched", async () => {
     const html = await renderMath(
       "Short $C \\sqsubseteq D$ and wide $\\text{Drug} \\sqcap \\exists \\text{affects}.\\text{ClinicalPathway} \\sqsubseteq \\text{OncologyCandidate}$.\n",
     );
@@ -34,20 +39,86 @@ describe("mathScroll HAST plugin", () => {
       /Short <math><semantics><mrow><mi>C<\/mi><mo>⊑<\/mo><mi>D<\/mi><\/mrow>/,
       "short inline math should remain raw native MathML without a scroll wrapper",
     );
-    assert.match(
-      html,
-      /and wide <span class="sp-math-scroll"><math><semantics><mrow><mtext>Drug<\/mtext>/,
-      "wide inline math should be wrapped in .sp-math-scroll",
+    assert.ok(
+      html.includes(`and wide ${INLINE_SCROLL_OPEN}<math><semantics><mrow><mtext>Drug</mtext>`),
+      "wide inline math should be wrapped in a keyboard-accessible .sp-math-scroll",
     );
     assert.equal(html.match(/sp-math-scroll/g)?.length, 1);
   });
 
   test("wraps inline mtable formulas even when visible character count is short", async () => {
     const html = await renderMath("Inline matrix $\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}$ in prose.\n");
-    assert.match(html, /<span class="sp-math-scroll"><math>/);
+    assert.ok(html.includes(`${INLINE_SCROLL_OPEN}<math>`));
   });
 
-  test("leaves display math (.nb-math) and table-cell math (.nb-table-scroll) unwrapped", async () => {
+  test("wraps inline formulas widened by explicit <mspace> widths while skipping short spaces", async () => {
+    const wideEm = await renderMath("Wide space $A\\hspace{30em}B$ in prose.\n");
+    assert.ok(
+      wideEm.includes(`${INLINE_SCROLL_OPEN}<math>`),
+      "30em <mspace> should trigger .sp-math-scroll wrapping",
+    );
+    assert.match(wideEm, /<mspace width="30em"><\/mspace>/);
+
+    const widePx = await renderMath("Wide px $A\\hspace{192px}B$ in prose.\n");
+    assert.ok(widePx.includes(`${INLINE_SCROLL_OPEN}<math>`), "192px <mspace> should trigger wrapping");
+
+    const wideMu = await renderMath("Wide mu $A\\mkern 220mu B$ in prose.\n");
+    assert.ok(wideMu.includes(`${INLINE_SCROLL_OPEN}<math>`), "220mu <mspace> should trigger wrapping");
+
+    const injectMspace = (width: string) => ({
+      name: "test:inject-mspace",
+      element: {
+        filter: ["code"],
+        visit() {
+          return {
+            type: "element",
+            tagName: "math",
+            properties: {},
+            children: [
+              {
+                type: "element",
+                tagName: "mrow",
+                properties: {},
+                children: [
+                  { type: "element", tagName: "mi", properties: {}, children: [{ type: "text", value: "A" }] },
+                  { type: "element", tagName: "mspace", properties: { width }, children: [] },
+                  { type: "element", tagName: "mi", properties: {}, children: [{ type: "text", value: "B" }] },
+                ],
+              },
+            ],
+          } as never;
+        },
+      },
+    });
+
+    for (const width of ["12rem", "20ch", "24ex", "216mu"]) {
+      const result = await Promise.resolve<unknown>(
+        markdownToHtml("Raw `placeholder`.\n", {
+          hastPlugins: [injectMspace(width), mathScroll()],
+        } as never),
+      );
+      const rawHtml = typeof result === "string" ? result : (result as { html: string }).html;
+      assert.ok(
+        rawHtml.includes(`${INLINE_SCROLL_OPEN}<math>`),
+        `HAST <mspace width="${width}"> should trigger wrapping`,
+      );
+    }
+
+    for (const width of ["-30em", "2ex", "4ch", "12px", "invalid"]) {
+      const result = await Promise.resolve<unknown>(
+        markdownToHtml("Raw `placeholder`.\n", {
+          hastPlugins: [injectMspace(width), mathScroll()],
+        } as never),
+      );
+      const rawHtml = typeof result === "string" ? result : (result as { html: string }).html;
+      assert.doesNotMatch(rawHtml, /sp-math-scroll/, `HAST <mspace width="${width}"> should not trigger wrapping`);
+    }
+
+    const shortQuad = await renderMath("Short spaces $A\\quad B$ and $A\\qquad B$ stay raw.\n");
+    assert.doesNotMatch(shortQuad, /sp-math-scroll/, "1em and 2em spaces should not trigger wrapping");
+  });
+
+  test("adds keyboard accessibility to display math (.nb-math) and leaves table-cell math (.nb-table-scroll) unwrapped", async () => {
     const md = [
       "$$",
       "\\mathcal{K} \\models \\alpha \\quad \\text{and} \\quad \\mathcal{K} \\subseteq \\mathcal{K}' \\implies \\mathcal{K}' \\models \\alpha",
@@ -59,7 +130,10 @@ describe("mathScroll HAST plugin", () => {
       "",
     ].join("\n");
     const html = await renderMath(md);
-    assert.match(html, /<div class="nb-math"><math display="block" class="tml-display"/);
+    assert.ok(
+      html.includes(`${DISPLAY_SCROLL_OPEN}<math display="block" class="tml-display"`),
+      "display math .nb-math should receive tabindex, role, and aria-label",
+    );
     assert.match(html, /<div class="nb-table-scroll"[^>]*><table>/);
     assert.doesNotMatch(html, /sp-math-scroll/);
   });
@@ -77,7 +151,7 @@ describe("mathScroll HAST plugin", () => {
       "",
     ].join("\n");
     const html = await renderMath(md);
-    assert.equal(html.match(/<span class="sp-math-scroll"><math>/g)?.length, 2);
+    assert.equal(html.split(`${INLINE_SCROLL_OPEN}<math>`).length - 1, 2);
   });
 
   test("wraps wide inline formulas on published math docs while keeping Markdown exports clean", async () => {
@@ -92,7 +166,7 @@ describe("mathScroll HAST plugin", () => {
       const prepared = docsSite.preparePage(page);
       assert.doesNotMatch(prepared.export, /sp-math-scroll/, `${id} Markdown export must stay free of wrapper HTML`);
       const html = await renderMath(prepared.render);
-      assert.match(html, /<span class="sp-math-scroll"><math>/, `${id} should wrap wide inline formulas`);
+      assert.ok(html.includes(`${INLINE_SCROLL_OPEN}<math>`), `${id} should wrap wide inline formulas`);
     }
   });
 });
@@ -123,7 +197,7 @@ describe("mobile math overflow CSS and layout invariants", () => {
     );
   });
 
-  test("prose.css bounds wide inline math (.sp-math-scroll) without clipping or baseline shift", () => {
+  test("prose.css bounds wide inline math (.sp-math-scroll) with baseline alignment and focus-visible rings", () => {
     const cssPath = path.resolve(import.meta.dirname, "../src/styles/prose.css");
     const css = fs.readFileSync(cssPath, "utf8");
 
@@ -131,11 +205,12 @@ describe("mobile math overflow CSS and layout invariants", () => {
     assert.ok(inlineBlock, "prose.css should style .docs-content :where(.sp-math-scroll)");
     const inlineRules = inlineBlock[1];
     assert.match(inlineRules, /display:\s*inline-flex/);
+    assert.match(inlineRules, /align-items:\s*baseline/);
     assert.match(inlineRules, /max-width:\s*100%/);
     assert.match(inlineRules, /overflow-x:\s*auto/);
     assert.match(inlineRules, /overflow-y:\s*hidden/);
     assert.match(inlineRules, /-webkit-overflow-scrolling:\s*touch/);
-    assert.match(inlineRules, /vertical-align:\s*text-bottom/);
+    assert.match(inlineRules, /vertical-align:\s*baseline/);
     assert.match(inlineRules, /padding-block:\s*0\.375rem/);
     assert.match(inlineRules, /margin-block:\s*-0\.375rem/);
 
@@ -144,6 +219,11 @@ describe("mobile math overflow CSS and layout invariants", () => {
       /\.docs-content\s+:where\(\.sp-math-scroll\s*>\s*math\)\s*\{[^}]*flex-shrink:\s*0/,
       "wrapped inline math must not shrink inside its flex scroll container",
     );
+
+    const focusBlock = /\.docs-content\s+:where\(\.nb-math,\s*\.sp-math-scroll\):focus-visible\s*\{([^}]+)\}/.exec(css);
+    assert.ok(focusBlock, "prose.css should define a :focus-visible ring for .nb-math and .sp-math-scroll");
+    assert.match(focusBlock[1], /outline:\s*2px\s+solid\s+var\(--nb-ring\)/);
+    assert.match(focusBlock[1], /outline-offset:\s*2px/);
   });
 
   test("DocsLayout.astro keeps min-w-0 on the docs main flex column", () => {
