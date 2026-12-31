@@ -32,6 +32,11 @@ defaults for remote queries are `SPARKLES_SERVER` and `SPARKLES_DATASET`. Use
 `sparkles auth login` or `SPARKLES_TOKEN` for authentication. The CLI refuses to
 send credentials over plain HTTP outside loopback unless `--insecure-http` is set.
 
+[`sparkles ui`](../USAGE.md#workbench-launch) accepts a profile, server, catalog
+directory or store. Use `--desktop` or `--browser` to require a launcher.
+[`sparkles auth migrate --server @NAME`](../USAGE.md#saved-logins) moves an
+existing login to the preferred provider without changing its server default.
+
 ## Global store and engine options
 
 Global options can precede or follow a command. Store options apply when the command

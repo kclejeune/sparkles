@@ -5,6 +5,7 @@
   import { resolve } from '$app/paths';
   import { page } from '$app/state';
   import { toasts } from '$lib/app.svelte';
+  import { desktop } from '$lib/instances.svelte';
   import { auth } from '$lib/auth.svelte';
   import { displayName, loginHref, methodBadge } from '$lib/auth';
   import Icon from './Icon.svelte';
@@ -48,14 +49,14 @@
 </script>
 
 {#snippet links()}
-  {#if who?.canMintTokens}
+  {#if !desktop && who?.canMintTokens}
     <a
       class="link"
       role={variant === 'bar' ? 'menuitem' : undefined}
       href={resolve('/admin/tokens')}><Icon name="key" size={14} /> API tokens</a
     >
   {/if}
-  {#if who?.logout}
+  {#if !desktop && who?.logout}
     <button class="link" role={variant === 'bar' ? 'menuitem' : undefined} onclick={signOut}
       ><Icon name="logout" size={14} /> Sign out</button
     >

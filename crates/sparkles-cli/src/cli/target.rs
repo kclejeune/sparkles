@@ -19,6 +19,16 @@ pub(super) fn expand(
 
     let supports = |name: &str| cmd.get_arguments().any(|a| a.get_long() == Some(name));
     let mut profile = take(root, "--profile")?;
+    if path == "ui" {
+        if let Some(name) = profile {
+            args.extend(["--profile".into(), name]);
+        }
+        while let Some(i) = option(root, "--config") {
+            anyhow::ensure!(i + 1 < root.len(), "missing --config PATH");
+            args.extend(root.drain(i..i + 2));
+        }
+        return Ok(());
+    }
     let inspection = matches!(path, "serve" | "config check")
         || path == "config show" && option(args, "--effective").is_some();
     if path.starts_with("instance ") || inspection {

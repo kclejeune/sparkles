@@ -63,7 +63,7 @@ pub enum AuthCmd {
         config: PathBuf,
     },
     /// Log in to a server (browser, or device code on headless machines) and store an
-    /// API token in ~/.config/sparkles/credentials.toml
+    /// API token in the OS keychain or a private fallback file
     Login {
         #[arg(long, env = "SPARKLES_SERVER")]
         server: String,
@@ -83,6 +83,13 @@ pub enum AuthCmd {
         #[arg(long)]
         set_default: bool,
         /// Allow plain http to a host other than localhost
+        #[arg(long)]
+        insecure_http: bool,
+    },
+    /// Move a saved login to the preferred storage provider
+    Migrate {
+        #[arg(long, env = "SPARKLES_SERVER")]
+        server: String,
         #[arg(long)]
         insecure_http: bool,
     },
@@ -346,6 +353,15 @@ pub fn run(cmd: AuthCmd) -> Result<()> {
             set_default,
             insecure_http,
         ),
+        AuthCmd::Migrate {
+            server,
+            insecure_http,
+        } => {
+            let base = crate::remote::normalize(&server, insecure_http)?;
+            let class = crate::remote::credentials::migrate(&base)?;
+            println!("Migrated {base} to {class}");
+            Ok(())
+        }
         AuthCmd::Logout {
             server,
             insecure_http,

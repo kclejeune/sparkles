@@ -59,6 +59,7 @@ pub mod stats;
 pub mod tasks;
 #[cfg(feature = "text-cjk-dict")]
 pub mod text_dict;
+pub mod ui;
 pub mod update;
 #[cfg(any(feature = "shacl", feature = "shex"))]
 pub mod validation;

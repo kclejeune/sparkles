@@ -22,26 +22,7 @@ pub fn can_open_browser() -> bool {
         || set("WAYLAND_DISPLAY")
 }
 
-/// `$BROWSER`, else the platform opener.
-fn open_browser(url: &str) -> Result<()> {
-    let mut cmd = match std::env::var("BROWSER").ok().filter(|b| !b.is_empty()) {
-        Some(b) => std::process::Command::new(b),
-        None if cfg!(target_os = "macos") => std::process::Command::new("open"),
-        None if cfg!(target_os = "windows") => {
-            let mut c = std::process::Command::new("rundll32");
-            c.arg("url.dll,FileProtocolHandler");
-            c
-        }
-        None => std::process::Command::new("xdg-open"),
-    };
-    cmd.arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("launching a browser")?;
-    Ok(())
-}
+pub use crate::config::launch::open_browser;
 
 fn hostname() -> String {
     std::env::var("HOSTNAME")
@@ -95,6 +76,12 @@ pub fn web(
     let Some(authorize) = config["cli"]["authorizeUrl"].as_str() else {
         return unavailable("the server offers no browser login".into());
     };
+    if !authorize.starts_with('/')
+        || authorize.starts_with("//")
+        || authorize.contains(['?', '#', '\\'])
+    {
+        return Err(Err(anyhow::anyhow!("invalid browser authorization path")));
+    }
     let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,
         Err(e) => return unavailable(format!("cannot listen on 127.0.0.1: {e}")),

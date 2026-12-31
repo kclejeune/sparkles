@@ -109,6 +109,7 @@ const NO_STORE_COMMANDS: &[&[&str]] = &[
     &["ai", "models"],
     &["config"],
     &["instance"],
+    &["ui"],
     &["log"],
 ];
 
@@ -614,6 +615,8 @@ pub(crate) enum Cmd {
     Config(commands::config::ConfigArgs),
     /// Manage named catalogs and remote deployments.
     Instance(commands::instance::InstanceArgs),
+    /// Open the workbench in Desktop or a browser.
+    Ui(commands::ui::Args),
     /// CSV and TSV tables: convert them to RDF without loading, or print the CSVW
     /// metadata of the default mapping
     Csv(commands::csv::CsvCmdArgs),

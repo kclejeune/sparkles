@@ -1,0 +1,155 @@
+//! Owner-only files shared by the credential index and local launch channel.
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::Path,
+};
+
+#[cfg(windows)]
+fn acl(path: &Path, create: bool) -> io::Result<()> {
+    // Use the system ACL provider with a literal path passed as data. A new
+    // directory is empty until its inheritable, protected DACL is installed.
+    let script = r#"
+$ErrorActionPreference='Stop'
+$p=$env:SPARKLES_ACL_PATH
+$id=[Security.Principal.WindowsIdentity]::GetCurrent().User
+$a=Get-Acl -LiteralPath $p
+if ($a.GetOwner([Security.Principal.SecurityIdentifier]) -ne $id) {exit 1}
+if ($env:SPARKLES_ACL_CREATE -eq '1') {
+  $a.SetAccessRuleProtection($true,$false)
+  $a.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new($id,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+  Set-Acl -LiteralPath $p -AclObject $a
+  $a=Get-Acl -LiteralPath $p
+}
+$rules=$a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+if (!$rules.Count) {exit 1}
+foreach ($r in $rules) {if ($r.IdentityReference -ne $id) {exit 1}}
+$item=Get-Item -Force -LiteralPath $p
+if ($item.LinkType) {exit 1}
+"#;
+    let status = std::process::Command::new(
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?)
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+    )
+    .args(["-NoProfile", "-NonInteractive", "-Command", script])
+    .env("SPARKLES_ACL_PATH", path)
+    .env("SPARKLES_ACL_CREATE", if create { "1" } else { "0" })
+    .status()?;
+    if !status.success() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+fn check(path: &Path, m: &fs::Metadata, dir: bool) -> io::Result<()> {
+    let mut valid = if dir { m.is_dir() } else { m.is_file() };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        valid &= m.uid() == rustix::process::geteuid().as_raw()
+            && m.mode() & 0o777 == if dir { 0o700 } else { 0o600 }
+            && (dir || m.nlink() == 1);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        valid &= m.file_attributes() & 0x400 == 0;
+        if valid {
+            acl(path, false)?;
+        }
+    }
+    if !valid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("unsafe owner, permissions or link at {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+pub fn directory(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    if !path.try_exists()? {
+        fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        match builder.create(path) {
+            Ok(()) => {
+                #[cfg(windows)]
+                acl(path, true)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e),
+        }
+    }
+    check(path, &fs::symlink_metadata(path)?, true)
+}
+
+fn open(path: &Path, create: bool) -> io::Result<File> {
+    check(
+        path.parent().ok_or(io::ErrorKind::InvalidInput)?,
+        &fs::symlink_metadata(path.parent().unwrap())?,
+        true,
+    )?;
+    match fs::symlink_metadata(path) {
+        Ok(m) => check(path, &m, false)?,
+        Err(e) if create && e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    let mut opts = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let file = opts.read(true).write(create).create(create).open(path)?;
+    check(path, &file.metadata()?, false)?;
+    Ok(file)
+}
+
+pub fn lock(path: &Path) -> io::Result<File> {
+    let f = open(path, true)?;
+    f.lock()?;
+    Ok(f)
+}
+
+/// Check whether a sender still holds its private lock, without blocking.
+pub fn is_locked(path: &Path) -> io::Result<bool> {
+    let file = open(path, false)?;
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+pub fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut f = match open(path, false) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    check(dir, &fs::symlink_metadata(dir)?, true)?;
+    if let Ok(m) = fs::symlink_metadata(path) {
+        check(path, &m, false)?;
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    check(tmp.path(), &tmp.as_file().metadata()?, false)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}

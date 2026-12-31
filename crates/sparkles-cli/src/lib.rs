@@ -138,6 +138,12 @@ unsafe fn run(app: Application) -> Result<ExitCode> {
         .subcommand_matches("config")
         .and_then(|m| m.subcommand())
         .map(|(_, m)| m.clone());
+    let saved_login = matches
+        .subcommand()
+        .filter(|(name, _)| *name == "auth")
+        .and_then(|(_, a)| a.subcommand_name())
+        .is_some_and(|n| matches!(n, "login" | "logout" | "migrate" | "status"));
+    let identity_sources = saved_login.then(|| matches.clone());
     let mut cli = Cli::from_arg_matches_mut(&mut matches)
         .unwrap_or_else(|err| cli::usage(err.format(&mut command)));
     cli::style::init(cli.color);
@@ -149,7 +155,12 @@ unsafe fn run(app: Application) -> Result<ExitCode> {
         commands::instance::run(args)?;
         return Ok(ExitCode::SUCCESS);
     }
-    cli.tls.install(cli.non_interactive);
+    if let Cmd::Ui(args) = cli.cmd {
+        commands::ui::run(app, args)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    cli.tls
+        .install(cli.non_interactive, identity_sources.as_ref());
     if let Some(m) = serve_matches {
         // SAFETY: only the command line has been parsed since `run` was entered, and the
         // caller guarantees that no other thread existed then. Telemetry, the query pool
@@ -395,7 +406,7 @@ fn run_command(
         Cmd::Man(args) => cli_docs::man(args, cli::man_command()),
         Cmd::Shex(args) => commands::shex::run(args, opts),
         Cmd::Tools(cmd) => tools::run(cmd, opts),
-        Cmd::Config(_) | Cmd::Instance(_) => unreachable!("handled before startup"),
+        Cmd::Config(_) | Cmd::Ui(_) | Cmd::Instance(_) => unreachable!("handled before startup"),
         Cmd::Csv(args) => commands::csv::run(args),
         Cmd::Map(args) => commands::map::run(args, opts),
         Cmd::Load(args) => commands::load::run(

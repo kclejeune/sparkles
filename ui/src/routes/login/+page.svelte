@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { desktop } from '$lib/instances.svelte';
   import { deploymentPath, uiRoot } from '$lib/deployment';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
@@ -73,7 +74,12 @@
       >{auth.rechecking ? 'Checking…' : 'Retry sign-in check'}</button
     >
   {/if}
-  {#if !auth.loaded}
+  {#if desktop}
+    <p>
+      Choose <strong>File → Sign In to Remote Instance</strong> to authorize Desktop in the browser.
+    </p>
+    <p>After signing in from the CLI, reload this window to use the saved login.</p>
+  {:else if !auth.loaded}
     <p class="faint">Loading…</p>
   {:else}
     {#if methods.includes('oidc')}

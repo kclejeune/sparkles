@@ -120,6 +120,7 @@ auth = [
     "dep:rpassword",
     "dep:jsonwebtoken",
     "dep:sparkles-client",
+    "sparkles-client/native-credentials",
     "sparkles-lsp?/auth",
 ]
 tls = ["dep:tokio-rustls"]

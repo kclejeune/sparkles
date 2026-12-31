@@ -61,39 +61,37 @@ impl Remote {
     /// The server from `--server` (or `SPARKLES_SERVER`), else the saved default; the
     /// token from `SPARKLES_TOKEN`, else the credentials file.
     pub fn open(server: Option<&str>, insecure: bool) -> Result<Remote> {
-        let creds = credentials::load()?;
-        let raw = match server {
-            Some(s) => s.to_string(),
-            None => creds
-                .default_server
-                .clone()
-                .context("no server given (use --server URL, or sparkles auth login first)")?,
-        };
-        Self::with_credentials(normalize(&raw, insecure)?, creds)
+        Self::open_base(Self::base(server, insecure)?)
     }
 
-    /// The server as [`open`](Self::open) finds it, with the token of its saved login
-    /// whatever `SPARKLES_TOKEN` holds, or `None` without one. The commands that manage
-    /// the saved login use this.
+    fn base(server: Option<&str>, insecure: bool) -> Result<String> {
+        match server {
+            Some(s) => normalize(s, insecure),
+            None => normalize(
+                &credentials::default_server()?
+                    .context("no server given (use --server URL, or sparkles auth login first)")?,
+                insecure,
+            ),
+        }
+    }
+
     pub fn open_saved(server: Option<&str>, insecure: bool) -> Result<Remote> {
-        let r = Self::open(server, insecure)?;
-        let creds = credentials::load()?;
+        let base = Self::base(server, insecure)?;
         Ok(Remote {
-            token: creds.servers.get(&r.base).map(|c| c.token.clone()),
-            ..r
+            token: credentials::saved(&base)?.map(|c| c.token),
+            base,
+            http: client()?,
         })
     }
 
-    /// Open a client for an already normalized and admitted server base.
     pub fn open_base(base: String) -> Result<Remote> {
-        Self::with_credentials(base, credentials::load()?)
-    }
-
-    fn with_credentials(base: String, creds: credentials::Credentials) -> Result<Remote> {
-        let token = std::env::var("SPARKLES_TOKEN")
+        let token = match std::env::var("SPARKLES_TOKEN")
             .ok()
             .filter(|t| !t.is_empty())
-            .or_else(|| creds.servers.get(&base).map(|c| c.token.clone()));
+        {
+            Some(t) => Some(t),
+            None => credentials::saved(&base)?.map(|c| c.token),
+        };
         Ok(Remote {
             base,
             token,
@@ -131,6 +129,10 @@ impl Remote {
         let msg = json["error"]
             .as_str()
             .map_or_else(|| body.trim().chars().take(300).collect(), str::to_string);
+        let msg = match self.token.as_deref().filter(|s| !s.is_empty()) {
+            Some(t) => msg.replace(t, "[redacted]"),
+            None => msg,
+        };
         let shown = match (status.as_u16(), dataset) {
             (401, _) => bail!(
                 "not logged in to {} (run: sparkles auth login --server {})",

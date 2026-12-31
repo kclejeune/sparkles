@@ -95,6 +95,8 @@ mod cli_targets;
 mod cli_text_dict;
 mod cli_tools;
 mod cli_transport;
+#[cfg(all(feature = "auth", unix))]
+mod cli_ui;
 mod cli_update_targets;
 #[cfg(feature = "shex")]
 mod cli_validation;

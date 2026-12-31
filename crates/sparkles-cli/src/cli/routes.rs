@@ -41,6 +41,7 @@ pub(super) const ROUTES: &[(&str, &str, bool)] = &[
     ("auth config hash", "auth hash", false),
     ("auth login", "auth login", false),
     ("auth logout", "auth logout", false),
+    ("auth migrate", "auth migrate", false),
     ("auth status", "auth status", false),
     ("auth token create", "auth token create", false),
     ("auth token list", "auth token list", false),
@@ -299,6 +300,7 @@ pub(super) const ROUTES: &[(&str, &str, bool)] = &[
     ("tools patch", "rdfpatch", false),
     ("tools result-set", "rset", false),
     ("tools version", "version", false),
+    ("ui", "ui", false),
     ("update", "update", false),
 ];
 
@@ -780,6 +782,7 @@ pub(super) const MUTATIONS: &[&str] = &[
     "ai models rm",
     "auth login",
     "auth logout",
+    "auth migrate",
     "auth token create",
     "auth token revoke",
     "backup create",

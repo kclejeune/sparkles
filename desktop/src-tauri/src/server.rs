@@ -7,6 +7,7 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
+use sparkles_runtime::config::launch::Target;
 use sparkles_runtime::{
     THREAD_STACK, auth, shutdown,
     state::{AppState, DbType},
@@ -23,6 +24,8 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{oneshot, watch};
 
 pub const SAVE: &str = "/_desktop/v1/save";
+pub const INSTANCES: &str = "/_desktop/v1/instances";
+pub const CONNECT: &str = "/_desktop/v1/connect";
 pub const VIEW: &str = "/_desktop/v1/view";
 const WINDOW: &str = "x-sparkles-window";
 const CAPABILITY: &str = "x-sparkles-capability";
@@ -134,7 +137,7 @@ impl Session {
     // arbitrary HTTP request carrying a WebSocket key as an upgrade.
     async fn authorize(State(session): State<Self>, mut request: Request, next: Next) -> Response {
         let path = request.uri().path();
-        let private = matches!(path, SAVE | VIEW);
+        let private = matches!(path, SAVE | VIEW | INSTANCES | CONNECT);
         if !private
             && (matches!(path, "/_desktop/v1" | "/$/desktop")
                 || path.starts_with("/_desktop/v1/")
@@ -198,6 +201,7 @@ pub const SHUTDOWN_WAIT: Duration = GRACE
 
 pub struct Server {
     pub session: Session,
+    _temporary: Option<tempfile::TempDir>,
     stop: Option<watch::Sender<()>>,
     done: mpsc::Receiver<Result<()>>,
     released: mpsc::Receiver<()>,
@@ -209,20 +213,44 @@ impl Server {
     /// Only the immutable application shell is public. Mount it *outside*
     /// the protected fallback so no Sparkles route can match a static request.
     pub fn open(path: PathBuf, assets: Router, bridge: Router) -> Result<Self> {
+        Self::start(Target::Catalog(path), assets, bridge)
+    }
+
+    pub fn start(target: Target, assets: Router, bridge: Router) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
         let (stop, mut stopped) = watch::channel(());
         let session = Session::new(&listener, stopped.clone())?;
-        let state = Arc::new(AppState::new(
-            &path,
-            Default::default(),
-            Duration::from_secs(30),
-        )?);
-        if state.datasets().is_empty() && state.unavailable_datasets().is_empty() {
-            state.create("main", DbType::Persistent)?;
-        }
+        let mut temporary = None;
+        let (state, backend) = match target {
+            Target::Remote(base) => (None, crate::transport::router(base)?),
+            local => {
+                let (path, store) = match local {
+                    Target::Store(p) => {
+                        let temp = tempfile::tempdir()?;
+                        let dir = temp.path().to_owned();
+                        temporary = Some(temp);
+                        (dir, Some(p))
+                    }
+                    Target::Catalog(p) => (p, None),
+                    _ => unreachable!(),
+                };
+                let state = Arc::new(AppState::new(
+                    &path,
+                    Default::default(),
+                    Duration::from_secs(30),
+                )?);
+                if let Some(store) = store {
+                    state.attach_existing("main", &store)?;
+                } else if state.datasets().is_empty() && state.unavailable_datasets().is_empty() {
+                    state.create("main", DbType::Persistent)?;
+                }
+                let backend = sparkles_http::router(state.clone());
+                (Some(state), backend)
+            }
+        };
         let api = bridge
-            .fallback_service(sparkles_http::router(state.clone()))
+            .fallback_service(backend)
             .layer(middleware::from_fn_with_state(
                 session.clone(),
                 Session::authorize,
@@ -238,31 +266,37 @@ impl Server {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        let managed = {
+        let managed = if let Some(state) = &state {
             let _enter = runtime.enter();
-            sparkles_runtime::lifecycle::Managed::start(
+            Some(sparkles_runtime::lifecycle::Managed::start(
                 state.clone(),
                 vec![],
                 Default::default(),
                 |_, _| Ok(()),
                 |e| eprintln!("Sparkles startup failed: {e:#}"),
-            )?
+            )?)
+        } else {
+            None
         };
-        let released = state.catalog.release_notification();
+        let released = state
+            .as_ref()
+            .map_or_else(|| mpsc::channel().1, |s| s.catalog.release_notification());
         #[cfg(test)]
-        let weak = Arc::downgrade(&state);
+        let weak = state.as_ref().map(Arc::downgrade).unwrap_or_default();
         let (finished, done) = mpsc::channel();
         thread::Builder::new()
             .name("sparkles-workspace".into())
             .stack_size(THREAD_STACK)
             .spawn(move || {
                 let (drain, draining) = oneshot::channel();
-                let control = managed.control();
+                let control = managed.as_ref().map(|m| m.control());
                 let result = runtime.block_on(async move {
                     let listener = tokio::net::TcpListener::from_std(listener)?;
                     let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
                         let _ = stopped.changed().await;
-                        control.drain();
+                        if let Some(c) = control {
+                            c.drain();
+                        }
                         let _ = drain.send(());
                     });
                     shutdown::drain(std::future::IntoFuture::into_future(serve), draining, GRACE)
@@ -271,8 +305,12 @@ impl Server {
                 // Do not detach Tokio blocking jobs that may still hold the catalog.
                 // The desktop retains the completion handle through catalog release.
                 drop(runtime);
-                let workers = managed.shutdown(std::time::Instant::now() + shutdown::CANCEL_WAIT);
-                auth::flush(&state);
+                let workers = managed.map_or(Ok(()), |m| {
+                    m.shutdown(std::time::Instant::now() + shutdown::CANCEL_WAIT)
+                });
+                if let Some(s) = &state {
+                    auth::flush(s);
+                }
                 drop(state);
                 let _ = finished.send(
                     result
@@ -283,6 +321,7 @@ impl Server {
         Ok(Self {
             session,
             stop: Some(stop),
+            _temporary: temporary,
             done,
             released,
             #[cfg(test)]
@@ -407,6 +446,29 @@ mod tests {
 
     fn start(path: &Path) -> Result<Server> {
         Server::open(path.to_owned(), Router::new(), Router::new())
+    }
+
+    #[test]
+    fn temporary_catalog_preserves_one_existing_store_and_its_lock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut catalog = start(dir.path())?;
+        catalog.stop();
+        catalog.wait()?;
+        let store = dir.path().join("databases/main");
+        let open = |p| Server::start(Target::Store(p), Router::new(), Router::new());
+        assert!(open(dir.path().join("missing")).is_err());
+        let mut one = open(store.clone())?;
+        assert!(open(store.clone()).is_err());
+        let temporary = one._temporary.as_ref().unwrap().path().to_owned();
+        assert!(temporary.join("catalog.lock").exists());
+        assert!(!store.join("catalog.lock").exists());
+        one.stop();
+        one.join()?;
+        assert!(!temporary.exists());
+        assert!(store.join("CURRENT").is_file());
+        let mut again = open(store)?;
+        again.stop();
+        again.join()
     }
 
     #[test]

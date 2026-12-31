@@ -1,5 +1,17 @@
 import type { ServerInstances } from './api';
 
+declare global {
+  interface Window {
+    sparklesDesktop?: {
+      dataset: string | null;
+      instances(): Promise<Response>;
+      connect(id: string): Promise<Response>;
+    };
+  }
+}
+
+export const desktop = typeof window === 'undefined' ? undefined : window.sparklesDesktop;
+
 export const instances = $state<{ list: ServerInstances | null }>({ list: null });
 
 export function environmentLabel(env: string | null) {

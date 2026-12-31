@@ -74,12 +74,8 @@ pub fn login(
         principal: Some(principal.clone()),
         expires: who["expires"].as_str().map(str::to_string),
     };
-    let mut all = super::credentials::load()?;
-    all.servers.insert(base.clone(), creds.clone());
-    if all.default_server.is_none() || set_default {
-        all.default_server = Some(base.clone());
-    }
-    super::credentials::save(&all)?;
+    let class = super::credentials::save(&base, &creds, set_default)?;
+    eprintln!("Login storage: {class}");
     let mut detail = Vec::new();
     if let Some(id) = &creds.token_id {
         detail.push(format!("token {id}"));
@@ -100,7 +96,6 @@ pub fn login(
 /// `SPARKLES_TOKEN` is neither used nor revoked.
 pub fn logout(server: Option<&str>, insecure: bool) -> Result<()> {
     let r = Remote::open_saved(server, insecure)?;
-    let mut all = super::credentials::load()?;
     if r.token.is_none() {
         bail!("not logged in to {}", r.base);
     }
@@ -111,11 +106,8 @@ pub fn logout(server: Option<&str>, insecure: bool) -> Result<()> {
         Ok(_) => {}
         Err(e) => eprintln!("warning: the token was not revoked on the server: {e:#}"),
     }
-    all.servers.remove(&r.base);
-    if all.default_server.as_deref() == Some(r.base.as_str()) {
-        all.default_server = all.servers.keys().next().cloned();
-    }
-    super::credentials::save(&all)?;
+    super::credentials::forget(&r.base, r.token.as_deref().unwrap())
+        .context("local logout cleanup incomplete")?;
     println!("Logged out of {}", r.base);
     if std::env::var("SPARKLES_TOKEN").is_ok_and(|t| !t.is_empty()) {
         eprintln!("note: SPARKLES_TOKEN is still set, and remote commands use it");
@@ -123,26 +115,21 @@ pub fn logout(server: Option<&str>, insecure: bool) -> Result<()> {
     Ok(())
 }
 
-/// `sparkles auth status`: each saved login by its own token. A server given without a
-/// saved login is reported with `SPARKLES_TOKEN`.
+/// Show only saved logins, even with an explicit server.
 pub fn status(server: Option<&str>, insecure: bool) -> Result<()> {
-    let all = super::credentials::load()?;
-    let servers: Vec<String> = match server {
+    let default_server = super::credentials::default_server()?;
+    let servers = match server {
         Some(s) => vec![normalize(s, insecure)?],
-        None => all.servers.keys().cloned().collect(),
+        None => super::credentials::servers()?,
     };
     if servers.is_empty() {
         println!("not logged in to any server (run: sparkles auth login --server URL)");
         return Ok(());
     }
     for base in servers {
-        let default = all.default_server.as_deref() == Some(base.as_str());
+        let default = default_server.as_deref() == Some(base.as_str());
         println!("{base}{}", if default { " (default)" } else { "" });
-        let r = if all.servers.contains_key(&base) {
-            Remote::open_saved(Some(&base), true)?
-        } else {
-            Remote::open(Some(&base), true)?
-        };
+        let r = Remote::open_saved(Some(&base), insecure)?;
         // without a token, a client certificate can still sign in over TLS
         if r.token.is_none()
             && !(base.starts_with("https://") && sparkles_tls::client::ambient()?.has_identity())
@@ -153,6 +140,11 @@ pub fn status(server: Option<&str>, insecure: bool) -> Result<()> {
         match r.check(r.req(Method::GET, "/api/v1/auth/me").send(), None) {
             Ok(resp) => {
                 let w = resp.json_value()?;
+                if let Some(token) = r.token.as_deref()
+                    && w.to_string().contains(token)
+                {
+                    bail!("the server returned a credential in its account information");
+                }
                 if r.token.is_none() && w["principal"]["kind"] == "anonymous" {
                     println!("  not logged in: the server names no principal for the certificate");
                     continue;

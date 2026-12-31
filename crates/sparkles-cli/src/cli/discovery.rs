@@ -93,7 +93,10 @@ pub(super) fn available(path: &[&str]) -> bool {
 
 fn cmd_profile(cmd: &Command) -> Option<&'static str> {
     cmd.get_arguments()
-        .any(|a| a.get_id() == "instance-profile")
+        .any(|a| {
+            a.get_id() == "instance-profile"
+                || (cmd.get_name() == "ui" && a.get_long() == Some("profile"))
+        })
         .then_some("--profile NAME")
 }
 

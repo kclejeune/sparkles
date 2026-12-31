@@ -718,4 +718,20 @@ configuration. The request generation fixes the list. Hostname checks cover
 path and port variants, including the request host without a public URL.
 The browser resolves the deployment prefix on startup and navigates to each
 peer's own UI and login. [Item 1827](../../ROADMAP-DETAILS.md#graph-interaction-ui)
-tracks Desktop platform acceptance and Phases 4 through 6.
+tracks Desktop platform acceptance and Phases 5 and 6.
+
+Phase 4 adds the versioned login index, verified provider replacement, legacy
+migration and logout markers. The launcher sends an expiring typed request
+through owner-only files and checks a per-request acknowledgement. A local
+browser pairs with a foreground listener. Desktop opens new windows through
+the private switcher and relays remote data through a fixed deployment base.
+Platform acceptance remains open for native account and packaged GUI checks.
+
+The client feature `native-credentials` selects `secret-service` 5.2 on Linux
+for typed provider errors and explicit collection lock checks. It uses
+`zbus` 5 for D-Bus error identification. On macOS and Windows `keyring` 3.6
+selects the Apple and Windows native backends. The macOS adapter checks
+`security-framework` status codes for service absence. These crates offer
+MIT licensing, compatible with Apache-2.0 distribution. The server and
+Desktop license inventories include the linked dependencies. Desktop alone
+adds the WebSocket transport and Tauri shell.

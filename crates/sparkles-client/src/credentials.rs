@@ -1,7 +1,8 @@
-//! The credentials file of `sparkles auth login`: `$XDG_CONFIG_HOME/sparkles/credentials.toml`,
-//! by default `~/.config/sparkles/credentials.toml`, with one API token per server. The
-//! servers are keyed by their URL as [`normalize`] writes it, so the CLI and this crate
-//! must normalize the same way; the CLI uses this module for both.
+//! Shared logins keyed by normalized deployment URL.
+mod native;
+pub mod private;
+mod store;
+pub use store::{default_server, forget, migrate, save, saved, servers};
 
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The login of one server.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ServerCreds {
     pub token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -20,7 +21,13 @@ pub struct ServerCreds {
     pub expires: Option<String>,
 }
 
-/// The whole file.
+impl std::fmt::Debug for ServerCreds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ServerCreds([redacted])")
+    }
+}
+
+/// Snapshot of saved logins.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Credentials {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,11 +42,19 @@ pub fn path() -> Result<PathBuf> {
         Some(x) => PathBuf::from(x),
         None => {
             let home = std::env::var_os("HOME")
+                .or_else(|| {
+                    cfg!(windows)
+                        .then(|| std::env::var_os("USERPROFILE"))
+                        .flatten()
+                })
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| Error::config("neither XDG_CONFIG_HOME nor HOME is set"))?;
             PathBuf::from(home).join(".config")
         }
     };
+    if !base.is_absolute() {
+        return Err(Error::config("credentials path must be absolute"));
+    }
     Ok(base.join("sparkles").join("credentials.toml"))
 }
 
@@ -51,20 +66,20 @@ impl Credentials {
 
     /// Read a credentials file; an absent file is empty.
     pub fn load_from(p: &Path) -> Result<Credentials> {
-        let text = match std::fs::read_to_string(p) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Credentials::default());
-            }
-            Err(e) => {
-                return Err(Error::Io {
-                    path: p.display().to_string(),
-                    source: e,
-                });
-            }
+        if p.file_name().is_some_and(|n| n == "credentials.toml") {
+            store::all(p)
+        } else {
+            Self::legacy(p)
+        }
+    }
+    fn legacy(p: &Path) -> Result<Self> {
+        let Some(bytes) = private::read(p).map_err(store::io)? else {
+            return Ok(Self::default());
         };
-        toml::from_str(&text)
-            .map_err(|e| Error::config(format!("{} is not valid: {e}", p.display())))
+        std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|s| toml::from_str(s).ok())
+            .ok_or_else(|| Error::config(format!("{} is not valid", p.display())))
     }
 
     /// The token for a server: `SPARKLES_TOKEN` when set and not empty, else the saved
@@ -104,12 +119,11 @@ pub fn normalize(url: &str, insecure: bool) -> Result<String> {
     } else {
         format!("https://{url}")
     };
-    let u = reqwest::Url::parse(&with_scheme)
-        .map_err(|e| Error::config(format!("invalid URL '{url}': {e}")))?;
+    let u = reqwest::Url::parse(&with_scheme).map_err(|_| Error::config("invalid server URL"))?;
     if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
-        return Err(Error::config(format!(
-            "invalid server URL '{url}' (expected http(s)://host[:port])"
-        )));
+        return Err(Error::config(
+            "invalid server URL (expected http(s)://host[:port])",
+        ));
     }
     let host = u.host_str().unwrap_or_default();
     if u.scheme() == "http" && !is_loopback(host) && !insecure {
@@ -154,11 +168,13 @@ mod tests {
     #[test]
     fn reads_the_cli_file() {
         let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("credentials.toml");
+        let dir = d.path().join("private");
+        private::directory(&dir).unwrap();
+        let p = dir.join("credentials.toml");
         assert!(Credentials::load_from(&p).unwrap().servers.is_empty());
-        std::fs::write(
+        private::replace(
             &p,
-            "default_server = \"https://a.example\"\n\n[servers.\"https://a.example\"]\ntoken = \"spk_x\"\ntoken_id = \"t1\"\n",
+            b"default_server = \"https://a.example\"\n\n[servers.\"https://a.example\"]\ntoken = \"spk_x\"\ntoken_id = \"t1\"\n",
         )
         .unwrap();
         let c = Credentials::load_from(&p).unwrap();

@@ -118,3 +118,18 @@ test('native close checks Browse forms, Mappings runs and the shared page guard'
   assert.equal(inspect('[data-confirm-leave="true"]', '[data-mapping-run="true"]'), 'run');
   assert.equal(inspect('[data-confirm-leave="false"]', '[data-mapping-run="false"]'), 'clean');
 });
+
+test('only the typed switcher authenticates the private list and selection', async () => {
+  const { window, calls } = webview();
+  window.sparklesDesktop.instances();
+  window.sparklesDesktop.connect('qa');
+  assert.equal(calls[0][0], origin + '/_desktop/v1/instances');
+  assert.equal(calls[0][1].method, 'GET');
+  assert.equal(calls[1][0], origin + '/_desktop/v1/connect');
+  assert.equal(calls[1][1].body, '{"id":"qa"}');
+  for (const [, init] of calls) {
+    assert.equal(init.headers.get('X-Sparkles-Capability'), 'private');
+    assert.equal(init.redirect, 'error');
+  }
+  assert.equal(webview('https://example.com/ui/').window.sparklesDesktop, undefined);
+});

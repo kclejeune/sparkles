@@ -4,6 +4,7 @@ pub mod deployment;
 mod document;
 pub mod edit;
 pub mod instances;
+pub mod launch;
 pub mod layout;
 pub use document::Documents;
 pub use document::{parse, read_value};

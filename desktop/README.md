@@ -1,11 +1,27 @@
 # Sparkles desktop
 
 Sparkles opens the [SvelteKit workbench](../ui/README.md) in a Tauri v2 window.
-Opening an empty workspace creates a persistent `main` dataset. No login is required.
+Opening an empty local workspace creates a persistent `main` dataset.
+Local workspaces require no login.
 
-The [CLI instance list](../docs/USAGE.md#named-instances) records a startup
-selection for clients. Desktop still opens its own workspace. Close a window
-that holds a catalog before opening that catalog directly from the CLI.
+Desktop opens `startupInstance`, then `defaultInstance`, then its own workspace.
+Direct startup ignores `SPARKLES_SERVER`. The [CLI launcher](../docs/USAGE.md#workbench-launch)
+passes a selection through a private channel and waits for the new window,
+including when Desktop is running. A single store opens as `main` in a temporary
+catalog and keeps its normal writer lock until shutdown.
+
+## Remote instances
+
+The top bar lists configured instances. Selecting one opens a fresh window
+and leaves other windows on their current targets. Remote windows run bundled
+workbench code. A local transport streams requests to the selected deployment,
+blocks redirects and omits browser cookies and private window credentials.
+Native file imports require a local workspace.
+
+Use **File → Sign In to Remote Instance** for browser authorization, or
+`sparkles auth login --device --server @NAME` for device login. Desktop uses
+the [saved login](../docs/USAGE.md#saved-logins) for the full deployment URL.
+Only the native transport reads the token.
 
 ## Storage layout
 
@@ -99,13 +115,14 @@ Each open directory has its own in-process Sparkles runtime on an ephemeral
 `127.0.0.1` port. Only the compiled assets under `/ui/` are public. The WebView
 adds a random 256-bit bearer token to same-origin requests and offers it in the
 live-query WebSocket handshake. The server strips it before routing to Sparkles,
-which sees a local user. The token stays in memory. There is no saved credential
-or server child process. Workbench preferences in browser storage are scoped to
-the temporary origin and may reset on relaunch.
+which sees a local user. The token stays in memory. Embedded workspaces need
+no saved credential or server child process. Workbench preferences in browser
+storage are scoped to the temporary origin and may reset on relaunch.
 
-The private `POST /_desktop/v1/save` and `POST /_desktop/v1/view` routes require
-the listener origin and a capability for the current window and view generation.
-Closing a window revokes its access. The native save dialog chooses the destination.
+The private `/_desktop/v1/` routes require a capability for the current
+window and view generation. Closing a window revokes its access. The native
+save dialog chooses the destination. The switcher reads sanitized choices
+through `GET instances` and submits an instance name through `POST connect`.
 These routes exist only in Desktop.
 
 Desktop mode is for trusted, single-user data directories. It does not load a

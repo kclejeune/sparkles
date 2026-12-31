@@ -1,7 +1,7 @@
 # U14. Named Sparkles instances
 
 The [design](SPEC.md#outcome) covers named CLI targets and published web peers.
-Desktop shares its storage discovery and uses a private loopback bridge.
+Desktop shares storage discovery and [saved logins](../../USAGE.md#saved-logins) with the CLI. The [launcher](../../USAGE.md#workbench-launch) opens a local or remote workbench.
 [Item 1827](../../ROADMAP-DETAILS.md#graph-interaction-ui) covers instance
 selection, credentials and local recovery. [U13](../U13-desktop-application/README.md)
 owns application packaging and interface parity.

@@ -2,6 +2,7 @@ use crate::server::{Grant, SHUTDOWN_WAIT, Server, Session};
 use anyhow::{Context, Result, ensure};
 use axum::Router;
 use serde::{Deserialize, Serialize};
+use sparkles_runtime::config::launch::{Launch, Target};
 use std::{
     collections::HashMap,
     fs,
@@ -47,6 +48,7 @@ impl Recent {
 }
 
 pub struct View {
+    pub request: Option<Launch>,
     path: PathBuf,
     pub dataset: Option<String>,
     pub pending: Vec<PathBuf>,
@@ -57,6 +59,7 @@ impl View {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            request: None,
             dataset: None,
             pending: vec![],
             zoom: 100,
@@ -102,19 +105,39 @@ impl Workspaces {
         &self.recent.paths
     }
 
+    #[cfg(test)]
     pub fn open(
         &mut self,
         path: &Path,
         assets: Router,
         bridge: Router,
     ) -> Result<(String, Session, Grant)> {
+        self.open_target(Target::Catalog(path.into()), assets, bridge)
+    }
+
+    pub fn open_target(
+        &mut self,
+        target: Target,
+        assets: Router,
+        bridge: Router,
+    ) -> Result<(String, Session, Grant)> {
         ensure!(self.shutdown.is_none(), "Sparkles is shutting down");
-        let path = path.canonicalize()?;
-        ensure!(path.is_dir(), "Expected a Sparkles data directory");
+        let path = match &target {
+            Target::Catalog(path) => {
+                let path = path.canonicalize()?;
+                ensure!(path.is_dir(), "Expected a Sparkles data directory");
+                path
+            }
+            // Real catalog keys are always absolute. Remote and store views
+            // have private listeners and cannot alias an embedded workspace.
+            _ => PathBuf::from(format!("private-{}", self.next)),
+        };
         self.finish_close(&path, SHUTDOWN_WAIT)?;
-        // Never replace or shut down a working catalog on an unsuccessful open.
         if !self.servers.contains_key(&path) {
-            let server = Server::open(path.clone(), assets, bridge)?;
+            let server = match target {
+                Target::Catalog(_) => Server::open(path.clone(), assets, bridge)?,
+                other => Server::start(other, assets, bridge)?,
+            };
             self.servers.insert(path.clone(), server);
         }
         let session = self.servers[&path].session.clone();
@@ -140,6 +163,9 @@ impl Workspaces {
 
     pub fn remember(&mut self, label: &str) -> Result<()> {
         let view = self.views.get(label).context("Window already closed")?;
+        if !view.path.is_absolute() {
+            return Ok(());
+        }
         self.recent.record(&view.path, &self.history)
     }
 

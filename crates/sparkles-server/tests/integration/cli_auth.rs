@@ -13,6 +13,10 @@ fn sparkles(home: &Path) -> Command {
     let mut c = common::cli();
     c.env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("config"))
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}/missing", home.display()),
+        )
         .env_remove("SPARKLES_SERVER")
         .env_remove("SPARKLES_TOKEN")
         .env_remove("BROWSER")
@@ -129,7 +133,7 @@ fn approve_device(url: &str, code: &str) {
 }
 
 fn credentials(home: &Path) -> PathBuf {
-    home.join("config/sparkles/credentials.toml")
+    home.join("config/sparkles/logins.json")
 }
 
 #[test]
@@ -197,19 +201,24 @@ fn device_login_status_tokens_and_logout() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let err = BufReader::new(child.stderr.take().unwrap());
+    let mut err = BufReader::new(child.stderr.take().unwrap());
     let re = regex::Regex::new(r"confirm the code ([A-Z2-9]{4}-[A-Z2-9]{4})").unwrap();
     let mut code = None;
-    for line in err.lines() {
+    for line in (&mut err).lines() {
         let line = line.unwrap();
         if let Some(c) = re.captures(&line) {
             code = Some(c[1].to_string());
             break;
         }
     }
+    // Login reports the storage class after approval. Keep the pipe open
+    // and pass it back to wait_with_output for the rest of the exchange.
+    child.stderr = Some(err.into_inner());
     approve_device(&s.url, &code.expect("no user code printed"));
     let o = child.wait_with_output().unwrap();
     assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stderr(&o).contains("Login storage: "));
+    assert!(!stderr(&o).contains("spk_"));
     assert!(
         stdout(&o).contains(&format!("Logged in to {} as user:alice", s.url)),
         "{}",
@@ -217,10 +226,7 @@ fn device_login_status_tokens_and_logout() {
     );
     let creds = credentials(s.home.path());
     let text = std::fs::read_to_string(&creds).unwrap();
-    assert!(
-        text.contains("token = \"spk_") && text.contains("token_id = \"tok_"),
-        "{text}"
-    );
+    assert!(!text.contains("spk_") && text.contains("tok_"), "{text}");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -436,15 +442,17 @@ fn device_login_status_tokens_and_logout() {
     assert_eq!(gone.status.code(), Some(1));
 
     // logout revokes the stored token
-    let token = text
-        .lines()
-        .find_map(|l| l.strip_prefix("token = \""))
-        .unwrap()
-        .trim_end_matches('"')
-        .to_string();
+    let snapshot = sparkles_client::credentials::Credentials::load_from(
+        &creds.with_file_name("credentials.toml"),
+    )
+    .unwrap();
+    let token = snapshot.servers[&s.url].token.clone();
     let lo = run(sparkles(s.home.path()).args(["auth", "logout"]));
     assert!(lo.status.success(), "{}", stderr(&lo));
     assert!(!std::fs::read_to_string(&creds).unwrap().contains("spk_"));
+    if let Ok(data) = std::fs::read_to_string(creds.with_file_name("login-secrets.json")) {
+        assert!(!data.contains(&token));
+    }
     let r = reqwest::blocking::Client::new()
         .get(format!("{}/api/v1/auth/me", s.url))
         .bearer_auth(&token)
@@ -477,9 +485,18 @@ fn logout_revokes_the_saved_token_and_not_the_environments() {
         )
     };
     let ((saved_id, saved), (env_id, env)) = (mint("saved"), mint("env"));
-    let l =
-        run(sparkles(s.home.path()).args(["auth", "login", "--server", &s.url, "--token", &saved]));
+    let config = s.home.path().join("instances.json");
+    std::fs::write(&config,serde_json::json!({"version":1,"instances":{"qa":{"kind":"remote","url":s.url,"environment":"staging"}}}).to_string()).unwrap();
+    let l = run(sparkles(s.home.path())
+        .env("SPARKLES_CONFIG", &config)
+        .args(["auth", "login", "--server", "@qa", "--token", &saved]));
     assert!(l.status.success(), "{}", stderr(&l));
+    assert!(!stdout(&l).contains(&saved));
+    let migration = run(sparkles(s.home.path())
+        .env("SPARKLES_CONFIG", &config)
+        .env("SPARKLES_TOKEN", &env)
+        .args(["auth", "migrate", "--server", "@qa"]));
+    assert!(migration.status.success(), "{}", stderr(&migration));
     let st = run(sparkles(s.home.path())
         .env("SPARKLES_TOKEN", &env)
         .args(["auth", "status"]));
@@ -501,11 +518,11 @@ fn logout_revokes_the_saved_token_and_not_the_environments() {
             .as_u16()
     };
     assert_eq!((status(&saved), status(&env)), (401, 200));
-    // a server without a saved login is reported with the environment's token
+    // Saved-login status ignores ambient tokens even after logout.
     let st = run(sparkles(s.home.path())
         .env("SPARKLES_TOKEN", &env)
         .args(["auth", "status", "--server", &s.url]));
-    assert!(stdout(&st).contains(&env_id), "{}", stdout(&st));
+    assert!(stdout(&st).contains("not logged in"), "{}", stdout(&st));
 }
 
 #[test]
@@ -582,7 +599,7 @@ fn browser_login() {
     assert!(
         std::fs::read_to_string(credentials(s.home.path()))
             .unwrap()
-            .contains("token = \"spk_")
+            .contains("tok_")
     );
 
     // over SSH without --web the device flow is chosen

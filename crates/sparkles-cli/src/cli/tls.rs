@@ -52,17 +52,29 @@ fn profile_parser() -> impl TypedValueParser<Value = Profile> {
 
 impl TlsArgs {
     /// Use these options for the process. Nothing is read until a command connects.
-    pub(crate) fn install(&mut self, non_interactive: bool) {
+    pub(crate) fn install(&mut self, non_interactive: bool, saved: Option<&clap::ArgMatches>) {
+        let explicit = |id| {
+            saved.is_none_or(|m| m.value_source(id) == Some(clap::parser::ValueSource::CommandLine))
+        };
         let pin = std::env::var("SPARKLES_TLS_PKCS11_PIN")
             .ok()
             .filter(|p| !p.is_empty())
             .map(Zeroizing::new);
         sparkles_tls::client::set_ambient(ClientOptions {
             profile: self.tls_profile,
-            identity: self.tls_identity.clone(),
-            pkcs11_module: self.tls_pkcs11_module.clone(),
-            pkcs11_uri: self.tls_pkcs11_uri.take(),
-            pin,
+            identity: self
+                .tls_identity
+                .clone()
+                .filter(|_| explicit("tls_identity")),
+            pkcs11_module: self
+                .tls_pkcs11_module
+                .clone()
+                .filter(|_| explicit("tls_pkcs11_module")),
+            pkcs11_uri: self
+                .tls_pkcs11_uri
+                .take()
+                .filter(|_| explicit("tls_pkcs11_uri")),
+            pin: pin.filter(|_| saved.is_none()),
             prompt: (!non_interactive).then_some(prompt),
             ..Default::default()
         });

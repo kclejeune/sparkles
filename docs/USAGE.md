@@ -1346,6 +1346,64 @@ sparkles instance set-startup --clear
 sparkles instance remove test
 ```
 
+### Workbench launch
+
+```sh
+sparkles ui --profile desk
+sparkles ui --browser --server @test
+sparkles ui --desktop --store /data/books
+```
+
+`sparkles ui` looks for `sparkles-desktop` beside the CLI and on the executable
+search path. On macOS it also checks the installed application bundle. Without
+Desktop it opens the system browser. Use either `--desktop` or `--browser` to
+require a mode. A failed launch leaves the target unchanged.
+
+An explicit profile, server, catalog directory or store takes precedence over
+`SPARKLES_SERVER`, then `startupInstance`, then `defaultInstance`. Without a
+selection the launcher opens the local Desktop workspace. Use `--data-dir` for
+a catalog or `--store` for one existing database. A single database appears as
+`main` in a temporary catalog. Close the current writer before opening it here.
+
+A remote browser opens the deployment's own workbench and signs in there.
+For a local browser, enter the terminal code within five minutes. It works once.
+The session cookie lasts thirty minutes. Keep the terminal open and press
+Ctrl-C to drain the listener and release the workspace.
+
+### Saved logins
+
+```sh
+sparkles auth login --server @test
+sparkles auth status --server @test
+sparkles auth migrate --server @test
+sparkles auth logout --server @test
+```
+
+Login verifies the token before saving it. The CLI, Rust client and
+[Desktop](../desktop/README.md#remote-instances) share a login for each
+normalized server URL, including its deployment path. A different path needs
+its own login. Ordinary CLI requests prefer a nonempty `SPARKLES_TOKEN`.
+Login management and Desktop ignore that variable.
+
+The preferred provider is macOS Keychain, Linux Secret Service or Windows
+Credential Manager. Login reports the storage class. If the service is absent,
+the fallback stores plaintext readable by the account owner. Unlock the
+keychain or grant access after a refusal. Sparkles never substitutes an old
+file token for an unavailable keychain record.
+
+Login storage stays in `$XDG_CONFIG_HOME/sparkles`, normally
+`~/.config/sparkles`, regardless of workspace layout. On Unix the directory
+requires mode `0700` and each file requires `0600`. Windows requires a private
+access control list. The version 1 `logins.json` index holds metadata and the
+saved default. Only fallback records use version 1 `login-secrets.json`.
+Keep these files outside deployment documents and backups.
+
+The CLI still reads private `credentials.toml` logins. Migration or the next
+login verifies a fresh entry before changing the index and removing the old
+secret. Run `auth migrate` again when a keychain becomes available. Logout
+attempts server revocation, forgets the selected login and clears its default.
+If revocation fails, revoke the token separately on the server.
+
 ### Inspect a build
 
 `sparkles --version`, `sparkles -V` and `sparkles tools version` print the package version
@@ -11330,8 +11388,7 @@ The CLI warns that the file is readable by others, which is expected for a file 
 one applies to every file under the home directory without a nearer one. A project's
 own `.sparklesfmt.toml` replaces it, since config files are never merged.
 
-The module never writes `credentials.toml`. `sparkles auth login` writes it, and it holds
-secrets the CLI rewrites when a token changes. Run `sparkles auth login` once per
+The module leaves [saved logins](#saved-logins) to the CLI. Run `sparkles auth login` once per
 machine. A headless account can export `SPARKLES_TOKEN` instead, for example from a
 secret file in its shell profile.
 

@@ -27,6 +27,7 @@ pub fn refresh(app: &AppHandle) -> Result<()> {
             "CmdOrCtrl+Shift+O",
         )?)
         .item(&history.build()?)
+        .text("signin", "Sign In to Remote Instance…")
         .item(&item(
             "import",
             "Open RDF or Ontology File…",
@@ -136,10 +137,18 @@ pub fn handle(app: &AppHandle, id: &str) -> Result<()> {
                 "new" => {
                     // Keep this view's catalog even if another window just
                     // changed the first entry in the layout's recent list.
-                    let path = workspaces(app).path(window.label()).map(ToOwned::to_owned);
-                    if let Some(path) = path {
-                        open(app, path)?;
+                    if let Some(req) = crate::launch::request(app, window.label()) {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            report(&handle, crate::open_request(&handle, req))
+                        });
                     }
+                }
+                "signin" => {
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        report(&handle, crate::launch::sign_in(&handle, window.label()))
+                    });
                 }
                 "import" => {
                     app.dialog()

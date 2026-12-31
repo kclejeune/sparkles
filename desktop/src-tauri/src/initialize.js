@@ -9,14 +9,14 @@
     if (!local(input instanceof Request ? input.url : input)) return send(input, init);
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : null) ?? {});
     headers.set('Authorization', 'Bearer ' + token);
-    return send(input, { ...init, headers });
+    return send(input, { ...init, headers, redirect: 'error' });
   };
 
   // Only these native operations receive the window credential. Never
   // attach it to arbitrary workbench fetches or follow redirects with it.
   function bridge(path, headers, body) {
     return send(origin + path, {
-      method: 'POST', mode: 'same-origin', redirect: 'error', body,
+      method: body === undefined ? 'GET' : 'POST', mode: 'same-origin', redirect: 'error', body,
       headers: new Headers({
         ...headers,
         Authorization: 'Bearer ' + token,
@@ -26,6 +26,13 @@
       }),
     });
   }
+
+  // The workbench sees only typed operations and sanitized choices.
+  window.sparklesDesktop = Object.freeze({
+    dataset: '__DATASET__',
+    instances: () => bridge('/_desktop/v1/instances', {}),
+    connect: id => bridge('/_desktop/v1/connect', { 'Content-Type': 'application/json' }, JSON.stringify({ id })),
+  });
 
   // Browse uses ordinary download anchors in the browser. An anchor cannot
   // supply our bearer, so fetch the same entity and save its bytes locally.

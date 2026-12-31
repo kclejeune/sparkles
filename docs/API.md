@@ -16366,13 +16366,12 @@ without TLS.
 * `sparkles auth token create --offline --name N` creates a static token and prints its `[[tokens]]`
   entry on stderr.
 * `sparkles auth config check --config FILE` validates a configuration.
-* `sparkles auth login|logout|status` and `sparkles auth token create|list|revoke` sign
+* `sparkles auth login|logout|status|migrate` and `sparkles auth token create|list|revoke` sign
   in to a server and manage tokens.
 
 `query`, `update`, `load`, `patch`, `vector`, `quota`, `compaction` and
 `describe-settings` accept `--server URL --dataset NAME` (or `SPARKLES_SERVER`). They use
-the stored token (`$XDG_CONFIG_HOME/sparkles/credentials.toml`, mode 0600) or
-`SPARKLES_TOKEN`.
+a nonempty `SPARKLES_TOKEN` or the [saved login](USAGE.md#saved-logins) for that deployment.
 
 **Rate limits.** Authentication failures are limited per client address before any
 credential is checked. This is the `preauth` stage, on by default (see

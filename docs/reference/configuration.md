@@ -150,6 +150,11 @@ Remote entries require an HTTP or HTTPS deployment base without credentials,
 a query or a fragment. Outside loopback the CLI requires HTTPS unless the
 command explicitly allows HTTP for that invocation.
 
+Desktop starts with `startupInstance`, then `defaultInstance`, then the unnamed
+workspace. [The launcher](../USAGE.md#workbench-launch) checks explicit
+targets and `SPARKLES_SERVER` first. The browser on a remote deployment uses
+that deployment's own login and instance list.
+
 The optional [`web` object](../deploy/configure.md#published-workbenches)
 sets `name`, `environment` and an ordered `publish` list of remote keys.
 The list changes on reload. The server rejects a repeated hostname even
@@ -194,8 +199,8 @@ credentials, model API keys, and webhook secrets) also read the named variable.
 
 | Variable | Default | Valid values | Purpose |
 |---|---|---|---|
-| `SPARKLES_SERVER` | `default_server` in `credentials.toml` | HTTP or HTTPS URL | Default remote server URL for CLI commands and `Client::from_env`. |
-| `SPARKLES_TOKEN` | Saved token in `credentials.toml` | Non-empty bearer token | Overrides stored bearer token for CLI requests, clients, and `sparkles tools lsp`. |
+| `SPARKLES_SERVER` | Saved default in `logins.json` | HTTP or HTTPS URL | Default remote server URL for CLI commands and `Client::from_env`. |
+| `SPARKLES_TOKEN` | [Saved login](../USAGE.md#saved-logins) | Non-empty bearer token | Overrides stored bearer token for CLI requests, clients, and `sparkles tools lsp`. |
 | `SPARKLES_HOST`, `SPARKLES_PORT` | `127.0.0.1`, `3030` | Bind address, TCP port | Default listener address and port for `sparkles serve`. |
 | `SPARKLES_CONFIG` | Unset | Filesystem path | Default root document for serve, config check and config show. The legacy `SPARKLES_DEPLOYMENT` applies when neither a flag nor this variable supplies a path. |
 | `SPARKLES_IRI_MODE` | `strict` | `strict` or `lenient` | IRI validation mode for OWL functional-style and OWL/XML files (`--iri-mode` overrides). |
@@ -241,7 +246,7 @@ credentials, model API keys, and webhook secrets) also read the named variable.
 | `SPARKLES_NODE_NATIVE` | Bundled addon | Path to `.node` binary | Overrides the native N-API addon loaded by `@sparkles-db/engine`. |
 | `SPARKLES_API`, `VITE_FMT_WASM`, `VITE_PATTERN_WASM` | `http://localhost:3030`, enabled, enabled | URL, `off` | Vite dev proxy target and browser WASM module switches for the web UI. |
 | `SPARKLES_CLAUDE_MANAGED_DIR`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_CLI_HOME`, `COPILOT_HOME`, `AIDER_CHAT_HISTORY_FILE` | OS defaults | Directory or file path | Coding-assistant roots scanned by `sparkles ai memory import`. |
-| `CREDENTIALS_DIRECTORY`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME` | Systemd or XDG defaults | Directory paths | Credential files (`credential:NAME`), `credentials.toml`, `backup.toml`, caches, and sync state. |
+| `CREDENTIALS_DIRECTORY`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME` | Systemd or XDG defaults | Directory paths | Credential files (`credential:NAME`), login records, `backup.toml`, caches, and sync state. |
 | `HOME`, `USER`, `LOGNAME`, `HOSTNAME`, `COMPUTERNAME`, `VISUAL`, `EDITOR`, `BROWSER`, `DISPLAY`, `WAYLAND_DISPLAY`, `SSH_CONNECTION`, `SSH_TTY` | OS defaults | Strings | Local actor attribution, interactive editor, and browser versus device login detection. |
 | `AWS_REGION`, `AWS_DEFAULT_REGION` | Unset | AWS region | Fallback S3 region for backup repositories and segment tiering. |
 

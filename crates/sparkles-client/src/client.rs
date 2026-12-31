@@ -2,7 +2,7 @@
 //! every call goes through.
 
 use crate::body::{RdfBody, UploadPart};
-use crate::credentials::{self, Credentials};
+use crate::credentials;
 use crate::error::{Error, Result, StatusCause, StatusError};
 use crate::input::Source;
 use crate::pace::{RateLimitPolicy, RateLimits, Route};
@@ -407,16 +407,17 @@ impl ClientBuilder {
         };
         let mut auth = self.auth.unwrap_or(Auth::None);
         if self.saved && matches!(auth, Auth::None) {
-            let creds = Credentials::load()?;
-            let key = match &self.base {
-                Some(b) => Some(credentials::normalize(b, true)?),
-                None => None,
-            };
-            let token = match key {
-                Some(k) => creds.token_for(&k),
-                None => std::env::var("SPARKLES_TOKEN")
-                    .ok()
-                    .filter(|t| !t.is_empty()),
+            let token = match std::env::var("SPARKLES_TOKEN")
+                .ok()
+                .filter(|t| !t.is_empty())
+            {
+                Some(t) => Some(t),
+                None => match &self.base {
+                    Some(b) => {
+                        credentials::saved(&credentials::normalize(b, true)?)?.map(|c| c.token)
+                    }
+                    None => None,
+                },
             };
             if let Some(t) = token {
                 auth = Auth::Bearer(t);
@@ -504,7 +505,7 @@ impl Client {
             .filter(|s| !s.is_empty())
         {
             Some(s) => s,
-            None => Credentials::load()?.default_server.ok_or_else(|| {
+            None => credentials::default_server()?.ok_or_else(|| {
                 Error::config("no server: set SPARKLES_SERVER, or run sparkles auth login")
             })?,
         };

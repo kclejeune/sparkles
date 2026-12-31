@@ -2,6 +2,9 @@
 #![recursion_limit = "512"]
 
 mod closing;
+mod launch;
+mod transport;
+use sparkles_runtime::config::launch::{Launch, Target, ipc};
 mod download;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -16,7 +19,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use sparkles_runtime::config::layout::{DesktopPaths, Roots, populated_alternative};
+use sparkles_runtime::config::layout::populated_alternative;
 use std::{
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
@@ -63,6 +66,16 @@ fn imports(window: &WebviewWindow, paths: Vec<PathBuf>) {
         let Some(view) = work.views.get_mut(window.label()) else {
             return;
         };
+        if view
+            .request
+            .as_ref()
+            .is_some_and(|r| matches!(r.selected.target, Target::Remote(_)))
+        {
+            return report(
+                app,
+                Err(anyhow::anyhow!("Native imports require a local workspace")),
+            );
+        }
         let Some(dataset) = view.dataset.clone() else {
             view.pending.extend(paths);
             return;
@@ -115,7 +128,10 @@ fn bridge(app: AppHandle) -> Router {
     let save = app.clone();
     let routes =
         download::routes(move |window, name, body| download::dialog(save, window, name, body));
-    with_view(routes, move |view, update| update_view(app, view, update))
+    launch::routes(
+        app.clone(),
+        with_view(routes, move |view, update| update_view(app, view, update)),
+    )
 }
 
 fn with_view(
@@ -227,21 +243,44 @@ fn trusted_navigation(shell: &Url, url: &Url) -> bool {
 }
 
 fn open_window(app: &AppHandle, path: &Path) -> Result<()> {
-    let (label, session, grant) = workspaces(app)
-        .open(path, assets(app), bridge(app.clone()))
-        .with_context(|| format!("Could not open {}", path.display()))?;
+    open_request(
+        app,
+        Launch::resolve(
+            vec![],
+            None,
+            None,
+            Some(Target::Catalog(path.canonicalize()?)),
+        )?,
+    )
+}
+
+fn open_request(app: &AppHandle, request: Launch) -> Result<()> {
+    let choice = &request.selected;
+    choice.validate()?;
+    if let Target::Catalog(dir) = &choice.target {
+        std::fs::create_dir_all(dir)?;
+    }
+    let title = choice.display();
+    let mut work = workspaces(app);
+    let (label, session, grant) = work
+        .open_target(choice.target.clone(), assets(app), bridge(app.clone()))
+        .with_context(|| format!("Could not open {title}"))?;
     let url = Url::parse(&format!("{}/ui/", session.origin))?;
+    let dataset = serde_json::to_string(&choice.dataset)?;
+    work.views.get_mut(&label).unwrap().request = Some(request);
+    drop(work);
     let init = include_str!("initialize.js")
         .replace("__ORIGIN__", &session.origin)
         .replace("__TOKEN__", &session.token)
         .replace("__LABEL__", &label)
         .replace("__CAPABILITY__", &grant.capability)
-        .replace("__GENERATION__", &grant.generation.to_string());
+        .replace("__GENERATION__", &grant.generation.to_string())
+        .replace("'__DATASET__'", &dataset);
     let nav = app.clone();
     let popup = app.clone();
     let shell = url.clone();
     let result = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
-        .title(format!("Sparkles — {}", path.display()))
+        .title(format!("Sparkles — {title}"))
         .inner_size(1240., 820.)
         .min_inner_size(760., 500.)
         .initialization_script(init)
@@ -308,45 +347,55 @@ fn open_files(app: &AppHandle, paths: Vec<PathBuf>) {
     }
 }
 
-fn launch(app: &AppHandle, paths: DesktopPaths) -> Result<()> {
-    let work = Workspaces::new(paths.history)?;
-    std::fs::create_dir_all(&paths.workspace)?;
-    app.manage(Mutex::new(work));
-    open_window(app, &paths.workspace)?;
-    let pending = app.state::<Mutex<LaunchFiles>>().lock().unwrap().ready();
-    open_files(app, pending);
+fn launch(app: &AppHandle, request: Launch, pending: Option<ipc::Pending>) -> Result<()> {
+    app.manage(Mutex::new(Workspaces::new(
+        request.layout.desktop()?.history,
+    )?));
+    if let Some(pending) = pending {
+        launch::handoff(app, pending)?;
+    } else {
+        open_request(app, request)?;
+    }
+    let files = app.state::<Mutex<LaunchFiles>>().lock().unwrap().ready();
+    open_files(app, files);
+    // A second invocation can arrive between initial discovery and installing
+    // Workspaces. Its callback then leaves the typed request for setup.
+    if let Some(next) = ipc::receive()? {
+        report(app, launch::handoff(app, next));
+    }
     Ok(())
 }
 
 fn choose_workspace(app: &AppHandle, config: Vec<PathBuf>) -> Result<()> {
-    let layout = Roots::discover(config)?.desktop_layout()?;
-    let selected = layout.desktop()?;
-    let other = layout.other().desktop()?;
-    if !populated_alternative(&selected.workspace, &other.workspace)? {
-        return launch(app, selected);
+    if let Some(pending) = ipc::receive()? {
+        return launch(app, pending.request.clone(), Some(pending));
     }
-    let handle = app.clone();
-    app.dialog()
-        .message(format!(
-            "Another layout contains data. No files will be moved.\n\nYes opens the configured workspace, initializing it if empty.\n{}\nHistory: {}\n\nNo reopens the other workspace.\n{}\nHistory: {}",
-            selected.workspace.display(), selected.history.display(), other.workspace.display(), other.history.display()
-        ))
-        .title("Choose a Sparkles workspace")
-        .buttons(MessageDialogButtons::YesNoCancel)
-        .show_with_result(move |choice| {
-            let paths = match choice {
-                MessageDialogResult::Yes => selected,
-                MessageDialogResult::No => other,
-                _ => return handle.exit(0),
-            };
-            tauri::async_runtime::spawn_blocking(move || {
-                if let Err(e) = launch(&handle, paths) {
-                    let exit = handle.clone();
-                    handle.dialog().message(format!("{e:#}")).show(move |_| exit.exit(1));
+    let mut request = Launch::resolve(config, None, None, None)?;
+    if let Target::Catalog(dir) = &request.selected.target
+        && let Some(other) = request.selected.alternative.take()
+        && populated_alternative(dir, &other)?
+    {
+        let handle = app.clone();
+        let selected = request.layout.desktop()?;
+        let alternate = request.layout.other().desktop()?;
+        app.dialog().message(format!("Another layout contains data. No files will be moved.\n\nYes opens {}. History: {}\nNo opens {}. History: {}",dir.display(),selected.history.display(),other.display(),alternate.history.display()))
+            .title("Choose a Sparkles workspace").buttons(MessageDialogButtons::YesNoCancel)
+            .show_with_result(move|choice|{
+                match choice{
+                    MessageDialogResult::Yes=>(),
+                    MessageDialogResult::No=>{request.selected.target=Target::Catalog(other);request.layout=request.layout.other();},
+                    _=>return handle.exit(0),
                 }
+                tauri::async_runtime::spawn_blocking(move||{
+                    if let Err(e)=launch(&handle,request,None){
+                        let exit=handle.clone();
+                        handle.dialog().message(format!("{e:#}")).show(move |_|exit.exit(1));
+                    }
+                });
             });
-        });
-    Ok(())
+        return Ok(());
+    }
+    launch(app, request, None)
 }
 
 // A configuration argument must never reach the RDF import queue, even on
@@ -383,6 +432,8 @@ fn main() -> Result<()> {
     } else {
         pending
     };
+    // Desktop never installs the CLI's ambient TLS client identities.
+    sparkles_tls::client::set_ambient(Default::default());
     tauri::Builder::default()
         .manage(Mutex::new(LaunchFiles {
             ready: false,
@@ -396,6 +447,16 @@ fn main() -> Result<()> {
                         config.is_empty(),
                         "Quit Sparkles before selecting another configuration"
                     );
+                    if files.is_empty()
+                        && app.try_state::<Mutex<Workspaces>>().is_some()
+                        && let Some(pending) = ipc::receive()?
+                    {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            report(&handle, launch::handoff(&handle, pending))
+                        });
+                        return Ok(());
+                    }
                     open_files(
                         app,
                         files.into_iter().map(|p| Path::new(&cwd).join(p)).collect(),
@@ -498,7 +559,7 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("sparkles.json");
-        let roots = Roots::discover(vec![path.clone()])?;
+        let roots = sparkles_runtime::config::layout::Roots::discover(vec![path.clone()])?;
         std::fs::write(
             &path,
             r#"{"version":1,"storage":{"layout":"xdg"},"server":{"backupMaxTasks":2}}"#,

@@ -32,7 +32,8 @@ axum.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 
 [features]
-default = ["blocking"]
+default = ["blocking", "native-credentials"]
+native-credentials = ["dep:keyring", "dep:security-framework", "dep:secret-service", "dep:zbus"]
 # `sparkles_client::blocking`: the same API without async, on a private runtime
 blocking = ["tokio/rt-multi-thread"]
 # decompress responses the server compresses
@@ -42,3 +43,17 @@ brotli = ["reqwest/brotli"]
 
 [lints]
 workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "5.1", optional = true, features = ["rt-async-io-crypto-rust"] }
+zbus = { version = "5.19", optional = true, default-features = false, features = ["async-io", "blocking-api"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", optional = true, features = ["apple-native"] }
+security-framework = { version = "3", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", optional = true, features = ["windows-native"] }

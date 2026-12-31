@@ -66,6 +66,10 @@ curl -sS -H "Authorization: Bearer $TOKEN" \
 
 Revoking a token or session closes its active streams immediately.
 
+The CLI and Desktop share [saved logins](../USAGE.md#saved-logins) by
+deployment URL. Browser sessions remain independent. Server sealing keys
+and backup keys stay in their own stores.
+
 ## Grants and union semantics
 
 User and role grants combine by union with no deny rules: a narrower grant never revokes

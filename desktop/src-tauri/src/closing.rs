@@ -189,6 +189,18 @@ pub fn request_with_reply(
     Decision::Later
 }
 
+pub fn allow_switch(window: &WebviewWindow) -> bool {
+    match inspect(window) {
+        GuardState::Clean => true,
+        GuardState::Edits => window
+            .dialog()
+            .message("Open another instance in a new window and keep the current edits here?")
+            .buttons(MessageDialogButtons::OkCancel)
+            .blocking_show(),
+        GuardState::Run | GuardState::Unknown => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Decision, Guard, GuardState::*, confirm};

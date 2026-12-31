@@ -13,14 +13,18 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 anyhow = "1"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
+sparkles-tls = { path = "../../crates/sparkles-tls" }
 getrandom = "0.4"
 http-body-util = "0.1"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sparkles-runtime = { path = "../../crates/sparkles-runtime", default-features = false }
-sparkles-http = { path = "../../crates/sparkles-http", default-features = false, features = ["ontology", "shacl", "shex", "text", "geo", "fmt", "graphql"] }
+sparkles-client = { path = "../../crates/sparkles-client", default-features = false, features = ["native-credentials"] }
+sparkles-runtime = { path = "../../crates/sparkles-runtime", default-features = false, features = ["auth"] }
+sparkles-http = { path = "../../crates/sparkles-http", default-features = false, features = ["auth", "ontology", "shacl", "shex", "text", "geo", "fmt", "graphql"] }
 subtle = "2"
 tauri = { version = "2", features = ["devtools"] }
 tauri-plugin-dialog = "2"

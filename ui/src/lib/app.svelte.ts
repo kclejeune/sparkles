@@ -1,5 +1,5 @@
 // Global UI state (Svelte 5 runes in a module).
-import { instances } from './instances.svelte';
+import { desktop, instances } from './instances.svelte';
 import * as api from './api';
 import { auth } from './auth.svelte';
 import { branchParam } from './branches';
@@ -41,7 +41,12 @@ class AppState {
 
   async refreshInstances(signal: AbortSignal) {
     // Older deployments and restricted callers still have the full local UI.
-    const info = await api.serverInstances(signal).catch(() => null);
+    const info = desktop
+      ? await desktop
+          .instances()
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null)
+      : await api.serverInstances(signal).catch(() => null);
     if (!signal.aborted) instances.list = info;
   }
 
@@ -82,7 +87,7 @@ class AppState {
   datasetsError = $state<string | null>(null);
   libraryVersion = $state(0);
   datasetsLoaded = $state(false);
-  current = $state<string | null>(loadRaw('sparkles.dataset'));
+  current = $state<string | null>(desktop ? desktop.dataset : loadRaw('sparkles.dataset'));
   online = $state<boolean | null>(null);
   checkedAt = $state<number | null>(null);
   lastPingMs = $state<number | null>(null);
