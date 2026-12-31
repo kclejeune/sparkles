@@ -1,5 +1,37 @@
 use super::*;
 
+#[test]
+fn removal_checks_cancellation_while_skipping_nonmatching_quads() {
+    let ds = Dataset::from_store(sparkles::store::Store::in_memory(
+        sparkles::store::StoreOptions {
+            union_default_graph: true,
+            ..Default::default()
+        },
+    ));
+    let text: String = (0..10_000)
+        .map(|i| format!("<urn:s{i}> <urn:p> <urn:o> .\n"))
+        .collect();
+    ds.load_str(&text, sparkles::io::RdfFormat::NTriples)
+        .unwrap();
+    let pattern = QuadPattern {
+        graph: GraphMatch::Default,
+        ..QuadPattern::any()
+    };
+    let mut checks = 0;
+    let result = ds.transaction(|tx| {
+        remove_matching(tx, &pattern, || {
+            checks += 1;
+            // Pass the initial check and enter the scan before cancelling.
+            if checks == 3 {
+                return Err(EngineError::Cancelled);
+            }
+            Ok(())
+        })
+    });
+    assert!(matches!(result, Err(EngineError::Cancelled)));
+    assert_eq!(checks, 3);
+}
+
 #[cfg(test)]
 mod history_error_tests {
     use super::*;

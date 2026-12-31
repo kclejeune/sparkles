@@ -400,10 +400,10 @@ test(
       const startupPidFile = join(scratch, 'startup.pid');
       const childPidFile = join(scratch, 'child.pid');
       const fakeCli = `
-import { writeFileSync } from 'node:fs';
+import { realpathSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 const [mode, pidFile] = process.argv.slice(1);
-writeFileSync(pidFile, \`\${process.pid}\\n\${process.cwd()}\\n\`);
+writeFileSync(pidFile, \`\${process.pid}\\n\${realpathSync.native(process.cwd())}\\n\`);
 if (mode === 'serve') {
   const server = createServer((req, res) => {
     res.writeHead(200);

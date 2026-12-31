@@ -779,14 +779,9 @@ test('tx.removeMatching removes the blank node that tx.match gives', async (t) =
   });
 });
 
-/**
- * Run `body` with `Transaction.prototype.removeMatching` reporting each call's native
- * request through `started` once the addon has taken it, as `{ removal, token }`, where
- * `removal` is the addon's promise for the removal and `token` the request's own
- * cancellation. The request has then entered Rust, so a cancellation of its token reaches
- * its scan.
- */
-async function watchingRemovals(body) {
+// Expose the native promise once the addon has taken the request. The optional
+// hook runs before dispatch so even a synchronous completion cannot win the race.
+async function watchingRemovals(body, beforeDispatch) {
   const original = Transaction.prototype.removeMatching;
   let resolve;
   const started = new Promise((r) => (resolve = r));
@@ -795,9 +790,10 @@ async function watchingRemovals(body) {
     const removeMatching = handle.removeMatching;
     handle.removeMatching = function (...request) {
       handle.removeMatching = removeMatching;
+      beforeDispatch?.(request[2]);
       const removal = removeMatching.apply(handle, request);
       void removal.catch(() => {});
-      resolve({ removal, token: request[2] });
+      resolve({ removal });
       return removal;
     };
     return original.apply(this, args);
@@ -850,32 +846,24 @@ test('an aborted replace stops removing and keeps the dataset', async () => {
   }
 });
 
-test('an aborted removal stops while it passes over quads it keeps', async () => {
-  // The default graph reads as the union of the named graphs, which hold nothing, so a
-  // removal of the default graph reads every stored quad and removes none.
+test('a cancelled removal rejects even when no quads match', async () => {
+  // The union default graph has no named graphs to read. The native unit test
+  // cancels during the scan, where JavaScript cannot synchronize with the worker.
   const ds = Dataset.memory({ unionDefaultGraph: true });
   try {
-    const n = 200_000;
+    const n = 10_000;
     await ds.load(regular('u', n), { format: 'nt' });
-    assert.equal(
-      (await ds.transaction((tx) => tx.removeMatching(null, null, null, f.defaultGraph()))).value,
-      0n,
+    const remove = (tx) => tx.removeMatching(null, null, null, f.defaultGraph());
+    assert.equal((await ds.transaction(remove)).value, 0n);
+    await watchingRemovals(
+      async (started) => {
+        const removing = assert.rejects(ds.transaction(remove), cancelled);
+        const { removal } = await started;
+        await assert.rejects(removal, cancelled);
+        await removing;
+      },
+      (token) => token.cancel(),
     );
-    await watchingRemovals(async (started) => {
-      const controller = new AbortController();
-      const removing = ds.transaction(
-        (tx) => tx.removeMatching(null, null, null, f.defaultGraph()),
-        { signal: controller.signal },
-      );
-      void removing.catch(() => {});
-      const { removal, token } = await started;
-      // the removal's own cancellation, which the abort sets first, without the rollback
-      // that the abort also starts, so the removal must stop with a cancellation
-      token.cancel();
-      await assert.rejects(removal, cancelled);
-      controller.abort(new Error('stop'));
-      await assert.rejects(removing, (e) => cancelled(e) || /stop/.test(e.message));
-    });
     assert.equal(await ds.count(), BigInt(n));
     assert.equal(await ds.add(f.quad(ex('after'), ex('p'), ex('o'))), true);
   } finally {
