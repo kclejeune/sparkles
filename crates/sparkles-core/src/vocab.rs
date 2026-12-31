@@ -2971,20 +2971,10 @@ impl Vocab {
             .any(|id| self.block_unhinted(id, &mut last))
     }
 
-    /// Read ahead what evaluating these ids' values reads (ids sorted ascending), for a
-    /// sort of a few thousand rows: the front-coded blocks of every id, as
-    /// [`Vocab::prefetch_sorted`] does, and with a numeric column the column's pages of
-    /// the numbers, read now in two rounds (see [`numeric::NumColumn::get_many`]). The
-    /// sort compares the numbers from the column, and the keys arrive meanwhile for the
-    /// rows that the results print.
+    /// Prefetch the front-coded blocks and numeric pages of sorted sample ids.
+    /// Sampling needs only the hints, so it builds no lookup or result vectors.
     pub fn prefetch_values(&self, ids: &[u64]) {
-        self.prefetch_sorted(ids);
-        if let Some(num) = &self.num
-            && crate::index::io_hints()
-        {
-            let maybe: Vec<u64> = ids.iter().copied().filter(|&id| num.may_hold(id)).collect();
-            num.get_many(&maybe);
-        }
+        self.prefetch_value_pages(ids);
     }
 
     /// Ask for the pages that evaluating these ids' values reads (ids sorted ascending), for

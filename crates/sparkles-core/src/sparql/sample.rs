@@ -305,12 +305,18 @@ fn test(ctx: &Ctx, rows: &[(Key, f64)], cols: &[(usize, VarId)], f: &Expr) -> Re
         uniq.dedup();
         // Sampled values are scattered even when the eventual scan is dense.
         // Overlap their cold vocabulary reads instead of faulting once per value.
-        let ids: Vec<u64> = uniq
-            .iter()
-            .filter(|id| id.tag() == Tag::Vocab)
-            .map(|id| ctx.snap.generation.vocab.rank_or_end(*id).0)
-            .collect();
-        ctx.snap.generation.vocab.prefetch_values(&ids);
+        let vocab = &ctx.snap.generation.vocab;
+        let mut ranks = [0; SAMPLE_ROWS];
+        for chunk in uniq.chunks(SAMPLE_ROWS) {
+            let mut n = 0;
+            for &id in chunk {
+                if id.tag() == Tag::Vocab {
+                    ranks[n] = vocab.rank_or_end(id).0;
+                    n += 1;
+                }
+            }
+            vocab.prefetch_values(&ranks[..n]);
+        }
         let (hit, _) = super::exprcache::filter_values(ctx, &uniq, *v, exprs)?;
         return Ok(rows
             .iter()

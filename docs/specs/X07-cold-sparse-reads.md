@@ -1370,9 +1370,15 @@ These runs do not show whether the targets on the 1.24B DBpedia store are met. T
 does not fit on atlas, and the published 43.8 ms predates both `stats.bin` and the
 partitioned default, so it held neither cost. Items 1776 and 572 stay open for that run.
 
+Numeric read hints now reach each vocabulary partition that holds a requested number.
+Sparkles requests the mapped pages for kinds and ranks across all partitions before
+locating the values and requesting their pages. The planner uses fixed-size batches
+on the stack to prefetch sampled values.
+
 ### Not done
 
-Numeric columns of a vocabulary with several partitions still get no read hints.
+Item 1776 still requires cold measurements on a quiet Intel host for the partitioned
+1.24B DBpedia store and the 1.05M synthetic store.
 The first query after an idle start, dense exports at 1.01B and the warm cost of the
 build that added the warm-up are roadmap items 572 to 574. The full
 counter-cost gate A2 is not isolated. The rest of the follow-ups from the earlier phases

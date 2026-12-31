@@ -19035,8 +19035,12 @@ mod paid_eager_producer_tests {
             vec![Numeric::Unknown, Numeric::Unknown]
         );
 
+        // Hints live on the mapping. Give each admission case a cold mapping so
+        // the baseline and earlier calls cannot make it skip scratch entirely.
+        drop(store);
         let make_ctx = || {
-            let ctx = Ctx::new(snap.clone());
+            let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+            let ctx = Ctx::new(store.snapshot());
             assert_eq!(ctx.var("v"), 0);
             assert_eq!(ctx.var("s"), 1);
             ctx
@@ -19148,6 +19152,10 @@ mod paid_eager_producer_tests {
         if io_hints {
             assert_eq!(blocks_count(), before_blocks + 1);
             assert_eq!(both_direct.mem_peak(), ids_bytes + blocks_bytes);
+            // A repeat on that same mapping needs neither allocation.
+            prefetch_column_terms(&both_direct, &raw.table, &[0]);
+            assert_eq!(ids_count(), before_ids + 1);
+            assert_eq!(blocks_count(), before_blocks + 1);
         } else {
             assert_eq!(blocks_count(), before_blocks);
             assert_eq!(both_direct.mem_peak(), ids_bytes);

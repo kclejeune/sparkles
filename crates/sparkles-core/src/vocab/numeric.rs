@@ -1523,6 +1523,24 @@ pub(crate) mod tests {
         }
     }
 
+    /// Sampling has no memory reservation for numeric lookup scratch.
+    #[cfg(unix)]
+    #[test]
+    fn sample_prefetch_hints_partitioned_numbers_without_heap_scratch() {
+        let (_dirs, num) = numeric_partitions();
+        let mut vocab = crate::vocab::Vocab::empty();
+        vocab.len = num.covered();
+        vocab.num = Some(num);
+        let ids: Vec<_> = (0..vocab.len()).step_by(37).collect();
+        let hints = crate::index::io_hints();
+        assert!(vocab.has_unhinted_value_pages(ids.iter().copied()));
+        for _ in 0..2 {
+            let (_, heap) = crate::test_alloc::record_alloc_stats(|| vocab.prefetch_values(&ids));
+            assert_eq!(heap.total_alloc, 0, "{heap:?}");
+            assert_eq!(vocab.has_unhinted_value_pages(ids.iter().copied()), !hints);
+        }
+    }
+
     /// Whatever the order of the ids and the partitions they fall in, a read of many gives
     /// what single reads give.
     #[cfg(unix)]
