@@ -446,6 +446,10 @@ Read the [design provenance](U13-desktop-application/SPEC.md#provenance).
 
 Read the [design provenance](U14-unified-connections/SPEC.md#provenance).
 
+## User-defined live dashboards
+
+Read the [design provenance](U15-live-dashboards/SPEC.md#provenance).
+
 ## Resource catalog
 
 Read the [design provenance](C30-resource-catalog/SPEC.md#provenance).

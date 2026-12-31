@@ -85,7 +85,7 @@ guides.
 | `G` | Apache Jena compatibility gaps beyond the first release: GeoSPARQL, ShEx, SHACL Compact Syntax, command-line tools, ARQ extensions, Fuseki configuration import and the SERVICE enhancer. |
 | `P` | Language bindings, clients and embedding APIs: Python, Rust HTTP client, query extensions, JVM (Apache Jena), Node.js and TypeScript, and the shared library administration API. |
 | `X` | Internal engine and engineering architecture: compression codecs, formatter, linter, OpenAPI and completions, streaming execution, benchmark coverage, cold reads, disk spill and memory pools, group commit, reusable plans, index compression, release engineering, unified execution, join planning, storage consolidation, tiered segments, fragment composition, charged buffers and formal verification. |
-| `U` | Web UI and desktop features spanning server capabilities: time slider, shape-driven forms, query by example, live query profiling, notebooks, large-graph rendering, data-quality timeline and schema diagram, visual query builder, path finder, canvas lenses, linked views, ontology workbench and desktop application. |
+| `U` | Web UI and desktop features spanning server capabilities: time slider, shape-driven forms, query by example, live query profiling, notebooks, large-graph rendering, data-quality timeline and schema diagram, visual query builder, path finder, canvas lenses, linked views, ontology workbench, desktop application, named instances and user-defined live dashboards. |
 
 Numbers are stable. Gaps in the numbering correspond to roadmap items without a spec,
 such as Cypher writes and property-graph storage. G01 replaced an earlier narrower
@@ -222,6 +222,7 @@ every later extension or compatibility goal is built.
 | [U12](U12-ontology-workbench/README.md) | Ontology and thesaurus editing, inferred browsing, DL Query, SHACL editing, vocabulary governance and co-editing. The editable schema diagram remains planned. | implemented in part |
 | [U13](U13-desktop-application/README.md) | Tauri v2 desktop shell for local datasets with Linux Nix package and platform installers. Remote connections, signing, parity checks and GPUI remain open. | implemented in part |
 | [U14](U14-unified-connections/README.md) | Named instances connect the CLI, web workbench and Desktop to local catalogs and remote servers with shared login storage and local recovery. | specified |
+| [U15](U15-live-dashboards/README.md) | User-defined and directory-provisioned live dashboards over stored queries, F13 views, GeoSPARQL maps, OTel telemetry, GraphRAG communities, HNSW clusters and provenance drawers with ACL-safe coalescing. | specified (post-0.1.0, Wave G) |
 
 ### Interop and query surfaces
 

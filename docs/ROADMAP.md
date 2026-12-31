@@ -194,6 +194,14 @@ eBPF, audit and SBOM threat correlation graph (`1825`,
 [C37](specs/C37-otel-threat-correlation-graph/README.md)) and the self-hosted
 `nimbus` Nix binary-cache backend with build-time SBOM integration (`1826`,
 [A02](specs/A02-nimbus-binary-cache-backend/README.md)).
+
+[User-defined live dashboards](specs/U15-live-dashboards/README.md) follow in
+item 1831 after `0.1.0` and `0.2.0` across web workbenches, Desktop and
+Kubernetes. Dashboards combine interactive grid authoring and versioned
+directory provisioning over stored queries, F13 live views, GeoSPARQL maps,
+OpenTelemetry streams, GraphRAG communities and HNSW clusters with global time
+controls, thresholds, event annotations, repeating rows, cross-filtering,
+viewer-scoped ACLs and subscription coalescing.
 [Wave G deferred scope](ROADMAP-DETAILS.md#wave-g-evidence-gated-breadth-and-distributed-operation)
 
 ## Engineering reference
