@@ -14,8 +14,8 @@
 //! Whenever global structure changes (inconsistency, `owl:Thing` subsumers changing,
 //! or affected classes exceeding threshold), it falls back cleanly to full [`super::build`].
 
-use super::super::Saturation;
 use super::super::index::{Ex, Node as Ix, TOP};
+use super::super::{Error, Marks, Saturation, retract};
 use super::super::{hash_table_size, next_hash_table_bytes};
 use super::{
     BOTTOM_NODE, GREEDY_MAX, Halt, NONE, Node, POLL_EVERY, TAXONOMY_ARC_OVERHEAD, TOP_NODE,
@@ -310,6 +310,64 @@ impl RetainedTaxonomy {
     /// Number of visible met classes stored in this retained taxonomy.
     pub(in crate::classify) fn class_count(&self) -> usize {
         self.classes.len()
+    }
+
+    /// Marks the old hierarchy nodes whose contexts could hold both sides of a
+    /// removed inclusion. Either named side bounds the search by its descendants.
+    /// Bottom has no edges and can lose a disjointness clash independently.
+    /// If a pair has no usable bound, or traversal costs more than a linear scan,
+    /// the caller checks all contexts. The stack borrows the empty dirty list.
+    pub(in crate::classify) fn removal_candidates(
+        &self,
+        removed: &[(Ex, Ex)],
+        marks: &mut Marks,
+        stack: &mut Vec<Ex>,
+        work: &mut retract::Work<'_>,
+    ) -> Result<bool, Error> {
+        debug_assert!(stack.is_empty());
+        debug_assert!(self.node_members.len() <= marks.0.len() * 64);
+        marks.insert(BOTTOM_NODE as u32);
+        let mut remaining = self.class_count();
+        for &(a, b) in removed {
+            work.tick(1)?;
+            let Some(root) = [a, b].into_iter().find_map(|e| {
+                self.node_of_ex
+                    .get(e as usize)
+                    .copied()
+                    .filter(|&n| n != NONE && n != TOP_NODE as u32)
+            }) else {
+                return Ok(false);
+            };
+            if !marks.insert(root) {
+                continue;
+            }
+            if stack.capacity() == 0 {
+                return Ok(false);
+            }
+            stack.push(root);
+            while let Some(node) = stack.pop() {
+                work.tick(1)?;
+                for &child in &self.node_children[node as usize] {
+                    work.tick(1)?;
+                    if remaining == 0 || stack.len() == stack.capacity() {
+                        stack.clear();
+                        return Ok(false);
+                    }
+                    remaining -= 1;
+                    if marks.insert(child) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Anonymous, hidden and newly interned expressions have no hierarchy row.
+    pub(in crate::classify) fn removal_candidate(&self, e: Ex, marks: &Marks) -> bool {
+        self.node_of_ex
+            .get(e as usize)
+            .is_none_or(|&n| n == NONE || marks.has(n))
     }
 
     fn compute_bytes(&self) -> usize {

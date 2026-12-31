@@ -800,3 +800,118 @@ fn large_removal_probes_both_operands_and_recovers_after_a_stop() {
         check(&kept.classify(&lim).unwrap());
     }
 }
+
+/// The warm search follows descendants and equivalences across bitmap words.
+/// Even targets of unrelated links stay out of the cleanup. A restriction that
+/// survives on a cleared source must register again when its filler changes.
+#[test]
+fn a_warm_batch_only_revisits_affected_rows_and_link_targets() {
+    let mut body = String::from(
+        "SubClassOf(ObjectSomeValuesFrom(:r :New) :Result)
+         SubClassOf(:A :Parent) EquivalentClasses(:A :Alias)
+         SubClassOf(:A ObjectSomeValuesFrom(:r :Target))
+         SubClassOf(:Target :Old)\n",
+    );
+    for i in 0..512 {
+        body.push_str(&format!(
+            "SubClassOf(:U{i} ObjectSomeValuesFrom(:r :V{i}))\n"
+        ));
+    }
+    let base = axioms(&body);
+    let added = axioms("SubClassOf(:Parent :Extra) SubClassOf(:U511 :Extra)");
+    let mut k = Classifier::of(&base);
+    k.classify(&limits(1)).unwrap();
+    k.add(&added);
+    k.classify(&limits(1)).unwrap();
+    assert!(k.sat.retained_taxonomy.is_some());
+    scratch_audit::take();
+    k.remove(&added);
+    let got = k.classify(&limits(1)).unwrap();
+    let audit = scratch_audit::take().unwrap();
+    assert!(audit.narrow && got.stats.incremental);
+    assert_eq!(got.stats.cleared, 4);
+    assert!(audit.visits.searched <= 6, "{audit:?}");
+    assert_eq!(audit.visits.admitted, 4);
+    assert_eq!(audit.visits.revisited, 6);
+    assert_eq!(
+        got.taxonomy,
+        Classifier::of(&base).classify(&limits(1)).unwrap().taxonomy
+    );
+
+    let change = axioms("SubClassOf(:Target :New)");
+    k.add(&change);
+    let got = k.classify(&limits(1)).unwrap();
+    let mut after = base;
+    after.extend(change);
+    let fresh = Classifier::of(&after).classify(&limits(1)).unwrap();
+    assert_eq!(got.taxonomy, fresh.taxonomy);
+    assert!(got.taxonomy.is_subclass(
+        &Class::new("urn:retract:Alias"),
+        &Class::new("urn:retract:Result")
+    ));
+}
+
+/// Repeated additions and batch removals over disconnected components. Exercise
+/// named bounds on either side, alternative derivations, bottom propagation,
+/// shared link buckets and the fallback for chains and ranges.
+#[test]
+fn random_additions_then_batch_removals_match_fresh_hierarchies() {
+    for seed in 1..=12u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut body = String::from(
+            "DisjointClasses(:Yes :No)
+             SubClassOf(ObjectSomeValuesFrom(:r :Yes) :Seen)
+             SubClassOf(:Hub :Yes)\n",
+        );
+        match seed % 3 {
+            1 => body.push_str("TransitiveObjectProperty(:r)\n"),
+            2 => body.push_str("ObjectPropertyRange(:r :Range)\n"),
+            _ => {}
+        }
+        let mut edits = String::new();
+        for i in 0..96 {
+            body.push_str(&format!(
+                "SubClassOf(:D{i} :C{i}) SubClassOf(:C{i} :Yes)
+                 SubClassOf(:S{i} ObjectSomeValuesFrom(:r :C{i}))\n"
+            ));
+            let edit = match rng.below(5) {
+                0 => format!("SubClassOf(:C{i} :No)"),
+                1 => format!("SubClassOf(:C{i} ObjectSomeValuesFrom(:r :Hub))"),
+                2 => format!("SubClassOf(ObjectIntersectionOf(:C{i} :Yes) :P{i})"),
+                3 => format!("EquivalentClasses(:P{i} :C{i})"),
+                _ => format!("SubClassOf(:C{i} :C{})", (i + 1) % 96),
+            };
+            edits.push_str(&edit);
+            edits.push('\n');
+        }
+        let base = axioms(&body);
+        let mut pool = axioms(&edits);
+        let mut k = Classifier::of(&base);
+        let run = limits(if seed % 2 == 0 { 4 } else { 1 });
+        k.classify(&run).unwrap();
+        for round in 0..2 {
+            for i in (1..pool.len()).rev() {
+                pool.swap(i, rng.below(i + 1));
+            }
+            k.add(&pool);
+            let mut held = base.clone();
+            held.extend_from_slice(&pool);
+            for count in [0, 1, 31, 64] {
+                if count != 0 {
+                    let removed = held.split_off(held.len() - count);
+                    k.remove(&removed);
+                }
+                let got = k.classify(&run).unwrap();
+                let fresh = Classifier::of(&held).classify(&limits(1)).unwrap();
+                let case = (seed, round, count);
+                assert!(got.stats.incremental, "{case:?}: {:?}", got.stats);
+                assert_eq!(
+                    got.taxonomy.unsatisfiable().collect::<Vec<_>>(),
+                    fresh.taxonomy.unsatisfiable().collect::<Vec<_>>(),
+                    "{case:?}",
+                );
+                assert_eq!(got.taxonomy, fresh.taxonomy, "{case:?}");
+            }
+        }
+    }
+}

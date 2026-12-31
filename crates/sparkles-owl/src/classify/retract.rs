@@ -154,6 +154,39 @@ impl<'l> Work<'l> {
     }
 }
 
+/// Iterates a selection of context ids in the original table order. Empty words
+/// also count toward the polling interval, even on a very sparse edit.
+pub(super) struct Rows<I> {
+    words: std::iter::Enumerate<I>,
+    base: usize,
+    bits: u64,
+}
+
+impl<I: Iterator<Item = u64>> Rows<I> {
+    pub(super) fn new(words: I) -> Self {
+        Self {
+            words: words.enumerate(),
+            base: 0,
+            bits: 0,
+        }
+    }
+
+    pub(super) fn next(&mut self, work: &mut Work<'_>) -> Result<Option<usize>, Error> {
+        while self.bits == 0 {
+            let Some((i, bits)) = self.words.next() else {
+                return Ok(None);
+            };
+            work.tick(1)?;
+            self.base = i * 64;
+            self.bits = bits;
+        }
+        work.tick(1)?;
+        let row = self.base + self.bits.trailing_zeros() as usize;
+        self.bits &= self.bits - 1;
+        Ok(Some(row))
+    }
+}
+
 /// The roles that chains compose `(r1, r2)` into. What `comp` grows by is admitted on
 /// the budget first and counts among its lists.
 pub(super) fn compose<'a>(
@@ -410,6 +443,7 @@ pub(super) fn retract(
     ix: &Index,
     mut queue: Vec<Lost>,
     touched: &mut Marks,
+    mut direct_targets: Option<&mut Marks>,
     budget: &mut Scratch<'_>,
     work: &mut Work<'_>,
 ) -> Result<Retracted, Error> {
@@ -451,6 +485,13 @@ pub(super) fn retract(
             }
             for &k in &st.subs {
                 work.tick(1)?;
+                // The caller must drop even links whose restriction survives
+                // the walk, since the source will register them again.
+                if let Some(targets) = &mut direct_targets
+                    && let Node::Exist(_, f) = nodes[k as usize]
+                {
+                    targets.insert(f);
+                }
                 if !indexed(k, nodes, ix) {
                     budget.push(&mut queue, Lost::sub(me, k))?;
                 }
@@ -470,6 +511,10 @@ pub(super) fn retract(
             }
             if measured.insert(to) {
                 bytes += st.bytes_poll(&mut |n| work.tick(n))?;
+            }
+            // The restriction may have left the source before CLEARED ran.
+            if let Some(targets) = &mut direct_targets {
+                targets.insert(to);
             }
             st.back[at].1.forget(me);
             if touched.insert(me) {

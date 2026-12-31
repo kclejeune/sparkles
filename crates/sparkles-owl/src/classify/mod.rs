@@ -16851,10 +16851,10 @@ impl Saturation {
             let kept = self.invalidate(
                 &scratch,
                 &ix,
+                &ax,
                 renumbered,
                 &mut budget,
-                prev_taxonomy.is_some().then_some(&mut tax_dirty),
-                limits,
+                prev_taxonomy.as_ref().map(|tax| (tax, &mut tax_dirty)),
             )?;
             stats.cleared = kept.cleared;
             ctx_bytes = ctx_bytes.map(|bytes| bytes + kept.grown - kept.freed);
@@ -25166,20 +25166,20 @@ impl Saturation {
     /// numbers them again. One that holds none still holds none: a member of a new set
     /// is a part of an added set, which clears the contexts that hold it.
     ///
-    /// The search for the contexts that hold a changed left side reads every context, as
-    /// does the pass that drops their links from cleared ones, since no table maps an
-    /// expression to the contexts that hold it.
+    /// The first pass records contexts with incoming links or disjointness maps to
+    /// repair. On removals the last hierarchy can exclude entire subsumer rows from
+    /// the search. The later passes visit only the selected contexts in id order.
     fn invalidate(
         &mut self,
         changed: &Premises,
         ix: &Index,
+        normalized: &Axioms,
         renumbered: bool,
         budget: &mut Scratch<'_>,
-        mut cleared_out: Option<&mut TaxDirty>,
-        limits: &Limits,
+        taxonomy: Option<(&taxonomy::RetainedTaxonomy, &mut TaxDirty)>,
     ) -> Result<Invalidated, Error> {
         let nodes = &self.interner.nodes;
-        let mut work = retract::Work::new(limits);
+        let mut work = retract::Work::new(budget.limits);
         let narrow = retract::supported(ix, &mut work)?;
         let ax = &changed.axioms;
         // the bit sets are in the budget's start, and the lists ask it as they grow
@@ -25246,18 +25246,53 @@ impl Saturation {
                 budget.push(&mut member, e)?;
             }
         }
+        // With no added parts, their empty marks can instead hold hierarchy node
+        // ids. Each nontrivial node contains at least one interned class.
+        let (mut filter, mut cleared_out) = (None, None);
+        if let Some((tax, dirty)) = taxonomy {
+            if narrow
+                && few.is_empty()
+                && tax.removal_candidates(&removed, &mut parts, &mut dirty.items, &mut work)?
+            {
+                filter = Some(tax);
+            }
+            cleared_out = Some(dirty);
+        }
+        // Without chains or ranges every non-loop link goes to the filler of an
+        // existential in its source. Chains need not keep forward links, and a
+        // range can leave links to an earlier successor after an additive edit.
+        // In those cases record targets before the walk can empty their buckets.
+        let direct = narrow && normalized.ranges.is_empty() && ix.roles.comp.is_empty();
+        budget.grow(Marks::bytes_for(self.ctx.len()))?;
+        let mut repair = Marks::new(self.ctx.len());
         // the contexts that hold a part, then the facts the removed axioms gave, or every
         // context with a link into one that holds a part
         let mut queue: Vec<Ex> = Vec::new();
         let mut lost: Vec<retract::Lost> = Vec::new();
+        #[cfg(test)]
+        let mut visits = scratch_audit::Visits::default();
         for (e, c) in self.ctx.iter_mut().enumerate() {
             work.tick(1)?;
+            let e = e as Ex;
+            let skip = filter.is_some_and(|tax| !tax.removal_candidate(e, &parts));
+            if skip && direct && !renumbered {
+                continue;
+            }
             let Some(c) = c.get_mut() else { continue };
             let st = c.st.get_mut();
             if !st.init {
                 continue;
             }
-            let e = e as Ex;
+            if (!direct && !st.back.is_empty()) || (renumbered && !st.disj.is_empty()) {
+                repair.insert(e);
+            }
+            if skip {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                visits.searched += 1;
+            }
             if !few.is_empty() && retract::meets(&st.subs, &few, &parts, &mut work)? {
                 gone.insert(e);
                 if narrow {
@@ -25347,6 +25382,7 @@ impl Saturation {
                 ix,
                 lost,
                 &mut gone,
+                direct.then_some(&mut repair),
                 budget,
                 &mut work,
             )?
@@ -25366,7 +25402,7 @@ impl Saturation {
         }
         if !any && !renumbered {
             #[cfg(test)]
-            scratch_audit::record(budget, narrow, live, 0, 0);
+            scratch_audit::record(budget, narrow, live, 0, 0, visits);
             return Ok(Invalidated::default());
         }
         // the kept contexts that number their sets again may need larger maps, and the
@@ -25376,9 +25412,23 @@ impl Saturation {
         let _at = retract::probe::enter(retract::probe::At::Reseed);
         let mut maps = 0;
         let (mut links, mut targets) = (0usize, 0usize);
-        for (e, c) in self.ctx.iter_mut().enumerate() {
-            work.tick(1)?;
-            let Some(c) = c.get_mut() else { continue };
+        // Any cleared context can have kept predecessors. Only renumbering
+        // needs to admit growth for contexts that keep their state.
+        let mut admission = retract::Rows::new(
+            repair
+                .0
+                .iter()
+                .zip(&gone.0)
+                .map(|(&r, &g)| if renumbered { r | g } else { g }),
+        );
+        while let Some(e) = admission.next(&mut work)? {
+            #[cfg(test)]
+            {
+                visits.admitted += 1;
+            }
+            let Some(c) = self.ctx[e].get_mut() else {
+                continue;
+            };
             let st = c.st.get_mut();
             if gone.has(e as Ex) {
                 let n = retract::kept_sources(st, &gone, &mut work)?;
@@ -25394,9 +25444,15 @@ impl Saturation {
         let mut grown = 0;
         let mut cleared = 0;
         let (mut freed, mut kept_bytes) = (walked.bytes, 0);
-        for (e, c) in self.ctx.iter_mut().enumerate() {
-            work.tick(1)?;
-            let Some(c) = c.get_mut() else { continue };
+        let mut rows = retract::Rows::new(repair.0.iter().zip(&gone.0).map(|(&r, &g)| r | g));
+        while let Some(e) = rows.next(&mut work)? {
+            #[cfg(test)]
+            {
+                visits.revisited += 1;
+            }
+            let Some(c) = self.ctx[e].get_mut() else {
+                continue;
+            };
             let st = c.st.get_mut();
             if gone.has(e as Ex) {
                 if st.init {
@@ -25469,7 +25525,7 @@ impl Saturation {
             "the disjointness maps grew past what the budget admitted"
         );
         #[cfg(test)]
-        scratch_audit::record(budget, narrow, live, maps, grown);
+        scratch_audit::record(budget, narrow, live, maps, grown, visits);
         Ok(Invalidated {
             cleared,
             grown: kept_bytes,
@@ -25695,7 +25751,15 @@ mod scratch_audit {
     use std::cell::Cell;
 
     #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct Visits {
+        pub searched: usize,
+        pub admitted: usize,
+        pub revisited: usize,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
     pub(super) struct Audit {
+        pub visits: Visits,
         /// the estimate held after the invalidation, and the run's peak
         pub held: usize,
         pub peak: usize,
@@ -25721,8 +25785,10 @@ mod scratch_audit {
         live: usize,
         maps: usize,
         grown: usize,
+        visits: Visits,
     ) {
         LAST.set(Some(Audit {
+            visits,
             held: b.held,
             peak: b.peak,
             lists: b.lists,
