@@ -264,6 +264,58 @@
   border-radius: var(--nb-radius);
 }
 
+/* Display math blocks (wrapped in `.nb-math` by Nimbus's `math()` plugin):
+   center formulas that fit, and scroll wide ones horizontally inside the
+   content column instead of expanding the mobile viewport. Vertical padding
+   keeps tall fractions, superscripts, and subscripts clear of
+   `overflow-y: hidden`. */
+.docs-content :where(.nb-math) {
+  max-width: 100%;
+  margin: 1.5rem 0;
+  padding-block: 0.25rem;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Let wide display equations size to their natural width so `.nb-math` owns
+   the horizontal scrollport cleanly from left edge 0, while short display
+   equations stay centered across Chromium, WebKit, and Firefox. Numbered
+   equations keep full-width `<semantics>` so tags stay flush to the margin. */
+.docs-content .nb-math > math.tml-display {
+  width: max-content;
+  min-width: 100%;
+}
+
+.docs-content .nb-math > math.tml-display:not(:has(.tml-eqn, .tml-tageqn)) > semantics {
+  width: fit-content;
+  margin-inline: auto;
+}
+
+/* Wide inline math wrapped by `mathScroll()` in `src/lib/docs-markdown.ts`.
+   MathML `<math>` elements do not create horizontal scroll containers in
+   WebKit or Firefox, so long inline formulas use an HTML wrapper to stay
+   within the column on narrow viewports while short inline formulas remain
+   untouched native inline MathML. */
+.docs-content :where(.sp-math-scroll) {
+  display: inline-flex;
+  align-items: baseline;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  line-height: normal;
+  vertical-align: text-bottom;
+  padding-block: 0.375rem;
+  margin-block: -0.375rem;
+}
+
+.docs-content :where(.sp-math-scroll > math) {
+  flex-shrink: 0;
+}
+
 .docs-content :where(th:not([class])),
 .docs-content :where(td:not([class])) {
   padding: 0.625rem 0.875rem;

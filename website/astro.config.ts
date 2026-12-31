@@ -4,7 +4,7 @@ import nimbus, {
   defineConfig as defineNimbusConfig,
 } from "@cloudflare/nimbus-docs";
 import { math, tableScroll } from "@cloudflare/nimbus-docs/markdown";
-import { benchmarkTables, docsAssets, docsPages, themedScreenshots } from "./src/lib/docs-markdown.ts";
+import { benchmarkTables, docsAssets, docsPages, mathScroll, themedScreenshots } from "./src/lib/docs-markdown.ts";
 import { mermaidFence } from "./src/lib/mermaid-fence.ts";
 import { sidebarItems } from "./src/lib/docs-manifest.ts";
 
@@ -102,7 +102,7 @@ export default defineConfig({
         // Turn ```mermaid fences into `<pre class="mermaid">` elements, which
         // src/scripts/mermaid.ts renders as diagrams in the browser. The
         // Markdown versions keep the fences as written.
-        hastPlugins: [docsPages(), mermaidFence(), themedScreenshots(), math(), tableScroll(), benchmarkTables()],
+        hastPlugins: [docsPages(), mermaidFence(), themedScreenshots(), math(), mathScroll(), tableScroll(), benchmarkTables()],
         // `## Install {#install}` gives a heading a fixed id; `math: true` enables `$...$` and `$$...$$` formulas.
         features: { headingAttributes: true, math: true },
       },

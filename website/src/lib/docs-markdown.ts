@@ -312,6 +312,80 @@ export function themedScreenshots(options: ThemedScreenshotsOptions = {}): HastP
   };
 }
 
+function visibleMathText(node: HastNode): string {
+  if (node.type === "text") return node.value ?? "";
+  if (node.type === "element" && (node.tagName === "annotation" || node.tagName === "annotation-xml")) {
+    return "";
+  }
+  return (node.children ?? []).map(visibleMathText).join("");
+}
+
+function hasMathTag(node: HastNode, tagName: string): boolean {
+  for (const child of node.children ?? []) {
+    if (child.type !== "element") continue;
+    if (child.tagName === tagName) return true;
+    if (hasMathTag(child, tagName)) return true;
+  }
+  return false;
+}
+
+export interface MathScrollOptions {
+  /** Minimum visible Unicode code points before wrapping an inline `<math>`. Default 20. */
+  minChars?: number;
+}
+
+/**
+ * Sätteri HTML plugin that wraps wide inline `<math>` formulas in an HTML
+ * `<span class="sp-math-scroll">` scroll container so they scroll internally
+ * instead of expanding mobile viewports. Must run after `math()`.
+ *
+ * MathML `<math>` elements do not create CSS horizontal scroll containers in
+ * WebKit or Firefox, so an HTML wrapper is required for cross-browser mobile
+ * containment. Short inline formulas stay untouched native inline MathML,
+ * display formulas keep their `.nb-math` wrapper, and table cells keep their
+ * `.nb-table-scroll` container. Markdown exports (`index.md`, `llms-full.txt`)
+ * bypass HAST plugins and stay pure Markdown.
+ */
+export function mathScroll(options: MathScrollOptions = {}): HastPluginDefinition {
+  const minChars = options.minChars ?? 20;
+  return {
+    name: "sparkles:math-scroll",
+    element: {
+      filter: ["math"],
+      visit(node, ctx) {
+        const el = node as HastNode;
+        const classes = classNames(el);
+        if (el.properties?.display === "block" || classes.includes("tml-display")) return;
+
+        let ancestor = ctx.parent(node) as HastNode | undefined;
+        while (ancestor) {
+          if (ancestor.type === "element") {
+            if (ancestor.tagName === "math" || ancestor.tagName === "td" || ancestor.tagName === "th") {
+              return;
+            }
+            const ancestorClasses = classNames(ancestor);
+            if (ancestorClasses.includes("sp-math-scroll") || ancestorClasses.includes("nb-math")) {
+              return;
+            }
+          }
+          ancestor = ctx.parent(ancestor as never) as HastNode | undefined;
+        }
+
+        const visible = visibleMathText(el).replace(/\s+/g, "").trim();
+        const codePoints = [...visible].length;
+        if (codePoints < minChars && !hasMathTag(el, "mtable")) return;
+
+        return {
+          type: "element",
+          tagName: "span",
+          properties: { className: ["sp-math-scroll"] },
+          children: [el],
+        } as never;
+      },
+    },
+  };
+}
+
 export function docsPages(): HastPluginDefinition {
   return {
     name: "sparkles:docs-pages",
