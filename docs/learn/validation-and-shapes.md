@@ -250,13 +250,18 @@ Sparkles validates local stores and live HTTP datasets against SHACL Turtle, SHA
 sparkles graph validate shacl --store ./bio-book --shapes bio-shapes.ttl --format text
 ```
 
+Plain-text output from the CLI renderer (blank-node IDs depend on parse order):
+
 ```text
-conforms: false (1 result)
-  [Violation] MinCountConstraintComponent
-    focus: <https://bio.example/asciminib>
-    path:  <https://bio.example/registryRef>
-    shape: _:b2
-    msg:   Every drug needs exactly one registry reference IRI.
+conforms: false (1 results)
+Violation[SHACL]
+  --> bio:asciminib
+   |
+   | constraint  sh:MinCountConstraintComponent
+   |      shape  _:b2
+   |       path  bio:registryRef
+   |    message  Every drug needs exactly one registry reference IRI.
+   |      trace  bio:asciminib ──bio:registryRef──▶ (missing)  ✗ sh:MinCountConstraintComponent
 ```
 
 Run the corresponding ShEx check over `bio:Drug` instances with an inline shape map (pair `{FOCUS a bio:OncologyCandidate}@bio:OncologyCandidateShape` on an entailed graph to check clinical trial links):

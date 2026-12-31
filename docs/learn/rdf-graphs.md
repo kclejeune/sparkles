@@ -81,7 +81,7 @@ An IRI names a persistent resource that other graphs, queries, or external syste
 A **literal** represents a scalar value such as text, a number, a boolean, or a calendar date. Every literal consists of a **lexical form** (a Unicode string) paired with a **datatype IRI** (commonly from [XML Schema Datatypes](https://www.w3.org/TR/xmlschema11-2/) `xsd:` or RDF core, though any IRI may identify a datatype):
 
 - **Plain strings:** `"daily"` has datatype `xsd:string`.
-- **Language-tagged strings:** `"Imatinib mesylate"@en` carries a [BCP 47](https://www.rfc-editor.org/info/bcp47) language tag (a standard language code like `en` for English) with datatype `rdf:langString`. RDF 1.2 adds directional language strings (such as right-to-left Arabic tags with datatype `rdf:dirLangString`) for bidirectional text.
+- **Language-tagged strings:** `"Imatinib"@en` carries a [BCP 47](https://www.rfc-editor.org/info/bcp47) language tag (a standard language code like `en` for English) with datatype `rdf:langString`. RDF 1.2 adds directional language strings (such as right-to-left Arabic tags with datatype `rdf:dirLangString`) for bidirectional text.
 - **Explicit typed literals:** `"2001-05-10"^^xsd:date` and `"2026-03-01T00:00:00Z"^^xsd:dateTime` bind a lexical string to a formal value space (the actual typed values those strings represent, such as calendar dates or numbers).
 
 Separating lexical form from value space explains a subtle property of RDF literals: distinct lexical strings can denote the same typed value during query comparisons while remaining distinct RDF terms inside a graph.
@@ -121,7 +121,7 @@ Blank nodes fit small, self-contained composite structures (such as a dosing reg
 <details>
 <summary>Reveal answer</summary>
 
-No. Blank-node labels are existential placeholders scoped to one parsed document or dataset. Parsing and merging two separate files standardizes their labels apart so they denote two distinct nodes; cross-file merging always requires a shared IRI.
+No. Blank-node labels are existential placeholders scoped to one parsed document or dataset. Merging two separate files always succeeds cleanly, even when their vocabularies are disjoint, by standardizing their blank-node labels apart before taking the set union, so those two labels denote distinct nodes. Linking assertions about the same entity across files requires a shared IRI.
 
 </details>
 
@@ -149,14 +149,14 @@ Turtle abbreviates repeated subjects, predicates, and anonymous nodes:
 - **Scalar shortcuts:** unquoted numeric and boolean tokens expand to typed literals (`400` becomes an integer, `493.60` a decimal, and `true` a boolean under the `xsd:` namespace).
 - **Blank-node brackets (`[ ... ]`):** square brackets allocate an anonymous blank node and list its outgoing edges inline.
 
-Applying all five rules turns a dozen N-Triples lines into a concise Turtle block:
+Applying all five rules turns eleven N-Triples lines into a concise Turtle block:
 
 ```turtle
 PREFIX bio:  <https://bio.example/>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
 bio:imatinib a bio:Drug ;
-    rdfs:label "Imatinib mesylate"@en , "Mésylate d'imatinib"@fr ;
+    rdfs:label "Imatinib"@en , "Imatinib"@fr ;
     bio:molecularWeight 493.60 ;
     bio:dosingRegimen [ bio:doseMg 400 ; bio:frequency "daily" ] ;
     bio:affects bio:bcr-abl , bio:kit .
@@ -166,7 +166,7 @@ bio:bcr-abl bio:affects bio:stat5-pathway .
 bio:stat5-pathway a bio:OncogenicPathway .
 ```
 
-Omitting labels and the inline dosing blank node, the shared IRIs `bio:bcr-abl` and `bio:stat5-pathway` expand into five directed edges connecting the drug to the pathway:
+Omitting the two labels, the molecular weight triple, and the three triples of the inline dosing blank node leaves 5 of the 11 triples, with the shared IRIs `bio:bcr-abl` and `bio:stat5-pathway` connecting the drug to the pathway:
 
 | Subject | Predicate | Object |
 |---|---|---|
@@ -200,7 +200,7 @@ Recording which graph holds a triple extends `(subject, predicate, object)` into
 The pharmacology dataset (`bio-kb.trig`) below is the shared running example across these foundational guides:
 
 - **Default graph:** records four drugs (imatinib, pimozide, asciminib, and sorafenib) with therapeutic classes, molecular weights, and registry references, plus the BCR-ABL1 fusion kinase, the STAT5 pathway, and the KIT receptor kinase. `bio:asciminib` targets `bio:abl1-fusion` and intentionally omits a registry reference and molecular weight.
-- **Named graph (`bio:literature-feed`):** equates `bio:abl1-fusion` to `bio:bcr-abl` as two identifiers for the same kinase using OWL's `owl:sameAs` ([Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md)) and records an adverse event signal reported for the fusion kinase.
+- **Named graph (`bio:literature-feed`):** equates `bio:abl1-fusion` to `bio:bcr-abl` as two identifiers for the same kinase using OWL's `owl:sameAs` ([Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md)) and records a safety signal reported for the fusion kinase.
 
 ```trig
 PREFIX bio:  <https://bio.example/>
@@ -209,7 +209,7 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
 
 bio:imatinib a bio:Drug ;
-    rdfs:label "Imatinib mesylate"@en , "Mésylate d'imatinib"@fr ;
+    rdfs:label "Imatinib"@en , "Imatinib"@fr ;
     bio:drugClass bio:kinase-inhibitor ;
     bio:registryRef <https://registry.example/imatinib> ;
     bio:molecularWeight 493.60 ;
@@ -252,7 +252,7 @@ bio:cml a bio:HematologicMalignancy ;
 
 GRAPH bio:literature-feed {
     bio:abl1-fusion owl:sameAs bio:bcr-abl .
-    bio:signal-408 a bio:AdverseEvent ;
+    bio:signal-408 a bio:SafetySignal ;
         rdfs:label "Cardiotoxicity signal"@en ;
         bio:reportedFor bio:bcr-abl .
 }

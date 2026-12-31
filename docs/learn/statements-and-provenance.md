@@ -138,6 +138,10 @@ flowchart TD
 An anonymous blank-node reifier suffices for write-once metadata, whereas an explicit IRI reifier (placed after `~` before `{| ... |}`) allows later statements to cite, audit, or supersede that claim:
 
 ```turtle
+PREFIX bio:  <https://bio.example/>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX pub:  <https://pubmed.example/>
+
 bio:imatinib bio:treats bio:cml ~ bio:curation-42
     {| prov:wasDerivedFrom pub:pmid-11287972 ;
        bio:confidence 0.98 |} .

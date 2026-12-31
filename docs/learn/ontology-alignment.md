@@ -65,6 +65,10 @@ Property reuse can trigger collisions without any equivalence axiom at all. In R
 Suppose both vocabularies reuse one review property (`bio:reviewedBy`): pharmacology declares it from clinical processes to safety boards, the registry declares it from documents to regulatory agencies, and an assertion links event `bio:ae-77` to `bio:board-oncology`:
 
 ```turtle
+PREFIX bio:  <https://bio.example/>
+PREFIX reg:  <https://registry.example/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
 bio:reviewedBy rdfs:domain bio:ClinicalProcess ;
                rdfs:range bio:SafetyBoard .
 bio:reviewedBy rdfs:domain bio:Document ;
@@ -100,7 +104,9 @@ BFO subdivides continuants and occurrents into disjoint branches separating bear
 | Specifically dependent continuant | `BFO_0000020` | Inheres in one specific bearer. | Quality (`BFO_0000019`), role (`BFO_0000023`), disposition (`BFO_0000016`). |
 | Generically dependent continuant | `BFO_0000031` | Copyable information artifact. | Safety report (`reg:AdverseEvent`), clinical guideline. |
 | Process | `BFO_0000015` | Extended occurrent unfolding in time. | Physiological reaction (`bio:AdverseEvent`), clinical visit. |
-| Boundary and regions | `BFO_0000035` | Process boundary, temporal, or spatiotemporal region. | Onset instant, dosing interval (`BFO_0000008`, `BFO_0000011`). |
+| Process boundary | `BFO_0000035` | Instantaneous temporal boundary of a process. | Reaction onset, dose completion. |
+| Temporal region | `BFO_0000008` | Zero-dimensional temporal instant (`BFO_0000203`) or one-dimensional temporal interval (`BFO_0000202`). | Onset timestamp, dosing interval. |
+| Spatiotemporal region | `BFO_0000011` | Four-dimensional region of spacetime occupied by a process. | Spacetime extent of a clinical visit. |
 
 Because `bfo:Continuant` (`BFO_0000002`) and `bfo:Occurrent` (`BFO_0000003`) are disjoint, any domain ontology that aligns its core classes beneath BFO inherits a built-in type checker across organizations that have never coordinated directly.
 
