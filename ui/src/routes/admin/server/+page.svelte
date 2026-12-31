@@ -12,6 +12,7 @@
   import { LatestRun } from '$lib/supersede';
   import { poll, type PollRetry } from '$lib/poll';
   import Icon from '$components/Icon.svelte';
+  import DangerZone from '$components/DangerZone.svelte';
   import ModelsSettings from '$components/ModelsSettings.svelte';
   import NotificationsSettings from '$components/NotificationsSettings.svelte';
   import RunningQueries from '$components/RunningQueries.svelte';
@@ -564,6 +565,8 @@
     <ModelsSettings />
     <NotificationsSettings />
   {/if}
+
+  <DangerZone />
 
   <RunningQueries />
 

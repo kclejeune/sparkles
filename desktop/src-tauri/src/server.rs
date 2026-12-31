@@ -32,7 +32,9 @@ const WINDOW: &str = "x-sparkles-window";
 const CAPABILITY: &str = "x-sparkles-capability";
 const GENERATION: &str = "x-sparkles-generation";
 
-fn secret() -> Result<String> {
+pub const PREVIEW: &str = "/_desktop/v1/reset/preview";
+pub const COMMIT: &str = "/_desktop/v1/reset/commit";
+pub fn secret() -> Result<String> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
@@ -49,7 +51,7 @@ type Windows = Arc<Mutex<HashMap<String, Grant>>>;
 #[derive(Clone)]
 pub struct Window {
     pub label: String,
-    generation: u64,
+    pub generation: u64,
     windows: Windows,
 }
 
@@ -68,6 +70,7 @@ pub struct Session {
     pub origin: String,
     pub token: String,
     pub remote: bool,
+    temporary: bool,
     windows: Windows,
     stopped: watch::Receiver<()>,
 }
@@ -84,6 +87,7 @@ impl Session {
             origin: format!("http://{}", listener.local_addr()?),
             token: secret()?,
             remote: false,
+            temporary: false,
             windows: Windows::default(),
             stopped,
         })
@@ -140,7 +144,10 @@ impl Session {
     // arbitrary HTTP request carrying a WebSocket key as an upgrade.
     async fn authorize(State(session): State<Self>, mut request: Request, next: Next) -> Response {
         let path = request.uri().path();
-        let private = matches!(path, SAVE | VIEW | INSTANCES | CONNECT | EXPOSURE);
+        let private = matches!(
+            path,
+            SAVE | VIEW | INSTANCES | CONNECT | EXPOSURE | PREVIEW | COMMIT
+        );
         if !private
             && (matches!(path, "/_desktop/v1" | "/$/desktop")
                 || path.starts_with("/_desktop/v1/")
@@ -169,6 +176,9 @@ impl Session {
         if (ws || !matches!(*request.method(), Method::GET | Method::HEAD))
             && !headers.contains_key(header::ORIGIN)
         {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        if matches!(path, PREVIEW | COMMIT) && (session.remote || session.temporary) {
             return StatusCode::FORBIDDEN.into_response();
         }
         if private {
@@ -272,6 +282,7 @@ impl Server {
         let (stop, mut stopped) = watch::channel(());
         let mut session = Session::new(&listener, stopped.clone())?;
         session.remote = state.is_none();
+        session.temporary = temporary.is_some();
         let api = bridge
             .fallback_service(backend)
             .layer(middleware::from_fn_with_state(
@@ -504,6 +515,35 @@ impl Session {
 mod tests {
     use super::*;
 
+    fn denies_recovery(session: &Session) -> Result<()> {
+        let grant = session.grant("restricted", 42)?;
+        let client = reqwest::blocking::Client::builder().no_proxy().build()?;
+        for path in [PREVIEW, COMMIT] {
+            let response = client
+                .post(format!("{}{path}", session.origin))
+                .bearer_auth(&session.token)
+                .header(header::ORIGIN, &session.origin)
+                .header(WINDOW, "restricted")
+                .header(CAPABILITY, &grant.capability)
+                .header(GENERATION, 42)
+                .send()?;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn loopback_remote_denies_recovery() -> Result<()> {
+        let mut remote = Server::start(
+            Target::Remote("http://127.0.0.1:48672".into()),
+            Router::new(),
+            Router::new(),
+        )?;
+        denies_recovery(&remote.session)?;
+        remote.stop();
+        remote.join()
+    }
+
     fn start(path: &Path) -> Result<Server> {
         Server::open(path.to_owned(), Router::new(), Router::new())
     }
@@ -518,6 +558,7 @@ mod tests {
         let open = |p| Server::start(Target::Store(p), Router::new(), Router::new());
         assert!(open(dir.path().join("missing")).is_err());
         let mut one = open(store.clone())?;
+        denies_recovery(&one.session)?;
         assert!(open(store.clone()).is_err());
         let temporary = one._temporary.as_ref().unwrap().path().to_owned();
         assert!(temporary.join("catalog.lock").exists());
@@ -546,6 +587,14 @@ mod tests {
             assert_eq!(update.dataset.as_deref(), Some("main"));
             StatusCode::NO_CONTENT
         })
+        .route(
+            PREVIEW,
+            axum::routing::post(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            COMMIT,
+            axum::routing::post(|| async { StatusCode::NO_CONTENT }),
+        )
         .route(
             "/echo",
             get(|headers: HeaderMap| async move {
@@ -584,7 +633,7 @@ mod tests {
         };
 
         assert_eq!(client.get(url("/ui/")).send()?.text()?, "shell");
-        for path in ["/ui/", "/api/v1/datasets", SAVE] {
+        for path in ["/ui/", "/api/v1/datasets", SAVE, PREVIEW, COMMIT] {
             assert_eq!(
                 client
                     .get(url(path))
@@ -643,7 +692,7 @@ mod tests {
             private("/_desktop/v2/save").send()?.status(),
             StatusCode::NOT_FOUND
         );
-        for path in [SAVE, VIEW] {
+        for path in [SAVE, VIEW, PREVIEW, COMMIT] {
             assert_eq!(
                 client.post(url(path)).send()?.status(),
                 StatusCode::UNAUTHORIZED

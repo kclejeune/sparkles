@@ -178,6 +178,14 @@ layout. A managed catalog lives under `workspaces/NAME` in its data directory.
 An explicit `dataDir` wins. Layout changes leave login records and server paths
 in place. Upgrade strict readers before adding these fields.
 
+[Local recovery](../../desktop/README.md#local-recovery) uses a private
+version 1 `.desktop-owner.json` in each new managed workspace. The record
+binds its name and layout to its directory identity. A version 1
+`.desktop-recovery.json` blocks catalog and store opens until Desktop finishes
+the wipe or restores the original files. Desktop uses a separate version 1
+`.desktop-reset.json` in the layout's config directory for preference edits.
+These files are outside the unified document and its includes.
+
 [Desktop sharing](../USAGE.md#running-local-owners) writes a private version 1
 `desktop-session.json` in the global config directory of the active layout.
 On Unix the directory requires mode `0700` and the file requires `0600`.

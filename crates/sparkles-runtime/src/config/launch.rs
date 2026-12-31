@@ -7,6 +7,8 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+#[doc(hidden)]
+pub use sparkles::catalog::recovery;
 use std::{collections::BTreeMap, path::PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -62,6 +64,8 @@ impl Choice {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Launch {
+    #[serde(default)]
+    pub config: Vec<PathBuf>,
     pub selected: Choice,
     pub choices: BTreeMap<String, Choice>,
     pub layout: Layout,
@@ -150,6 +154,11 @@ impl Launch {
             }
         };
         Ok(Self {
+            config: roots
+                .paths
+                .iter()
+                .map(std::path::absolute)
+                .collect::<std::io::Result<_>>()?,
             selected,
             choices,
             layout,
@@ -279,6 +288,7 @@ pub mod ipc {
         let dir = temp.path().join("ipc");
         private::directory(&dir)?;
         let request = Launch {
+            config: vec![],
             layout: Layout::Native,
             choices: BTreeMap::new(),
             selected: Choice {

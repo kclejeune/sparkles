@@ -105,7 +105,12 @@ pub fn routes(app: AppHandle, routes: Router) -> Router {
                 .filter(|choice| choice.target != req.selected.target)
                 .map(describe)
                 .collect::<Vec<_>>();
-            let list = json!({"current": describe(&req.selected), "peers": peers});
+            let reset = tauri::async_runtime::spawn_blocking(move || {
+                crate::reset::eligible(&read, &window)
+            })
+            .await
+            .unwrap_or(false);
+            let list = json!({"current": describe(&req.selected), "peers": peers,"reset":reset});
             Ok::<_, StatusCode>(([("cache-control", "no-store")], Json(list)))
         },
     );

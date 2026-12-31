@@ -725,7 +725,7 @@ configuration. The request generation fixes the list. Hostname checks cover
 path and port variants, including the request host without a public URL.
 The browser resolves the deployment prefix on startup and navigates to each
 peer's own UI and login. [Item 1827](../../ROADMAP-DETAILS.md#graph-interaction-ui)
-tracks Desktop platform acceptance and Phase 6.
+tracks Desktop platform acceptance.
 
 Phase 4 adds the versioned login index, verified provider replacement, legacy
 migration and logout markers. The launcher sends an expiring typed request
@@ -746,6 +746,15 @@ HTTP. It admits only data operations with a two-minute capability. Sharing lasts
 up to 24 hours and ends on revocation, last close or shutdown. The CLI joins
 the session to the configured catalog identity and ignores both saved and
 environment credentials. Item 1827 retains packaged platform verification.
+
+Phase 6 adds local recovery to Desktop and the workbench settings.
+A private version 1 ownership record identifies new managed workspaces.
+The private bridge binds each one-minute plan to a window, selection and
+inventory. Reset stages Desktop settings and uses the CLI source editor for
+an owned startup selection. Wipe takes the offline catalog lock and verified
+store leases before publishing its version 1 journal. Recovery restores
+prepared moves and completes committed removal before the workspace reopens.
+Item 1827 retains packaged recovery checks on macOS and Windows.
 
 The v0.1.0 plan enables Phases 1 through 6 on `main` as they land. Item 1827
 keeps native account and packaged GUI acceptance open for macOS and Windows.

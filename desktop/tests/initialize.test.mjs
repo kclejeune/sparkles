@@ -156,3 +156,48 @@ test('only the typed switcher authenticates the private list and selection', asy
   }
   assert.equal(webview('https://example.com/ui/').window.sparklesDesktop, undefined);
 });
+
+test('recovery sends only the selected action and opaque id on the private bridge', () => {
+  const { window, calls } = webview();
+  window.sparklesDesktop.resetPreview('wipe', '/ignored');
+  window.sparklesDesktop.resetCommit('once', '/ignored');
+  for (const [index, suffix, body] of [[0, 'preview', { action: 'wipe' }], [1, 'commit', { id: 'once' }]]) {
+    const [url, init] = calls[index];
+    assert.equal(url, origin + '/_desktop/v1/reset/' + suffix);
+    assert.equal(init.method, 'POST');
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.headers.get('X-Sparkles-Capability'), 'private');
+    assert.equal(init.headers.get('X-Sparkles-Generation'), '1');
+    assert.deepEqual(JSON.parse(init.body), body);
+  }
+});
+
+test('the isolated confirmation window focuses Cancel and requires exact case and whitespace', () => {
+  const script = readFileSync(new URL('../src-tauri/src/reset/confirm.js', import.meta.url), 'utf8')
+    .replace('__PHRASE__', '"WIPE DATA desktop"').replace('__ACTION__', '"Wipe Data"');
+  let focus;
+  let children;
+  const signals = [];
+  const document = {
+    body: { style: {}, replaceChildren(...nodes) { children = nodes; } },
+    createElement: () => ({ style: {}, append(child) { this.child = child; }, focus() { focus = this; } }),
+  };
+  vm.runInNewContext(script, { document, location: { replace(url) { signals.push(url); } } });
+  const [label, cancel, submit] = children;
+  assert.equal(focus, cancel);
+  assert.equal(submit.disabled, true);
+  for (const value of ['wipe data desktop', 'WIPE DATA desktop ', 'WIPE DATA desk', 'RESET CONFIG desktop']) {
+    label.child.value = value;
+    label.child.oninput();
+    assert.equal(submit.disabled, true);
+    submit.onclick();
+  }
+  assert.deepEqual(signals, []);
+  cancel.onclick();
+  assert.deepEqual(signals, ['https://cancel.invalid/']);
+  label.child.value = 'WIPE DATA desktop';
+  label.child.oninput();
+  assert.equal(submit.disabled, false);
+  submit.onclick();
+  assert.equal(signals.at(-1), 'https://confirm.invalid/');
+});

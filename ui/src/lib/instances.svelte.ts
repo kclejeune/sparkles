@@ -4,6 +4,8 @@ declare global {
   interface Window {
     sparklesDesktop?: {
       dataset: string | null;
+      resetPreview(action: 'config' | 'wipe'): Promise<Response>;
+      resetCommit(id: string): Promise<Response>;
       instances(): Promise<Response>;
       connect(id: string): Promise<Response>;
     };

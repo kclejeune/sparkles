@@ -24,6 +24,8 @@ mod gate;
 mod idle;
 #[cfg(test)]
 mod lifecycle_tests;
+#[doc(hidden)]
+pub mod recovery;
 mod registry_io;
 mod rename;
 mod restore;
@@ -3117,13 +3119,21 @@ pub fn lock_data_dir(dir: &Path) -> Result<ProcessLock> {
 /// it drops it, as the store's `sparkles.lock` does, so a child forked before exec cannot
 /// keep the catalog locked after the owner has closed it.
 pub(crate) fn lock_dir(dir: &Path) -> Result<ProcessLock> {
+    let lock = recovery_lock(dir)?;
+    recovery::check_pending(dir)?;
+    lock.set_len(0)?;
+    writeln!(&*lock, "{}", std::process::id())?;
+    lock.sync_all()?;
+    Ok(lock)
+}
+
+fn recovery_lock(dir: &Path) -> Result<ProcessLock> {
     let mut file = RecoveryDir::open(dir)?.open_file(OsStr::new("catalog.lock"), true)?;
     match file.try_lock() {
         Ok(()) => {
             let file = ProcessLock::from_locked_file(file);
-            file.set_len(0)?;
-            writeln!(&*file, "{}", std::process::id())?;
-            file.sync_all()?;
+            #[cfg(unix)]
+            RecoveryDir::open(dir)?.verify_entry(OsStr::new("catalog.lock"), &file)?;
             Ok(file)
         }
         Err(std::fs::TryLockError::WouldBlock) => {

@@ -3,6 +3,7 @@
 
 mod closing;
 mod launch;
+mod reset;
 mod transport;
 use sparkles_runtime::config::launch::{Launch, Target, ipc};
 mod download;
@@ -63,6 +64,9 @@ fn imports(window: &WebviewWindow, paths: Vec<PathBuf>) {
     let app = window.app_handle();
     let (session, dataset) = {
         let mut work = workspaces(app);
+        if work.frozen {
+            return;
+        }
         if work
             .session(window.label())
             .is_some_and(|session| session.remote)
@@ -100,6 +104,12 @@ fn imports(window: &WebviewWindow, paths: Vec<PathBuf>) {
             }
             tauri::async_runtime::spawn(async move {
                 for path in paths {
+                    {
+                        let work = workspaces(window.app_handle());
+                        if work.frozen || !work.views.contains_key(window.label()) {
+                            return;
+                        }
+                    }
                     if let Err(e) = session.import(&dataset, &path).await {
                         return report(
                             window.app_handle(),
@@ -127,6 +137,7 @@ fn bridge(app: AppHandle) -> Router {
     let save = app.clone();
     let routes =
         download::routes(move |window, name, body| download::dialog(save, window, name, body));
+    let routes = reset::routes(app.clone(), routes);
     launch::routes(
         app.clone(),
         with_view(routes, move |view, update| update_view(app, view, update)),
@@ -256,11 +267,10 @@ fn open_window(app: &AppHandle, path: &Path) -> Result<()> {
 fn open_request(app: &AppHandle, request: Launch) -> Result<()> {
     let choice = &request.selected;
     choice.validate()?;
-    if let Target::Catalog(dir) = &choice.target {
-        std::fs::create_dir_all(dir)?;
-    }
     let title = choice.display();
     let mut work = workspaces(app);
+    anyhow::ensure!(!work.frozen, "Local recovery in progress");
+    reset::prepare(&request)?;
     let opened = match work.open_target(choice.target.clone(), assets(app), bridge(app.clone())) {
         Ok(opened) => opened,
         Err(error) => {
@@ -416,6 +426,7 @@ fn open_files(app: &AppHandle, paths: Vec<PathBuf>) {
 }
 
 fn launch(app: &AppHandle, request: Launch, pending: Option<ipc::Pending>) -> Result<()> {
+    reset::config::recover(&request.layout.config()?)?;
     app.manage(Mutex::new(Workspaces::new(
         request.layout.desktop()?.history,
     )?));
@@ -578,6 +589,9 @@ fn main() -> Result<()> {
                 event: WindowEvent::CloseRequested { api, .. },
                 ..
             } => {
+                if label == "reset-confirm" {
+                    return;
+                }
                 api.prevent_close();
                 closing::request(app, Some(&label), 0);
             }

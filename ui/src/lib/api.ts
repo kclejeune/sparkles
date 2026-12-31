@@ -22,6 +22,7 @@ export interface WebInstance {
 }
 
 export interface ServerInstances {
+  reset?: boolean;
   current: WebInstance;
   peers: WebInstance[];
 }

@@ -39,6 +39,8 @@
   // The workbench sees only typed operations and sanitized choices.
   window.sparklesDesktop = Object.freeze({
     dataset: '__DATASET__',
+    resetPreview: action => bridge('/_desktop/v1/reset/preview', { 'Content-Type': 'application/json' }, JSON.stringify({ action })),
+    resetCommit: id => bridge('/_desktop/v1/reset/commit', { 'Content-Type': 'application/json' }, JSON.stringify({ id })),
     instances: () => bridge('/_desktop/v1/instances', {}),
     connect: id => bridge('/_desktop/v1/connect', { 'Content-Type': 'application/json' }, JSON.stringify({ id })),
   });

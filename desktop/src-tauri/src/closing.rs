@@ -25,6 +25,10 @@ pub enum Decision {
 }
 
 impl Guard {
+    pub fn release(&self) {
+        self.checking.store(false, Ordering::Release);
+    }
+
     pub fn approved(&self) -> bool {
         self.approved.load(Ordering::Acquire)
     }
@@ -187,6 +191,19 @@ pub fn request_with_reply(
         }
     });
     Decision::Later
+}
+
+pub fn allow_recovery(windows: &[WebviewWindow]) -> bool {
+    windows.iter().all(|window| match inspect(window) {
+        GuardState::Clean => true,
+        GuardState::Edits => window
+            .dialog()
+            .message("Discard unsaved edits in this window and continue local recovery?")
+            .parent(window)
+            .buttons(MessageDialogButtons::OkCancel)
+            .blocking_show(),
+        GuardState::Run | GuardState::Unknown => false,
+    })
 }
 
 pub fn allow_switch(window: &WebviewWindow) -> bool {

@@ -200,6 +200,20 @@ pub fn commit(
     change: Change,
     validate: impl Fn(&mut Documents) -> Result<()>,
 ) -> Result<()> {
+    commit_guarded(paths, root, create, change, validate, |_| Ok(()))
+}
+
+/// Desktop can journal the identity of the replacement while all the
+/// composition locks are held. Publishing that replacement commits the reset.
+#[doc(hidden)]
+pub fn commit_guarded(
+    paths: &[PathBuf],
+    root: &Path,
+    create: bool,
+    change: Change,
+    validate: impl Fn(&mut Documents) -> Result<()>,
+    before_publish: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
     let parent = root
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -254,6 +268,10 @@ pub fn commit(
             locks.push(lock);
         }
     }
+    ensure!(
+        !parent.join(".desktop-reset.json").try_exists()?,
+        "Desktop configuration recovery pending"
+    );
     let source = &inputs
         .get(root)
         .context("edit target is not a loaded root")?
@@ -289,6 +307,7 @@ pub fn commit(
             path.display()
         );
     }
+    before_publish(tmp.path())?;
     if create {
         tmp.persist_noclobber(root)?;
     } else {

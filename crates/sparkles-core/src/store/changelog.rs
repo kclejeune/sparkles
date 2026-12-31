@@ -2623,6 +2623,12 @@ impl ChangeLog {
         Ok(())
     }
 
+    pub(super) fn open_segment_end(&self) -> Option<(PathBuf, u64)> {
+        let inner = self.inner.lock();
+        inner.file.as_ref()?;
+        Some((inner.segs.last()?.path.clone()?, inner.written_end))
+    }
+
     /// Unused preallocated tail bytes currently held in the open change-log segment.
     pub(crate) fn preallocated(&self) -> u64 {
         let inner = self.inner.lock();

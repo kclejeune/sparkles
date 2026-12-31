@@ -63,6 +63,7 @@ Follow the [Quick start](get-started/quick-start.md) for a first run, or read
 | Capability | Scope |
 |---|---|
 | [Embedded libraries and HTTP clients](reference/libraries/README.md) | In-process Rust, Python (`sparkles.aio`, Arrow), Node.js (RDF/JS), and JVM (Jena) bindings plus HTTP. |
+| [Desktop recovery](../desktop/README.md#local-recovery) | Native confirmation protects preference reset and data removal in workspaces that Desktop created and owns. |
 | [Workbench launch](USAGE.md#workbench-launch) | Desktop and the CLI share [saved logins](USAGE.md#saved-logins) and recognize [running local owners](USAGE.md#running-local-owners). |
 | [Server configuration](USAGE.md#deployment-limits) | JSONC/YAML files define [named CLI instances](USAGE.md#named-instances) and [published workbenches](deploy/configure.md#published-workbenches). Each hostname authenticates its own browser session. The CLI and [Desktop](../desktop/README.md#storage-layout) share native and XDG configuration discovery. |
 | [Packaging and deployment](deploy/choose-a-deployment.md) | Single binary, Debian/OCR Docker images, Compose, Helm chart, NixOS, and Home Manager. |

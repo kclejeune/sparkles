@@ -68,6 +68,39 @@ Graph Store request. Named graphs survive TriG and N-Quads imports. The picker
 accepts Turtle, TriG, N-Triples, N-Quads, JSON-LD and RDF/XML in `.rdf` or `.owl` files.
 An error stops the batch and leaves earlier commits intact.
 
+## Local recovery
+
+Open **Server** and find **Danger Zone** below the settings panels.
+These actions require a writable managed workspace that Desktop created.
+Existing directories without an ownership record, registered directories,
+temporary stores and connections to another process have no recovery controls.
+Desktop refuses links, shared files, mounted datasets, overlapping paths and
+contents it cannot identify.
+
+**Reset Config** clears local preferences and recent history for the active
+layout and opens the local workspace chooser. It keeps datasets, logins,
+server policy, shared definitions, includes and other layouts. Only a
+Desktop-created root that selects this local instance can lose its
+`startupInstance`. An external startup selection applies again on the
+next launch.
+
+**Wipe Data** removes every dataset, index and revision in this catalog.
+Desktop reopens the same directory with one empty persistent `main`.
+Configuration, credentials, other workspaces, source files and backups
+remain intact. Recovery requires a backup. Removing files does not
+guarantee physical erasure.
+
+Check the paths, datasets and windows in the preview. Choose **Continue**
+and type `RESET CONFIG NAME` or `WIPE DATA NAME` exactly, replacing `NAME`
+with the instance name or `desktop` for the unnamed workspace. The confirmation
+expires after one minute. Save outstanding work and close direct store
+writers before starting. Both actions end CLI sharing.
+
+If an interruption leaves a recovery file, reopen the same managed workspace
+in Desktop. Before commit, Desktop puts staged files back. After commit, it
+finishes removal. If recovery reports an unexpected identity or version,
+preserve the directory and recovery files for inspection.
+
 ## Sharing a workspace
 
 Sharing starts off. Select a named embedded instance or the default Desktop

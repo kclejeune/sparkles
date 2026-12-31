@@ -16,7 +16,7 @@ use std::os::unix::ffi::OsStrExt;
 pub(super) struct RecoveryDir {
     path: PathBuf,
     #[cfg(unix)]
-    file: File,
+    pub(super) file: File,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,7 +160,7 @@ impl RecoveryDir {
     }
 
     #[cfg(unix)]
-    fn verify_entry(&self, name: &OsStr, file: &File) -> io::Result<()> {
+    pub(super) fn verify_entry(&self, name: &OsStr, file: &File) -> io::Result<()> {
         let opened = fs::fstat(file)?;
         let current = fs::statat(&self.file, name, AtFlags::SYMLINK_NOFOLLOW)?;
         if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino) {
@@ -198,7 +198,24 @@ impl RecoveryDir {
         }
     }
 
+    pub(super) fn rename_file(&self, name: &OsStr, new: &OsStr) -> io::Result<()> {
+        match self.entry(new) {
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+            Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
+        }
+        #[cfg(unix)]
+        fs::renameat(&self.file, name, &self.file, new)?;
+        #[cfg(not(unix))]
+        std::fs::rename(self.path.join(name), self.path.join(new))?;
+        Ok(())
+    }
+
     pub fn rename_child(&self, child: &mut Self, new: &OsStr) -> io::Result<()> {
+        self.move_child(child, self, new)
+    }
+
+    pub(super) fn move_child(&self, child: &mut Self, dest: &Self, new: &OsStr) -> io::Result<()> {
         let name = child.name();
         self.verify_child(name, child)?;
 
@@ -211,7 +228,7 @@ impl RecoveryDir {
         fs::renameat_with(
             &self.file,
             name,
-            &self.file,
+            &dest.file,
             new,
             fs::RenameFlags::NOREPLACE,
         )?;
@@ -223,17 +240,17 @@ impl RecoveryDir {
             target_os = "redox"
         )))]
         {
-            match self.entry(new) {
+            match dest.entry(new) {
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
                 Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
             }
             #[cfg(unix)]
-            fs::renameat(&self.file, name, &self.file, new)?;
+            fs::renameat(&self.file, name, &dest.file, new)?;
             #[cfg(not(unix))]
-            std::fs::rename(child.path(), self.path.join(new))?;
+            std::fs::rename(child.path(), dest.path.join(new))?;
         }
-        child.path = self.path.join(new);
+        child.path = dest.path.join(new);
         Ok(())
     }
 
@@ -253,7 +270,12 @@ impl RecoveryDir {
         let lock_name = OsStr::new("sparkles.lock");
         self.verify_child(name, child)?;
         child.remove_contents(Some(lock_name))?;
-        self.verify_child(name, child)?;
+        self.remove_locked_child(child, lock)
+    }
+
+    pub(super) fn remove_locked_child(&self, child: &Self, lock: ProcessLock) -> io::Result<()> {
+        let lock_name = OsStr::new("sparkles.lock");
+        self.verify_child(child.name(), child)?;
 
         // Windows cannot remove the directory while the lock handle is open.
         #[cfg(not(unix))]
@@ -268,7 +290,7 @@ impl RecoveryDir {
         Ok(())
     }
 
-    fn remove_empty_child(&self, child: &Self) -> io::Result<()> {
+    pub(super) fn remove_empty_child(&self, child: &Self) -> io::Result<()> {
         #[cfg(unix)]
         return Ok(fs::unlinkat(&self.file, child.name(), AtFlags::REMOVEDIR)?);
         #[cfg(not(unix))]

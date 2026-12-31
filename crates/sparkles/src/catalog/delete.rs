@@ -495,9 +495,13 @@ pub(super) struct LockedDeleteDir {
 }
 
 impl LockedDeleteDir {
-    pub(super) fn open(dir: RecoveryDir, id: Uuid) -> Result<Self> {
-        let lock = Some(lock_candidate(&dir, id, false)?);
+    pub(super) fn resume(dir: RecoveryDir, id: Uuid, removing: bool) -> Result<Self> {
+        let lock = Some(lock_candidate(&dir, id, removing)?);
         Ok(Self { dir, lock })
+    }
+
+    pub(super) fn open(dir: RecoveryDir, id: Uuid) -> Result<Self> {
+        Self::resume(dir, id, false)
     }
 
     pub(super) fn dir(&self) -> &RecoveryDir {
@@ -515,7 +519,22 @@ impl LockedDeleteDir {
         Ok(())
     }
 
+    pub(super) fn verify_lease(&self, id: Uuid) -> Result<()> {
+        self.dir
+            .verify_lock(self.lock.as_ref().expect("dataset lease"))?;
+        require_identity(&self.dir, id, false)
+    }
+
     pub(super) fn rename(&mut self, parent: &RecoveryDir, to: &str) -> Result<()> {
+        self.move_to(parent, parent, to)
+    }
+
+    pub(super) fn move_to(
+        &mut self,
+        parent: &RecoveryDir,
+        dest: &RecoveryDir,
+        to: &str,
+    ) -> Result<()> {
         let lock = self
             .lock
             .as_ref()
@@ -526,7 +545,20 @@ impl LockedDeleteDir {
         // Reacquire the lock at the new name before committing or removing data.
         #[cfg(not(unix))]
         drop(self.lock.take());
-        Ok(parent.rename_child(&mut self.dir, OsStr::new(to))?)
+        Ok(parent.move_child(&mut self.dir, dest, OsStr::new(to))?)
+    }
+
+    pub(super) fn remove_verified(
+        self,
+        parent: &RecoveryDir,
+        clear: impl FnOnce(&RecoveryDir) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let lock = self.lock.expect("verified store lease");
+        self.dir.verify_lock(&lock)?;
+        crate::store::Store::pin_before_root_move(self.dir.path())?;
+        clear(&self.dir)?;
+        self.dir.verify_lock(&lock)?;
+        Ok(parent.remove_locked_child(&self.dir, lock)?)
     }
 
     pub(super) fn remove(mut self, parent: &RecoveryDir, id: Uuid) -> Result<()> {

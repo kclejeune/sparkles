@@ -1372,6 +1372,10 @@ For a local browser, enter the terminal code within five minutes. It works once.
 The session cookie lasts thirty minutes. Keep the terminal open and press
 Ctrl-C to drain the listener and release the workspace.
 
+[Local recovery](../desktop/README.md#local-recovery) requires a managed
+workspace opened in Desktop. A browser, a connection to another process,
+a registered directory and a temporary store have no recovery controls.
+
 ### Running local owners
 
 A busy catalog stays with its current writer. When Sparkles verifies a local

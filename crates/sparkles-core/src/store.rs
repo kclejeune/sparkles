@@ -4485,9 +4485,43 @@ fn record_holder(lock: &ProcessLock) -> Result<()> {
     Ok(())
 }
 
+/// Standalone writers do not take catalog.lock. Check the physical
+/// parent before creating a missing store as well as under its own lock.
+fn check_recovery(root: &Path) -> Result<()> {
+    let Some(parent) = root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| root.is_relative().then_some(Path::new(".")))
+    else {
+        return Ok(());
+    };
+    let parent = match parent.canonicalize() {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::path::absolute(parent)?,
+        Err(e) => return Err(e.into()),
+    };
+    for db in parent.ancestors().filter(|p| p.ends_with("databases")) {
+        if let Some(catalog) = db.parent() {
+            let path = catalog.join(".desktop-recovery.json");
+            match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+                Ok(_) => {
+                    return Err(Error::Corrupt(format!(
+                        "pending Desktop recovery at {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Take the exclusive process lock of a database directory. An existing lock file keeps its
 /// content until [`record_holder`], so an open that is refused first changes nothing.
 fn acquire_dir(root: &Path) -> Result<ProcessLock> {
+    check_recovery(root)?;
     let path = root.join("sparkles.lock");
     if let Some(meta) = reject_symlink_if_exists(&path, "database lock file")?
         && !meta.file_type().is_file()
@@ -4528,6 +4562,7 @@ fn acquire_dir(root: &Path) -> Result<ProcessLock> {
             // Verify that the locked file is still the real lock file at `root` before
             // anything truncates it or writes the holder PID.
             verify_database_lock(root, &f)?;
+            check_recovery(root)?;
             #[cfg(test)]
             lock_tests::after_acquire(&f);
             Ok(f)
@@ -5164,7 +5199,10 @@ impl Store {
         }
         commit::check_dataset_compatibility(root)?;
         match mode {
-            OpenMode::Create => std::fs::create_dir_all(root)?,
+            OpenMode::Create => {
+                check_recovery(root)?;
+                std::fs::create_dir_all(root)?;
+            }
             OpenMode::Existing(expected) => check_existing_root(root, expected, ctx.is_some())?,
         }
         // A refused open leaves the directory as it was, so it does not create the lock file
@@ -13296,6 +13334,29 @@ impl Store {
             return 0;
         }
         self.wal_end.load(Ordering::Relaxed)
+    }
+
+    /// Logical lengths of active files whose unused zero padding is removed
+    /// on close. A recovery preview must still verify all bytes after these
+    /// ends are zero and recheck the complete, trimmed files offline.
+    #[doc(hidden)]
+    pub fn recovery_file_ends(&self) -> Result<Vec<(PathBuf, u64)>> {
+        self.flush_change_log()?;
+        let snapshot = self.snapshot();
+        let mut files = Vec::new();
+        if let Some(dir) = &snapshot.generation.dir {
+            files.push((dir.join("wal.log"), self.wal_bytes()));
+            files.push((
+                dir.join("delta.vocab"),
+                snapshot.generation.dvocab.mark().file_end(),
+            ));
+        }
+        if let Some(log) = &self.changelog
+            && let Some(end) = log.open_segment_end()
+        {
+            files.push(end);
+        }
+        Ok(files)
     }
 
     /// Whether the writer has the current log's write-through handle open, so that

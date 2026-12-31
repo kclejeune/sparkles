@@ -67,22 +67,26 @@ fn check(path: &Path, m: &fs::Metadata, dir: bool) -> io::Result<()> {
     Ok(())
 }
 
-pub fn directory(path: &Path) -> io::Result<()> {
+/// Create a new private directory without adopting an existing path.
+pub fn create_directory(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
+    builder.create(path)?;
+    #[cfg(windows)]
+    acl(path, true)?;
+    check(path, &fs::symlink_metadata(path)?, true)
+}
+
+pub fn directory(path: &Path) -> io::Result<()> {
     if !path.try_exists()? {
         fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-        match builder.create(path) {
-            Ok(()) => {
-                #[cfg(windows)]
-                acl(path, true)?;
-            }
+        match create_directory(path) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(e) => return Err(e),
+            result => return result,
         }
     }
     check(path, &fs::symlink_metadata(path)?, true)

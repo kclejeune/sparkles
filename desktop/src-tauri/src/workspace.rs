@@ -69,6 +69,8 @@ pub struct View {
     pub dataset: Option<String>,
     pub pending: Vec<PathBuf>,
     pub zoom: i32,
+    pub plan: Option<crate::reset::Plan>,
+    pub selection: u64,
 }
 
 impl View {
@@ -79,6 +81,8 @@ impl View {
             dataset: None,
             pending: vec![],
             zoom: 100,
+            plan: None,
+            selection: 0,
         }
     }
 
@@ -90,6 +94,10 @@ impl View {
     }
 
     pub fn select(&mut self, dataset: Option<String>) -> Vec<PathBuf> {
+        if self.dataset != dataset {
+            self.selection += 1;
+            self.plan = None;
+        }
         self.dataset = dataset;
         if self.dataset.is_some() {
             std::mem::take(&mut self.pending)
@@ -107,6 +115,7 @@ pub struct Workspaces {
     shutdown: Option<Shutdown>,
     pub views: HashMap<String, View>,
     pub last_focused: Option<String>,
+    pub frozen: bool,
     next: u64,
 }
 
@@ -120,8 +129,43 @@ impl Workspaces {
             shutdown: None,
             views: HashMap::new(),
             last_focused: None,
+            frozen: false,
             next: 0,
         })
+    }
+
+    pub fn check_local(&self, path: &Path) -> Result<Arc<sparkles_runtime::state::AppState>> {
+        let s = self
+            .servers
+            .get(path)
+            .and_then(|server| server.state.upgrade())
+            .context("closed workspace")?;
+        ensure!(
+            s.data_dir == path
+                && s.unavailable_datasets().is_empty()
+                && s.catalog.list().iter().all(|d| !d.attached
+                    && d.path.as_ref() == Some(&path.join("databases").join(&d.name))),
+            "unavailable or mounted datasets"
+        );
+        Ok(s)
+    }
+
+    pub fn freeze(&mut self, path: &Path) -> Result<Server> {
+        ensure!(!self.frozen && self.shutdown.is_none(), "busy");
+        let server = self.servers.remove(path).context("workspace closed")?;
+        self.frozen = true;
+        self.views.retain(|_, v| v.path != path);
+        Ok(server)
+    }
+
+    pub fn retain_draining(&mut self, path: PathBuf, server: Server) {
+        self.draining.insert(path, server);
+    }
+
+    pub fn clear_history(&mut self, history: &Path) {
+        if history == self.history {
+            self.recent.paths.clear();
+        }
     }
 
     pub fn recent(&self) -> &[PathBuf] {
@@ -144,7 +188,10 @@ impl Workspaces {
         assets: Router,
         bridge: Router,
     ) -> Result<(String, Session, Grant)> {
-        ensure!(self.shutdown.is_none(), "Sparkles is shutting down");
+        ensure!(
+            !self.frozen && self.shutdown.is_none(),
+            "Sparkles is shutting down"
+        );
         let path = match &target {
             Target::Catalog(path) => {
                 let path = path.canonicalize()?;
@@ -173,7 +220,10 @@ impl Workspaces {
         assets: Router,
         view: Router,
     ) -> Result<(String, Session, Grant)> {
-        ensure!(self.shutdown.is_none(), "Sparkles is shutting down");
+        ensure!(
+            !self.frozen && self.shutdown.is_none(),
+            "Sparkles is shutting down"
+        );
         let path = PathBuf::from(format!("private-{}", self.next));
         let server = Server::shared(owner.clone(), assets, view)?;
         self.servers.insert(path.clone(), server);
@@ -210,6 +260,7 @@ impl Workspaces {
         if !view.path.is_absolute() {
             return Ok(());
         }
+        ensure!(!self.frozen, "recovery in progress");
         self.recent.record(&view.path, &self.history)
     }
 
@@ -563,6 +614,9 @@ mod tests {
                 .header("x-sparkles-generation", grant.generation)
         };
         use axum::http::Method;
+        for route in [crate::server::PREVIEW, crate::server::COMMIT] {
+            assert_eq!(request(Method::POST, route).send()?.status(), 403);
+        }
         let me = request(Method::GET, "/api/v1/auth/me")
             .send()?
             .error_for_status()?;
