@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## [0.1.0] - 2026-12-31
+
+Sparkles 0.1.0 is the first stable release of the RDF store, Fuseki-compatible server and ontology workbench. The same engine supports local and HTTP queries, OWL 2 reasoning, SHACL and ShEx validation, and versioned graph changes.
+
+### Installation
+
+Homebrew installs the server and CLI on Apple Silicon macOS and Linux. The desktop cask installs Sparkles.app on Apple Silicon macOS. The GitHub release archives also support installation with mise on macOS, Linux and Windows.
+
+### Fixes since 0.1.0-rc.4
+
+- On Windows, the client assigns new private directories and temporary files to the current user, even when running with elevated privileges. Creating a lock preserves a competing process’s existing lock.
+- Desktop checks reset paths within the directories it manages and allows aliases above those directories. On Windows, permission checks and process discovery load the modules bundled with Windows PowerShell.
+
+### Format
+
+The store and catalog formats are unchanged since `0.1.0-rc.4`. Readers check format versions and refuse unknown versions. Take a backup or snapshot before upgrading across minor `0.x` versions.
+
+### Compatibility
+
+The public interfaces are unchanged since `0.1.0-rc.4`. Compared with the `0.1.0` bootstrap baseline, the Node.js type annotation for `Dataset.queries.run` imports `QueryOptions` from `@sparkles-db/common` in place of `@sparkles-rdf/common`. Runtime behavior is unchanged.
+
 ## [0.1.0-rc.4] - 2026-12-31
 
 ### Connections and local recovery

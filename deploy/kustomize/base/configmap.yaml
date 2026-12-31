@@ -7,10 +7,10 @@ kind: ConfigMap
 metadata:
   name: sparkles
   labels:
-    helm.sh/chart: sparkles-0.1.0-rc.4
+    helm.sh/chart: sparkles-0.1.0
     app.kubernetes.io/name: sparkles
     app.kubernetes.io/instance: sparkles
-    app.kubernetes.io/version: "0.1.0-rc.4"
+    app.kubernetes.io/version: "0.1.0"
     app.kubernetes.io/managed-by: Kustomize
 data:
   sparkles.json: |
