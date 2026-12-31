@@ -359,6 +359,7 @@ let
     "sparkles-graph"
     "sparkles-fmt"
     "sparkles-modelstore"
+    "sparkles-client"
     "sparkles-openapi"
     "sparkles-lsp"
     "sparkles-core"

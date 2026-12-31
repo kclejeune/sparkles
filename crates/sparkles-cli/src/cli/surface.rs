@@ -566,9 +566,9 @@ mod tests {
                         cmd.get_subcommands()
                             .filter(|c| c.get_name() != "help")
                             .count(),
-                        21
+                        22
                     );
-                    assert_eq!(leaves(&cmd), 278);
+                    assert_eq!(leaves(&cmd), 280);
                     for path in super::super::routes::REMOTE_DATASET {
                         let leaf = path
                             .split_whitespace()
