@@ -82,6 +82,8 @@ large_futures = "warn"
 workspace = true
 
 [profile.release]
+# UniFFI reads the ELF symbol table. The Linux release job strips local symbols
+# from the copy it packages after generating the Kotlin bindings.
 lto = "thin"
 codegen-units = 4
 # UniFFI turns a panic into an exception on the Kotlin side; an abort would end the JVM

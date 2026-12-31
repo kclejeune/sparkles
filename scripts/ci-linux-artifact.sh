@@ -159,9 +159,13 @@ case $kind in
     ;;
   jvm)
     scripts/jvm-native.sh
-    dir=release
-    [ "$JVM_PROFILE" != dev ] || dir=debug
-    cp "target/$dir/libsparkles_ffi.so" /out/
+    if [ "$JVM_PROFILE" = dev ]; then
+      cp target/debug/libsparkles_ffi.so /out/
+    else
+      # UniFFI reads the ELF symbol table. Keep its globals so the packaged
+      # library can still regenerate the Kotlin bindings.
+      strip -x -o /out/libsparkles_ffi.so target/release/libsparkles_ffi.so
+    fi
     cp -r target/jvm/uniffi /out/
     ;;
   *) exit 2 ;;

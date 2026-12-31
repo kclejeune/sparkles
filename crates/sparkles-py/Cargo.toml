@@ -73,6 +73,7 @@ large_futures = "warn"
 workspace = true
 
 [profile.release]
+strip = "symbols"
 lto = "thin"
 codegen-units = 4
 
