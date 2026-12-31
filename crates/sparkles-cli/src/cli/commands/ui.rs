@@ -45,6 +45,10 @@ pub struct Args {
 
 #[cfg(feature = "auth")]
 fn desktop() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("SPARKLES_DESKTOP_BIN") {
+        let path = PathBuf::from(path);
+        return (path.is_absolute() && path.is_file()).then_some(path);
+    }
     let name = format!("sparkles-desktop{}", std::env::consts::EXE_SUFFIX);
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe()

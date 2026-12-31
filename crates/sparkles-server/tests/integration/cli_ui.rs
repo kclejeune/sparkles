@@ -51,9 +51,13 @@ fn ui_browser_targets_and_desktop_handoff() {
 echo "$1" > "$HOME/browser-url""#,
     );
     fs::write(dir.join("instances.json"),r#"{"version":1,"startupInstance":"qa","instances":{"qa":{"kind":"remote","url":"https://example.org/graphs","environment":"staging"}}}"#).unwrap();
+    // This path starts out absent and later names the only allowed wakeup
+    // executable, even with a bundled app or a sibling binary installed.
+    let desktop = dir.join("fake-wakeup");
     let run = |args: &[&str]| {
         cli(dir)
             .env("PATH", dir)
+            .env("SPARKLES_DESKTOP_BIN", &desktop)
             .env("BROWSER", &browser)
             .env("SPARKLES_TOKEN", "not-for-shell")
             .args(["--config", "instances.json"])
@@ -91,7 +95,7 @@ echo "$1" > "$HOME/browser-url""#,
     // The executable launched by the CLI only wakes the existing process,
     // just as the single-instance plugin does. It never reads or acks IPC.
     opener(
-        &dir.join("sparkles-desktop"),
+        &desktop,
         r#"
 test "$#" = 0
 test -z "${SPARKLES_TOKEN:-}"

@@ -138,18 +138,71 @@ pub fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+// Only login writers hold logins.lock. Launch IPC and other private files
+// must never share the namespace swept by credential recovery.
+const LOGIN_PREFIX: &str = ".sparkles-login-";
+const LOGIN_RANDOM: usize = 16;
+
+pub(super) fn login_temp(dir: &Path) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(LOGIN_PREFIX)
+        .rand_bytes(LOGIN_RANDOM)
+        .tempfile_in(dir)
+}
+
+/// The caller holds logins.lock across recovery and all replacements.
+pub(super) fn sweep_login_temps(dir: &Path) -> io::Result<()> {
+    let mut removed = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(random) = name.to_str().and_then(|s| s.strip_prefix(LOGIN_PREFIX)) else {
+            continue;
+        };
+        if random.len() == LOGIN_RANDOM
+            && random.bytes().all(|b| b.is_ascii_alphanumeric())
+            && entry.file_type()?.is_file()
+        {
+            fs::remove_file(entry.path())?;
+            removed = true;
+        }
+    }
+    if removed {
+        sync_directory(dir)?;
+    }
+    Ok(())
+}
+
+fn sync_directory(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_with(path, bytes, |dir| tempfile::NamedTempFile::new_in(dir))
+}
+
+pub(super) fn replace_login(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_with(path, bytes, login_temp)
+}
+
+fn replace_with(
+    path: &Path,
+    bytes: &[u8],
+    create: impl FnOnce(&Path) -> io::Result<tempfile::NamedTempFile>,
+) -> io::Result<()> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     check(dir, &fs::symlink_metadata(dir)?, true)?;
     if let Ok(m) = fs::symlink_metadata(path) {
         check(path, &m, false)?;
     }
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let mut tmp = create(dir)?;
     check(tmp.path(), &tmp.as_file().metadata()?, false)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
-    #[cfg(unix)]
-    File::open(dir)?.sync_all()?;
-    Ok(())
+    sync_directory(dir)
 }

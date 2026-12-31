@@ -1355,9 +1355,11 @@ sparkles ui --desktop --store /data/books
 ```
 
 `sparkles ui` looks for `sparkles-desktop` beside the CLI and on the executable
-search path. On macOS it also checks the installed application bundle. Without
-Desktop it opens the system browser. Use either `--desktop` or `--browser` to
-require a mode. A failed launch leaves the target unchanged.
+search path. On macOS it also checks the installed application bundle.
+Setting `SPARKLES_DESKTOP_BIN` replaces this search with one absolute executable
+path. An empty value or a missing file makes Desktop unavailable. Without
+Desktop the launcher opens the system browser. Use either `--desktop` or
+`--browser` to require a mode. A failed launch leaves the target unchanged.
 
 An explicit profile, server, catalog directory or store takes precedence over
 `SPARKLES_SERVER`, then `startupInstance`, then `defaultInstance`. Without a
@@ -1397,8 +1399,8 @@ requires mode `0700` and each file requires `0600`. Windows requires a private
 access control list. The version 1 `logins.json` index holds metadata and the
 saved default. The version 1 `login-journal.json` records which generations
 need cleanup after an interrupted replacement or logout. Sparkles retries
-cleanup when it next opens login storage. Only fallback records use version 1
-`login-secrets.json`.
+cleanup and removes abandoned temporary login files when it next opens
+login storage. Only fallback records use version 1 `login-secrets.json`.
 Keep these files outside deployment documents and backups.
 
 The CLI still reads private `credentials.toml` logins. Migration or the next

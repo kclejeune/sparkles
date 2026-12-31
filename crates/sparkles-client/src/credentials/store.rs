@@ -82,7 +82,7 @@ fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         .transpose()
 }
 fn write(path: &Path, value: &impl Serialize) -> Result<()> {
-    private::replace(
+    private::replace_login(
         path,
         &serde_json::to_vec(value).map_err(|_| Error::config("cannot encode logins"))?,
     )
@@ -90,6 +90,12 @@ fn write(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 pub(super) fn io(e: std::io::Error) -> Error {
     Error::config(format!("private login storage: {e}"))
+}
+
+// Missing files do not require a private configuration directory for
+// anonymous requests. Surface other metadata errors through private::read.
+fn file_present(path: &Path) -> bool {
+    !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 struct Store<'a> {
@@ -107,19 +113,19 @@ impl<'a> Store<'a> {
         // Ordinary anonymous requests must not create a configuration directory.
         let present = edit
             || [
+                "logins.lock",
                 "credentials.toml",
                 "logins.json",
                 "login-secrets.json",
                 "login-journal.json",
             ]
             .iter()
-            .any(|f| match dir.join(f).symlink_metadata() {
-                Ok(_) => true,
-                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-            });
+            .any(|f| file_present(&dir.join(f)));
         let lock = if present {
             private::directory(&dir).map_err(io)?;
-            Some(private::lock(&dir.join("logins.lock")).map_err(io)?)
+            let lock = private::lock(&dir.join("logins.lock")).map_err(io)?;
+            private::sweep_login_temps(&dir).map_err(io)?;
+            Some(lock)
         } else {
             None
         };
@@ -261,7 +267,8 @@ impl<'a> Store<'a> {
             }
             let data = toml::to_string(&legacy)
                 .map_err(|_| Error::config("cannot encode legacy logins"))?;
-            private::replace(&self.dir.join("credentials.toml"), data.as_bytes()).map_err(io)?;
+            private::replace_login(&self.dir.join("credentials.toml"), data.as_bytes())
+                .map_err(io)?;
             self.legacy = legacy;
         }
         let mut incomplete = Vec::new();
@@ -385,6 +392,34 @@ pub struct LoginGeneration {
     legacy_token: Option<String>,
 }
 
+impl LoginGeneration {
+    /// Check the atomically published index without prompting the keychain,
+    /// opening fallback secrets or waiting for an in-progress provider write.
+    pub fn is_current(&self, base: &str) -> Result<bool> {
+        let legacy = super::path()?;
+        let path = legacy.with_file_name("logins.json");
+        if file_present(&path)
+            && let Some(index) = load::<Index>(&path)?
+        {
+            if index.version != 1 {
+                return Err(Error::config("unsupported login file version"));
+            }
+            if let Some(record) = index.servers.get(base) {
+                return Ok(self.legacy_token.is_none()
+                    && self.generation == record.as_ref().map(|r| r.generation));
+            }
+        }
+        if self.generation.is_some() {
+            return Ok(false);
+        }
+        if !file_present(&legacy) {
+            return Ok(self.legacy_token.is_none());
+        }
+        let credentials = Credentials::legacy(&legacy)?;
+        Ok(self.legacy_token.as_ref() == credentials.servers.get(base).map(|c| &c.token))
+    }
+}
+
 /// Read a login and its publication identity in one locked snapshot.
 pub fn saved_with_generation(base: &str) -> Result<(Option<ServerCreds>, LoginGeneration)> {
     let store = open(false)?;
@@ -485,6 +520,54 @@ mod tests {
             token: value.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn interrupted_plaintext_replacements_are_swept_under_the_login_lock() -> Result<()> {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("private");
+        let fake = Fake::default();
+        fake.mode.set("unavailable");
+        let open = |edit| Store::open(dir.clone(), edit, &fake);
+        // Even an interrupted first write leaves the lock file in place.
+        drop(open(true)?);
+        let unrelated = dir.join(".sparkles-login-not-a-temp");
+        std::fs::write(&unrelated, "keep").unwrap();
+        let interrupt = || {
+            use std::io::Write;
+            let mut tmp = private::login_temp(&dir).unwrap();
+            tmp.write_all(b"unpublished-secret").unwrap();
+            tmp.as_file().sync_all().unwrap();
+            tmp.keep().unwrap().1
+        };
+        let orphan = interrupt();
+        assert!(open(false)?.get(A)?.is_none());
+        assert!(!orphan.exists());
+        open(true)?.save(A, &creds("published-secret"), true)?;
+        let orphan = interrupt();
+        assert_eq!(open(false)?.get(A)?.unwrap().token, "published-secret");
+        assert!(!orphan.exists());
+        let orphan = interrupt();
+        open(true)?.save(A, &creds("rotated-secret"), true)?;
+        assert!(!orphan.exists());
+        let orphan = interrupt();
+        open(true)?.commit(A, None)?;
+        assert!(!orphan.exists());
+        assert!(open(false)?.get(A)?.is_none());
+        assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "keep");
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(matches!(
+                path.file_name().unwrap().to_str().unwrap(),
+                "logins.lock"
+                    | "logins.json"
+                    | "login-journal.json"
+                    | "login-secrets.json"
+                    | ".sparkles-login-not-a-temp"
+            ));
+            assert!(!std::fs::read_to_string(path).unwrap().contains("-secret"));
+        }
+        Ok(())
     }
 
     #[test]

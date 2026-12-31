@@ -7,13 +7,16 @@ use axum::{
         FromRequestParts, Request, State,
         ws::{Message, WebSocketUpgrade},
     },
-    http::{Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
 use sparkles_client::credentials::{LoginGeneration, saved_with_generation};
-use sparkles_runtime::http::catalog;
-use std::sync::Arc;
+use sparkles_runtime::{
+    http::catalog,
+    obs::{X_REQUEST_ID, valid_request_id},
+};
+use std::sync::{Arc, Mutex, Weak};
 use tokio_tungstenite::{
     Connector,
     tungstenite::{Message as Frame, client::IntoClientRequest},
@@ -28,6 +31,43 @@ struct Relay {
     // shell, which loads identity, permissions and revisions from scratch.
     generation: Arc<LoginGeneration>,
     stale: CancellationToken,
+    active: Arc<Mutex<Weak<CancellationToken>>>,
+}
+
+impl Relay {
+    // Requests, response bodies and upgraded sockets hold the strong handles.
+    // Share one poller per window and stop it after the last transfer ends.
+    fn watch_login(&self) -> Arc<CancellationToken> {
+        let mut active = self.active.lock().unwrap();
+        if let Some(handle) = active.upgrade() {
+            return handle;
+        }
+        let handle = Arc::new(self.stale.clone());
+        *active = Arc::downgrade(&handle);
+        let transfers = active.clone();
+        let generation = self.generation.clone();
+        let base = self.base.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let Some(stale) = transfers.upgrade() else {
+                    break;
+                };
+                if stale.is_cancelled() {
+                    break;
+                }
+                let generation = generation.clone();
+                let base = base.clone();
+                let current =
+                    tokio::task::spawn_blocking(move || generation.is_current(&base)).await;
+                if !matches!(current, Ok(Ok(true))) {
+                    stale.cancel();
+                    break;
+                }
+            }
+        });
+        handle
+    }
 }
 
 pub fn router(base: String) -> anyhow::Result<Router> {
@@ -48,6 +88,7 @@ pub fn router(base: String) -> anyhow::Result<Router> {
         http,
         generation: Arc::new(generation),
         stale: CancellationToken::new(),
+        active: Default::default(),
     }))
 }
 
@@ -119,7 +160,7 @@ async fn relay(State(relay): State<Relay>, req: Request) -> Response {
     if relay.stale.is_cancelled() {
         return login_changed();
     }
-    let base = relay.base;
+    let base = relay.base.clone();
     let Ok(Ok((login, generation))) =
         tokio::task::spawn_blocking(move || saved_with_generation(&base)).await
     else {
@@ -132,9 +173,15 @@ async fn relay(State(relay): State<Relay>, req: Request) -> Response {
     tokio::select! {
         biased;
         _ = relay.stale.cancelled() => login_changed(),
-        result = send(&relay.http, req, url, login.map(|c| c.token), ws, relay.stale.clone()) =>
+        result = send(&relay.http, req, url, login.map(|c| c.token), ws, relay.watch_login()) =>
             result.unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response()),
     }
+}
+
+fn request_id(headers: &HeaderMap) -> Option<&HeaderValue> {
+    let mut values = headers.get_all(&X_REQUEST_ID).iter();
+    let id = values.next()?;
+    (values.next().is_none() && valid_request_id(id.as_bytes())).then_some(id)
 }
 
 async fn send(
@@ -143,7 +190,7 @@ async fn send(
     url: String,
     token: Option<String>,
     ws: bool,
-    stale: CancellationToken,
+    stale: Arc<CancellationToken>,
 ) -> anyhow::Result<Response> {
     if ws {
         let (mut parts, _) = req.into_parts();
@@ -151,6 +198,9 @@ async fn send(
             return Ok(StatusCode::BAD_REQUEST.into_response());
         };
         let mut offer = url.replacen("http", "ws", 1).into_client_request()?;
+        if let Some(id) = request_id(&parts.headers) {
+            offer.headers_mut().insert(X_REQUEST_ID.clone(), id.clone());
+        }
         if let Some(t) = token {
             offer
                 .headers_mut()
@@ -165,39 +215,51 @@ async fn send(
             Some(Connector::Rustls(std::sync::Arc::new(tls))),
         );
         let result = tokio::time::timeout(std::time::Duration::from_secs(15), connect).await?;
-        let (mut upstream, _) = match result {
+        let (mut upstream, handshake) = match result {
             Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status().is_client_error() => {
                 return Ok(r.status().into_response());
             }
             other => other?,
         };
-        return Ok(upgrade.on_upgrade(move |mut shell| async move {
-            loop {
-                tokio::select! {
-                    _ = stale.cancelled() => break,
-                    data = shell.recv() => match data {
-                        Some(Ok(Message::Text(s))) => {
-                            if upstream.send(Frame::Text(s.to_string().into())).await.is_err() {
-                                break;
+        let mut response = upgrade.on_upgrade(move |mut shell| async move {
+            let pump = async {
+                loop {
+                    tokio::select! {
+                        data = shell.recv() => match data {
+                            Some(Ok(Message::Text(s))) => {
+                                if upstream.send(Frame::Text(s.to_string().into())).await.is_err() {
+                                    break;
+                                }
                             }
-                        }
-                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                        _ => break,
-                    },
-                    data = upstream.next() => match data {
-                        Some(Ok(Frame::Text(s))) => {
-                            if shell.send(Message::Text(s.to_string().into())).await.is_err() {
-                                break;
+                            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                            _ => break,
+                        },
+                        data = upstream.next() => match data {
+                            Some(Ok(Frame::Text(s))) => {
+                                if shell.send(Message::Text(s.to_string().into())).await.is_err() {
+                                    break;
+                                }
                             }
+                            Some(Ok(Frame::Ping(_) | Frame::Pong(_))) => continue,
+                            _ => break,
                         }
-                        Some(Ok(Frame::Ping(_) | Frame::Pong(_))) => continue,
-                        _ => break,
                     }
                 }
-            }
-        }));
+            };
+            // Cancellation must also interrupt a blocked send in either direction.
+            stale.run_until_cancelled(pump).await;
+        });
+        if let Some(id) = request_id(handshake.headers()) {
+            response
+                .headers_mut()
+                .insert(X_REQUEST_ID.clone(), id.clone());
+        }
+        return Ok(response);
     }
     let mut builder = http.request(req.method().clone(), url);
+    if let Some(id) = request_id(req.headers()) {
+        builder = builder.header(&X_REQUEST_ID, id);
+    }
     for name in [
         "accept",
         "content-type",
@@ -267,12 +329,14 @@ async fn send(
         }
         response = response.header(header::CONTENT_TYPE, mime);
     }
+    if let Some(id) = request_id(remote.headers()) {
+        response = response.header(&X_REQUEST_ID, id);
+    }
     for name in [
         "etag",
         "content-range",
         "content-disposition",
         "retry-after",
-        "x-request-id",
         "x-sparkles-revision",
         "accept-post",
         "memento-datetime",
@@ -380,6 +444,26 @@ mod tests {
             .bearer_auth(&session.token)
     }
 
+    fn websocket_request(
+        server: &Server,
+    ) -> anyhow::Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
+        let session = &server.session;
+        let origin = &session.origin;
+        let mut request = format!(
+            "{}/api/v1/datasets/main/live/ws",
+            origin.replace("http:", "ws:")
+        )
+        .into_client_request()?;
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, origin.parse()?);
+        request.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            format!("sparkles, {}", session.token).parse()?,
+        );
+        Ok(request)
+    }
+
     async fn json(response: reqwest::Response) -> anyhow::Result<serde_json::Value> {
         let status = response.status();
         let bytes = response.bytes().await?;
@@ -441,10 +525,13 @@ mod tests {
         };
         // Use the header alone so dropping it would turn the preview into a write.
         let preview = upload("/books@review/upload?changes=10")
+            .header("x-request-id", "upload:Review_42.1")
             .header("sparkles-dry-run", "true")
             .send()
             .await?;
         check(&preview, head);
+        // The server echoes a valid request ID and generates one if absent.
+        assert_eq!(preview.headers()["x-request-id"], "upload:Review_42.1");
         assert_eq!(preview.headers()["sparkles-dry-run"], "true");
         assert_eq!(preview.headers()["sparkles-dry-run-outcome"], "commit");
         let report = json(preview).await?;
@@ -519,6 +606,22 @@ mod tests {
         let started = Arc::new(tokio::sync::Notify::new());
         let ready = started.clone();
         let peer = Router::new().fallback(move |req: Request| async move {
+            if req.uri().path().ends_with("/live/ws") {
+                let (mut parts, _) = req.into_parts();
+                return WebSocketUpgrade::from_request_parts(&mut parts, &())
+                    .await
+                    .unwrap()
+                    .on_upgrade(|mut socket| async move {
+                        socket.send(Message::Text("ready".into())).await.unwrap();
+                        let _ = socket.recv().await;
+                    });
+            }
+            if req.uri().query() == Some("stream") {
+                let stream =
+                    futures_util::stream::once(async { Ok::<_, std::io::Error>("started") })
+                        .chain(futures_util::stream::pending());
+                return Response::new(Body::from_stream(stream));
+            }
             if req.uri().query() == Some("pending") {
                 ready.notify_one();
                 std::future::pending::<()>().await;
@@ -528,7 +631,7 @@ mod tests {
                     .unwrap()
                     .push(req.headers()[header::AUTHORIZATION].clone());
             }
-            StatusCode::OK
+            StatusCode::OK.into_response()
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
@@ -550,10 +653,19 @@ mod tests {
         let mut first = connect()?;
         let mut second = connect()?;
         assert_eq!(write(&first).await?.status(), 200);
+        let (mut socket, _) = tokio_tungstenite::connect_async(websocket_request(&second)?).await?;
+        assert_eq!(socket.next().await.unwrap()?.into_text()?, "ready");
         let pending =
             tokio::spawn(request(&client, &first, Method::GET, "/api/v1/server?pending").send());
         tokio::time::timeout(Duration::from_secs(5), started.notified()).await?;
         login("second")?;
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), pending).await???;
+        assert_eq!(cancelled.status(), 409);
+        // A second window with only an idle WebSocket must also disconnect.
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), socket.next()).await?,
+            None | Some(Err(_) | Ok(Frame::Close(_)))
+        ));
         for view in [&first, &second] {
             let refused = write(view).await?;
             assert_eq!(refused.status(), 409);
@@ -562,8 +674,6 @@ mod tests {
                 "login-changed"
             );
         }
-        let cancelled = tokio::time::timeout(Duration::from_secs(5), pending).await???;
-        assert_eq!(cancelled.status(), 409);
         let mut refreshed = connect()?;
         for path in [
             "/api/v1/auth/me",
@@ -579,7 +689,17 @@ mod tests {
             );
         }
         assert_eq!(write(&refreshed).await?.status(), 200);
+        let mut stream = request(&client, &refreshed, Method::GET, "/api/v1/server?stream")
+            .send()
+            .await?;
+        assert_eq!(stream.chunk().await?.unwrap(), "started");
         credentials::forget(&base, "second")?;
+        // No subsequent request may be needed to terminate the idle body.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), stream.chunk())
+                .await?
+                .is_err()
+        );
         assert_eq!(write(&refreshed).await?.status(), 409);
         login("second")?;
         assert_eq!(write(&refreshed).await?.status(), 409);
@@ -621,6 +741,7 @@ mod tests {
                 .header(header::SET_COOKIE, "stolen=yes")
                 .header("x-sparkles-desktop-error", "login-changed")
                 .header("x-sparkles-capability", "untrusted")
+                .header("x-request-id", "invalid peer id")
                 .header(header::WWW_AUTHENTICATE, "Basic");
             match req.uri().query() {
                 Some("redirect") => {
@@ -650,6 +771,7 @@ mod tests {
                 .bearer_auth(&session.token)
                 .header(header::COOKIE, "private=value")
                 .header("forwarded", "secret")
+                .header("x-request-id", "invalid id")
                 .header("x-sparkles-capability", "private")
         };
         assert_eq!(get("/_desktop/v1/instances").send().await?.status(), 403);
@@ -663,6 +785,7 @@ mod tests {
             let r = get(&format!("/api/v1/server?{query}")).send().await?;
             assert_eq!(r.status(), status);
             assert!(!r.headers().contains_key(header::SET_COOKIE));
+            assert!(!r.headers().contains_key("x-request-id"));
             assert!(!r.headers().contains_key(header::LOCATION));
             assert!(!r.headers().contains_key("x-sparkles-desktop-error"));
             assert!(!r.headers().contains_key("x-sparkles-capability"));
@@ -671,18 +794,7 @@ mod tests {
                 assert_eq!(r.text().await?, "data: hello\n\n");
             }
         }
-        let mut request = format!(
-            "{}/api/v1/datasets/main/live/ws",
-            origin.replace("http:", "ws:")
-        )
-        .into_client_request()?;
-        request
-            .headers_mut()
-            .insert(header::ORIGIN, origin.parse()?);
-        request.headers_mut().insert(
-            header::SEC_WEBSOCKET_PROTOCOL,
-            format!("sparkles, {}", session.token).parse()?,
-        );
+        let mut request = websocket_request(&server)?;
         assert!(
             tokio_tungstenite::connect_async(request.clone())
                 .await
@@ -708,6 +820,7 @@ mod tests {
                     "authorization",
                     "cookie",
                     "forwarded",
+                    "x-request-id",
                     "sec-websocket-protocol",
                     "x-sparkles-capability",
                 ] {
