@@ -41,7 +41,8 @@ Omitted points cover Fluree's `count-all` (recovered separately), Fluree's `opti
 ### Search, spatial, and graph
 
 - **Full-text:** BM25 `text:query` beats Fuseki across all seven queries at 1.05M and 10.5M triples. Sparkles leads QLever on six of seven queries at both 1.05M (tying highlight within 5%) and 10.5M (`common-count` 6.6 vs 13.5 ms, `text-join` 33.6 vs 46.6 ms), trailing QLever only on unhighlighted 10.5M highlight; common-top10 and highlight check hit counts only ([Full-text](benchmarks/full-text/README.md), [results](benchmarks/full-text/RESULTS.md)).
-- **Typeahead and vectors:** ontology typeahead runs at 0.75 ms median on GO (3.93 ms p99) and 0.73 ms on ChEBI lite (5.02 ms p99). HNSW cosine search over 100k 384-d vectors hits 0.9996 recall@10 at `ef=32` in 0.41 ms versus 6.23 ms exact, with no peer rankings ([Entity search](benchmarks/entity-search/RESULTS.md), [Vector search](benchmarks/vector/RESULTS.md)).
+- [**Ontology typeahead**](benchmarks/entity-search/RESULTS.md) runs at 0.75 ms median on GO (3.93 ms p99) and 0.73 ms on ChEBI lite (5.02 ms p99).
+- [**Vector search**](benchmarks/vector/RESULTS.md) reaches 0.9996 recall@10 at `ef=32` over 100,000 vectors with 384 dimensions each. Mean latency is 0.41 ms for HNSW and 6.23 ms for the exact cosine scan. The harness defaults to SQ8 traversal with `f32` reranking.
 - **GeoSPARQL and graph algorithms:** spatial indexing cuts `geo-q1-within` from 1,471.4 to 37.6 ms and `geo-q7-knn` from 982.5 to 7.9 ms (124.1x), scoring 187/206 on GeoSPARQL 1.0 compliance. Bidirectional pair search finds 17-edge paths at 10.5M in 3.24 ms, 4-thread PageRank over 1M nodes runs in 161.6 ms, and Graphalytics checks pass 12/12 ([Spatial](benchmarks/spatial/RESULTS.md), [Graph](benchmarks/graph/RESULTS.md)).
 
 ### Client libraries and Ask

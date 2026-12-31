@@ -8,10 +8,9 @@ description: Published exact and approximate vector search results for Sparkles.
 
 ## Vector search
 
-Vector search measures approximate nearest-neighbor recall and latency for embedding similarity lookups against exact cosine scanning on 100k clustered 384-d vectors (see
-[Run environment](#run-environment)). Means below ~0.7 ms are dominated by client and CPU
-idle-state noise (`ef=16` varied from 0.29 to 0.60 ms across passes), so sub-0.7 ms rows
-cannot rank `ef` settings.
+The benchmark compared HNSW with an exact cosine scan over 100,000 clustered 384-dimensional vectors. The [run record](#run-environment) identifies the build but omits the quantization setting. At that revision, the [harness](../../../scripts/bench-vector.sh) left `--quantization` unset, so a fresh index used the default SQ8 traversal with exact `f32` reranking.
+
+Client and CPU idle-state noise dominates mean latencies below roughly 0.7 ms, so those means cannot reliably rank `ef` settings.
 
 | Search | Recall@10 against exact | Mean (ms) | p50 (ms) | p99 (ms) |
 |---|---:|---:|---:|---:|
