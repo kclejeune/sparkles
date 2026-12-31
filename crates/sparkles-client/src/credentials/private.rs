@@ -11,6 +11,9 @@ fn acl(path: &Path, create: bool) -> io::Result<()> {
     // directory is empty until its inheritable, protected DACL is installed.
     let script = r#"
 $ErrorActionPreference='Stop'
+# A pwsh parent can put incompatible PowerShell 7 modules ahead of the
+# Windows PowerShell modules that supply Get-Acl, Set-Acl and Get-Item.
+$env:PSModulePath=$PSHOME+'\Modules'
 $p=$env:SPARKLES_ACL_PATH
 $id=[Security.Principal.WindowsIdentity]::GetCurrent().User
 $a=Get-Acl -LiteralPath $p

@@ -91,7 +91,7 @@ impl Config {
         for rel in paths(name) {
             let p = dir.join(&rel);
             if p.try_exists()? || p.is_symlink() {
-                ensure!(unlinked(&p)?, "linked Desktop state");
+                ensure!(unlinked(&dir, &p)?, "linked Desktop state");
                 let (id, bytes) = read(&p)?;
                 ensure!(
                     !retained.contains(&id),
@@ -268,7 +268,7 @@ fn finish(dir: &Path) -> Result<()> {
     for (path, id) in j.files {
         ensure!(paths(&j.name).contains(&path), "unexpected Desktop state");
         let src = dir.join(path);
-        ensure!(unlinked(src.parent().unwrap())?, "linked config path");
+        ensure!(unlinked(dir, src.parent().unwrap())?, "linked config path");
         let dst = staged(&src);
         if dst.try_exists()? || dst.is_symlink() {
             ensure!(

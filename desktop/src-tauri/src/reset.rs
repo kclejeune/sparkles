@@ -146,7 +146,9 @@ fn managed(req: &Launch) -> Result<(PathBuf, Layout)> {
     Ok((path.clone(), layout))
 }
 
-fn unlinked(path: &Path) -> Result<bool> {
+// Check the application root itself and every component below it. Platform
+// directories above it may be aliases, such as /var on macOS.
+fn unlinked(root: &Path, path: &Path) -> Result<bool> {
     for component in path.ancestors() {
         let meta = fs::symlink_metadata(component)?;
         if meta.is_symlink() {
@@ -159,16 +161,27 @@ fn unlinked(path: &Path) -> Result<bool> {
                 return Ok(false);
             }
         }
+        if component == root {
+            return Ok(true);
+        }
     }
-    Ok(true)
+    Ok(false)
 }
 
 fn owner(path: &Path, layout: Layout, name: &str) -> Result<Owner> {
+    // Layout places the default workspace at data/workspace and named
+    // workspaces at data/workspaces/<name>.
+    let parent = path.parent().context("filesystem root")?;
+    let data = if name == "desktop" {
+        parent
+    } else {
+        parent.parent().context("missing data root")?
+    };
     ensure!(
-        unlinked(path)? && !fs::metadata(path)?.permissions().readonly(),
+        unlinked(data, path)? && !fs::metadata(path)?.permissions().readonly(),
         "linked or read-only workspace"
     );
-    recovery::same_mount(path.parent().context("filesystem root")?, path)?;
+    recovery::same_mount(parent, path)?;
     Ok(Owner {
         version: 1,
         id: recovery::identity(path)?,
@@ -371,7 +384,7 @@ impl Plan {
             expected.canonicalize()? == self.snapshot.path && layout == self.snapshot.layout,
             "workspace changed"
         );
-        verify(&self.snapshot.path, layout, &req.selected.name)?;
+        verify(&expected, layout, &req.selected.name)?;
         // Deployment and ownership checks can outlast the preview. This is the
         // last callback before wipe publishes its first manifest.
         self.check_expiry(now())
@@ -996,6 +1009,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn aliases_above_application_roots_allow_reset_but_managed_links_do_not() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().join("private");
+        let alias = temp.path().join("alias");
+        fs::create_dir(&base)?;
+        symlink(&base, &alias)?;
+
+        let data = alias.join("data");
+        let path = data.join("workspaces/desk");
+        initialize(&path, Layout::Native, "desk")?;
+        verify(&path, Layout::Native, "desk")?;
+        verify(&path.canonicalize()?, Layout::Native, "desk")?;
+        fs::rename(data.join("workspaces"), data.join("saved"))?;
+        symlink("saved", data.join("workspaces"))?;
+        assert!(verify(&path, Layout::Native, "desk").is_err());
+
+        let config = alias.join("config");
+        let prefs = config.join("instances/desk/preferences.json");
+        private::directory(&config)?;
+        private::directory(prefs.parent().unwrap())?;
+        let bytes = br#"{"version":1,"theme":"dark"}"#;
+        private::replace(&prefs, bytes)?;
+        let plan = config::Config::inspect(config.clone(), "desk", &[])?;
+        fs::rename(config.join("instances"), config.join("saved"))?;
+        symlink("saved", config.join("instances"))?;
+        let expires = Instant::now() + Duration::from_secs(60);
+        assert!(plan.apply("desk", &[], expires).is_err());
+        assert_eq!(fs::read(&prefs)?, bytes);
+        fs::remove_file(config.join("instances"))?;
+        fs::rename(config.join("saved"), config.join("instances"))?;
+        plan.apply("desk", &[], expires)?;
+        assert!(!prefs.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn symlinks_hard_links_and_unknown_contents_refuse_without_touching_sentinels() -> Result<()> {
         use std::os::unix::fs::symlink;
         let temp = tempfile::tempdir()?;
@@ -1120,6 +1171,7 @@ mod tests {
             ),
         );
         let (label, session, grant) = work.open(&path, Router::new(), bridge)?;
+        let path = path.canonicalize()?;
         let req = Launch::resolve(vec![], None, None, Some(Target::Catalog(path.clone())))?;
         work.views.get_mut(&label).unwrap().request = Some(WindowRequest::Launch(req, None));
         reqwest::blocking::Client::builder()
