@@ -12,7 +12,7 @@ owns application packaging and interface parity.
 | 2 | Desktop moves its private routes and shares storage discovery with the CLI. | v0.1.0 |
 | 3 | A server publishes selected peers to the web workbench. | v0.1.1 or later |
 | 4 | The CLI and Desktop share keychain logins and open instances through one launcher. | v0.1.1 or later |
-| 5 | A running local server can accept a connection from another client. | v0.1.1 or later |
+| 5 | The CLI and Desktop recognize [running local owners](../../USAGE.md#running-local-owners). | v0.1.1 or later |
 | 6 | Desktop can reset local preferences or wipe one managed workspace. | v0.1.1 or later |
 
 The [configuration reference](../../reference/configuration.md#unified-configuration-and-file-schemas),

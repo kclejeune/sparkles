@@ -44,7 +44,57 @@ struct Select {
     id: String,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Exposure {
+    enabled: bool,
+}
+
+pub fn exposure(app: &AppHandle, label: &str, enabled: bool) -> Result<()> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    let req = request(app, label).context("Window closed")?;
+    let Target::Catalog(path) = &req.selected.target else {
+        anyhow::bail!("Select an embedded workspace")
+    };
+    if enabled {
+        let view = app.get_webview_window(label).context("Window closed")?;
+        let message = format!(
+            "Allow local commands running as your account to read and write all datasets in {} using @desktop/{}? Sharing ends on revocation, last close or after 24 hours.",
+            path.display(),
+            req.selected.name
+        );
+        anyhow::ensure!(
+            app.dialog()
+                .message(message)
+                .parent(&view)
+                .title("Share Workspace with CLI")
+                .buttons(MessageDialogButtons::OkCancel)
+                .blocking_show(),
+            "Sharing cancelled"
+        );
+    }
+    // Window labels are never reused. The registry rechecks both membership
+    // and the selected canonical directory after the native dialog.
+    workspaces(app).exposure(label, enabled)
+}
+
 pub fn routes(app: AppHandle, routes: Router) -> Router {
+    let sharing = app.clone();
+    let expose = post(
+        move |Extension(window): Extension<server::Window>, Json(change): Json<Exposure>| async move {
+            if current(&sharing, &window).is_err() {
+                return StatusCode::CONFLICT;
+            }
+            tauri::async_runtime::spawn_blocking(move || {
+                match exposure(&sharing, &window.label, change.enabled) {
+                    Ok(()) => StatusCode::NO_CONTENT,
+                    Err(_) => StatusCode::FORBIDDEN,
+                }
+            })
+            .await
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+        },
+    );
     let read = app.clone();
     let list = get(
         move |Extension(window): Extension<server::Window>| async move {
@@ -67,6 +117,7 @@ pub fn routes(app: AppHandle, routes: Router) -> Router {
         },
     );
     routes
+        .route(server::EXPOSURE, expose)
         .route(server::INSTANCES, list)
         .route(server::CONNECT, select)
 }

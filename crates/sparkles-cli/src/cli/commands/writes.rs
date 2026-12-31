@@ -97,8 +97,17 @@ mod remote {
             message: Option<&str>,
             report: Option<String>,
         ) -> Result<Self> {
-            let base = crate::remote::normalize(server, insecure)?;
-            let builder = Client::builder(&base).saved_credentials();
+            let (base, builder) = if server.starts_with("@desktop/") {
+                let session = sparkles_runtime::config::session::Connection::open(server)?;
+                let builder = Client::builder(&session.base)
+                    .http_client_builder(session.http())
+                    .bearer_token(session.token);
+                (session.base, builder)
+            } else {
+                let base = crate::remote::normalize(server, insecure)?;
+                let builder = Client::builder(&base).saved_credentials();
+                (base, builder)
+            };
             let client = if insecure {
                 builder.allow_insecure_http()
             } else {

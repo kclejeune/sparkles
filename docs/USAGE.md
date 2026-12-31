@@ -1372,6 +1372,29 @@ For a local browser, enter the terminal code within five minutes. It works once.
 The session cookie lasts thirty minutes. Keep the terminal open and press
 Ctrl-C to drain the listener and release the workspace.
 
+### Running local owners
+
+A busy catalog stays with its current writer. When Sparkles verifies a local
+owner, the error includes a connection hint. Repeat the command with the
+suggested `--server` in place of the catalog selector. A standalone loopback
+server uses its normal [login](#saved-logins). An unverified owner gets no
+connection hint.
+
+For an embedded workspace, first choose **File → Share Workspace with CLI**
+in [Desktop](../desktop/README.md#sharing-a-workspace). Use the same configuration
+and layout in both applications. The unnamed workspace uses `@desktop/desktop`.
+
+```sh
+sparkles query --server @desktop/desk --dataset books 'ASK {}'
+sparkles query --server @desktop/desktop --dataset main 'ASK {}'
+```
+
+Sharing permits queries, updates, loads, patches, dataset statistics and graph
+schema reads. Each command uses a short-lived capability from the local owner.
+It ignores `SPARKLES_TOKEN`, client certificates and saved logins, even for the
+same loopback address. A failed handshake ends the command. Closing the last
+window or choosing **File → Revoke CLI Access** ends sharing.
+
 ### Saved logins
 
 ```sh

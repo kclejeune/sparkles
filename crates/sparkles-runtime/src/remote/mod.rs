@@ -61,6 +61,9 @@ impl Remote {
     /// The server from `--server` (or `SPARKLES_SERVER`), else the saved default; the
     /// token from `SPARKLES_TOKEN`, else the credentials file.
     pub fn open(server: Option<&str>, insecure: bool) -> Result<Remote> {
+        if let Some(s) = server.filter(|s| s.starts_with("@desktop/")) {
+            return Self::open_base(s.to_owned());
+        }
         Self::open_base(Self::base(server, insecure)?)
     }
 
@@ -85,6 +88,14 @@ impl Remote {
     }
 
     pub fn open_base(base: String) -> Result<Remote> {
+        if base.starts_with("@desktop/") {
+            let session = crate::config::session::Connection::open(&base)?;
+            return Ok(Remote {
+                http: session.blocking()?,
+                base: session.base,
+                token: Some(session.token),
+            });
+        }
         let token = match std::env::var("SPARKLES_TOKEN")
             .ok()
             .filter(|t| !t.is_empty())

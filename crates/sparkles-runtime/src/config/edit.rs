@@ -69,7 +69,7 @@ impl Change {
 }
 
 #[cfg(windows)]
-fn windows_info(
+pub(super) fn windows_info(
     file: &File,
 ) -> std::io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use std::os::windows::io::AsRawHandle;

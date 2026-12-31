@@ -27,6 +27,8 @@ pub fn refresh(app: &AppHandle) -> Result<()> {
             "CmdOrCtrl+Shift+O",
         )?)
         .item(&history.build()?)
+        .text("share", "Share Workspace with CLI…")
+        .text("unshare", "Revoke CLI Access")
         .text("signin", "Sign In to Remote Instance…")
         .item(&item(
             "import",
@@ -143,6 +145,16 @@ pub fn handle(app: &AppHandle, id: &str) -> Result<()> {
                             report(&handle, crate::open_request(&handle, req))
                         });
                     }
+                }
+                "share" | "unshare" => {
+                    let handle = app.clone();
+                    let enabled = id == "share";
+                    tauri::async_runtime::spawn_blocking(move || {
+                        report(
+                            &handle,
+                            crate::launch::exposure(&handle, window.label(), enabled),
+                        )
+                    });
                 }
                 "signin" => {
                     let handle = app.clone();

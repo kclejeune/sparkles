@@ -178,6 +178,14 @@ layout. A managed catalog lives under `workspaces/NAME` in its data directory.
 An explicit `dataDir` wins. Layout changes leave login records and server paths
 in place. Upgrade strict readers before adding these fields.
 
+[Desktop sharing](../USAGE.md#running-local-owners) writes a private version 1
+`desktop-session.json` in the global config directory of the active layout.
+On Unix the directory requires mode `0700` and the file requires `0600`.
+Windows requires a user-only ACL. The runtime overlay records the loopback
+origin, generation, expiry and channel for each shared name. It contains no
+credentials. Static roots and includes reject `sessions`. The overlay rejects
+includes and deployment fields. A stale entry grants no access.
+
 | File or setting | Format | Reload | Scope and sections |
 |---|---|---|---|
 | `sparkles.json` / `sparkles.yaml` (`--config`) | JSONC / YAML 1.2 | mixed | Version 1 roots compose separate deployment sections and named client instances. Each instance has one defining file. |

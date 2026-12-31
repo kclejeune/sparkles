@@ -285,6 +285,20 @@ fn device_login_status_tokens_and_logout() {
     ]);
     assert!(published.get("owner").is_none());
 
+    // A verified owner advertises only the normal server URL. Discovery
+    // works across config roots, and never consumes the saved login itself.
+    let busy = run(sparkles(s.home.path())
+        .arg("query")
+        .arg("--data-dir")
+        .arg(s.home.path().join("data"))
+        .args(["--dataset", "wiki", "ASK {}"]));
+    assert!(!busy.status.success());
+    assert!(
+        stderr(&busy).contains(&format!("--server {}", s.url)),
+        "{}",
+        stderr(&busy)
+    );
+    assert!(!stderr(&busy).contains("@desktop/"));
     // remote client
     let q = run(sparkles(s.home.path()).args([
         "query",

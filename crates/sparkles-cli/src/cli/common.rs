@@ -110,6 +110,18 @@ pub(crate) fn store_opts(cli: &StoreArgs) -> StoreOptions {
 
 /// Print validation findings even when earlier commits make the result partial.
 pub(crate) fn rejected_exit(e: anyhow::Error) -> anyhow::Error {
+    #[cfg(feature = "auth")]
+    let e = if let Some(owner) = sparkles_runtime::config::session::discover(&e) {
+        use sparkles_runtime::config::session::Running;
+        let target = match owner {
+            Running::Server(base) | Running::Desktop(base) => base,
+        };
+        e.context(format!(
+            "Connect to running local server with --server {target}"
+        ))
+    } else {
+        e
+    };
     let partial = e.is::<super::report::Partial>();
     if super::report::structured() {
         let (code, status, hint) = if partial {

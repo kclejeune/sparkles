@@ -919,6 +919,16 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
         target.name = name.to_owned();
     }
     let mut typed = Cli::command();
+    if option(&tail, "--server")
+        .and_then(|i| tail.get(i + 1))
+        .is_some_and(|s| s.as_encoded_bytes().starts_with(b"@desktop/"))
+    {
+        // Ignore even conflicting ambient certificate and hardware-token
+        // settings. Desktop streams use only the negotiated capability.
+        for &id in super::tls::IDENTITY_FLAGS {
+            typed = typed.mut_arg(id, |arg| arg.env(None::<&str>));
+        }
+    }
     typed.build();
     let mut typed = super::style::apply_clap_color(typed, clap_color);
     let leaf = handler

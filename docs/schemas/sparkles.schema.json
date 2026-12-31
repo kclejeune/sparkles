@@ -114,6 +114,32 @@
       ],
       "type": "object"
     },
+    "DesktopSession": {
+      "additionalProperties": false,
+      "properties": {
+        "channel": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "generation": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "origin",
+        "generation",
+        "expiresAt",
+        "channel"
+      ],
+      "type": "object"
+    },
     "Distribution": {
       "additionalProperties": false,
       "description": "A file a version is published as.",
@@ -1346,6 +1372,29 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "SessionOverlay": {
+      "additionalProperties": false,
+      "properties": {
+        "sessions": {
+          "additionalProperties": {
+            "$ref": "#/$defs/DesktopSession"
+          },
+          "type": "object"
+        },
+        "version": {
+          "format": "uint32",
+          "maximum": 1,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "sessions"
+      ],
+      "title": "SessionOverlay",
       "type": "object"
     },
     "Setting": {

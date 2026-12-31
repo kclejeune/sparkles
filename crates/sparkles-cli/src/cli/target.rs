@@ -151,10 +151,6 @@ pub(super) fn expand(
             None => return Ok(()),
         },
     };
-    let entry = instances
-        .entries
-        .get(name)
-        .context("unknown instance, see sparkles instance list")?;
     // The token command spells its grant list --dataset too. Only target
     // selectors, including the source of a dataset clone, take defaults.
     let dataset = cmd.get_arguments().any(|a| {
@@ -167,6 +163,50 @@ pub(super) fn expand(
             && super::dispatch::positional_indices(cmd, args)
                 .next()
                 .is_some());
+    if server_only && let Some(local) = name.strip_prefix("desktop/") {
+        anyhow::ensure!(
+            matches!(
+                path,
+                "query" | "update" | "load" | "patch" | "dataset stats" | "graph schema"
+            ),
+            "Desktop sharing permits data commands only"
+        );
+        #[cfg(not(feature = "auth"))]
+        {
+            let _ = local;
+            return super::common::remote_unavailable();
+        }
+        #[cfg(feature = "auth")]
+        {
+            let layout = instances.storage.map_or(roots.layout, |s| s.layout);
+            let (dir, default) = if local == "desktop" {
+                (layout.desktop()?.workspace, None)
+            } else {
+                let entry = instances
+                    .entries
+                    .get(local)
+                    .context("unknown embedded Desktop instance")?;
+                (entry.catalog(local, layout)?, entry.dataset())
+            };
+            let selected = sparkles_runtime::config::session::select(layout, local, &dir)?;
+            if let Some(i) = replace {
+                args[i] = selected.into();
+            } else {
+                args.extend(["--server".into(), selected.into()]);
+            }
+            if dataset
+                && let Some(ds) =
+                    std::env::var_os("SPARKLES_DATASET").or_else(|| default.map(Into::into))
+            {
+                args.extend(["--dataset".into(), ds]);
+            }
+            return Ok(());
+        }
+    }
+    let entry = instances
+        .entries
+        .get(name)
+        .context("unknown instance, see sparkles instance list")?;
     match entry {
         Instance::Remote { url, .. } => {
             anyhow::ensure!(supports("server"), "{path} cannot select a remote instance");
@@ -424,6 +464,12 @@ pub(crate) fn qualified_dataset(
 fn remote_target<L>(server: &str, dataset: String, insecure_http: bool) -> Result<Target<L>> {
     #[cfg(feature = "auth")]
     {
+        if server.starts_with("@desktop/") {
+            return Ok(Target::Remote(RemoteTarget {
+                base: server.to_owned(),
+                dataset,
+            }));
+        }
         let base = crate::remote::normalize(server, insecure_http).map_err(|error| {
             if server.contains(['@', '?', '#']) {
                 anyhow::anyhow!("invalid or disallowed --server URL")

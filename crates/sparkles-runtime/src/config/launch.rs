@@ -177,7 +177,12 @@ pub mod ipc {
     }
 
     fn directory() -> Result<PathBuf> {
-        let dir = Layout::Native.config()?.join("launch");
+        let root = Layout::Native.config()?;
+        // A first launch may also be the first creator of the session root.
+        if !root.try_exists()? {
+            private::directory(&root)?;
+        }
+        let dir = root.join("launch");
         private::directory(&dir)?;
         Ok(dir)
     }

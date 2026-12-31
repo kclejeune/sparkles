@@ -57,8 +57,9 @@ applies to this launch. Desktop never copies or merges the directories.
 window. Select the parent of `databases`. Sparkles initializes an empty folder
 and keeps the ten most recent paths in `recent.json` in the app config directory.
 **New Window** shares the current workspace. Closing its last window releases
-the catalog lock. A directory already in use by a separate server must be closed
-there first.
+the catalog lock. If a verified local server holds the lock, **Connect to
+running local server** opens a remote window with that server's normal login.
+An unknown owner leaves the directory busy.
 
 Select a dataset, then use **File → Open RDF or Ontology File**, drop files on
 the window, or open them with Sparkles from the operating system. The confirmation
@@ -66,6 +67,20 @@ names the destination dataset. Each file appends to its main branch in a separat
 Graph Store request. Named graphs survive TriG and N-Quads imports. The picker
 accepts Turtle, TriG, N-Triples, N-Quads, JSON-LD and RDF/XML in `.rdf` or `.owl` files.
 An error stops the batch and leaves earlier commits intact.
+
+## Sharing a workspace
+
+Sharing starts off. Select a named embedded instance or the default Desktop
+workspace and choose **File → Share Workspace with CLI**. Check the directory
+in the confirmation dialog. Other programs running under the same account can
+then read and write every dataset in that catalog through
+[`@desktop/NAME`](../docs/USAGE.md#running-local-owners). A temporary store and
+a remote window cannot grant access.
+
+All windows on one catalog share the choice. **File → Revoke CLI Access**
+ends it immediately. Sharing also ends after 24 hours, on last close or on
+exit. The CLI receives no window credential, file dialog, recovery controls or
+access to server settings.
 
 ## Development
 

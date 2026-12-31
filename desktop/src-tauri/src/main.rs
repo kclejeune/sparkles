@@ -262,9 +262,35 @@ fn open_request(app: &AppHandle, request: Launch) -> Result<()> {
     }
     let title = choice.display();
     let mut work = workspaces(app);
-    let (label, session, grant) = work
-        .open_target(choice.target.clone(), assets(app), bridge(app.clone()))
-        .with_context(|| format!("Could not open {title}"))?;
+    let (label, session, grant) =
+        match work.open_target(choice.target.clone(), assets(app), bridge(app.clone())) {
+            Ok(opened) => opened,
+            Err(error) => {
+                drop(work);
+                use sparkles_runtime::config::session::{Running, discover};
+                if matches!(choice.target, Target::Catalog(_))
+                    && let Some(Running::Server(base)) = discover(&error)
+                    && app
+                        .dialog()
+                        .message(format!(
+                            "{title} is busy. Connect to {base} with its normal login?"
+                        ))
+                        .title("Connect to running local server")
+                        .buttons(MessageDialogButtons::OkCancel)
+                        .blocking_show()
+                {
+                    anyhow::ensure!(
+                        matches!(discover(&error),Some(Running::Server(current)) if current==base),
+                        "Local server changed"
+                    );
+                    let mut attached = request;
+                    attached.selected.target = Target::Remote(base);
+                    attached.selected.alternative = None;
+                    return open_request(app, attached);
+                }
+                return Err(error.context(format!("Could not open {title}")));
+            }
+        };
     let url = Url::parse(&format!("{}/ui/", session.origin))?;
     let dataset = serde_json::to_string(&choice.dataset)?;
     work.views.get_mut(&label).unwrap().request = Some(request);
@@ -475,12 +501,17 @@ fn main() -> Result<()> {
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             macos::install(app.handle())?;
-            if let Err(e) = choose_workspace(app.handle(), config) {
-                let handle = app.handle().clone();
-                app.dialog()
-                    .message(format!("{e:#}"))
-                    .show(move |_| handle.exit(1));
-            }
+            // A verified lock conflict may need a native consent dialog.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Err(e) = choose_workspace(&handle, config) {
+                    let exit = handle.clone();
+                    handle
+                        .dialog()
+                        .message(format!("{e:#}"))
+                        .show(move |_| exit.exit(1));
+                }
+            });
             Ok(())
         })
         .on_menu_event(|app, event| report(app, menu::handle(app, event.id().as_ref())))

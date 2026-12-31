@@ -30,6 +30,17 @@ const DISABLED_SERVER_LIMITS: &[&str] = &[
 
 pub(crate) fn schema() -> Value {
     let mut schema = json!(schemars::schema_for!(Deployment));
+    // The runtime overlay shares definitions, never deployment properties.
+    let mut overlay = json!(schemars::schema_for!(
+        sparkles_runtime::config::session::SessionOverlay
+    ));
+    let fields = overlay.as_object_mut().unwrap();
+    fields.remove("$schema");
+    schema["$defs"]
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.remove("$defs").unwrap().as_object().unwrap().clone());
+    schema["$defs"]["SessionOverlay"] = overlay;
     let limits = schema["$defs"]["Server"]["properties"]
         .as_object_mut()
         .unwrap();

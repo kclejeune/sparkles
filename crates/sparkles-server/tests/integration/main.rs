@@ -53,6 +53,8 @@ mod cli_jena_load;
 mod cli_license_exports;
 #[cfg(feature = "fmt")]
 mod cli_lint;
+#[cfg(all(feature = "auth", target_os = "linux"))]
+mod cli_local_owner;
 #[cfg(feature = "fmt")]
 mod cli_lsp;
 mod cli_map;

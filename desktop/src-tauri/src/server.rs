@@ -23,6 +23,7 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::sync::{oneshot, watch};
 
+pub const EXPOSURE: &str = "/_desktop/v1/exposure";
 pub const SAVE: &str = "/_desktop/v1/save";
 pub const INSTANCES: &str = "/_desktop/v1/instances";
 pub const CONNECT: &str = "/_desktop/v1/connect";
@@ -137,7 +138,7 @@ impl Session {
     // arbitrary HTTP request carrying a WebSocket key as an upgrade.
     async fn authorize(State(session): State<Self>, mut request: Request, next: Next) -> Response {
         let path = request.uri().path();
-        let private = matches!(path, SAVE | VIEW | INSTANCES | CONNECT);
+        let private = matches!(path, SAVE | VIEW | INSTANCES | CONNECT | EXPOSURE);
         if !private
             && (matches!(path, "/_desktop/v1" | "/$/desktop")
                 || path.starts_with("/_desktop/v1/")
@@ -205,7 +206,8 @@ pub struct Server {
     stop: Option<watch::Sender<()>>,
     done: mpsc::Receiver<Result<()>>,
     released: mpsc::Receiver<()>,
-    #[cfg(test)]
+    sharing: Option<sparkles_runtime::config::session::Advertisement>,
+    runtime: tokio::runtime::Handle,
     pub state: std::sync::Weak<AppState>,
 }
 
@@ -281,7 +283,7 @@ impl Server {
         let released = state
             .as_ref()
             .map_or_else(|| mpsc::channel().1, |s| s.catalog.release_notification());
-        #[cfg(test)]
+        let handle = runtime.handle().clone();
         let weak = state.as_ref().map(Arc::downgrade).unwrap_or_default();
         let (finished, done) = mpsc::channel();
         thread::Builder::new()
@@ -324,12 +326,48 @@ impl Server {
             _temporary: temporary,
             done,
             released,
-            #[cfg(test)]
+            runtime: handle,
+            sharing: None,
             state: weak,
         })
     }
 
+    pub fn exposure(
+        &mut self,
+        enabled: bool,
+        name: &str,
+        layout: sparkles_runtime::config::layout::Layout,
+    ) -> Result<()> {
+        if !enabled {
+            self.sharing.take();
+            return Ok(());
+        }
+        ensure!(
+            self._temporary.is_none() && self.stop.is_some(),
+            "Sharing requires an open catalog"
+        );
+        let state = self
+            .state
+            .upgrade()
+            .context("Remote views cannot share a catalog")?;
+        ensure!(
+            self.sharing.is_none(),
+            "CLI sharing is already on. Revoke it before sharing again."
+        );
+        let _guard = self.runtime.enter();
+        // This listener receives only the data router. No assets, window
+        // grants, WebView token or native handlers cross this boundary.
+        self.sharing = Some(sparkles_runtime::config::session::Advertisement::desktop(
+            &state.data_dir,
+            name,
+            layout,
+            sparkles_http::router(state.clone()),
+        )?);
+        Ok(())
+    }
+
     pub fn stop(&mut self) {
+        self.sharing.take();
         // Dropping the only sender stops the listener and any pending imports.
         self.session.windows.lock().unwrap().clear();
         self.stop.take();

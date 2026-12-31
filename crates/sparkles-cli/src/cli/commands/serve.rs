@@ -1826,6 +1826,21 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         } else {
             addr
         };
+        // Keep the advertisement inside the serving future and catalog lease.
+        // Discovery is optional, including on systems without private IPC.
+        #[cfg(feature = "auth")]
+        let _owner = tcp
+            .as_ref()
+            .and_then(|socket| socket.local_addr().ok())
+            .filter(|bound| bound.ip().is_loopback())
+            .and_then(|bound| {
+                sparkles_runtime::config::session::Advertisement::serve(
+                    &st.data_dir,
+                    format!("{scheme}://{bound}"),
+                )
+                .inspect_err(|e| tracing::warn!("Local discovery unavailable: {e}"))
+                .ok()
+            });
         let listening = match &unix_socket {
             Some(path) => format!("unix:{}", path.display()),
             None => format!("{scheme}://{addr}/"),

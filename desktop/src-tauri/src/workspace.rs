@@ -39,7 +39,9 @@ impl Recent {
         self.paths.insert(0, path.to_owned());
         self.paths.truncate(10);
         let dir = file.parent().unwrap();
-        fs::create_dir_all(dir)?;
+        if !dir.try_exists()? {
+            sparkles_client::credentials::private::directory(dir)?;
+        }
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(&mut tmp, self)?;
         tmp.persist(file)?;
@@ -175,6 +177,39 @@ impl Workspaces {
 
     pub fn session(&self, label: &str) -> Option<&Session> {
         Some(&self.servers.get(self.path(label)?)?.session)
+    }
+
+    pub fn exposure(&mut self, label: &str, enabled: bool) -> Result<()> {
+        let view = self.views.get(label).context("Window already closed")?;
+        let req = view.request.as_ref().context("No active workspace")?;
+        ensure!(
+            view.path.is_absolute(),
+            "Sharing requires an embedded catalog"
+        );
+        if enabled {
+            let selected = &req.selected;
+            let Target::Catalog(path) = &selected.target else {
+                anyhow::bail!("Sharing requires a catalog")
+            };
+            let expected = if selected.name == "desktop" {
+                req.layout.desktop()?.workspace
+            } else {
+                let choice = req
+                    .choices
+                    .get(&selected.name)
+                    .context("Select a named embedded instance to share it")?;
+                ensure!(
+                    choice.target == selected.target,
+                    "Workspace selection changed"
+                );
+                path.clone()
+            };
+            ensure!(expected.canonicalize()? == view.path, "Workspace changed");
+        }
+        self.servers
+            .get_mut(&view.path)
+            .context("Workspace closed")?
+            .exposure(enabled, &req.selected.name, req.layout)
     }
 
     pub fn close(&mut self, label: &str) {
@@ -317,6 +352,70 @@ mod tests {
         work.begin_shutdown()
             .wait(|| panic!("unexpected shutdown timeout"))?;
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sharing_follows_the_catalog_until_revocation_or_last_close() -> Result<()> {
+        use sparkles_runtime::config::{
+            layout::Layout,
+            session::{Connection, select},
+        };
+        if std::env::var_os("SPARKLES_SHARING_TEST").is_none() {
+            let home = tempfile::tempdir()?;
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "workspace::tests::sharing_follows_the_catalog_until_revocation_or_last_close",
+                    "--nocapture",
+                ])
+                .env("SPARKLES_SHARING_TEST", "1")
+                .env("XDG_CONFIG_HOME", home.path().join("config"))
+                .env("XDG_DATA_HOME", home.path().join("data"))
+                .env_remove("SPARKLES_CONFIG")
+                .output()?;
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{result:?}"
+            );
+            return Ok(());
+        }
+        let request = Launch::resolve(vec![], None, None, None)?;
+        let paths = Layout::Native.desktop()?;
+        let mut work = Workspaces::new(paths.history)?;
+        let dir = paths.workspace;
+        fs::create_dir_all(&dir)?;
+        let (first, web, _) = work.open(&dir, Router::new(), Router::new())?;
+        let (second, _, _) = work.open(&dir, Router::new(), Router::new())?;
+        for label in [&first, &second] {
+            work.views.get_mut(label).unwrap().request = Some(request.clone());
+        }
+        let selection = || select(Layout::Native, "desktop", &dir);
+        assert!(selection().is_err());
+        work.exposure(&first, true)?;
+        let initial = selection()?;
+        let client = Connection::open(&initial)?;
+        assert_ne!(client.base, web.origin);
+        assert!(client.token != web.token);
+        let refusal = reqwest::blocking::Client::new()
+            .post(format!("{}{}", web.origin, crate::server::SAVE))
+            .bearer_auth(&client.token)
+            .header("origin", &web.origin)
+            .send()?;
+        assert_eq!(refusal.status(), 401);
+        work.close(&first);
+        assert!(Connection::open(&initial).is_ok());
+        assert!(work.exposure(&first, false).is_err());
+        work.exposure(&second, false)?;
+        assert!(Connection::open(&initial).is_err());
+        assert!(work.session(&second).is_some());
+        work.exposure(&second, true)?;
+        let next = selection()?;
+        assert_ne!(next, initial);
+        work.close(&second);
+        assert!(Connection::open(&next).is_err());
+        work.begin_shutdown().wait(|| panic!("shutdown timed out"))
     }
 
     #[test]
