@@ -1487,6 +1487,20 @@ mod tests {
     }
 
     #[test]
+    fn deployment_rejects_positional_server_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("deployment.json");
+        // Serde would assign the 35th element to formatTimeout even without fmt.
+        let mut server = vec![Value::Null; 34];
+        server.push(json!(1.5));
+        std::fs::write(&input, json!({"version":1,"server":server}).to_string()).unwrap();
+        let error = plan(&["--deployment", input.to_str().unwrap()])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("server must be an object"), "{error}");
+    }
+
+    #[test]
     fn deployment_limits_and_schema_follow_server_features() {
         let root = tempfile::tempdir().unwrap();
         let input = root.path().join("deployment.json");

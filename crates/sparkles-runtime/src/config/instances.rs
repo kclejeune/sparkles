@@ -145,6 +145,11 @@ impl Instances {
     pub fn resolve(docs: &Documents, insecure: bool) -> Result<Self> {
         let mut result = Self::default();
         if let Some(storage) = docs.fields.get("storage") {
+            ensure!(
+                storage.is_object(),
+                "expected storage object in {}",
+                docs.origins["storage"].display()
+            );
             result.storage = Some(serde_json::from_value(storage.clone()).ok().with_context(
                 || {
                     format!(
@@ -170,6 +175,10 @@ impl Instances {
                     raw.as_object()
                         .is_some_and(|o| o.values().all(|v| !v.is_null())),
                     "invalid or null field in {field}"
+                );
+                ensure!(
+                    raw.get("storage").is_none_or(Value::is_object),
+                    "expected storage object in {field}"
                 );
                 let mut entry: Instance =
                     serde_json::from_value(raw.clone()).ok().with_context(|| {

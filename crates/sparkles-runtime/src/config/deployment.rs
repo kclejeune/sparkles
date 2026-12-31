@@ -202,6 +202,19 @@ pub fn decode(docs: &mut Documents, insecure: bool) -> Result<Deployment> {
             );
         }
     }
+    // Serde also accepts structs as positional arrays, bypassing checks by field name.
+    if let Some(server) = docs.fields.get("server") {
+        ensure!(
+            server.is_object(),
+            "invalid deployment configuration: server must be an object"
+        );
+    }
+    if let Some(Value::Array(datasets)) = docs.fields.get("datasets") {
+        ensure!(
+            datasets.iter().all(Value::is_object),
+            "invalid deployment configuration: each dataset must be an object"
+        );
+    }
     let resolved = Instances::resolve(docs, insecure)?;
     // The runtime already decoded each entry against its own source path.
     docs.fields.remove("instances");
@@ -222,4 +235,29 @@ pub fn client(docs: &mut Documents, insecure: bool) -> Result<Instances> {
         startup: d.startup_instance,
         storage: d.storage,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn client_rejects_positional_structs() {
+        for document in [
+            json!({"version":1,"server":[]}),
+            json!({"version":1,"server":null}),
+            json!({"version":1,"server":"localhost"}),
+            json!({"version":1,"storage":["xdg"]}),
+            json!({"version":1,"instances":{"desk":{
+                "kind":"embedded","environment":"local","storage":["native"]
+            }}}),
+            json!({"version":1,"datasets":[["ds","memory",null,null,null]]}),
+        ] {
+            let mut docs =
+                Documents::read_using(&["deployment.json".into()], |_| Ok(document.clone()))
+                    .unwrap();
+            assert!(client(&mut docs, false).is_err(), "{document}");
+        }
+    }
 }
