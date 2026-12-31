@@ -10883,7 +10883,7 @@ exactly.
   `gen-NNNN/vectors/<name>.spkv` and maps it from there, also after a restart. A file
   that is damaged, or was built for another configuration or generation, is built again.
   Changing only `efSearch`, `exactThreshold` or `model` keeps the build.
-* **Memory:** Packed vectors take $4 \cdot \text{dim} + 28$ bytes per row. The graph takes about
+* **Memory.** Packed vectors take $4 \cdot \text{dim} + 28$ bytes per row. The graph takes about
   $(2M + 1) \cdot 4 + 4$ bytes per vector, 136 bytes with the default $M$, because it does not copy
   the vectors. Both count against `--vector-memory-mb`, mapped or not. A build that
   would pass the budget leaves the index `over-budget`, and searches then scan exactly
@@ -12255,7 +12255,7 @@ datatype or CRS may be an IRI, an `xsd:anyURI` literal or a plain string.
 | `distance(g1, g2, unit)` | `geof:distance` |
 | `greatCircle(lat1, lon1, lat2, lon2, unit)` | `xsd:double` in a length unit, under the dataset's distance model. The model is geodesic by default, and `haversine` gives Jena's numbers. |
 | `greatCircleGeom(g1, g2, unit)` | The same, between the closest points. Projected geometries are measured on WGS 84. |
-| `angle(x1, y1, x2, y2)`, `angleDeg` | Clockwise direction from the $y$ axis, in $[0, 2\pi)$ radians or degrees (rounded to 6 decimals, as in Jena). Sparkles follows the documented meaning; Jena is a quarter turn off south-east and north-west. |
+| `angle(x1, y1, x2, y2)`, `angleDeg` | Direction clockwise from the $y$ axis, in radians in $[0, 2\pi)$ or in degrees. Degrees are rounded to 6 decimals, as in Jena. Jena's implementation is a quarter turn off south-east and north-west of the first point. Sparkles follows the documented meaning. |
 | `azimuth(lat1, lon1, lat2, lon2)`, `azimuthDeg` | Initial great-circle bearing clockwise from north, in radians in $[0, 2\pi)$ or in degrees. |
 | `transform(g, datatype, crs)`, `transformDatatype(g, datatype)`, `transformSRS(g, crs)` | `g` in another datatype (`geo:wktLiteral`, `geo:geoJSONLiteral`, `geo:gmlLiteral`, `geo:kmlLiteral`), another CRS, or both. |
 
