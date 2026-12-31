@@ -196,6 +196,8 @@ jobs:
       # server to the saved store
       - uses: ./.github/actions/binding-tools
       - run: pnpm --dir js install --frozen-lockfile
+      - name: Select the host target for the addon and its Rust tests
+        run: echo "NODE_TARGET=$(rustc --print host-tuple)" >> "$GITHUB_ENV"
       - name: Disk space before build
         run: df -h "$GITHUB_WORKSPACE"
       - name: Build and audit GNU release addons against glibc 2.28
@@ -207,19 +209,21 @@ jobs:
         working-directory: js/engine
         shell: bash
         run: |
-          if [ "$NODE_PROFILE" = release ]; then pnpm native; else
-            pnpm exec napi build --manifest-path ../../crates/sparkles-node/Cargo.toml --platform --output-dir native
+          if [ "$NODE_PROFILE" = release ]; then
+            pnpm native --target "$NODE_TARGET"
+          else
+            pnpm exec napi build --target "$NODE_TARGET" --manifest-path ../../crates/sparkles-node/Cargo.toml --platform --output-dir native
           fi
       - name: Disk space after build
         if: ${{ always() }}
         run: df -h "$GITHUB_WORKSPACE"
       - run: pnpm --dir js build
-      # Match the dev build's debug settings to reuse its engine dependencies.
-      # Release jobs keep the normal test profile, including debug assertions.
+      # Match napi's target and profile. Linux release builds run in a separate
+      # container, so the host tests keep the test profile there.
       - name: Test the native addon's Rust library
         env:
-          TEST_PROFILE: ${{ env.NODE_PROFILE == 'dev' && 'dev' || 'test' }}
-        run: mbx test --locked --manifest-path crates/sparkles-node/Cargo.toml --target-dir target --lib --profile "$TEST_PROFILE"
+          TEST_PROFILE: ${{ runner.os == 'Linux' && env.NODE_PROFILE == 'release' && 'test' || env.NODE_PROFILE }}
+        run: mbx test --locked --manifest-path crates/sparkles-node/Cargo.toml --target-dir target --lib --profile "$TEST_PROFILE" --target "$NODE_TARGET"
       - name: Collect the mbx store to its size limit
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |

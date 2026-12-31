@@ -231,11 +231,14 @@ class BindingWorkflows(unittest.TestCase):
                 tests = [step for step in native.split("\n      - ") if "mbx test " in step]
                 self.assertEqual(len(tests), 1)
                 self.assertNotIn("if:", tests[0])
-                self.assertIn("TEST_PROFILE: ${{ env." + profile + " == 'dev' && 'dev' || 'test' }}", tests[0])
                 self.assertIn('--lib --profile "$TEST_PROFILE"', tests[0])
                 if workflow == JVM:
+                    self.assertIn("TEST_PROFILE: ${{ env.JVM_PROFILE == 'dev' && 'dev' || 'test' }}", tests[0])
                     self.assertIn("crates/sparkles-ffi/Cargo.toml --target-dir target -p sparkles-ffi", tests[0])
                     self.assertIn(":sparkles-jena:test :sparkles-jena:testUniffi :sample-java:build", tests[0])
+                else:
+                    self.assertIn("TEST_PROFILE: ${{ runner.os == 'Linux' && env.NODE_PROFILE == 'release' "
+                                  "&& 'test' || env.NODE_PROFILE }}", tests[0])
 
     def test_node_engine_and_native_ci_run_rust_unit_tests(self):
         tasks = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]
@@ -243,7 +246,12 @@ class BindingWorkflows(unittest.TestCase):
         native = NODE.split("\n  native:\n")[1].split("\n  client-server:\n")[0]
         command = "mbx test --locked --manifest-path crates/sparkles-node/Cargo.toml --target-dir target --lib"
         self.assertIn(command, tasks["node:test:engine"]["run"])
-        self.assertIn(command, native)
+        target = '--target "$NODE_TARGET"'
+        self.assertIn('echo "NODE_TARGET=$(rustc --print host-tuple)" >> "$GITHUB_ENV"', native)
+        self.assertIn('if [ "$NODE_PROFILE" = release ]; then', native)
+        self.assertIn(f"pnpm native {target}", native)
+        self.assertIn(f"pnpm exec napi build {target}", native)
+        self.assertIn(f'{command} --profile "$TEST_PROFILE" {target}', native)
 
     def test_node_cache_is_exact_and_only_main_saves_a_tested_server(self):
         job = NODE.split("\n  client-server:\n")[1].split("\n  musl:\n")[0]

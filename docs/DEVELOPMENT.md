@@ -1154,8 +1154,11 @@ file elsewhere. The job removes its own swap on exit.
   (excluding tests/benches/examples), plus the JVM compatibility matrix on PRs. The Node
   remote-client job reuses a cached `main` server binary across JavaScript and prose edits.
   On ordinary pushes and pull requests, Node and JVM Rust unit tests use the dev profile
-  to reuse the native build's dependencies. Release tags and manual runs build release
-  packages on all platforms and run Rust unit tests in the test profile.
+  to reuse the native build's dependencies. Node passes the same host target triple to
+  `napi` and the Rust tests so both use `target/<triple>/debug`. Tags and manual runs build
+  release packages on all platforms. On macOS and Windows, Node builds and tests share
+  `target/<triple>/release`. Linux builds the release addon in a separate container, so
+  its host tests use the test profile, as do JVM Rust tests on all release platforms.
 - The desktop workflow builds release bundles for Linux, Windows and macOS on every run.
   The macOS job tests the embedded runtime in the dev profile on branches and in the release
   profile on tags. Linux and Windows always test in the release profile.
