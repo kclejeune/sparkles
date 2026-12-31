@@ -166,14 +166,18 @@ jobs:
           python3 scripts/unittest-parallel.py --split test_x08_latency scripts/bench-tests
           rustc --edition 2024 --test -o "$RUNNER_TEMP/crash-harness-test" scripts/crash-harness.rs
           "$RUNNER_TEMP/crash-harness-test"
+      - name: Homebrew tap scripts and desktop release contracts
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest scripts/test_homebrew_tap.py
       - name: Crate license notices
         if: ${{ !cancelled() }}
         run: python3 scripts/third-party-licenses.py --check
-      - name: Install UI and JavaScript dependencies
+      - name: Install UI, JavaScript and website dependencies
         if: ${{ !cancelled() }}
         run: |
           pnpm --dir ui install --frozen-lockfile
           pnpm --dir js install --frozen-lockfile
+          pnpm --dir website install --frozen-lockfile
       - name: UI formatting
         if: ${{ !cancelled() }}
         run: pnpm --dir ui format:check
@@ -198,6 +202,9 @@ jobs:
       - name: UI unit tests (Vitest)
         if: ${{ !cancelled() }}
         run: pnpm --dir ui test
+      - name: Website unit tests
+        if: ${{ !cancelled() }}
+        run: pnpm -C website test
 
   clippy:
     name: Clippy (linux-amd64)
@@ -221,20 +228,22 @@ jobs:
       - name: Add swap on small runners
         env: { SWAP_GIB: "2" }
         run: &add-swap scripts/ci-swap.sh add
+      # Clippy seeds both caches even when the Rust job runs on a self-hosted runner.
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           cache-bin: false
           env-vars: &rust-cache-env CARGO CC CFLAGS CXX CMAKE RUST MBX
-          shared-key: tests-linux-amd64
-          save-if: false
+          shared-key: clippy-linux-amd64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/cache/restore@v4
+        id: mbx-store
         with:
           path: &test-store |
             ~/.cache/mbx/*
             !~/.cache/mbx/targets
             !~/.cache/mbx/incremental
-          key: mbx-store-tests-linux-amd64-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
-          restore-keys: mbx-store-tests-linux-amd64-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
+          key: mbx-store-clippy-linux-amd64-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: mbx-store-clippy-linux-amd64-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
       - uses: jdx/mr-boxington-action@v1.10.2
         with:
           backend: local
@@ -268,6 +277,14 @@ jobs:
             free -h
             exit "$status"
           }
+      - name: Collect the mbx store to its size limit
+        if: github.ref == 'refs/heads/main'
+        run: mbx gc
+      - uses: actions/cache/save@v4
+        if: github.ref == 'refs/heads/main' && steps.mbx-store.outputs.cache-hit != 'true'
+        with:
+          path: *test-store
+          key: ${{ steps.mbx-store.outputs.cache-primary-key }}
       - name: Disk space after compilation
         if: ${{ always() }}
         run: &free-disk-report scripts/ci-free-disk.sh report
@@ -632,8 +649,8 @@ jobs:
   # this job keeps the newest entry of each family and deletes the others.
   prune-caches:
     name: Prune superseded caches
-    needs: [rust, other-platforms]
-    if: ${{ always() && github.ref == 'refs/heads/main' && (needs.rust.result != 'skipped' || needs.other-platforms.result != 'skipped') }}
+    needs: [clippy, rust, other-platforms]
+    if: ${{ always() && github.ref == 'refs/heads/main' && (needs.clippy.result != 'skipped' || needs.rust.result != 'skipped' || needs.other-platforms.result != 'skipped') }}
     timeout-minutes: 5
     runs-on: ubuntu-24.04
     permissions:
@@ -648,4 +665,4 @@ jobs:
       - name: Delete superseded cache entries
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 scripts/gha-cache-prune.py mbx-store-tests- v0-rust-tests-
+        run: python3 scripts/gha-cache-prune.py mbx-store-clippy- mbx-store-tests- v0-rust-clippy- v0-rust-tests-

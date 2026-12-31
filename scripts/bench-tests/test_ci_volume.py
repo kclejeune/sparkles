@@ -27,6 +27,45 @@ NAMESPACE_ARCH_GUARD = (
 HOSTED = "runner.environment == 'github-hosted'"
 
 
+class HostedChecks(unittest.TestCase):
+
+    def setUp(self):
+        self.ci = (WORKFLOWS / "ci.yml").read_text()
+
+    def test_clippy_saves_the_cache_family_it_restores(self):
+        clippy = self.ci.split("\n  clippy:\n")[1].split("\n  rust:\n")[0]
+        self.assertNotIn("tests-linux-amd64", clippy)
+        self.assertIn("shared-key: clippy-linux-amd64\n", clippy)
+        self.assertIn("save-if: ${{ github.ref == 'refs/heads/main' }}\n", clippy)
+        restore, rest = clippy.split("actions/cache/restore@v4\n", 1)[1].split("Run Clippy\n", 1)
+        self.assertIn("id: mbx-store\n", restore)
+        prefix = re.search(r"restore-keys: (mbx-store-clippy-linux-amd64-mbx.*-)\n", restore)[1]
+        self.assertIn("key: " + prefix + "${{ github.sha }}\n", restore)
+        collect, save = rest.split("actions/cache/save@v4\n", 1)
+        self.assertIn("if: github.ref == 'refs/heads/main'\n        run: mbx gc\n", collect)
+        self.assertIn("if: github.ref == 'refs/heads/main' && steps.mbx-store.outputs.cache-hit != 'true'\n", save)
+        self.assertIn("path: *test-store\n", save)
+        self.assertIn("key: ${{ steps.mbx-store.outputs.cache-primary-key }}\n", save)
+        prune = self.ci.split("\n  prune-caches:\n")[1]
+        self.assertIn("needs.clippy.result != 'skipped'", prune)
+
+    def test_checks_runs_the_homebrew_and_website_tests(self):
+        checks = self.ci.split("\n  checks:\n")[1].split("\n  clippy:\n")[0]
+        for command in ("python3 -m unittest scripts/test_homebrew_tap.py", "pnpm -C website test"):
+            self.assertIn(f"        if: ${{{{ !cancelled() }}}}\n        run: {command}\n", checks)
+        self.assertLess(checks.index("pnpm --dir website install --frozen-lockfile"),
+                        checks.index("pnpm -C website test"))
+
+    def test_macos_desktop_tests_use_the_release_profile_on_tags_only(self):
+        desktop = (WORKFLOWS / "desktop.yml").read_text()
+        macos = desktop.split("\n  bundle-macos:\n")[1].split("\n  bundle:\n")[0]
+        self.assertIn("TEST_PROFILE: ${{ github.ref_type == 'tag' && 'release' || 'dev' }}\n", macos)
+        self.assertIn('run: mbx test --locked --profile "$TEST_PROFILE" --features tauri/custom-protocol\n', macos)
+        # Every run still builds the release bundle that it uploads.
+        self.assertIn("pnpm -C desktop build --runner mbx --ci -- --locked\n", macos)
+        self.assertNotIn("--debug", macos)
+
+
 class RunnerPolicy(unittest.TestCase):
     def test_merge_groups_fall_back_to_github_even_when_a_large_runner_is_set(self):
         ci = (WORKFLOWS / "ci.yml").read_text()

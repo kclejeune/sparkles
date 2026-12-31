@@ -87,9 +87,12 @@ jobs:
           else
             pnpm -C desktop build --runner mbx --ci -- --locked
           fi
+      # Avoid a second optimized build on macOS unless testing a tag.
       - name: Test the embedded runtime
         working-directory: desktop/src-tauri
-        run: mbx test --locked --release --features tauri/custom-protocol
+        env:
+          TEST_PROFILE: ${{ github.ref_type == 'tag' && 'release' || 'dev' }}
+        run: mbx test --locked --profile "$TEST_PROFILE" --features tauri/custom-protocol
       - name: Archive the macOS application with its executable and symlinks
         working-directory: desktop/src-tauri/target/release/bundle/macos
         run: ditto -c -k --keepParent Sparkles.app Sparkles.app.zip

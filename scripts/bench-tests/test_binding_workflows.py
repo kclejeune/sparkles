@@ -210,6 +210,33 @@ class BindingWorkflows(unittest.TestCase):
         self.assertIn("name: central-deployment-${{ github.run_attempt }}", receipt)
         self.assertIn("path: deployment.txt", receipt)
 
+    def test_native_unit_tests_reuse_dev_builds_and_cover_release_platforms(self):
+        ordinary = "github.ref_type != 'tag' && github.event_name != 'workflow_dispatch'"
+        for workflow, job, profile, platforms in (
+            (NODE, "native", "NODE_PROFILE",
+             ["linux-x64", "linux-arm64", "darwin-arm64", "win32-x64-msvc", "win32-arm64-msvc"]),
+            (JVM, "natives", "JVM_PROFILE",
+             ["linux-x86_64", "linux-aarch64", "macos-aarch64", "windows-x86_64", "windows-aarch64"]),
+        ):
+            with self.subTest(job=job):
+                self.assertIn(profile + ": ${{ " + ordinary + " && 'dev' || 'release' }}", workflow)
+                native = re.split(r"\n  [\w-]+:\n", workflow.split(f"\n  {job}:\n")[1], maxsplit=1)[0]
+                matrix = native.split("        platform: [")[1].split("    runs-on:")[0]
+                included, excluded = matrix.split("]\n        exclude:\n")
+                self.assertCountEqual(included.split(", "), platforms)
+                self.assertCountEqual(excluded.splitlines(), [
+                    "          - platform: ${{ " + ordinary + " && '" + platform + "' || 'none' }}"
+                    for platform in platforms[1:]
+                ])
+                tests = [step for step in native.split("\n      - ") if "mbx test " in step]
+                self.assertEqual(len(tests), 1)
+                self.assertNotIn("if:", tests[0])
+                self.assertIn("TEST_PROFILE: ${{ env." + profile + " == 'dev' && 'dev' || 'test' }}", tests[0])
+                self.assertIn('--lib --profile "$TEST_PROFILE"', tests[0])
+                if workflow == JVM:
+                    self.assertIn("crates/sparkles-ffi/Cargo.toml --target-dir target -p sparkles-ffi", tests[0])
+                    self.assertIn(":sparkles-jena:test :sparkles-jena:testUniffi :sample-java:build", tests[0])
+
     def test_node_engine_and_native_ci_run_rust_unit_tests(self):
         tasks = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]
         self.assertIn("node:test:engine", tasks["node:test"]["depends"])

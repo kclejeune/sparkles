@@ -936,6 +936,26 @@ class ReleasePreflight(unittest.TestCase):
                      "ui/src/app.html", "vendor/x/src/lib.rs", "docs/openapi.json", "docs/ROADMAP.md"):
             self.assertFalse(starts(name), name)
 
+    def test_only_pushes_to_main_build_one_target(self):
+        workflow = (ROOT / ".github/workflows/server-artifacts.yml").read_text()
+        jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  \S|\Z)", workflow.split("\njobs:\n")[1]))
+        condition = "github.event_name != 'push' || github.ref != 'refs/heads/main'"
+        self.assertIn("    if: &every-target ${{ " + condition + " }}\n", jobs["linux"])
+        for job in ("linux-musl-arm", "linux-musl-x64", "desktop"):
+            self.assertIn("    if: *every-target\n", jobs[job], job)
+        self.assertIn("needs.release-tag.outputs.tagged != 'true' && (" + condition + ") }}\n",
+                      jobs["windows-validation"])
+        for job in ("production-ui", "build", "installed", "images-local"):
+            self.assertNotIn("every-target", jobs[job], job)
+            self.assertNotIn(condition, jobs[job], job)
+        # Skipped builders suppress their checks and the all-target collector.
+        for job, builder in (("installed-arm", "linux"), ("images-local-arm", "linux"),
+                             ("installed-musl-arm", "linux-musl-arm"), ("installed-musl-x64", "linux-musl-x64")):
+            self.assertIn(f"    needs: {builder}\n", jobs[job], job)
+        self.assertIn("needs: [installed, installed-arm, installed-musl-x64, installed-musl-arm, desktop, "
+                      "windows-validation]\n", jobs["collect"])
+        self.assertNotIn("    if:", jobs["collect"])
+
     def test_release_refuses_version_drift_and_missing_notes(self):
         for relative in ("Cargo.toml", "deploy/helm/sparkles/Chart.yaml", "jvm/gradle.properties",
                          "crates/sparkles-ffi/Cargo.toml", "crates/sparkles-py/Cargo.toml",

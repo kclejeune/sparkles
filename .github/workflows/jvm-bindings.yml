@@ -193,10 +193,13 @@ jobs:
       - name: Disk space after build
         if: ${{ always() }}
         run: df -h "$GITHUB_WORKSPACE"
+      # Match the dev build's debug settings to reuse its engine dependencies.
+      # Release jobs keep the normal test profile, including debug assertions.
       - name: Run native and Jena contract tests
-        shell: bash
+        env:
+          TEST_PROFILE: ${{ env.JVM_PROFILE == 'dev' && 'dev' || 'test' }}
         run: |
-          mbx test --locked --manifest-path crates/sparkles-ffi/Cargo.toml --target-dir target -p sparkles-ffi --lib
+          mbx test --locked --manifest-path crates/sparkles-ffi/Cargo.toml --target-dir target -p sparkles-ffi --lib --profile "$TEST_PROFILE"
           cd jvm
           ./gradlew --no-daemon --console=plain :sparkles-jena:test :sparkles-jena:testUniffi :sample-java:build
       - name: Collect the mbx store to its size limit

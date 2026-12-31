@@ -1088,7 +1088,7 @@ The workflow in `.github/workflows/ci.yml` runs on pushes to `main`, tags matchi
 |---|---|
 | Release tag | On a push to `main`, the workflow checks whether a [server release](#releases) covers the same commit. |
 | Changes | The selector finds affected Rust checks and the trusted base for the API inventory. |
-| Checks | The job checks formatting, scripts, documentation paths, licenses, API compatibility and generated clients. It builds and tests the UI. |
+| Checks | The job checks formatting, scripts, documentation paths, licenses, API compatibility and generated clients. It builds the UI and tests the UI, website and Homebrew tap. |
 | Rust | The job runs nextest, doctests, PKCS#11 handshakes and Jena clients. |
 | Clippy | The job checks the workspace, the wasm32 formatter and each binding with and without default features. It also runs the WebAssembly tests. |
 | CI result | The job rejects missing decisions, unexpected skips, cancellations and failures. |
@@ -1153,7 +1153,12 @@ file elsewhere. The job removes its own swap on exit.
   run dev-profile Linux x86_64 checks on pushes/PRs touching each binding or its crates
   (excluding tests/benches/examples), plus the JVM compatibility matrix on PRs. The Node
   remote-client job reuses a cached `main` server binary across JavaScript and prose edits.
-  Release tags and manual runs build and test all platforms in release mode, with per-job timeouts.
+  On ordinary pushes and pull requests, Node and JVM Rust unit tests use the dev profile
+  to reuse the native build's dependencies. Release tags and manual runs build release
+  packages on all platforms and run Rust unit tests in the test profile.
+- The desktop workflow builds release bundles for Linux, Windows and macOS on every run.
+  The macOS job tests the embedded runtime in the dev profile on branches and in the release
+  profile on tags. Linux and Windows always test in the release profile.
 
 Jena 6 removed the query builder's initial-binding API. Its compatibility run skips
 that API's test, and the Jena 5 run keeps it. The remaining small-query tests run on both
@@ -1396,15 +1401,18 @@ containers receive only the candidate binary.
 Namespace runs skip both Rust cache transfers to GitHub. An empty volume
 starts a cold build. GitHub-hosted Rust CI uses `Swatinem/rust-cache` for
 the registry and dependency outputs and `actions/cache` for the Boxington
-store. Only runs on `main` save these entries. The feature matrix restores
-the Linux cache without saving. Manual platform builds use their own keys.
+store. Only runs on `main` save these entries. Clippy always runs on a hosted
+runner and saves its own caches even when the Rust job runs on a larger
+runner and saves nothing to GitHub. The feature matrix restores the
+Rust job's cache without saving. Manual platform builds use their own keys.
 
 The CI jobs use Boxington 2.5.1 in local mode with the link cache off.
 The Linux Rust job keeps a plain target directory and runs build scripts
 directly so GitHub's cache cleanup can remove workspace binaries safely.
 It disables development LTO and trims the object store to 6 GiB on
-successful runs on `main`. Each workflow's pruning job uses
-`scripts/gha-cache-prune.py` to keep the newest GitHub entry in each family.
+successful runs on `main`. The Clippy job has the same limit. Each
+workflow's pruning job uses `scripts/gha-cache-prune.py` to keep the newest
+GitHub entry in each family.
 
 On GitHub, JVM and Node development builds cache binding dependencies
 and Boxington objects by platform and profile. Linux wheels cache the
@@ -1548,10 +1556,14 @@ musl. Hosted publication and installation evidence remains outstanding.
 changes (engine, UI, and lockfile changes wait for the daily run; new `main` pushes
 cancel superseded candidates while tag and manual runs isolate concurrency).
 
-- **Parallel matrix:** one manylinux x86_64 job builds the UI and formatter Wasm once and
-  verifies a clean checkout. Six native builders then run in parallel (GNU and static
-  musl on x86_64 and arm64 Linux, Apple Silicon macOS, Windows x64), packaging the shared
-  UI, generated docs, and split debug symbols while verifying asset digests.
+Pushes to `main` build only the x86_64 GNU Linux archive and run its install and container
+checks. Pull requests, daily runs, release tags and manual runs build every target, validate
+Windows and collect the distributions.
+
+- A manylinux x86_64 job builds the UI and formatter Wasm once and verifies a clean checkout.
+  A full run uses six parallel builders for GNU and static musl on x86_64 and arm64 Linux,
+  Apple Silicon macOS and Windows x64. They verify asset digests and package the shared UI,
+  generated docs and split debug symbols.
 - **Validation and collection:** Linux install and container checks start as each archive
   finishes (exercising SELECT, ASK, persistent reopen, health checks, OCR PDF ingestion,
   and both Debian 13 and Debian 12 bases; only Debian 13 images upload), while Windows

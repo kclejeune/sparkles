@@ -14,10 +14,11 @@ on:
         default: true
   push:
     branches: [main]
-    # Only the files that decide how the server is packaged. Six targets take about 13
-    # runner-hours, so engine, UI and dependency changes wait for the daily run, and a
-    # release tag always builds every target. docs/openapi.json is left out because it
-    # changes with the engine, and sparkles-openapi's spec_parity test checks it in ci.yml.
+    # Only the files that decide how the server is packaged. Engine, UI and dependency
+    # changes wait for the daily run. Pushes to main build only the x86_64 GNU Linux
+    # target. Pull requests, daily runs, release tags and manual runs build all six.
+    # docs/openapi.json is left out because it changes with the engine, and
+    # sparkles-openapi's spec_parity test checks it in ci.yml.
     paths: &paths
       - 'scripts/ci-rust-volume.sh'
       - '.github/actions/linux-release/**'
@@ -231,9 +232,11 @@ jobs:
           path: .artifacts/server-candidate/*
           if-no-files-found: error
 
-  # Give each installed check and image build a single producer to wait for.
+  # Give each installed check and image build a single producer to wait for. The jobs that
+  # wait for a skipped producer are skipped with it, and collect needs every target.
   linux:
     needs: production-ui
+    if: &every-target ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
     strategy:
       fail-fast: false
       matrix:
@@ -272,6 +275,7 @@ jobs:
 
   linux-musl-arm:
     needs: production-ui
+    if: *every-target
     strategy:
       fail-fast: false
       matrix:
@@ -284,6 +288,7 @@ jobs:
 
   linux-musl-x64:
     needs: production-ui
+    if: *every-target
     strategy:
       fail-fast: false
       matrix:
@@ -365,6 +370,7 @@ jobs:
 
   desktop:
     needs: production-ui
+    if: *every-target
     strategy:
       fail-fast: false
       matrix:
@@ -437,7 +443,7 @@ jobs:
   windows-validation:
     runs-on: *windows-runner
     needs: release-tag
-    if: ${{ !cancelled() && needs.release-tag.outputs.tagged != 'true' }}
+    if: ${{ !cancelled() && needs.release-tag.outputs.tagged != 'true' && (github.event_name != 'push' || github.ref != 'refs/heads/main') }}
     timeout-minutes: 180
     env:
       CARGO_INCREMENTAL: '0'

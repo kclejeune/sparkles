@@ -214,8 +214,12 @@ jobs:
         if: ${{ always() }}
         run: df -h "$GITHUB_WORKSPACE"
       - run: pnpm --dir js build
+      # Match the dev build's debug settings to reuse its engine dependencies.
+      # Release jobs keep the normal test profile, including debug assertions.
       - name: Test the native addon's Rust library
-        run: mbx test --locked --manifest-path crates/sparkles-node/Cargo.toml --target-dir target --lib
+        env:
+          TEST_PROFILE: ${{ env.NODE_PROFILE == 'dev' && 'dev' || 'test' }}
+        run: mbx test --locked --manifest-path crates/sparkles-node/Cargo.toml --target-dir target --lib --profile "$TEST_PROFILE"
       - name: Collect the mbx store to its size limit
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |
