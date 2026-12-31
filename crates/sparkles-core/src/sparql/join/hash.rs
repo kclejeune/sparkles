@@ -16,7 +16,7 @@
 //! every probe row, which is the UNDEF-compatible nested loop for the keys the hash
 //! cannot take.
 use crate::error::{Error, Result};
-use crate::id::Id;
+use crate::id::{Id, Tag};
 use crate::sparql::charged::IdMap;
 use crate::sparql::charged::{Account, Charged, IdBuildHasher};
 use crate::sparql::ctx::{Ctx, RetainedCharge};
@@ -497,31 +497,68 @@ fn tuple_hash(ids: impl Iterator<Item = Id>) -> u64 {
     h.finish()
 }
 
-/// The build rows of a keyed join by the value of its equality's build variable. Each
-/// value has a candidate key ([`crate::sparql::eqkey`]): a probe value meets the build
-/// rows with the same key, a loose value meets every loose build value, and an unbound
-/// value meets none, since `=` then raises an error. The condition is tested on every
-/// candidate.
+/// Rows indexed by the FILTER equality between two disjoint inputs.
 pub(crate) struct EqualityIndex {
-    /// The build rows by key, of which a probe reads only the rows of its own key.
-    by_key: HashIndex,
-    fallback: FallbackRows,
+    rows: EqualityRows,
+    /// A DISTINCT above the join observes only the probe side.
+    witness: bool,
     _charge: Option<RetainedCharge>,
 }
 
-/// Value equality compares loose probes with loose build rows. A
-/// lexical probe outside the admitted domain must see the whole build.
-enum FallbackRows {
-    Loose(Vec<u32>),
-    All(usize),
+enum EqualityRows {
+    /// One row per stored term, only for a semi-join decided by term identity.
+    Membership(IdMap<Id, u32>),
+    /// Candidate keys and the loose rows that require value comparison.
+    Value(HashIndex, Vec<u32>),
+    /// A lexical probe outside the admitted domain must see the whole build.
+    Lexical(HashIndex, usize),
 }
 
 impl EqualityIndex {
-    /// Index `build` on the values of its column `column`, which probe column `probe` is
-    /// compared with.
-    pub(crate) fn new(ctx: &Ctx, build: &Table, column: usize, probe: usize) -> Result<Self> {
+    /// A bare equality can use membership if every bound build term is its own
+    /// exact key. Only classify a repeated term once. A hash of a language
+    /// string lives in the local space and never certifies term identity.
+    fn membership(ctx: &Ctx, values: &[Id]) -> Result<Option<Self>> {
+        use sparkles_budget::sizes::{table_bytes_for, table_capacity};
+        let bytes = table_bytes_for::<(Id, u32)>(table_capacity(values.len()));
+        let charge = ctx.retained_charge(bytes as u64)?;
+        let mut rows = IdMap::with_capacity_and_hasher(values.len(), IdBuildHasher::default());
+        for (row, &value) in values.iter().enumerate() {
+            if row.is_multiple_of(1024) {
+                ctx.check()?;
+            }
+            if !value.is_undef()
+                && let std::collections::hash_map::Entry::Vacant(slot) = rows.entry(value)
+            {
+                if value.tag() == Tag::Local || eq_key(ctx, value)? != EqKey::Key(value) {
+                    return Ok(None);
+                }
+                slot.insert(row as u32);
+            }
+        }
+        Ok(Some(Self {
+            rows: EqualityRows::Membership(rows),
+            witness: true,
+            _charge: charge,
+        }))
+    }
+
+    /// Supply the condition only when a single accepted witness suffices.
+    pub(crate) fn new(
+        ctx: &Ctx,
+        build: &Table,
+        column: usize,
+        probe: usize,
+        witness: Option<&Expr>,
+    ) -> Result<Self> {
         let values = &build.cols[column];
         crate::sparql::table::row_end(values.len())?;
+        if let Some(Expr::Eq(a, b)) = witness
+            && matches!((&**a, &**b), (Expr::Var(_), Expr::Var(_)))
+            && let Some(index) = Self::membership(ctx, values)?
+        {
+            return Ok(index);
+        }
         // The key of each row, unbound for a loose or unbound value, and the loose rows.
         let mut charge = ctx.retained_charge(values.len() as u64 * 12 + 1024)?;
         let mut keys = Vec::with_capacity(values.len());
@@ -559,8 +596,8 @@ impl EqualityIndex {
             charge.resize(loose.capacity() as u64 * 4 + 1024)?;
         }
         Ok(Self {
-            by_key,
-            fallback: FallbackRows::Loose(loose),
+            rows: EqualityRows::Value(by_key, loose),
+            witness: witness.is_some(),
             _charge: charge,
         })
     }
@@ -596,8 +633,8 @@ impl EqualityIndex {
             keys.push(key);
         }
         Ok(Some(Self {
-            fallback: FallbackRows::All(build.len),
-            by_key: HashIndex::from_bound(ctx, &keys, probe)?,
+            rows: EqualityRows::Lexical(HashIndex::from_bound(ctx, &keys, probe)?, build.len),
+            witness: false,
             _charge: None,
         }))
     }
@@ -605,29 +642,32 @@ impl EqualityIndex {
     /// The build rows that probe value `value` may equal.
     #[inline]
     fn candidates<'a>(&'a self, ctx: &Ctx, value: Id) -> Result<Candidates<'a>> {
-        Ok(match &self.fallback {
-            FallbackRows::All(rows) => match Self::lexical_key(ctx, value)? {
-                Some(k) => Candidates::Keyed(self.by_key.keyed(k), &[]),
+        Ok(match &self.rows {
+            EqualityRows::Membership(rows) => {
+                Candidates::Keyed(rows.get(&value).map_or(&[], std::slice::from_ref), &[])
+            }
+            EqualityRows::Lexical(by_key, rows) => match Self::lexical_key(ctx, value)? {
+                Some(k) => Candidates::Keyed(by_key.keyed(k), &[]),
                 None => Candidates::All(*rows),
             },
-            FallbackRows::Loose(rows) => match eq_key(ctx, value)? {
+            EqualityRows::Value(by_key, rows) => match eq_key(ctx, value)? {
                 EqKey::Unbound => Candidates::Keyed(&[], &[]),
-                EqKey::Key(k) => Candidates::Keyed(self.by_key.keyed(k), &[]),
+                EqKey::Key(k) => Candidates::Keyed(by_key.keyed(k), &[]),
                 EqKey::Loose => Candidates::Keyed(&[], rows),
             },
         })
     }
 
     pub(crate) fn is_lexical(&self) -> bool {
-        matches!(self.fallback, FallbackRows::All(_))
+        matches!(self.rows, EqualityRows::Lexical(..))
     }
 
     /// The build rows whose value is loose.
     #[cfg(test)]
     pub(crate) fn loose(&self) -> &[u32] {
-        match &self.fallback {
-            FallbackRows::Loose(rows) => rows,
-            FallbackRows::All(_) => &[],
+        match &self.rows {
+            EqualityRows::Value(_, rows) => rows,
+            _ => &[],
         }
     }
 
@@ -948,6 +988,32 @@ impl Join<'_> {
         warmup: Option<&mut Warmup>,
     ) -> Result<usize> {
         self.check_addresses(at)?;
+        let witness = self.equality.is_some_and(|(_, index)| index.witness);
+        if let Some((
+            column,
+            EqualityIndex {
+                rows: EqualityRows::Membership(rows),
+                ..
+            },
+        )) = self.equality
+        {
+            // Neither a candidate table nor a mask is needed. Each lookup
+            // decides this probe, including misses and unbound values.
+            debug_assert!(self.shared.is_empty() && self.mode == Mode::Inner);
+            let before = lp.len();
+            let end = at.end.min(at.row.saturating_add(room));
+            for row in at.row..end {
+                if row.is_multiple_of(1024) {
+                    ctx.check()?;
+                }
+                if let Some(&other) = rows.get(&self.probe.cols[column][row]) {
+                    lp.push(row as u32);
+                    rp.push(other);
+                }
+            }
+            at.row = end;
+            return Ok(lp.len() - before);
+        }
         let checks = self.checks();
         let max_rows = (at.end - at.row).min(room);
         let max_pairs = (at.end - at.row).saturating_mul(self.build.len).min(room);
@@ -1036,6 +1102,9 @@ impl Join<'_> {
                     matched = true;
                     lp.push(row);
                     rp.push(cr[k as usize]);
+                    if witness {
+                        break;
+                    }
                 }
             }
             if complete {
@@ -1044,6 +1113,8 @@ impl Join<'_> {
                     rp.push(NO_ROW);
                 }
                 at.matched = false;
+            } else if matched && witness {
+                at.advance();
             } else {
                 // The row continues in the next chunk.
                 at.matched = matched;
@@ -1307,6 +1378,77 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn identity_indexes_hold_only_stored_terms_that_equal_themselves() {
+        use oxrdf::{Literal, NamedNode, Term};
+        let store = Store::in_memory(StoreOptions::default());
+        let terms = [
+            Term::from(Literal::new_simple_literal("a")),
+            Literal::new_language_tagged_literal("a", "en")
+                .unwrap()
+                .into(),
+            Literal::new_typed_literal("a", NamedNode::new("urn:t").unwrap()).into(),
+            NamedNode::new("urn:a").unwrap().into(),
+        ];
+        let data = terms.iter().map(|t| format!("<urn:s> <urn:p> {t} .\n"));
+        store
+            .load(&[crate::io::Source::from_bytes(
+                data.collect::<String>().into_bytes(),
+                oxrdfio::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let ctx = Ctx::new(store.snapshot());
+        let [plain, tagged, other, iri] =
+            terms.map(|t| ctx.snap.lookup_term(&t).expect("a stored term"));
+        let one = Id::from_i64(1).unwrap();
+        let equality = Expr::Eq(Box::new(Expr::Var(0)), Box::new(Expr::Var(1)));
+        let both = Expr::And(Box::new(equality.clone()), Box::new(equality.clone()));
+        for (values, identity) in [
+            (vec![plain, iri, Id::UNDEF, other, plain], true),
+            (vec![plain, tagged], false),
+            (vec![plain, one], false),
+            (
+                vec![
+                    plain,
+                    ctx.intern_value(&crate::sparql::value::Value::Str("local".into())),
+                ],
+                false,
+            ),
+        ] {
+            let build = Table {
+                vars: vec![1],
+                len: values.len(),
+                cols: vec![values.clone()],
+                sorted: Vec::new(),
+            };
+            let index = EqualityIndex::new(&ctx, &build, 0, 0, Some(&equality)).unwrap();
+            assert_eq!(
+                matches!(index.rows, EqualityRows::Membership(_)),
+                identity,
+                "{values:?}"
+            );
+            let residual = EqualityIndex::new(&ctx, &build, 0, 0, Some(&both)).unwrap();
+            assert!(!matches!(residual.rows, EqualityRows::Membership(_)));
+            let found = |v| {
+                let c = index.candidates(&ctx, v).unwrap();
+                (0..c.len()).map(|k| c.get(k)).collect::<Vec<_>>()
+            };
+            assert!(found(Id::UNDEF).is_empty());
+            for (row, &v) in values.iter().enumerate().filter(|(_, v)| !v.is_undef()) {
+                if identity {
+                    assert_eq!(
+                        found(v),
+                        [values.iter().position(|&x| x == v).unwrap() as u32]
+                    );
+                } else {
+                    assert!(found(v).contains(&(row as u32)), "{v:?}");
+                }
+            }
+            assert_eq!(found(one).is_empty(), !values.contains(&one));
+        }
+    }
+
+    #[test]
     fn bound_index_groups_build_rows_in_order() {
         let store = Store::in_memory(StoreOptions::default());
         let ctx = Ctx::new(store.snapshot());
@@ -1349,7 +1491,7 @@ mod tests {
             }
             // Building the index also checks that every temporary allocation
             // fits its charge before the temporary keys have been dropped.
-            let index = EqualityIndex::new(&ctx, &build, 0, 0).unwrap();
+            let index = EqualityIndex::new(&ctx, &build, 0, 0, None).unwrap();
             assert_eq!(index.loose().len(), len);
             assert_eq!(index.charge().unwrap().bytes(), len as u64 * 4 + 1024);
         }

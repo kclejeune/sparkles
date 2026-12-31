@@ -1195,6 +1195,35 @@ impl LiteralReader {
         }))
     }
 
+    /// Consume a fresh per-literal search without interning its BM25
+    /// scores or assembling rows for the two hidden hybrid outputs.
+    pub(crate) fn visit_ranked(
+        mut self,
+        ctx: &Ctx,
+        mut visit: impl FnMut(Id, Id, Score),
+    ) -> Result<()> {
+        debug_assert_eq!(self.at, 0);
+        let out = Outputs::new(
+            &self.spec,
+            &self.vars,
+            &self.resolved,
+            &self.sh.ids,
+            ctx.snap.mask.is_some(),
+        );
+        for page in self.hits.chunks(PAGE) {
+            ctx.check()?;
+            let terms = out.terms(ctx, &self.resolved, page)?;
+            for (i, &(score, _)) in page.iter().enumerate() {
+                if let Some([s, _, _, g]) =
+                    out.visible_terms(ctx, &self.resolved, &terms, i, &mut self.st)?
+                {
+                    visit(s, g, score);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Maximum transient room for the next page, including the hash column.
     pub(crate) fn decode_bytes(&self) -> usize {
         self.remaining().min(PAGE) * (4 * size_of::<Id>() + size_of::<u64>() + DECODE_SCRATCH)
@@ -1677,6 +1706,47 @@ impl<'a> Outputs<'a> {
         hit_terms(ctx, resolved, self.ids, hits, self.need)
     }
 
+    /// Resolve visibility and merged-graph deduplication before either a
+    /// property-function row or a hybrid ranking consumes the hit.
+    fn visible_terms(
+        &self,
+        ctx: &Ctx,
+        resolved: &Resolved,
+        terms: &HitTerms,
+        i: usize,
+        st: &mut RowState,
+    ) -> Result<Option<[Id; 4]>> {
+        let snap = &ctx.snap;
+        let need = self.need;
+        let (s, p, o, g) = (terms.s[i], terms.p[i], terms.o[i], terms.g[i]);
+        let hash = if need.hash { terms.hash[i] } else { 0 };
+        // a document the searcher may hold for a quad this snapshot does not have
+        // (whose terms it may not have either)
+        let uncertain = need.hash && resolved.uncertain.contains(&hash);
+        let missing = (need.s && s == Id::UNDEF)
+            || (need.p && p == Id::UNDEF)
+            || (need.o && o == Id::UNDEF)
+            || (need.g && g == Id::UNDEF);
+        if missing {
+            st.stale_hits += usize::from(!uncertain);
+            return Ok(None);
+        }
+        if uncertain && !snap.contains(&[s, p, o, g])? {
+            return Ok(None);
+        }
+        if snap
+            .mask
+            .as_ref()
+            .is_some_and(|m| m.hides(&[s.0, p.0, o.0, g.0]))
+        {
+            return Ok(None);
+        }
+        if st.seen.as_mut().is_some_and(|seen| !seen.insert([s, p, o])) {
+            return Ok(None);
+        }
+        Ok(Some([s, p, o, g]))
+    }
+
     /// Append the output rows of `hits[from..]` (best first) to `t`, at most `want` of
     /// them, and return the position of the first hit not read. `terms` are the terms of
     /// `hits`, and `st` carries what a row depends on from the hits before `from`.
@@ -1692,8 +1762,6 @@ impl<'a> Outputs<'a> {
         t: &mut Table,
         st: &mut RowState,
     ) -> Result<usize> {
-        let snap = &ctx.snap;
-        let need = self.need;
         // a score interns to the same id at every call
         let mut last_score = None;
         let mut row = vec![Id::UNDEF; self.vars.len()];
@@ -1707,33 +1775,9 @@ impl<'a> Outputs<'a> {
                 break;
             }
             let score = hits[i].0;
-            let (s, p, o, g) = (terms.s[i], terms.p[i], terms.o[i], terms.g[i]);
-            let hash = if need.hash { terms.hash[i] } else { 0 };
+            let terms = self.visible_terms(ctx, resolved, terms, i, st)?;
             i += 1;
-            // a document the searcher may hold for a quad this snapshot does not have
-            // (whose terms it may not have either)
-            let uncertain = need.hash && resolved.uncertain.contains(&hash);
-            let missing = (need.s && s == Id::UNDEF)
-                || (need.p && p == Id::UNDEF)
-                || (need.o && o == Id::UNDEF)
-                || (need.g && g == Id::UNDEF);
-            if missing {
-                st.stale_hits += usize::from(!uncertain);
-                continue;
-            }
-            if uncertain && !snap.contains(&[s, p, o, g])? {
-                continue;
-            }
-            if snap
-                .mask
-                .as_ref()
-                .is_some_and(|m| m.hides(&[s.0, p.0, o.0, g.0]))
-            {
-                continue;
-            }
-            if st.seen.as_mut().is_some_and(|seen| !seen.insert([s, p, o])) {
-                continue;
-            }
+            let Some([s, p, o, g]) = terms else { continue };
             row.fill(Id::UNDEF);
             if let Some(c) = self.cs {
                 row[c] = s;

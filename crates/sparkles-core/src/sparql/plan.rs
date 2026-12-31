@@ -588,12 +588,16 @@ pub enum Kind {
     /// [`Kind::KeyedLeftJoin`], and `expr`, the conjunction of the FILTERs that need both
     /// sides, is tested on them, so the result is the filtered product's. With `ripple`,
     /// set for an ASK that a cursor answers, both inputs are read alternately so that the
-    /// first matching pair ends the query early (see `cursor::ripple`).
+    /// first matching pair ends the query early (see `cursor::ripple`). With `witness`,
+    /// set below a DISTINCT that reads no variable of child 1, one accepted row of child 1
+    /// is enough for each row of child 0. An operator may still give more of them, since
+    /// the DISTINCT above removes the repeats.
     KeyedJoin {
         expr: Expr,
         left: VarId,
         right: VarId,
         ripple: bool,
+        witness: bool,
     },
     /// An OPTIONAL whose sides share no variable and whose condition has inequality
     /// conjuncts over certainly-bound variables of each side.
@@ -960,6 +964,7 @@ impl Node {
             Kind::LeftJoin { .. } | Kind::KeyedLeftJoin { .. } | Kind::RangeLeftJoin { .. } => {
                 "OptionalJoin"
             }
+            Kind::KeyedJoin { witness: true, .. } => "KeyedSemiJoin",
             Kind::KeyedJoin { .. } => "KeyedJoin",
             Kind::RangeJoin { .. } => "RangeJoin",
             Kind::Minus { .. } => "Minus",
@@ -8678,6 +8683,7 @@ fn keyed_inner_join(l: Node, r: Node, expr: Expr, (a, b): (VarId, VarId), ctx: &
             left: a,
             right: b,
             ripple: false,
+            witness: false,
         },
         vars,
         certain,
@@ -10822,9 +10828,60 @@ fn sorted_union_distinct_eligible(distinct: &Node) -> bool {
     })
 }
 
+/// A DISTINCT that reads only one input of a keyed join needs just one
+/// accepted match on the other. Keep every variable read by the condition,
+/// including those needed to reject a candidate before a later match.
+fn push_distinct_keyed_join(ctx: &Ctx, node: &mut Node, live: &FxHashSet<VarId>) {
+    let Kind::KeyedJoin { expr, .. } = &node.kind else {
+        return;
+    };
+    if expr.has_exists()
+        || super::exprcache::observable(ctx, expr).is_some()
+        || !super::cache::deterministic(expr)
+        || node
+            .children
+            .iter()
+            .any(|n| super::join::inequality::node_observable(ctx, n))
+    {
+        return;
+    }
+    let mut read = Vec::new();
+    expr.vars(&mut read);
+    // The inputs share no variable, so each variable belongs to one of them.
+    let live_in = |n: &Node| n.vars.iter().any(|v| live.contains(v));
+    let live_sides = [&node.children[0], &node.children[1]].map(live_in);
+    if live_sides == [true, true] {
+        return;
+    }
+    if live_sides == [false, true] {
+        node.children.swap(0, 1);
+        let Kind::KeyedJoin { left, right, .. } = &mut node.kind else {
+            unreachable!("a keyed join");
+        };
+        std::mem::swap(left, right);
+    }
+    for child in &mut node.children {
+        let next: FxHashSet<VarId> = child
+            .vars
+            .iter()
+            .copied()
+            .filter(|v| read.contains(v) || live.contains(v))
+            .collect();
+        push_distinct_half_join(ctx, child, &next);
+    }
+    let (l, r) = (&node.children[0], &node.children[1]);
+    node.vars = l.vars.iter().chain(&r.vars).copied().collect();
+    node.certain = l.certain.iter().chain(&r.certain).copied().collect();
+    node.est = node.est.min(l.est);
+    if let Kind::KeyedJoin { witness, .. } = &mut node.kind {
+        *witness = true;
+    }
+}
+
 /// Narrow top-down variable liveness under `DISTINCT`: lower any binary `Join(L, R)`
 /// whose right child contributes zero live variables (and has no observable side effects)
 /// into `HalfJoin { anti: false }(L, R)` so right-side duplicates never multiply left rows.
+/// A [`Kind::KeyedJoin`] keeps its condition ([`push_distinct_keyed_join`]).
 pub(super) fn push_distinct_half_join(ctx: &Ctx, node: &mut Node, live: &FxHashSet<VarId>) {
     match &node.kind {
         Kind::Project(vars) if node.children.len() == 1 => {
@@ -10951,6 +11008,9 @@ pub(super) fn push_distinct_half_join(ctx: &Ctx, node: &mut Node, live: &FxHashS
             node.vars = node.children[0].vars.clone();
             node.certain = node.children[0].certain.clone();
             node.sorted = node.children[0].sorted.clone();
+        }
+        Kind::KeyedJoin { .. } if node.children.len() == 2 => {
+            push_distinct_keyed_join(ctx, node, live);
         }
         Kind::Join { .. } if node.children.len() == 2 => {
             let live_sorted: Vec<VarId> = node

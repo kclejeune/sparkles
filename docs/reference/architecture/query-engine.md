@@ -110,6 +110,12 @@ estimation applies QLever's 0.7 factor.
     rows narrowed to 7.4M pairs).
   - `keyed_join` links FILTER-equality groups and alternates inputs from 64 rows on large
     `ASK`; eager `ASK` over pure `UNION` orders branches by work-to-first-answer.
+  - `KeyedSemiJoin` handles deterministic equality joins below a `DISTINCT` that
+    reads only one input, as in SP²Bench `q5a`. It streams that input and keeps the
+    first accepted match for each row. For a single equality on stored terms whose
+    values compare by term identity, the index holds one row number per distinct
+    term. Other comparisons use the full SPARQL condition on candidate pairs.
+    The outer `DISTINCT` still removes repeats from the streamed input.
   - `anti_join`, `keyset_filter`, and `keyset_half_count` build compact key-only sets for
     single-variable `MINUS`, semi-joins, and anti-joins, counting `COUNT(*)` half-joins
     without materializing rows (10.5M `exists-join`: 128M / 122M instructions to ~82M).

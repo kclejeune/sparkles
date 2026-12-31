@@ -433,3 +433,203 @@ fn queries_bound_by_the_group() {
     }
     assert!(has(&plan, "[2 fusions]"), "{plan:#?}");
 }
+
+/// Rows of the group that repeat a pair of query values add no hits to its rankings. Each
+/// of them still joins with the pair's fused rows.
+#[test]
+fn repeated_bindings_keep_ranks_ties_and_multiplicities() {
+    let s = store(Some(TextConfig::default()));
+    let vector = "\"[0.8,0.6]\"^^spk:vector";
+    let select = "SELECT ?s ?score ?tr ?vr";
+    let exact = |q: &str| {
+        let r = query(s.snapshot(), &format!("{P}{q}"), &QueryOptions::default()).unwrap();
+        sorted(
+            r.rows()
+                .unwrap()
+                .iter()
+                .map(|row| format!("{:?}", row.values()))
+                .collect(),
+        )
+    };
+    for (values, call) in [
+        // a variable vector, and a variable text query with it
+        (
+            format!("VALUES ?q {{ {vector} }}"),
+            "((\"brown\") (ex:emb ?q 4) 5)",
+        ),
+        (
+            format!("VALUES (?t ?q) {{ (\"brown\" {vector}) }}"),
+            "((?t) (ex:emb ?q 4) 5 \"weights:1,0.5\")",
+        ),
+        (
+            "VALUES ?q { ex:d }".into(),
+            "((\"fox\") (ex:emb ?q \"metric:euclidean\") 5)",
+        ),
+        // candidates that repeat, and one that is in neither ranking
+        (
+            "VALUES ?s { ex:b ex:a ex:b ex:d ex:zzz ex:a }".into(),
+            "((\"brown\") (ex:emb \"[0,1]\"^^spk:vector 3 \"candidates:join\") 5)",
+        ),
+        // an unbound candidate joins every hit and adds no candidate
+        (
+            "VALUES ?s { ex:b UNDEF ex:d UNDEF }".into(),
+            "((\"brown\") (ex:emb \"[0,1]\"^^spk:vector 3 \"candidates:join\") 5)",
+        ),
+        (
+            format!(
+                "VALUES (?s ?q) {{ (ex:b {vector}) (ex:a {vector}) (ex:b ex:d) (UNDEF ex:d) }}"
+            ),
+            "((\"brown\") (ex:emb ?q 3 \"candidates:join\") 5)",
+        ),
+    ] {
+        let search = format!("(?s ?score ?tr ?vr) spk:hybridSearch {call}");
+        let once = exact(&format!("{select} {{ {values} {search} }}"));
+        assert!(!once.is_empty(), "{call}");
+        for copies in [2, 40] {
+            let n = (0..copies).map(|i| i.to_string()).collect::<Vec<_>>();
+            let text = format!(
+                "{select} {{ {values} VALUES ?n {{ {} }} {search} }}",
+                n.join(" ")
+            );
+            let expected = once
+                .iter()
+                .flat_map(|row| std::iter::repeat_n(row.clone(), copies))
+                .collect::<Vec<_>>();
+            assert_eq!(exact(&text), expected, "{copies} copies: {call}");
+            let mut cursor = sparkles_core::sparql::select_cursor(
+                s.snapshot(),
+                &format!("{P}{text}"),
+                &QueryOptions::default(),
+                &sparkles_core::sparql::CursorOptions {
+                    batch_rows: 7,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut actual = Vec::new();
+            while let Some(batch) = cursor.next_batch().unwrap() {
+                actual.extend(
+                    (0..batch.len()).map(|i| format!("{:?}", batch.row(i).unwrap().values())),
+                );
+            }
+            assert_eq!(sorted(actual), expected, "cursor: {text}");
+        }
+    }
+    // tied vector scores share a rank whatever order the candidates are given in
+    let tied = |order: &str| {
+        rows(
+            &s,
+            &format!(
+                "SELECT ?s ?vr {{ VALUES ?s {{ {order} }} (?s ?score ?tr ?vr) spk:hybridSearch \
+                 ((\"zzz\") (ex:emb \"[1,1]\"^^spk:vector 4 \"candidates:join\") 5) }} ORDER BY ?s"
+            ),
+        )
+    };
+    assert_eq!(tied("ex:a ex:b ex:c ex:d"), ["a 3", "b 1", "c 3", "d 1"]);
+    assert_eq!(
+        tied("ex:d ex:c ex:b ex:a ex:c"),
+        ["a 3", "b 1", "c 3", "c 3", "d 1"]
+    );
+}
+
+/// Pairs of query values that repeat a text or a vector give each pair its own fusion,
+/// with the rankings reused (no budget) and searched again (a memory budget).
+#[test]
+fn repeated_query_values_across_pairs_match_single_calls() {
+    let s = store(Some(TextConfig::default()));
+    let texts = ["brown", "fox", "red"];
+    let vectors = ["[1,0]", "[0,1]", "[0.8,0.6]"];
+    let mut pairs = Vec::new();
+    let mut expected = Vec::new();
+    for (i, t) in texts.iter().enumerate() {
+        for v in vectors.iter().skip(i % 2) {
+            pairs.push(format!("(\"{t}\" \"{v}\"^^spk:vector)"));
+            let one = rows(
+                &s,
+                &format!(
+                    "SELECT ?s ?score ?tr ?vr {{ (?s ?score ?tr ?vr) spk:hybridSearch \
+                     ((\"{t}\") (ex:emb \"{v}\"^^spk:vector 3) 4) }}"
+                ),
+            );
+            expected.extend(one.into_iter().map(|row| format!("{t} {v} {row}")));
+        }
+    }
+    let text = format!(
+        "{P}SELECT (CONCAT(?t, \" \", STR(?q)) AS ?pair) ?s ?score ?tr ?vr {{ \
+         VALUES (?t ?q) {{ {} }} (?s ?score ?tr ?vr) spk:hybridSearch ((?t) (ex:emb ?q 3) 4) }}",
+        pairs.join(" ")
+    );
+    let expected = sorted(expected);
+    assert_eq!(sorted(rows(&s, text.strip_prefix(P).unwrap())), expected);
+    let limited = query(
+        s.snapshot(),
+        &text,
+        &QueryOptions {
+            max_memory_bytes: Some(4 << 20),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let unlimited = query(s.snapshot(), &text, &QueryOptions::default()).unwrap();
+    let exact = |result: &sparkles_core::sparql::QueryResult| {
+        sorted(
+            result
+                .rows()
+                .unwrap()
+                .iter()
+                .map(|row| format!("{:?}", row.values()))
+                .collect(),
+        )
+    };
+    assert_eq!(exact(&limited), exact(&unlimited));
+}
+
+/// The intermediate vector hits do not grow with the rows that repeat a query value, so
+/// they stay within a row budget that holds the answer.
+#[test]
+fn repeated_bindings_do_not_multiply_the_vector_hits() {
+    let s = Store::in_memory(StoreOptions::default());
+    let mut data = String::from("@prefix spk: <urn:x-sparkles:> .\n");
+    for i in 0..100 {
+        data += &format!(
+            "<urn:s{i}> <http://www.w3.org/2000/01/rdf-schema#label> \"fox\" ; <http://example.org/emb> \"[1, {i}]\"^^spk:vector .\n"
+        );
+    }
+    s.load(&[Source::from_bytes(data.into_bytes(), RdfFormat::TriG, None)])
+        .unwrap();
+    s.enable_text(TextConfig::default()).unwrap();
+    let n = (0..100)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let text = format!(
+        "{P}SELECT ?n ?s {{ VALUES ?q {{ \"[1,0]\"^^spk:vector }} VALUES ?n {{ {n} }} \
+         (?s ?score) spk:hybridSearch ((\"fox\") (ex:emb ?q 100) 2) }}"
+    );
+    let r = query(
+        s.snapshot(),
+        &text,
+        &QueryOptions {
+            max_rows: Some(1_000),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.len(), 200);
+    fn hits(p: &sparkles_core::sparql::PlanInfo) -> Option<u64> {
+        p.counters
+            .as_ref()
+            .and_then(|c| c.get("vectorHits"))
+            .and_then(|v| v.as_u64())
+            .or_else(|| p.children.iter().find_map(hits))
+    }
+    assert_eq!(hits(r.plan()), Some(100));
+    for query_text in [
+        text.replace("ex:emb", "ex:unknown"),
+        text.replace("\"[1,0]\"^^spk:vector", "ex:unknown"),
+    ] {
+        let r = query(s.snapshot(), &query_text, &QueryOptions::default()).unwrap();
+        assert_eq!(r.len(), 200);
+        assert_eq!(hits(r.plan()), Some(0), "{query_text}");
+    }
+}

@@ -2170,6 +2170,7 @@ mod tests {
                 left: LEFT,
                 right: RIGHT,
                 ripple: false,
+                witness: false,
             },
             Kind::KeyedLeftJoin {
                 expr: eq,

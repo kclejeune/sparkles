@@ -1118,10 +1118,11 @@ Semantics:
 
 The implementation is `sparql/hybrid.rs`. It plans both searches with the planner code of
 their own property functions, under hidden output variables, so the scope, dedup and
-option handling are shared. It then reads both result tables, keeps the best score per
-subject, ranks, and fuses. `text:query` gained a rank output for the same purpose, the
-sixth slot of its subject list (F03). The plan shows one `HybridSearch` node whose
-counters are `textHits`, `vectorHits`, `vectorMethod` and `fused`. Results are not
+option handling are shared. Fusion reads visible BM25 hits and vector hits directly
+in score order. The first hit for each subject and graph establishes its rank.
+Entity text searches retain their own aggregation step. The plan shows one
+`HybridSearch` node whose counters are `textHits`, `vectorHits`, `vectorMethod` and
+`fused`. The hit counts exclude copies from repeated input bindings. Results are not
 cached, as for vector searches. Tests in `crates/sparkles-core/tests/integration/hybrid.rs` cover the
 fusion against hand-computed scores, subjects missing from one list, ties in each
 ranking and in the fused score, depths, limits and options, euclidean ranking, constant
@@ -1172,7 +1173,11 @@ was not built either.
   pairs, and fuses one text ranking and one vector ranking per pair. A ranking that
   depends on no input row runs once. `candidates:join` passes the rows' subjects to the
   vector search, so the vector ranking holds only them, and the text ranking is not
-  restricted. The fused rows carry their pair's values and join with the input.
+  restricted. Each pair contributes only its distinct bound candidate subjects.
+  The fused rows carry their pair's values and join with every matching input row,
+  including duplicates and unbound candidate subjects. Without a memory limit or
+  grant, the executor can reuse a ranking until the last pair that needs it.
+  Candidate rankings always belong to a single pair.
 * *Tests.* `crates/sparkles-core/tests/integration/vectors.rs` compares the ORDER BY rewrite with
   the generic plan on the §7 data, on 3,000 random vectors with malformed ones and
   another dimension among them, and after updates, and checks the shapes that keep the

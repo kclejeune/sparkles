@@ -734,3 +734,240 @@ fn a_probe_only_batch_keys_no_row_past_the_first_match() {
     };
     assert!(query(store.snapshot(), text, &opts).unwrap().boolean);
 }
+
+/// Runs `text` with the DISTINCT rewrite on and off and with the plain product, eagerly
+/// and through cursors of several batch sizes. All answers must be the product's bag.
+/// Returns that bag and the number of semi-joins in the rewritten plan.
+fn semi_join_answers(store: &Store, text: &str) -> (Vec<String>, usize) {
+    let with = |keyed, semi| {
+        let mut o = options(10_000_000, keyed);
+        o.optimizations.as_mut().unwrap().distinct_semi_join = semi;
+        o
+    };
+    let run = |o: &QueryOptions| {
+        let r = query(store.snapshot(), text, o).unwrap();
+        let semi = operators(r.plan(), "KeyedSemiJoin").len();
+        (bag(r.rows().unwrap()), semi)
+    };
+    let (expected, none) = run(&with(false, false));
+    assert_eq!(none, 0, "{text}");
+    assert_eq!(run(&with(true, false)), (expected.clone(), 0), "{text}");
+    let (actual, semi) = run(&with(true, true));
+    assert_eq!(actual, expected, "{text}");
+    for batch_rows in [1, 7, 4096] {
+        let mut cursor = select_cursor(
+            store.snapshot(),
+            text,
+            &with(true, true),
+            &CursorOptions {
+                batch_rows,
+                fallback: FallbackPolicy::RejectMaterialization,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut rows = Vec::new();
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            rows.extend((0..batch.len()).map(|i| batch.row(i).unwrap().values().to_vec()));
+        }
+        assert_eq!(bag(rows), expected, "batches of {batch_rows}: {text}");
+    }
+    (expected, semi)
+}
+
+/// Below a DISTINCT that reads one input, the other input only has to hold a witness.
+/// The semi-join must accept exactly the pairs that `=` accepts.
+#[test]
+fn distinct_over_one_input_keeps_value_equality_as_a_semi_join() {
+    let store = mixed();
+    let e = "PREFIX ex: <http://example.org/>";
+    let both = "?l ex:v ?x . ?r ex:w ?y";
+    for (select, pattern, semi) in [
+        ("?l", format!("{both} FILTER(?x = ?y)"), 1),
+        ("?l ?x", format!("{both} FILTER(?y = ?x)"), 1),
+        // the DISTINCT reads the other input
+        ("?r", format!("{both} FILTER(?x = ?y)"), 1),
+        ("?y", format!("{both} FILTER(?x = ?y)"), 1),
+        // the first equal witness may be the one that the rest of the condition rejects
+        (
+            "?l",
+            format!("{both} FILTER(?x = ?y && ?r != ex:r1 && ?r != ex:r3)"),
+            1,
+        ),
+        (
+            "?l",
+            "VALUES (?l ?x) { (ex:a 1) } VALUES (?r ?y) { (ex:a 1) (ex:b 1.0) } FILTER(?x = ?y && ?l != ?r)".into(),
+            1,
+        ),
+        // A separate filter can still read the witness row above the keyed join.
+        (
+            "?l",
+            format!("{both} FILTER(?x = ?y) FILTER(?r = ex:r9)"),
+            0,
+        ),
+        (
+            "?l",
+            format!("{both} FILTER(?x = ?y && !sameTerm(?x, ?y))"),
+            1,
+        ),
+        // unbound on some rows of either side
+        (
+            "?l ?x",
+            "?l ?p ?any OPTIONAL { ?l ex:v ?x } ?r ex:w ?y FILTER(?x = ?y)".into(),
+            1,
+        ),
+        (
+            "?l ?x",
+            "?l ex:v ?x . { ?r ?p ?any OPTIONAL { ?r ex:w ?y } } FILTER(?x = ?y)".into(),
+            1,
+        ),
+        // both inputs are read, or the condition gives another value on each call
+        ("?l ?r", format!("{both} FILTER(?x = ?y)"), 0),
+        ("?l", format!("{both} FILTER(?x = ?y && RAND() < 2)"), 0),
+    ] {
+        let text = format!("{e} SELECT DISTINCT {select} WHERE {{ {pattern} }}");
+        let (rows, used) = semi_join_answers(&store, &text);
+        assert!(!rows.is_empty(), "{text}");
+        assert_eq!(used, semi, "{text}");
+    }
+    // Without DISTINCT every witness counts.
+    let (rows, used) = semi_join_answers(
+        &store,
+        &format!("{e} SELECT ?l WHERE {{ {both} FILTER(?x = ?y) }}"),
+    );
+    assert_eq!(used, 0);
+    let mut distinct = rows.clone();
+    distinct.dedup();
+    assert!(distinct.len() < rows.len());
+}
+
+/// The pairs of terms that `=` accepts, stated term by term.
+#[test]
+fn distinct_semi_join_accepts_each_equal_term_and_no_other() {
+    let store = Store::in_memory(StoreOptions::default());
+    let t = |o: &str| format!("<<( <urn:s> <urn:p> {o} )>>");
+    for (left, right, expected) in [
+        ("1", "\"1.0\"^^xsd:decimal", 1),
+        ("1 \"01\"^^xsd:integer 1.0 1e0", "1", 4),
+        ("1", "\"1\"^^xsd:string true \"1\"^^<urn:unknown>", 0),
+        ("\"a\"", "\"a\"@en", 0),
+        ("\"a\"@en \"a\"", "\"a\"@EN", 1),
+        ("\"a\"@en", "\"a\"@en-GB \"b\"@en", 0),
+        ("\"a\"^^<urn:t> \"b\"^^<urn:t>", "\"a\"^^<urn:t>", 1),
+        ("\"a\"^^<urn:t>", "\"a\"^^<urn:u> \"a\"", 0),
+        ("\"NaN\"^^xsd:double 1", "\"NaN\"^^xsd:double 1", 1),
+        ("<urn:a> <urn:b>", "<urn:a> <urn:a> \"urn:b\"", 1),
+        ("UNDEF \"a\"", "\"a\" \"a\"", 1),
+        ("\"a\" 1", "UNDEF UNDEF", 0),
+        ("UNDEF", "UNDEF", 0),
+        ("\"a\" \"a\" \"b\"", "\"a\" UNDEF \"a\"", 1),
+        (
+            "\"2001-01-01T10:00:00Z\"^^xsd:dateTime",
+            "\"2001-01-01T11:00:00+01:00\"^^xsd:dateTime \"x\"",
+            1,
+        ),
+        // triple terms compare their literals by value
+        (&t("1"), &t("\"1.0\"^^xsd:decimal"), 1),
+        (&t("\"a\"@en"), &t("\"a\"@EN"), 1),
+        (
+            &t("<urn:o>"),
+            &format!("{} {}", t("<urn:o>"), t("<urn:o>")),
+            1,
+        ),
+        (&t("\"a\""), &t("\"a\"@en"), 0),
+        (&t("1"), "1 <urn:s>", 0),
+    ] {
+        for equality in ["?x = ?y", "?y = ?x"] {
+            let text = format!(
+                "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT DISTINCT ?x WHERE {{ \
+                 VALUES ?x {{ {left} }} VALUES ?y {{ {right} }} FILTER({equality}) }}"
+            );
+            let (rows, semi) = semi_join_answers(&store, &text);
+            assert_eq!(rows.len(), expected, "{text}");
+            assert_eq!(semi, 1, "{text}");
+        }
+    }
+}
+
+/// Many rows on both sides share few values. The semi-join gives one row for each left
+/// row, where the keyed join gives every pair.
+#[test]
+fn distinct_semi_join_does_not_multiply_repeated_witnesses() {
+    let store = Store::in_memory(StoreOptions::default());
+    let mut data = String::new();
+    for i in 0..600 {
+        let (name, tagged) = (i % 3, i % 2);
+        data += &format!(
+            "<urn:l{i}> <urn:v> \"n{name}\" ; <urn:n> {name} ; <urn:t> \"t{tagged}\"@en .\n\
+             <urn:r{i}> <urn:w> \"n{name}\" ; <urn:m> {name}.0 ; <urn:u> \"t{tagged}\"@EN .\n"
+        );
+    }
+    load(&store, data);
+    for (left, right, per_witness) in [("v", "w", 200), ("n", "m", 200), ("t", "u", 300)] {
+        let text = format!(
+            "SELECT DISTINCT ?l WHERE {{ ?l <urn:{left}> ?x . ?r <urn:{right}> ?y FILTER(?x = ?y) }}"
+        );
+        let (rows, semi) = semi_join_answers(&store, &text);
+        assert_eq!((rows.len(), semi), (600, 1), "{text}");
+        let produced = |semi| {
+            let mut o = options(1_000_000, true);
+            o.optimizations.as_mut().unwrap().distinct_semi_join = semi;
+            query(store.snapshot(), &text, &o).unwrap().rows_produced
+        };
+        assert!(produced(false) > 600 * per_witness, "{text}");
+        assert!(produced(true) < 10_000, "{text}: {}", produced(true));
+    }
+}
+
+/// A semi-join in a result cache never answers the join that keeps every pair.
+#[test]
+fn a_cached_semi_join_does_not_answer_the_full_join() {
+    let store = products();
+    let pattern = "?a a ?t . ?a ?p ?x . ?b ?q ?y FILTER(?x = ?y)";
+    let run = |text: &str, no_cache| {
+        let o = QueryOptions {
+            no_cache,
+            ..Default::default()
+        };
+        bag(query(store.snapshot(), text, &o).unwrap().rows().unwrap())
+    };
+    let distinct = format!("SELECT DISTINCT ?a WHERE {{ {pattern} }}");
+    let all = format!("SELECT ?a WHERE {{ {pattern} }}");
+    let expected = [run(&distinct, true), run(&all, true)];
+    for _ in 0..2 {
+        assert_eq!(run(&distinct, false), expected[0]);
+        assert_eq!(run(&all, false), expected[1]);
+    }
+}
+
+#[test]
+fn q5a_matches_names_across_creators_without_losing_person_identity() {
+    const Q5A: &str = include_str!("../fixtures/sp2b-q5a.rq");
+    let store = Store::in_memory(StoreOptions::default());
+    load(
+        &store,
+        r#"
+        @prefix foaf: <http://xmlns.com/foaf/0.1/> .
+        @prefix bench: <http://localhost/vocabulary/bench/> .
+        @prefix dc: <http://purl.org/dc/elements/1.1/> .
+        <urn:a> a bench:Article ; dc:creator _:p, _:q, <urn:other> .
+        <urn:b> a bench:Article ; dc:creator _:p .
+        <urn:c> a bench:Inproceedings ; dc:creator <urn:w>, <urn:z> .
+        <urn:d> a bench:Inproceedings ; dc:creator <urn:w> .
+        _:p foaf:name "Lee" .
+        _:q foaf:name "Lee" .
+        <urn:other> foaf:name "Smith" .
+        <urn:w> foaf:name "Lee" .
+        <urn:z> foaf:name "Lee" .
+    "#
+        .into(),
+    );
+    let (distinct, semi) = semi_join_answers(&store, Q5A);
+    assert_eq!((distinct.len(), semi), (2, 1));
+    let (all, semi) = semi_join_answers(&store, &Q5A.replace("SELECT DISTINCT", "SELECT"));
+    assert_eq!((all.len(), semi), (9, 0));
+    for person in distinct {
+        assert!(person.contains("Lee"));
+        assert!([3, 6].contains(&all.iter().filter(|row| **row == person).count()));
+    }
+}

@@ -3942,6 +3942,7 @@ mod tests {
             left: 0,
             right: 1,
             ripple: true,
+            witness: false,
         };
         let mut optional = join(ripple, values(vec![0, 2], &[vec![0, 5]]));
         optional.kind = Kind::LeftJoin {

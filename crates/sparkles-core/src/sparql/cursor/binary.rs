@@ -194,6 +194,8 @@ pub(crate) struct Binary {
     /// Index in `shared` of an implicit active-graph column excluded from `MINUS`
     /// user-variable domain intersection checks.
     pub(super) minus_skip: Option<usize>,
+    /// Whether one accepted build row is enough for a probe row of a [`Kind::KeyedJoin`].
+    witness: bool,
     /// Active optional-probe state for `LeftJoin`; cleared to `None` if execution falls
     /// back to materializing the full right child (e.g. `UNDEF` key or key budget exceeded).
     pub(super) opt_probe: Option<OptionalProbeState>,
@@ -309,6 +311,7 @@ impl Binary {
             build_est: build.est,
             spill: None,
             minus_skip,
+            witness: matches!(node.kind, Kind::KeyedJoin { witness: true, .. }),
             opt_probe: None,
             _charge: charge,
         })
@@ -600,7 +603,8 @@ impl Binary {
     /// The same candidate index is valid for a whole input or a single build chunk.
     pub(super) fn index_condition(&mut self, ctx: &Ctx, build: &Table) -> Result<()> {
         if let Some((p, b)) = self.equality {
-            self.equality_index = Some(EqualityIndex::new(ctx, build, b, p)?);
+            let witness = self.expression.as_ref().filter(|_| self.witness);
+            self.equality_index = Some(EqualityIndex::new(ctx, build, b, p, witness)?);
         } else if let Some(spec) = &self.range {
             self.range_index = RangeIndex::new(ctx, build, &self.probe_vars, spec)?;
         }

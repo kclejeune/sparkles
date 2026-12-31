@@ -604,6 +604,7 @@ mod tests {
                 left: x,
                 right: y,
                 ripple: true,
+                witness: false,
             },
             vec![x, y],
             64.0,

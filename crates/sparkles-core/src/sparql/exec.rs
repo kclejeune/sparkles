@@ -1609,12 +1609,24 @@ pub(super) fn apply_kernel<'ctx>(
             })?
         }
         Kind::KeyedJoin {
-            expr, left, right, ..
+            expr,
+            left,
+            right,
+            witness,
+            ..
         } => {
             let l = child(0, infos)?;
             let r = child(1, infos)?;
             join_or_spill(ctx, n, l, r, &mut note, |l, r, note| {
-                keyed_join(ctx, l, r, expr, (*left, *right), false, note)
+                keyed_join(
+                    ctx,
+                    l,
+                    r,
+                    expr,
+                    (*left, *right),
+                    (Mode::Inner, *witness),
+                    note,
+                )
             })?
         }
         Kind::RangeLeftJoin { expr, spec } => {
@@ -7537,12 +7549,12 @@ pub(super) fn keyed_left_join(
     keys: (VarId, VarId),
     note: &mut Option<String>,
 ) -> Result<Table> {
-    keyed_join(ctx, l, r, expr, keys, true, note)
+    keyed_join(ctx, l, r, expr, keys, (Mode::Optional, false), note)
 }
 
-/// A join keyed on the conjunct `?a = ?b` of its condition `expr`, an OPTIONAL when
-/// `optional` is set ([`Kind::KeyedLeftJoin`]) and an inner join otherwise
-/// ([`Kind::KeyedJoin`]). Each value gets a candidate key ([`super::eqkey`]): a left row
+/// A join keyed on the conjunct `?a = ?b` of its condition `expr`, an OPTIONAL
+/// ([`Kind::KeyedLeftJoin`]) or an inner join ([`Kind::KeyedJoin`]) by `mode`. With
+/// `witness`, an inner join keeps one accepted right row for each left row. Each value gets a candidate key ([`super::eqkey`]): a left row
 /// meets the right rows with the same key, a loose value meets every loose value, and an
 /// unbound value meets no row, because `=` raises an error on it and the conjunction
 /// cannot hold. The whole condition is tested on the candidate pairs a chunk at a time,
@@ -7553,12 +7565,12 @@ fn keyed_join(
     r: &Table,
     expr: &Expr,
     (a, b): (VarId, VarId),
-    optional: bool,
+    (mode, witness): (Mode, bool),
     note: &mut Option<String>,
 ) -> Result<Table> {
     let lay = layout(l, r);
     let generic = |note: &mut Option<String>| {
-        if optional {
+        if mode == Mode::Optional {
             left_join(ctx, l, r, Some(expr), note)
         } else {
             let mut t = cross(ctx, l, r)?;
@@ -7573,13 +7585,9 @@ fn keyed_join(
     if !lay.shared.is_empty() {
         return generic(note);
     }
-    let index = EqualityIndex::new(ctx, r, rc, lc)?;
+    let index = EqualityIndex::new(ctx, r, rc, lc, witness.then_some(expr))?;
     let join = Join {
-        mode: if optional {
-            Mode::Optional
-        } else {
-            Mode::Inner
-        },
+        mode,
         probe: l,
         build: r,
         shared: &[],
@@ -17086,6 +17094,113 @@ fn vector_rejoin_cancels_inside_a_single_ranked_group() {
     }
 }
 
+/// A single search owns the admission for its hits until the caller consumes them.
+pub(super) struct VectorHits<'a> {
+    pub hits: Vec<crate::vector::Hit>,
+    pub info: crate::vector::SearchInfo,
+    _charge: Charge<'a>,
+}
+
+/// Resolve one query and rank its candidates before joining hits to bindings.
+/// Hybrid fusion consumes this ranking directly. The public vector property
+/// function rejoins every original row, including duplicates and wildcards.
+pub(super) fn vector_hits<'a>(
+    ctx: &'a Ctx,
+    spec: &super::plan::VectorSpec,
+    pred: Id,
+    query_id: Option<Id>,
+    count: usize,
+    candidate: Option<&dyn Fn(usize) -> Id>,
+) -> Result<Option<VectorHits<'a>>> {
+    use super::plan::VectorQuery;
+    use crate::vector;
+    ctx.check()?;
+    let graph = |g: u64| spec.graph.accepts(g);
+    let query = match &spec.query {
+        VectorQuery::Vector(v) => v.clone(),
+        VectorQuery::Text(text) => text_vector(ctx, pred, text)?,
+        VectorQuery::Entity(e) => {
+            let Some(v) = entity_vector(ctx, spec, pred, *e)? else {
+                return Ok(None);
+            };
+            v.into()
+        }
+        VectorQuery::Var(_) => {
+            let id = query_id.expect("variable query id");
+            let decode = ctx.charge(0)?;
+            match ctx.term_checked_into(id, &decode)? {
+                Some(oxrdf::Term::Literal(l))
+                    if (l.datatype() == oxrdf::vocab::xsd::STRING
+                        || l.datatype() == oxrdf::vocab::rdf::LANG_STRING)
+                        && text_queries(ctx, pred)? =>
+                {
+                    text_vector(ctx, pred, l.value())?
+                }
+                Some(oxrdf::Term::Literal(l)) => {
+                    let Some(v) =
+                        vector::parse_typed(l.value(), l.datatype().as_str()).and_then(|v| v.ok())
+                    else {
+                        return Ok(None);
+                    };
+                    v.into()
+                }
+                _ => {
+                    let Some(v) = entity_vector(ctx, spec, pred, id)? else {
+                        return Ok(None);
+                    };
+                    v.into()
+                }
+            }
+        }
+    };
+    if count == 0 {
+        return Ok(None);
+    }
+    // Candidate selection still precedes ranking. Wildcards can join any
+    // of the returned hits, but do not introduce candidate subjects.
+    let mut subject_charge = None;
+    let subjects = if let Some(subject) = candidate {
+        subject_charge = Some(ctx.charge(count as u64 * 8)?);
+        let mut s = Vec::with_capacity(count);
+        for i in 0..count {
+            if i.is_multiple_of(REJOIN_POLL) {
+                ctx.check()?;
+            }
+            let id = subject(i);
+            if !id.is_undef() {
+                s.push(id.0);
+            }
+        }
+        s.sort_unstable();
+        s.dedup();
+        Some(s)
+    } else {
+        None
+    };
+    let q = vector::Search {
+        pred: pred.0,
+        query: &query,
+        k: spec.k,
+        metric: spec.metric,
+        graph: &graph,
+        dedup: spec.dedup,
+        distinct_subject: spec.distinct_subject,
+        subjects: subjects.as_deref(),
+        mode: spec.mode,
+    };
+    let search_charge = ctx.charge(0)?;
+    let (hits, info) = vector::search_with_admit(&ctx.snap, &q, &|| ctx.check(), &mut |b| {
+        search_charge.resize(b)
+    })?;
+    drop(subjects);
+    drop(subject_charge);
+    Ok(Some(VectorHits {
+        hits,
+        info,
+        _charge: search_charge,
+    }))
+}
+
 /// Top-k vector search (`spk:vectorSearch`). With `input` (a variable query or
 /// `candidates:join`), the search runs once per distinct query and joins with the input
 /// rows; else it is a leaf.
@@ -17112,7 +17227,6 @@ fn vector_search_batch<'ctx>(
     let Some(pred) = spec.pred else {
         return Ok((t, counters));
     };
-    let graph = |g: u64| spec.graph.accepts(g);
     // Group only variable queries. The table owns the positions for each
     // distinct value and the order list preserves first occurrence.
     use super::charged::Charged;
@@ -17209,98 +17323,21 @@ fn vector_search_batch<'ctx>(
             .values()
             .any(|c| c.embedding.is_some());
     let search = |binding: Option<(Id, &[usize])>| -> Result<_> {
-        ctx.check()?;
-        let query_id = binding.map(|b| b.0);
         let rows = binding.map(|b| b.1);
-        let query = match &spec.query {
-            VectorQuery::Vector(v) => v.clone(),
-            VectorQuery::Text(text) => text_vector(ctx, pred, text)?,
-            VectorQuery::Entity(e) => {
-                let Some(v) = entity_vector(ctx, spec, pred, *e)? else {
-                    return Ok(None);
-                };
-                v.into()
-            }
-            VectorQuery::Var(_) => {
-                let id = query_id.expect("variable query id");
-                let decode = ctx.charge(0)?;
-                match ctx.term_checked_into(id, &decode)? {
-                    Some(oxrdf::Term::Literal(l))
-                        if (l.datatype() == oxrdf::vocab::xsd::STRING
-                            || l.datatype() == oxrdf::vocab::rdf::LANG_STRING)
-                            && text_queries(ctx, pred)? =>
-                    {
-                        text_vector(ctx, pred, l.value())?
-                    }
-                    Some(oxrdf::Term::Literal(l)) => {
-                        let Some(v) = vector::parse_typed(l.value(), l.datatype().as_str())
-                            .and_then(|v| v.ok())
-                        else {
-                            return Ok(None);
-                        };
-                        v.into()
-                    }
-                    _ => {
-                        let Some(v) = entity_vector(ctx, spec, pred, id)? else {
-                            return Ok(None);
-                        };
-                        v.into()
-                    }
-                }
-            }
-        };
         let count = rows.map_or_else(|| input.as_ref().map_or(1, Table::len), <[usize]>::len);
-        if count == 0 {
-            return Ok(None);
-        }
-        let position = |i: usize| rows.map_or(i, |rows| rows[i]);
-        let subject = |i: usize| match spec.subject {
-            PathEnd::Const(s) => Some(s),
-            PathEnd::Var(_) => input
-                .as_ref()
-                .zip(subject_col)
-                .map(|(inp, c)| inp.get(position(i), c)),
+        let column = input.as_ref().zip(subject_col).filter(|_| spec.candidates);
+        let candidate = |i: usize| {
+            let (inp, c) = column.expect("a candidate column");
+            inp.get(rows.map_or(i, |rows| rows[i]), c)
         };
-        // Candidate selection still precedes ranking. Wildcards can join any
-        // of the returned hits, but do not introduce candidate subjects.
-        let mut subject_charge = None;
-        let subjects = if spec.candidates && subject_col.is_some() {
-            subject_charge = Some(ctx.charge(count as u64 * 8)?);
-            let mut s = Vec::with_capacity(count);
-            for i in 0..count {
-                if i.is_multiple_of(REJOIN_POLL) {
-                    ctx.check()?;
-                }
-                if let Some(id) = subject(i)
-                    && !id.is_undef()
-                {
-                    s.push(id.0);
-                }
-            }
-            s.sort_unstable();
-            s.dedup();
-            Some(s)
-        } else {
-            None
-        };
-        let q = vector::Search {
-            pred: pred.0,
-            query: &query,
-            k: spec.k,
-            metric: spec.metric,
-            graph: &graph,
-            dedup: spec.dedup,
-            distinct_subject: spec.distinct_subject,
-            subjects: subjects.as_deref(),
-            mode: spec.mode,
-        };
-        let search_charge = ctx.charge(0)?;
-        let (hits, info) = vector::search_with_admit(&ctx.snap, &q, &|| ctx.check(), &mut |b| {
-            search_charge.resize(b)
-        })?;
-        drop(subjects);
-        drop(subject_charge);
-        Ok(Some((hits, info, search_charge)))
+        vector_hits(
+            ctx,
+            spec,
+            pred,
+            binding.map(|b| b.0),
+            count,
+            column.map(|_| &candidate as _),
+        )
     };
     let width = if parallel { 2 } else { 1 };
     for run in (0..searches_len).step_by(width) {
@@ -17316,7 +17353,12 @@ fn vector_search_batch<'ctx>(
             (search(first), Ok(None))
         };
         for (binding, result) in [(first, a), (second, b)] {
-            let Some((hits, info, _search_charge)) = result? else {
+            let Some(VectorHits {
+                hits,
+                info,
+                _charge,
+            }) = result?
+            else {
                 continue;
             };
             let rows = binding.map(|b| b.1);

@@ -32,8 +32,9 @@ use oxrdf::{BlankNode, Literal};
 use rustc_hash::FxHashMap;
 use spargebra::term::{TermPattern, TriplePattern};
 use sparkles_budget::sizes::{table_bytes_for, table_capacity, vec_grown};
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::collections::hash_map::Entry;
 
 /// `spk:hybridSearch`
 pub const HYBRID_SEARCH: &str = "urn:x-sparkles:hybridSearch";
@@ -445,97 +446,77 @@ pub(super) fn ranks<'a>(
         return Ok(Ranks::default());
     };
     let cg = graph.and_then(|g| t.col_of(g));
-    let _maps = ctx.charge(sum(&[
-        map_bytes::<(Id, f64)>(t.len()),
-        map_bytes::<(Key, f64)>(t.len()),
-    ])?)?;
-    let mut values: FxHashMap<Id, f64> = FxHashMap::default();
-    values.reserve(t.len());
-    // the best score of each key, kept as the rows are read
-    let mut best: FxHashMap<Key, f64> = FxHashMap::default();
-    best.reserve(t.len());
-    let better = |a: f64, b: f64| if lower_better { a < b } else { a > b };
+    let _hits = ctx.charge(bytes::<(Key, f64)>(t.len())?)?;
+    let mut hits: Vec<(Key, f64)> = Vec::with_capacity(t.len());
     for r in 0..t.len() {
         if r % 4096 == 4095 {
             ctx.check()?;
         }
-        let id = t.get(r, cscore);
-        let v = if let Some(&v) = values.get(&id) {
-            v
-        } else {
-            let v = match ctx.value_checked(id)? {
-                Some(Value::Float(f)) => f64::from(f32::from(f)),
-                Some(Value::Double(d)) => f64::from(d),
-                _ => f64::NAN,
-            };
-            values.insert(id, v);
-            v
+        let v = match ctx.value_checked(t.get(r, cscore))? {
+            Some(Value::Float(f)) => f64::from(f32::from(f)),
+            Some(Value::Double(d)) => f64::from(d),
+            _ => f64::NAN,
         };
-        if v.is_nan() {
-            continue;
+        if !v.is_nan() {
+            let key = (t.get(r, cs), cg.map_or(Id::UNDEF, |c| t.get(r, c)));
+            hits.push((key, if lower_better { -v } else { v }));
         }
-        let key = (t.get(r, cs), cg.map_or(Id::UNDEF, |c| t.get(r, c)));
-        best.entry(key)
-            .and_modify(|b| {
-                if better(v, *b) {
-                    *b = v
-                }
-            })
-            .or_insert(v);
     }
-    drop(values);
-    // A constant subject with no graph binding has at most one key.
-    // Rank against all deduplicated hits before discarding other keys.
-    // Filtering either search earlier would change ranks and ties.
-    if let (PathEnd::Const(s), None) = (subject, graph) {
-        ctx.check()?;
-        let key = (*s, Id::UNDEF);
-        let Some(&score) = best.get(&key) else {
-            return Ok(Ranks::default());
-        };
-        let mut rank = 1;
-        for (i, &value) in best.values().enumerate() {
+    // A search lists its best hits first, which the sort finds in one pass. Tied scores
+    // share a rank, so their order does not matter.
+    sparkles_budget::sort_checked_by(&mut hits, || ctx.check(), |a, b| Ok(b.1.total_cmp(&a.1)))?;
+    ordered_ranks(ctx, hits.len(), subject, graph, |visit| {
+        for (i, (key, score)) in hits.into_iter().enumerate() {
             if i.is_multiple_of(1024) {
                 ctx.check()?;
             }
-            rank += usize::from(better(value, score));
+            visit(key, score);
         }
-        drop(best);
-        drop(_maps);
-        let credit = ctx.charge(map_bytes::<(Key, usize)>(1))?;
-        let mut entries = FxHashMap::default();
-        entries.insert(key, rank);
-        return Ok(Ranks {
-            entries,
-            _credit: Some(credit),
-        });
-    }
-    let _order = ctx.charge(bytes::<Ranked>(best.len())?)?;
-    let mut order = BinaryHeap::with_capacity(best.len());
-    for (i, (key, score)) in best.into_iter().enumerate() {
-        if i % 1024 == 0 {
-            ctx.check()?;
-        }
-        order.push(Reverse(Ranked(
-            key,
-            if lower_better { -score } else { score },
-        )));
-    }
-    drop(_maps);
-    let credit = ctx.charge(map_bytes::<(Key, usize)>(order.len()))?;
-    let mut entries = FxHashMap::default();
-    entries.reserve(order.len());
+        Ok(())
+    })
+}
+
+/// Each search orders hits best first, with equal scores adjacent. Ignore
+/// duplicate keys without letting them advance the next competition rank.
+fn ordered_ranks<'a>(
+    ctx: &'a Ctx,
+    count: usize,
+    subject: &PathEnd,
+    graph: Option<VarId>,
+    scan: impl FnOnce(&mut dyn FnMut(Key, f64)) -> Result<()>,
+) -> Result<Ranks<'a>> {
+    // The first hit of a key is its best, and the keys ranked before it are the better
+    // ones and its ties. A constant subject with no graph binding needs only its own
+    // rank, which its first hit decides. It is still ranked among every key.
+    let only = match (subject, graph) {
+        (PathEnd::Const(s), None) => Some((*s, Id::UNDEF)),
+        _ => None,
+    };
+    let credit = ctx.charge(map_bytes::<(Key, usize)>(count))?;
+    let mut entries: FxHashMap<Key, usize> = FxHashMap::default();
+    entries.reserve(count);
     let mut previous = None;
     let mut rank = 0;
-    while let Some(Reverse(Ranked(key, score))) = order.pop() {
-        if entries.len().is_multiple_of(1024) {
-            ctx.check()?;
+    scan(&mut |key, score| {
+        if score.is_nan() {
+            return;
         }
-        if previous != Some(score) {
-            rank = entries.len() + 1;
-            previous = Some(score);
+        let next = entries.len() + 1;
+        if let Entry::Vacant(entry) = entries.entry(key) {
+            if previous != Some(score) {
+                rank = next;
+                previous = Some(score);
+            }
+            entry.insert(rank);
         }
-        entries.insert(key, rank);
+    })?;
+    if let Some(key) = only {
+        let Some(&rank) = entries.get(&key) else {
+            return Ok(Ranks::default());
+        };
+        drop(entries);
+        credit.resize(map_bytes::<(Key, usize)>(1))?;
+        entries = FxHashMap::from_iter([(key, rank)]);
     }
     Ok(Ranks {
         entries,
@@ -554,6 +535,42 @@ fn text_ranks<'a>(
     lenient: bool,
     counters: &mut Counters,
 ) -> Result<Ranks<'a>> {
+    #[cfg(feature = "text")]
+    if !t.entity
+        && !spec
+            .graph_var
+            .is_some_and(|g| g == spec.text_s || g == spec.text_score)
+    {
+        use crate::text::Reader;
+        let charge = ctx.charge(0)?;
+        let Some(Reader::Literal(reader)) =
+            Reader::open_in(ctx, t, &spec.text_vars, None, lenient, &mut |n| {
+                charge.resize(n)
+            })?
+        else {
+            add_count(counters, "textHits", 0);
+            return Ok(Ranks::default());
+        };
+        let mut count = 0;
+        let ranks = ordered_ranks(
+            ctx,
+            reader.remaining(),
+            &spec.subject,
+            spec.graph_var,
+            |visit| {
+                reader.visit_ranked(ctx, |s, g, score| {
+                    count += 1;
+                    visit(
+                        (s, spec.graph_var.map_or(Id::UNDEF, |_| g)),
+                        f64::from(score),
+                    );
+                })
+            },
+        )?;
+        add_count(counters, "textHits", count);
+        return Ok(ranks);
+    }
+    // Entity rankings keep their own aggregation and output semantics.
     let table = crate::text::search_in(ctx, t, &spec.text_vars, None, lenient)?;
     add_count(counters, "textHits", table.len());
     ranks(
@@ -567,27 +584,62 @@ fn text_ranks<'a>(
     )
 }
 
-/// The vector ranking of `v`, run over `input` when it reads its group.
+/// All input rows of this pair supply the same query. Candidate subjects
+/// restrict the search before top-k, and only the final join needs their
+/// multiplicity. The search already returns hits in metric order.
 fn vector_ranks<'a>(
     ctx: &'a Ctx,
     spec: &HybridSpec,
     v: &VectorSpec,
-    input: Option<Table>,
+    query: Option<Id>,
+    candidates: Option<(&Table, usize, &[usize])>,
     counters: &mut Counters,
 ) -> Result<Ranks<'a>> {
-    let (table, c) = super::exec::vector_search(ctx, v, input, &spec.vector_vars)?;
-    add_count(counters, "vectorHits", table.table.len());
-    if let Some(m) = c.get("method") {
-        record_method(counters, m);
-    }
-    ranks(
+    let Some(pred) = v.pred else {
+        add_count(counters, "vectorHits", 0);
+        return Ok(Ranks::default());
+    };
+    let candidate = |i: usize| {
+        let (input, col, rows) = candidates.expect("a candidate column");
+        input.get(rows[i], col)
+    };
+    let Some(mut result) = super::exec::vector_hits(
         ctx,
-        &table.table,
-        spec.vector_s,
-        spec.vector_score,
-        spec.graph_var,
-        spec.vector_lower_better,
+        v,
+        pred,
+        query,
+        candidates.map_or(1, |(_, _, rows)| rows.len()),
+        candidates.map(|_| &candidate as _),
+    )?
+    else {
+        add_count(counters, "vectorHits", 0);
+        return Ok(Ranks::default());
+    };
+    // A query variable can also bind GRAPH ?g. Just as in the property
+    // function, apply the binding to the selected hits, after top-k.
+    if let Some(id) = query
+        && spec.vector_query_var() == spec.graph_var
+    {
+        result.hits.retain(|h| Id(h.g) == id);
+    }
+    ctx.check_output_rows(result.hits.len())?;
+    add_count(counters, "vectorHits", result.hits.len());
+    record_method(counters, &result.info.method.into());
+    ordered_ranks(
+        ctx,
+        result.hits.len(),
         &spec.subject,
+        spec.graph_var,
+        |visit| {
+            for (i, h) in result.hits.iter().enumerate() {
+                if i.is_multiple_of(1024) {
+                    ctx.check()?;
+                }
+                let graph = spec.graph_var.map_or(Id::UNDEF, |_| Id(h.g));
+                visit((Id(h.s), graph), f64::from(h.score));
+            }
+            Ok(())
+        },
     )
 }
 
@@ -670,7 +722,7 @@ pub(super) fn search(ctx: &Ctx, spec: &HybridSpec, vars: &[VarId]) -> Result<(Ta
         None => Ok(Ranks::default()),
     };
     let mut vector_leg = || match &spec.vector {
-        Some(v) => vector_ranks(ctx, spec, v, None, &mut vector_counts),
+        Some(v) => vector_ranks(ctx, spec, v, None, None, &mut vector_counts),
         None => Ok(Ranks::default()),
     };
     // Embedding text is an external side effect. Only dispatch local
@@ -785,7 +837,7 @@ pub(super) fn search_bound(
         _ => None,
     };
     let fixed_vector = match (&spec.vector, qv, candidates) {
-        (Some(v), None, false) => Some(vector_ranks(ctx, spec, v, None, &mut counters)?),
+        (Some(v), None, false) => Some(vector_ranks(ctx, spec, v, None, None, &mut counters)?),
         (None, ..) => Some(Ranks::default()),
         _ => None,
     };
@@ -808,15 +860,30 @@ pub(super) fn search_bound(
         && ctx.grant().is_none();
     let mut text_cache = FxHashMap::default();
     let mut vector_cache = FxHashMap::default();
+    // How many pairs still to fuse read each query value.
+    let mut text_uses: FxHashMap<Id, usize> = FxHashMap::default();
+    let mut vector_uses: FxHashMap<Id, usize> = FxHashMap::default();
     let _cache_credit = if reuse {
-        let held = ctx.charge(map_bytes::<(Id, Ranks<'_>)>(order.len()).saturating_mul(2))?;
+        let held = ctx.charge(
+            sum(&[
+                map_bytes::<(Id, Ranks<'_>)>(order.len()),
+                map_bytes::<(Id, usize)>(order.len()),
+            ])?
+            .saturating_mul(2),
+        )?;
         text_cache.reserve(order.len());
         vector_cache.reserve(order.len());
+        text_uses.reserve(order.len());
+        vector_uses.reserve(order.len());
+        for &(t, v) in &order {
+            *text_uses.entry(t).or_default() += 1;
+            *vector_uses.entry(v).or_default() += 1;
+        }
         Some(held)
     } else {
         None
     };
-    for (index, &(t, v)) in order.iter().enumerate() {
+    for &(t, v) in &order {
         ctx.check()?;
         let rows = &groups[&(t, v)];
         let mut bound_text_ranks = None;
@@ -837,36 +904,14 @@ pub(super) fn search_bound(
             &spec.vector,
         ) {
             (Some(r), _) => r,
-            (None, Some(vs)) => {
-                // the search's own input: the query value and the candidate subjects
-                let mut sub_vars = Vec::new();
-                if let Some(q) = qv {
-                    sub_vars.push(q);
-                }
-                if cs.is_some() {
-                    sub_vars.push(spec.vector_s);
-                }
-                let _sub_credit = ctx.charge(bytes::<[Id; 2]>(rows.len())?)?;
-                let mut sub = Table::new(sub_vars);
-                for col in &mut sub.cols {
-                    col.reserve_exact(rows.len());
-                }
-                let mut row = Vec::with_capacity(2);
-                for (i, &r) in rows.iter().enumerate() {
-                    if i % 1024 == 0 {
-                        ctx.check()?;
-                    }
-                    row.clear();
-                    if qv.is_some() {
-                        row.push(v);
-                    }
-                    if let Some(c) = cs {
-                        row.push(input.get(r, c));
-                    }
-                    sub.push_row(&row);
-                }
-                &*bound_vector_ranks.insert(vector_ranks(ctx, spec, vs, Some(sub), &mut counters)?)
-            }
+            (None, Some(vs)) => &*bound_vector_ranks.insert(vector_ranks(
+                ctx,
+                spec,
+                vs,
+                qv.map(|_| v),
+                cs.map(|c| (input, c, rows.as_slice())),
+                &mut counters,
+            )?),
             (None, None) => unreachable!("a missing vector list is fixed"),
         };
         let mut fused = fuse(
@@ -878,14 +923,18 @@ pub(super) fn search_bound(
             &mut counters,
         )?;
         if reuse {
-            let later = &order[index + 1..];
-            if !later.iter().any(|&(id, _)| id == t) {
+            let last = |uses: &mut FxHashMap<Id, usize>, id: Id| {
+                let left = uses.get_mut(&id).expect("a counted query value");
+                *left -= 1;
+                *left == 0
+            };
+            if last(&mut text_uses, t) {
                 text_cache.remove(&t);
             } else if let Some(ranks) = bound_text_ranks {
                 text_cache.insert(t, ranks);
             }
             if !candidates {
-                if !later.iter().any(|&(_, id)| id == v) {
+                if last(&mut vector_uses, v) {
                     vector_cache.remove(&v);
                 } else if let Some(ranks) = bound_vector_ranks {
                     vector_cache.insert(v, ranks);
@@ -1091,6 +1140,52 @@ fn constant_subject_keeps_global_competition_rank() {
             );
         }
     }
+}
+
+#[test]
+fn ranks_match_the_definition_for_ordered_and_mixed_hits() {
+    use crate::store::{Store, StoreOptions};
+    let store = Store::in_memory(StoreOptions::default());
+    let ctx = Ctx::new(store.snapshot());
+    let id = |n: usize| Id::from_i64(n as i64).unwrap();
+    // Repeated subjects, graphs and scores, both zeros, and scores that do not count.
+    let mut hits: Vec<(usize, usize, f64)> = (0..600)
+        .map(|i| (i * 37 % 97, i % 3, ((i * 53 % 41) as f64 - 20.) / 8.))
+        .collect();
+    hits.extend([(200, 0, -0.), (201, 0, 0.), (202, 1, f64::NAN)]);
+    for lower in [false, true] {
+        let better = |a: f64, b: f64| if lower { a < b } else { a > b };
+        let mut ordered = hits.clone();
+        ordered.sort_by(|a, b| {
+            let o = b.2.total_cmp(&a.2);
+            if lower { o.reverse() } else { o }
+        });
+        for rows in [&hits, &ordered] {
+            for graph in [None, Some(2)] {
+                let mut t = Table::new(vec![0, 1, 2]);
+                let mut best: FxHashMap<Key, f64> = FxHashMap::default();
+                for &(s, g, score) in rows {
+                    t.push_row(&[id(s), Id::from_f64(score).unwrap(), id(g)]);
+                    if score.is_nan() {
+                        continue;
+                    }
+                    let b = best
+                        .entry((id(s), graph.map_or(Id::UNDEF, |_| id(g))))
+                        .or_insert(score);
+                    if better(score, *b) {
+                        *b = score;
+                    }
+                }
+                let expected: FxHashMap<Key, usize> = best
+                    .iter()
+                    .map(|(&k, &v)| (k, 1 + best.values().filter(|&&o| better(o, v)).count()))
+                    .collect();
+                let got = ranks(&ctx, &t, 0, 1, graph, lower, &PathEnd::Var(0)).unwrap();
+                assert_eq!(got.entries, expected, "lower {lower}, graph {graph:?}");
+            }
+        }
+    }
+    assert_eq!(ctx.live_bytes(), 0);
 }
 
 #[test]
