@@ -1,4 +1,4 @@
-use crate::{active, imports, open_window, report, server, workspaces};
+use crate::{active, imports, open_window, report, server, workspace::WindowRequest, workspaces};
 use anyhow::Result;
 use tauri::{
     AppHandle,
@@ -137,12 +137,20 @@ pub fn handle(app: &AppHandle, id: &str) -> Result<()> {
             };
             match id {
                 "new" => {
-                    // Keep this view's catalog even if another window just
-                    // changed the first entry in the layout's recent list.
-                    if let Some(req) = crate::launch::request(app, window.label()) {
+                    let request = workspaces(app)
+                        .views
+                        .get(window.label())
+                        .and_then(|view| view.request.clone());
+                    if let Some(request) = request {
                         let handle = app.clone();
                         tauri::async_runtime::spawn_blocking(move || {
-                            report(&handle, crate::open_request(&handle, req))
+                            let result = match request {
+                                WindowRequest::Launch(req) => crate::open_request(&handle, req),
+                                WindowRequest::Shared { owner, dataset } => {
+                                    crate::open_shared(&handle, owner, dataset)
+                                }
+                            };
+                            report(&handle, result)
                         });
                     }
                 }

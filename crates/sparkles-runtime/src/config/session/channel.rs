@@ -170,7 +170,12 @@ struct Access {
 }
 
 fn allowed(method: &str, path: &str) -> bool {
-    if method == "GET" && matches!(path, "/api/v1/openapi.json" | "/api/v1/datasets") {
+    if method == "GET"
+        && matches!(
+            path,
+            "/api/v1/openapi.json" | "/api/v1/datasets" | "/api/v1/server/live"
+        )
+    {
         return true;
     }
     if method == "POST"
@@ -348,6 +353,8 @@ mod tests {
 
     #[test]
     fn only_data_routes_reach_the_embedded_router() {
+        assert!(allowed("GET", "/api/v1/server/live"));
+        assert!(!allowed("POST", "/api/v1/server/live"));
         assert!(allowed("POST", "/api/v1/datasets/main/update"));
         assert!(allowed("POST", "/api/v1/datasets/my%2Ddataset/sparql"));
         for path in [

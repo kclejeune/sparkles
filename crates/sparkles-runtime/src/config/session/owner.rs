@@ -86,6 +86,38 @@ impl Owner {
     }
 }
 
+// Run under publish.lock after the new record is durable. A crash can
+// strand either an unpublished lease or a retired one. An unlocked lease
+// still referenced by any record is evidence for that catalog's next
+// publisher. Leave all leases alone if the references cannot be read.
+fn reap_orphan_leases(dir: &Path) -> Result<()> {
+    let mut referenced = std::collections::HashSet::new();
+    let mut leases = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some(key) = name.strip_suffix(".json").filter(|key| valid_key(key)) {
+            referenced.insert(Owner::read(key)?.session.generation.parse::<Uuid>()?);
+        } else if let Ok(id) = name.parse::<Uuid>()
+            && id.to_string() == name
+        {
+            leases.push(id);
+        }
+    }
+    for id in leases {
+        if !referenced.contains(&id) {
+            let path = dir.join(id.to_string());
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0)
+                && private::is_locked(&path).is_ok_and(|busy| !busy)
+            {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn status(layout: Layout, name: &str, entry: &DesktopSession) -> Result<Liveness> {
     if now()? >= entry.expires_at {
         return Ok(Liveness::ConfirmedStale);
@@ -240,31 +272,37 @@ impl Advertisement {
             },
         };
         let dir = identity::directory()?;
-        let lease_path = dir.join(generation);
-        let lease = private::lock(&lease_path)?;
-        let guard = Arc::new(Registration {
-            owner,
-            active: Arc::new(AtomicBool::new(true)),
-            lease: Mutex::new(Some(lease)),
-            lease_path,
-        });
+        // Declare the guard outside the lock scope so a failed publish
+        // releases publish.lock before Registration::drop takes it again.
+        let guard;
         {
             let _lock = private::lock(&dir.join("publish.lock"))?;
+            let lease_path = dir.join(generation);
+            let lease = private::lock(&lease_path)?;
+            guard = Arc::new(Registration {
+                owner,
+                active: Arc::new(AtomicBool::new(true)),
+                lease: Mutex::new(Some(lease)),
+                lease_path,
+            });
             guard.owner.verify(&path)?;
             if private::read(&file)?.is_some() {
                 let previous = Owner::read(&key)?;
+                // Older publishers unlinked the lease first. Only a verified
+                // catalog holder may repair that specific missing-file state.
+                // Other inspection failures remain indeterminate.
+                let old = previous.session.generation.parse::<Uuid>()?;
+                let missing = fs::symlink_metadata(dir.join(old.to_string()))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
                 ensure!(
-                    previous.live()? == Liveness::ConfirmedStale,
+                    missing || previous.live()? == Liveness::ConfirmedStale,
                     "catalog is already advertised"
                 );
-                if let Ok(old) = previous.session.generation.parse::<Uuid>() {
-                    let stale = dir.join(old.to_string());
-                    if private::is_locked(&stale).is_ok_and(|busy| !busy) {
-                        fs::remove_file(stale)?;
-                    }
-                }
             }
             private::replace(&file, &serde_json::to_vec(&guard.owner)?)?;
+            if let Err(error) = reap_orphan_leases(&dir) {
+                tracing::warn!("Could not clean up local owner leases: {error}");
+            }
         }
         if let Some((name, layout)) = &guard.owner.desktop {
             overlay(*layout, |sessions| {
@@ -618,6 +656,57 @@ mod tests {
         stream.read_to_end(&mut rest)?;
         assert!(rest.is_empty());
         assert!(request.join().unwrap().is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_server_replacement_recovers_and_reaps_orphans() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let _catalog = sparkles::catalog::lock_data_dir(dir.path())?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let rt = tokio::runtime::Runtime::new()?;
+        let _entered = rt.enter();
+        let publish =
+            || Advertisement::serve(dir.path(), format!("http://{}", listener.local_addr()?));
+        let first = publish()?;
+        let old = first.registration.owner.clone();
+        let lease = first.registration.lease_path.clone();
+        let record = Owner::path(&old.session.channel)?;
+        drop(first);
+
+        // An older publisher could die after unlinking the lease but before
+        // replacing the non-expiring record.
+        private::replace(&record, &serde_json::to_vec(&old)?)?;
+        assert!(!lease.exists());
+        let second = publish()?;
+        assert!(publish().is_err(), "replaced a live server");
+        let next = second.registration.owner.clone();
+        let next_lease = second.registration.lease_path.clone();
+        drop(second);
+
+        // Simulate a crash just after the rename. Both leases are unlocked,
+        // but the new record still needs its lease for stale detection.
+        {
+            let _lock = private::lock(&identity::directory()?.join("publish.lock"))?;
+            drop(private::lock(&lease)?);
+            drop(private::lock(&next_lease)?);
+            private::replace(&record, &serde_json::to_vec(&next)?)?;
+        }
+        let other = tempfile::tempdir()?;
+        let _other_catalog = sparkles::catalog::lock_data_dir(other.path())?;
+        let live =
+            Advertisement::serve(other.path(), format!("http://{}", listener.local_addr()?))?;
+        assert!(!lease.exists());
+        assert!(next_lease.exists());
+        let current = publish()?;
+        assert!(!next_lease.exists());
+        live.registration.owner.verify(other.path())?;
+        let busy = sparkles::catalog::lock_data_dir(dir.path()).err().unwrap();
+        assert!(matches!(discover(&busy.into()), Some(Running::Server(_))));
+        drop(current);
+        assert!(!record.exists());
+        drop(publish()?);
         Ok(())
     }
 

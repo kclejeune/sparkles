@@ -2,7 +2,10 @@ use crate::server::{Grant, SHUTDOWN_WAIT, Server, Session};
 use anyhow::{Context, Result, ensure};
 use axum::Router;
 use serde::{Deserialize, Serialize};
-use sparkles_runtime::config::launch::{Launch, Target};
+use sparkles_runtime::config::{
+    launch::{Launch, Target},
+    session::DesktopOwner,
+};
 use std::{
     collections::HashMap,
     fs,
@@ -49,8 +52,19 @@ impl Recent {
     }
 }
 
+// A shared view has no replayable catalog launch. New Window must renew
+// the original owner's generation, even if its directory is now unlocked.
+#[derive(Clone)]
+pub enum WindowRequest {
+    Launch(Launch),
+    Shared {
+        owner: DesktopOwner,
+        dataset: Option<String>,
+    },
+}
+
 pub struct View {
-    pub request: Option<Launch>,
+    pub request: Option<WindowRequest>,
     path: PathBuf,
     pub dataset: Option<String>,
     pub pending: Vec<PathBuf>,
@@ -65,6 +79,13 @@ impl View {
             dataset: None,
             pending: vec![],
             zoom: 100,
+        }
+    }
+
+    pub fn launch(&self) -> Option<&Launch> {
+        match self.request.as_ref()? {
+            WindowRequest::Launch(request) => Some(request),
+            WindowRequest::Shared { .. } => None,
         }
     }
 
@@ -147,15 +168,19 @@ impl Workspaces {
 
     pub fn open_shared(
         &mut self,
-        owner: sparkles_runtime::config::session::DesktopOwner,
+        owner: DesktopOwner,
+        dataset: Option<String>,
         assets: Router,
         view: Router,
     ) -> Result<(String, Session, Grant)> {
         ensure!(self.shutdown.is_none(), "Sparkles is shutting down");
         let path = PathBuf::from(format!("private-{}", self.next));
-        let server = Server::shared(owner, assets, view)?;
+        let server = Server::shared(owner.clone(), assets, view)?;
         self.servers.insert(path.clone(), server);
-        self.add_window(path)
+        let opened = self.add_window(path)?;
+        self.views.get_mut(&opened.0).unwrap().request =
+            Some(WindowRequest::Shared { owner, dataset });
+        Ok(opened)
     }
 
     fn add_window(&mut self, path: PathBuf) -> Result<(String, Session, Grant)> {
@@ -198,7 +223,7 @@ impl Workspaces {
 
     pub fn exposure(&mut self, label: &str, enabled: bool) -> Result<()> {
         let view = self.views.get(label).context("Window already closed")?;
-        let req = view.request.as_ref().context("No active workspace")?;
+        let req = view.launch().context("No active workspace")?;
         ensure!(
             view.path.is_absolute(),
             "Sharing requires an embedded catalog"
@@ -406,7 +431,8 @@ mod tests {
         let (first, web, _) = work.open(&dir, Router::new(), Router::new())?;
         let (second, _, _) = work.open(&dir, Router::new(), Router::new())?;
         for label in [&first, &second] {
-            work.views.get_mut(label).unwrap().request = Some(request.clone());
+            work.views.get_mut(label).unwrap().request =
+                Some(WindowRequest::Launch(request.clone()));
         }
         let selection = || select(Layout::Native, "desktop", &dir);
         assert!(selection().is_err());
@@ -442,21 +468,27 @@ mod tests {
             layout::Layout,
             session::{Running, discover},
         };
-        use std::process::Command;
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Command, Stdio},
+        };
+        let command = |role: &str, home: &Path| -> Result<Command> {
+            let mut cmd = Command::new(std::env::current_exe()?);
+            cmd.args([
+                "--exact",
+                "workspace::tests::other_desktop_attaches_only_with_consent",
+                "--nocapture",
+            ])
+            .current_dir(home)
+            .env("SPARKLES_ATTACHMENT_TEST", role)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("SPARKLES_TOKEN", "ambient-sentinel")
+            .env_remove("SPARKLES_CONFIG");
+            Ok(cmd)
+        };
         let run = |role: &str, home: &Path| -> Result<()> {
-            let output = Command::new(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "workspace::tests::other_desktop_attaches_only_with_consent",
-                    "--nocapture",
-                ])
-                .current_dir(home)
-                .env("SPARKLES_ATTACHMENT_TEST", role)
-                .env("XDG_CONFIG_HOME", home.join("config"))
-                .env("XDG_DATA_HOME", home.join("data"))
-                .env("SPARKLES_TOKEN", "ambient-sentinel")
-                .env_remove("SPARKLES_CONFIG")
-                .output()?;
+            let output = command(role, home)?.output()?;
             assert!(
                 output.status.success()
                     && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
@@ -465,34 +497,60 @@ mod tests {
             Ok(())
         };
         let Ok(role) = std::env::var("SPARKLES_ATTACHMENT_TEST") else {
-            return run("owner", tempfile::tempdir()?.path());
+            return run("shared", tempfile::tempdir()?.path());
         };
         let paths = Layout::Native.desktop()?;
         let home = std::env::current_dir()?;
         if role == "owner" {
             fs::create_dir_all(&paths.workspace)?;
             let mut server = Server::open(paths.workspace, Router::new(), Router::new())?;
+            server
+                .state
+                .upgrade()
+                .unwrap()
+                .get("main")
+                .unwrap()
+                .store
+                .create_branch("review", &Default::default())?;
             run("private", &home)?;
             server.exposure(true, "desktop", Layout::Native)?;
-            run("shared", &home)?;
+            println!("owner ready");
+            // The attachment process closes stdin to request shutdown.
+            std::io::stdin().read_line(&mut String::new())?;
             server.exposure(false, "desktop", Layout::Native)?;
             run("revoked", &home)?;
             server.stop();
             return server.join();
         }
+        let child = if role == "shared" {
+            let mut child = command("owner", &home)?
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let mut lines = BufReader::new(child.stdout.as_mut().unwrap()).lines();
+            while !lines
+                .next()
+                .context("owner exited before sharing")??
+                .ends_with("owner ready")
+            {}
+            Some(child)
+        } else {
+            None
+        };
         let mut work = Workspaces::new(paths.history)?;
         let busy = work
             .open(&paths.workspace, Router::new(), Router::new())
             .err()
             .context("second writer opened")?;
-        if role != "shared" {
+        let Some(mut child) = child else {
             assert!(discover(&busy).is_none());
             return Ok(());
-        }
+        };
         let Some(Running::Desktop(owner)) = discover(&busy) else {
             anyhow::bail!("shared Desktop was not discovered: {busy:#}");
         };
-        let (label, session, grant) = work.open_shared(owner, Router::new(), Router::new())?;
+        let (label, session, grant) =
+            work.open_shared(owner, Some("main".into()), Router::new(), Router::new())?;
         assert!(session.remote);
         assert!(!work.path(&label).unwrap().is_absolute());
         let http = reqwest::blocking::Client::builder().no_proxy().build()?;
@@ -511,22 +569,60 @@ mod tests {
         let who: serde_json::Value = serde_json::from_slice(&me.bytes()?)?;
         assert_eq!(who["datasets"]["main"], "write");
         assert_eq!(who["server"], serde_json::json!([]));
-        let answer = request(Method::POST, "/main/sparql")
-            .header("content-type", "application/sparql-query")
-            .header("accept", "application/sparql-results+json")
-            .body("ASK {}")
+        let health = request(Method::GET, "/api/v1/server/live")
             .send()?
             .error_for_status()?;
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&answer.bytes()?)?["boolean"],
-            true
-        );
+        assert!(!health.text()?.is_empty());
+        let upload = request(Method::POST, "/main/upload?receipt=true")
+            .header("accept", "application/json")
+            .header("content-type", "multipart/form-data; boundary=part")
+            .body(concat!(
+                "--part\r\nContent-Disposition: form-data; name=\"file\"; filename=\"data.nt\"\r\n",
+                "Content-Type: application/n-triples\r\n\r\n<urn:file> <urn:p> <urn:o> .\r\n--part--\r\n"
+            ))
+            .send()?
+            .error_for_status()?;
+        let dataset = upload.headers()["sparkles-dataset-id"].to_str()?.to_owned();
+        let head = upload.headers()["sparkles-commit"]
+            .to_str()?
+            .parse::<u64>()?;
+        let receipt: serde_json::Value = serde_json::from_slice(&upload.bytes()?)?;
+        assert_eq!(receipt["committed"], true);
+        assert_eq!(receipt["commit"]["seq"], head);
+        let patch = request(
+            Method::POST,
+            &format!("/main/patch?receipt=true&expect=urn%3Auuid%3A{dataset}%23commit%3A{head}"),
+        )
+        .header("accept", "application/json")
+        .header("content-type", "application/rdf-patch")
+        .header("if-match", format!("W/\"{dataset}:{head}:ttl\""))
+        .body("A <urn:patch> <urn:p> <urn:o> .\n")
+        .send()?
+        .error_for_status()?;
+        assert_eq!(patch.headers()["sparkles-dataset-id"], dataset);
+        assert_eq!(patch.headers()["sparkles-commit"], (head + 1).to_string());
+        let receipt: serde_json::Value = serde_json::from_slice(&patch.bytes()?)?;
+        assert_eq!(receipt["committed"], true);
+        assert_eq!(receipt["commit"]["parent"], head);
+        for (path, expected) in [("/main/sparql", true), ("/main@review/sparql", false)] {
+            let answer = request(Method::POST, path)
+                .header("content-type", "application/sparql-query")
+                .header("accept", "application/sparql-results+json")
+                .body("ASK { <urn:file> <urn:p> <urn:o> . <urn:patch> <urn:p> <urn:o> }")
+                .send()?
+                .error_for_status()?;
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&answer.bytes()?)?["boolean"],
+                expected
+            );
+        }
         for path in [
             crate::server::SAVE,
             crate::server::EXPOSURE,
             "/_desktop/v1/reset/commit",
             "/_desktop/v1/wipe",
             "/api/v1/server/settings",
+            "/api/v1/server/backups/policies",
             "/api/v1/datasets/main/settings",
         ] {
             let status = request(Method::POST, path).send()?.status();
@@ -539,6 +635,27 @@ mod tests {
             work.open(&paths.workspace, Router::new(), Router::new())
                 .is_err()
         );
+        // New Window uses the stored generation and never gets a catalog
+        // launch to replay, even after the independent owner releases its lock.
+        let duplicate = |work: &mut Workspaces| {
+            let view = &work.views[&label];
+            assert!(view.launch().is_none());
+            let Some(WindowRequest::Shared { owner, dataset }) = view.request.clone() else {
+                panic!("missing shared window request")
+            };
+            assert_eq!(dataset.as_deref(), Some("main"));
+            work.open_shared(owner, dataset, Router::new(), Router::new())
+        };
+        let (_, second, _) = duplicate(&mut work)?;
+        assert!(second.remote);
+        assert_ne!(session.origin, second.origin);
+        assert!(child.wait()?.success());
+        assert!(duplicate(&mut work).is_err());
+        let mut replacement = Server::open(paths.workspace, Router::new(), Router::new())?;
+        replacement.exposure(true, "desktop", Layout::Native)?;
+        assert!(duplicate(&mut work).is_err());
+        replacement.stop();
+        replacement.join()?;
         work.begin_shutdown().wait(|| panic!("shutdown timed out"))
     }
 

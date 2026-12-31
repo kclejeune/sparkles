@@ -30,7 +30,7 @@ use tauri::{
 };
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
 use tauri_plugin_opener::OpenerExt;
-use workspace::Workspaces;
+use workspace::{WindowRequest, Workspaces};
 
 fn workspaces(app: &AppHandle) -> MutexGuard<'_, Workspaces> {
     app.state::<Mutex<Workspaces>>().inner().lock().unwrap()
@@ -261,11 +261,7 @@ fn open_request(app: &AppHandle, request: Launch) -> Result<()> {
     }
     let title = choice.display();
     let mut work = workspaces(app);
-    let (label, session, grant) = match work.open_target(
-        choice.target.clone(),
-        assets(app),
-        bridge(app.clone()),
-    ) {
+    let opened = match work.open_target(choice.target.clone(), assets(app), bridge(app.clone())) {
         Ok(opened) => opened,
         Err(error) => {
             drop(work);
@@ -306,22 +302,41 @@ fn open_request(app: &AppHandle, request: Launch) -> Result<()> {
                     return open_request(app, attached);
                 }
                 Running::Desktop(shared) => {
-                    // Only the view notification is local. This shell has
-                    // no save, exposure, switch or recovery handlers.
-                    let handle = app.clone();
-                    let view = with_view(Router::new(), move |view, update| {
-                        update_view(handle, view, update)
-                    });
-                    work = workspaces(app);
-                    work.open_shared(shared, assets(app), view)?
+                    return open_shared(app, shared, choice.dataset.clone());
                 }
             }
         }
     };
-    let url = Url::parse(&format!("{}/ui/", session.origin))?;
-    let dataset = serde_json::to_string(&choice.dataset)?;
-    work.views.get_mut(&label).unwrap().request = Some(request);
+    let dataset = choice.dataset.clone();
+    work.views.get_mut(&opened.0).unwrap().request = Some(WindowRequest::Launch(request));
     drop(work);
+    show_window(app, opened, title, dataset)
+}
+
+fn open_shared(
+    app: &AppHandle,
+    owner: sparkles_runtime::config::session::DesktopOwner,
+    dataset: Option<String>,
+) -> Result<()> {
+    // Only the view notification is local. This shell has no save,
+    // exposure, switch or recovery handlers, including on duplication.
+    let handle = app.clone();
+    let view = with_view(Router::new(), move |view, update| {
+        update_view(handle, view, update)
+    });
+    let title = owner.target();
+    let opened = workspaces(app).open_shared(owner, dataset.clone(), assets(app), view)?;
+    show_window(app, opened, title, dataset)
+}
+
+fn show_window(
+    app: &AppHandle,
+    (label, session, grant): (String, server::Session, server::Grant),
+    title: String,
+    dataset: Option<String>,
+) -> Result<()> {
+    let url = Url::parse(&format!("{}/ui/", session.origin))?;
+    let dataset = serde_json::to_string(&dataset)?;
     let init = include_str!("initialize.js")
         .replace("__ORIGIN__", &session.origin)
         .replace("__TOKEN__", &session.token)

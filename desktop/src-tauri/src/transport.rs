@@ -174,18 +174,25 @@ impl Shared {
                 _ => (),
             }
         }
-        // The workbench uses the short Fuseki spellings for these two
-        // operations. Keep the owner's data-only allowlist authoritative.
+        // Translate the workbench's Fuseki paths to the owner's data API.
+        // allowed() already validated both the dataset and optional branch.
         let mut url = format!("{}{}", self.base, uri.path_and_query().unwrap());
         if req.method() == Method::POST
-            && let Some((dataset, operation @ ("sparql" | "update"))) =
+            && let Some((target, operation @ ("sparql" | "update" | "patch" | "upload"))) =
                 uri.path()[1..].split_once('/')
-            && sparkles_runtime::state::valid_name(dataset)
         {
+            let (dataset, branch) = target
+                .split_once('@')
+                .map_or((target, None), |(ds, b)| (ds, Some(b)));
             url = format!("{}/api/v1/datasets/{dataset}/{operation}", self.base);
             if let Some(query) = uri.query() {
                 url.push('?');
                 url.push_str(query);
+            }
+            if let Some(branch) = branch {
+                url.push(if uri.query().is_some() { '&' } else { '?' });
+                url.push_str("branch=");
+                url.push_str(branch);
             }
         }
         send(

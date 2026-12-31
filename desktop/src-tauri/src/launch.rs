@@ -18,7 +18,7 @@ pub fn handoff(app: &AppHandle, pending: ipc::Pending) -> Result<()> {
 }
 
 pub fn request(app: &AppHandle, label: &str) -> Option<Launch> {
-    workspaces(app).views.get(label)?.request.clone()
+    workspaces(app).views.get(label)?.launch().cloned()
 }
 
 fn current(app: &AppHandle, window: &server::Window) -> Result<Launch, StatusCode> {
