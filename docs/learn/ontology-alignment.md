@@ -102,7 +102,7 @@ BFO subdivides continuants and occurrents into disjoint branches separating bear
 | BFO branch | BFO IRI | Category | Supply-chain alignment |
 |---|---|---|---|
 | Independent continuant | `BFO_0000004` | Bearer existing on its own, including material entity (`BFO_0000040`). | Build runner host, hardware security module, deployed server. |
-| Specifically dependent continuant | `BFO_0000020` | Inheres in one or more specific independent continuants, including relational qualities with multiple bearers. | Quality (`BFO_0000019`), role (`BFO_0000023`), disposition (`BFO_0000016`). |
+| Specifically dependent continuant | `BFO_0000020` | Inheres in one or more specific independent continuants. Relational qualities have multiple bearers. | Quality (`BFO_0000019`), role (`BFO_0000023`), disposition (`BFO_0000016`). |
 | Generically dependent continuant | `BFO_0000031` | Copyable information artifact. | Advisory document (`cdx:Disclosure`), SBOM manifest, software package artifact. |
 | Process | `BFO_0000015` | Extended occurrent unfolding in time. | Disclosure event (`sbom:Disclosure`), CI build run. |
 | Process boundary | `BFO_0000035` | Instantaneous boundary of a process, distinct from the temporal instant (`BFO_0000203`) it occupies. | Advisory publication boundary, build completion boundary. |

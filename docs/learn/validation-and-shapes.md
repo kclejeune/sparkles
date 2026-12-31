@@ -121,7 +121,7 @@ shape sbom:AffectedArtifactShape -> sbom:AffectedArtifact {
 
 **SHACL Core** (the built-in declarative vocabulary of constraint components in W3C SHACL) handles direct property-pair comparisons on the same node (such as `sh:lessThanOrEquals` between an advisory's disclosure date and its remediation deadline).
 
-For aggregate arithmetic or correlated cross-path comparisons that core constraint components cannot express (such as verifying that the summed binary size across a release artifact's transitive dependencies stays within a deployment budget, or that a release's security sign-off timestamp is newer than the latest disclosure date across its upstream advisories), **[SHACL-SPARQL](https://www.w3.org/TR/shacl/#sparql-constraints)** embeds a SPARQL `SELECT` query directly inside a shape to flag matching violations.
+**[SHACL-SPARQL](https://www.w3.org/TR/shacl/#sparql-constraints)** embeds a SPARQL `SELECT` query inside a shape to check constraints beyond SHACL Core. For example, a query can sum the binary sizes of a release artifact's transitive dependencies and flag releases that exceed a deployment budget.
 
 ## ShEx
 
@@ -248,7 +248,7 @@ Across the full release pipeline, RDF 1.2 stores the supply-chain knowledge base
 
 ## In Sparkles
 
-Sparkles validates local stores and live HTTP datasets against SHACL Turtle, SHACL Compact Syntax (`.shaclc`), and ShEx schemas with shape maps. Load the supply-chain ontology from [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) into the `./sbom-book` store created in [Graphs, IRIs, and triples](rdf-graphs.md), materialize OWL 2 RL inferences across the default graph and `sbom:advisory-feed` so `sbom:AffectedArtifactShape` has focus nodes, and validate the entailed graph:
+Sparkles validates local stores and live HTTP datasets against SHACL Turtle, SHACL Compact Syntax (`.shaclc`), and ShEx schemas with shape maps. Save the supply-chain ontology Turtle block from [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) as `sbom-ontology.ttl`. Load it into the `./sbom-book` store created in [Graphs, IRIs, and triples](rdf-graphs.md). Materialize OWL 2 RL inferences across the default graph and `sbom:advisory-feed` so `sbom:AffectedArtifactShape` has focus nodes, then validate the entailed graph.
 
 ```sh
 sparkles load --store ./sbom-book sbom-ontology.ttl
