@@ -105,8 +105,8 @@ BFO subdivides continuants and occurrents into disjoint branches separating bear
 | Generically dependent continuant | `BFO_0000031` | Copyable information artifact. | Safety report (`reg:AdverseEvent`), clinical guideline. |
 | Process | `BFO_0000015` | Extended occurrent unfolding in time. | Physiological reaction (`bio:AdverseEvent`), clinical visit. |
 | Process boundary | `BFO_0000035` | Instantaneous temporal boundary of a process. | Reaction onset, dose completion. |
-| Temporal region | `BFO_0000008` | Zero-dimensional temporal instant (`BFO_0000203`) or one-dimensional temporal interval (`BFO_0000202`). | Onset timestamp, dosing interval. |
-| Spatiotemporal region | `BFO_0000011` | Four-dimensional region of spacetime occupied by a process. | Spacetime extent of a clinical visit. |
+| Temporal region | `BFO_0000008` | Instants, intervals, and disconnected collections of them, such as a temporal instant (`BFO_0000203`) or temporal interval (`BFO_0000202`). | Instant of onset, dosing interval. |
+| Spatiotemporal region | `BFO_0000011` | Part of spacetime, including extents occupied by a process or an instantaneous process boundary. | Spacetime extent of a clinical visit. |
 
 Because `bfo:Continuant` (`BFO_0000002`) and `bfo:Occurrent` (`BFO_0000003`) are disjoint, any domain ontology that aligns its core classes beneath BFO inherits a built-in type checker across organizations that have never coordinated directly.
 
