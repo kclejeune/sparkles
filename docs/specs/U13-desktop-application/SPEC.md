@@ -90,12 +90,12 @@ retain priority over this application.
 
 ## Provenance
 
-This design records the maintainer's request to ship a Tauri v2 desktop shell
-sharing the web UI, then evaluate GPUI and Rune and migrate to the selected
-native Rust UI framework once the UI and its interactions stabilize. It draws
-its behavioral contract from the existing Sparkles UI and engine. No external
-framework implementation or third-party source code was used to choose an
-architecture. Framework support, licensing and platform constraints remain
+This design records the maintainer's request to start with Tauri or Electron sharing
+the web UI, then migrate to GPUI once the UI and its interactions stabilize.
+A subsequent revision added Rune as a second Phase 3 native Rust UI candidate
+alongside GPUI. It draws its behavioral contract from the existing Sparkles UI and
+engine. No external framework implementation or third-party source code was used to
+choose an architecture. Framework support, licensing and platform constraints remain
 evaluation work.
 
 ## Outcome
