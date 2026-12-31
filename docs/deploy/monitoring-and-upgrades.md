@@ -90,7 +90,7 @@ HTTP.
 
 ## Upgrading
 
-Sparkles is preparing its `0.1.0` release with a versioned on-disk format. Index and
+Sparkles 0.1.0 ships a versioned on-disk format. Index and
 metadata files carry explicit format versions, and readers verify them and refuse unknown
 versions cleanly. Take a verified backup or snapshot, inspect the installed build with
 `sparkles tools version`, and keep the previous binary available when upgrading across

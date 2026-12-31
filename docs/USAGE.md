@@ -10,7 +10,7 @@ For an existing database, check which process owns it before running a command. 
 Use [local commands](#command-line-tools) or an [embedded library](#embedded-libraries-and-clients)
 when the application owns it.
 
-Sparkles is preparing its `0.1.0` release with a versioned on-disk format and versioned
+Sparkles 0.1.0 ships a versioned on-disk format and versioned
 HTTP, CLI, and language-binding interfaces. Readers verify format versions and refuse
 unknown versions cleanly. Take a backup or snapshot before upgrading across minor `0.x`
 versions, inspect the installed build with `sparkles tools version`, and
@@ -4054,7 +4054,7 @@ This checkout reads the format versions supported by its
 `formats`. Run `sparkles dataset migrate --check` offline to compare a database's versions
 with the current build before attempting an upgrade.
 
-Sparkles is preparing its `0.1.0` release. Its
+The Sparkles 0.1.0
 [format cutoff policy](specs/X16-storage-consolidation/SPEC.md#phase-1-first-release-format-cutoff-item-479)
 refuses pre-cutoff index generations outside the supported window. For an unsupported
 store, run `sparkles dump` with the build that wrote it, then `sparkles load` into a

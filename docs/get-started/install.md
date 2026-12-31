@@ -1,10 +1,10 @@
 ---
-description: Install Sparkles with Homebrew, Nix, Docker Compose, or a Cargo source build, select compile-time features, or add a language library.
+description: Install Sparkles with Homebrew, mise, Nix, Docker Compose, or a Cargo source build, select compile-time features, or add a language library.
 ---
 
 # Installation
 
-One `sparkles` binary ships the Fuseki-compatible HTTP server, the `/ui/` browser workbench, and standalone CLI commands for bulk loads, backups, dumps, and integrity checks. Sparkles is preparing its `0.1.0` release with a versioned on-disk format. Run `sparkles tools version` to inspect an installed binary, and back up existing data directories before upgrading across minor `0.x` versions.
+One `sparkles` binary ships the Fuseki-compatible HTTP server, the `/ui/` browser workbench, and standalone CLI commands for bulk loads, backups, dumps, and integrity checks. Sparkles 0.1.0 ships a versioned on-disk format. Run `sparkles tools version` to inspect an installed binary, and back up existing data directories before upgrading across minor `0.x` versions.
 
 ## Homebrew (macOS and Linux)
 
@@ -29,6 +29,22 @@ The cask installs `Sparkles.app` on Apple Silicon macOS.
 
 ```sh
 brew install --cask kclejeune/tap/sparkles
+```
+
+## mise
+
+The GitHub release archives bundle `bin/sparkles` for Apple Silicon macOS, Linux
+(`x86_64` and `arm64`), and Windows (`x86_64`). Install the latest release globally
+with mise.
+
+```sh
+mise use -g github:kclejeune/sparkles
+```
+
+To pin Sparkles to version `0.1.0` for one project, run this command in the project directory.
+
+```sh
+mise use github:kclejeune/sparkles@0.1.0
 ```
 
 ## Nix and containers
@@ -110,7 +126,9 @@ The server enables `text-cjk-dict`, `geo-epsg`, and `backup-encryption` separate
 
 Alternatively, enable individual Cargo features such as `reasoning`, `ontology`, `text`, or `backup`. See the [Rust library](../reference/libraries/rust.md) reference for the full list.
 
-## Language libraries
+## After installation
+
+### Language libraries
 
 Applications that own a local database directory embed the engine in process, while multi-client services connect over HTTP. All packages build from this repository; see [Libraries overview](../reference/libraries/README.md) for concurrency rules and feature parity.
 
@@ -121,8 +139,8 @@ Applications that own a local database directory embed the engine in process, wh
 | [Node.js and TypeScript](../reference/libraries/node.md) | `@sparkles-db/engine` (Node.js 22.12+ native addon), `@sparkles-db/client` (HTTP) |
 | [JVM and Apache Jena](../reference/libraries/jvm.md) | `sparkles-jena` (`DatasetGraph` over JNI, Java 17+) |
 
-## Next steps
+### Next steps
 
-- **First walkthrough:** load data, preview an update, and open the workbench in the [Quick start](quick-start.md).
-- **Production setups:** compare containers, Helm, and NixOS in [Choose a deployment](../deploy/choose-a-deployment.md).
-- **Terminal tooling:** install shell completions and man pages from [CLI, formatting, and linting](../features/cli-and-formatting.md).
+- Load data, preview an update, and open the workbench in the [Quick start](quick-start.md).
+- Compare containers, Helm, and NixOS in [Choose a deployment](../deploy/choose-a-deployment.md).
+- Install shell completions and man pages from [CLI, formatting, and linting](../features/cli-and-formatting.md).

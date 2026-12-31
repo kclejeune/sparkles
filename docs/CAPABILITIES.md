@@ -33,7 +33,7 @@ details and [Limits and tradeoffs](reference/limits.md) for subsystem caps.
 
 ## Capability status
 
-Sparkles is preparing its `0.1.0` release with a versioned on-disk format and versioned
+Sparkles 0.1.0 ships a versioned on-disk format and versioned
 HTTP, CLI, and language-binding interfaces. Readers verify format versions and refuse
 unknown versions cleanly. Inspect any installed binary and its supported format versions with:
 

@@ -14,6 +14,7 @@ of the work shared across checks.
   - [Wave E. Scale evidence and the agent memory reference workflow](#wave-e-competitive-benchmarks-and-scale-optimization)
   - [Wave F. Release, adoption and reliable operation](#wave-f-bindings-parity-web-ui-and-operational-completion)
   - [Pre-0.1.0 expanded release queue](#pre-010-expanded-release-queue)
+  - [Post-0.1.0 triage](#post-010-triage)
   - [Release 0.2.0](#release-020)
   - [Wave G. Evidence-gated breadth and distributed operation](#wave-g-evidence-gated-breadth-and-distributed-operation)
   - [Parallel execution map](#parallel-execution-map)
@@ -293,6 +294,12 @@ that do not use Read Receipt v1.
 | **Operational completeness and polish** | `1760`, `1765`, `1158`, `669`, `47`, `1782` | Quiet Intel confirmations for shared view pool concurrency (`1760`) and key-probe preflight (`1765`), browser E2E CI (`1158`), remaining multi-threaded RDF/XML loading (`669`), typed `sparkles-client` admin routes with opt-in proactive rate-limit pacing from the `RateLimit` header (`47`), and the remaining JSON-LD 1.1 processing and framing gaps (`1782`). |
 | **Product, AI, ontology and web workbench** | `27`, `1332`, `1731` | Overhead of live query profiling and verified rewrites, agent ergonomics, and locality modules for grounding. |
 | **Security, auth and tiered operations** | `63`, `65` (Phases 1–2) | PKCS#11 acceptance on CAC, PIV and YubiKey hardware, then OCSP, opaque-token introspection, Cloudflare group lookup and an outbound TLS profile on demand (`63`), and the remaining encrypted backup repository key workflows (API, UI, NixOS, recovery export, Vault/cloud KMS and scheme-2 measurements) with CNSA 2.0-aligned defaults (`65` Phases 1–2). |
+
+### Post-0.1.0 triage
+
+| # | Item | Workflows | Version checks |
+|---|---|---|---|
+| 1832 | **Unified release orchestrator and automated version bump** | Have `release.yml` invoke `server-release`, `desktop`, `python-wheels`, `node-packages` and `jvm-bindings` through `workflow_call`. Maintainers continue to sign release tags locally with SSH. | Track `scripts/bump-version.py` to update the 28 release files together. Add a `release-guard.yml` pull request check for version drift. |
 
 ### Release 0.2.0
 

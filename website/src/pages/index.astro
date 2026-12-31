@@ -51,6 +51,13 @@ const href = (path: string) => withBase(path, import.meta.env.BASE_URL);
 const repo = config.github ?? "https://github.com/kclejeune/sparkles";
 
 const quickstart = {
+  homebrew: `brew install kclejeune/tap/sparkles
+brew services start sparkles
+
+# The desktop app requires Apple Silicon macOS.
+brew install --cask kclejeune/tap/sparkles`,
+  mise: `mise use -g github:kclejeune/sparkles
+sparkles serve --data-dir ./data`,
   docker: `docker compose up --build -d
 curl --retry 5 -fsS http://localhost:3030/$/ready`,
   nix: `nix run github:kclejeune/sparkles -- serve --data ./data`,
@@ -470,7 +477,7 @@ const deployTargets = [
               class="inline-flex items-center gap-2 rounded-full border border-border bg-card/70 px-3 py-1 text-xs font-medium text-muted-foreground no-underline transition-colors hover:border-border-strong hover:text-foreground"
             >
               <span class="size-1.5 rounded-full bg-brand" aria-hidden="true"></span>
-              Open source · Apache-2.0
+              v0.1.0 · Apache-2.0
             </a>
             <h1 class="sp-title mt-6 text-foreground">
               Semantic Web, <span class="sp-gradient">made fabulous</span> ✨
@@ -521,6 +528,8 @@ const deployTargets = [
             </div>
             <div class="sp-snippets p-3 sm:p-4">
               <Tabs syncKey="sparkles-quickstart">
+                <TabItem label="Homebrew"><a class="sp-link text-xs" href={href("/get-started/install/#homebrew-macos-and-linux")}>Homebrew installation →</a><Code code={quickstart.homebrew} lang="sh" /></TabItem>
+                <TabItem label="mise"><a class="sp-link text-xs" href={href("/get-started/install/#mise")}>mise installation →</a><Code code={quickstart.mise} lang="sh" /></TabItem>
                 <TabItem label="Docker"><a class="sp-link text-xs" href={href("/reference/configuration/#docker-and-compose")}>Docker and Compose →</a><Code code={quickstart.docker} lang="sh" /></TabItem>
                 <TabItem label="Nix"><a class="sp-link text-xs" href={href("/reference/configuration/#nixos-and-home-manager")}>NixOS and Home Manager →</a><Code code={quickstart.nix} lang="sh" /></TabItem>
                 <TabItem label="HTTP"><a class="sp-link text-xs" href={href("/reference/http-api/")}>HTTP API reference →</a><Code code={quickstart.http} lang="sh" /></TabItem>

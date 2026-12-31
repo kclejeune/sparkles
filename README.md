@@ -6,9 +6,10 @@ hybrid search, Git-like graph versioning, and ontology authoring in one engine.
 
 [Get started](#getting-started) · [Documentation](https://sparkles.kclj.io/) · [Benchmarks](docs/BENCHMARKS.md) · [Web UI gallery](https://sparkles.kclj.io/features/ui-tour/)
 
-Sparkles is preparing its `0.1.0` release with a versioned on-disk format and versioned
-HTTP, CLI, and language-binding interfaces. Take a backup or snapshot before upgrading
-across minor `0.x` versions.
+Sparkles 0.1.0 ships a versioned on-disk format and versioned HTTP, CLI, and language-binding interfaces.
+Readers verify format versions and refuse unknown versions cleanly. Take a backup or
+snapshot before upgrading across minor `0.x` versions. Run `sparkles tools version`
+to inspect the installed build.
 
 ![A CONSTRUCT query's results drawn as a graph of people, who they know and where they work, with one person's neighborhood highlighted](docs/images/graph.png)
 
@@ -119,24 +120,39 @@ See the full screenshot gallery in the
 
 ## Getting started
 
-Building from source requires Git, the [pinned Rust toolchain](rust-toolchain.toml), and
-system CA certificates on Linux. To bundle the optional [web UI](#web-ui), run the Node.js
-and pnpm steps in [source build](docs/get-started/install.md#source-build) first.
-[Installation](docs/get-started/install.md) also covers Docker, Kubernetes, Nix, and
-language bindings.
+Homebrew installs the server and CLI on Apple Silicon macOS and Linux.
 
 ```sh
-git clone https://github.com/kclejeune/sparkles
-cd sparkles
-cargo build --release -p sparkles-server
-export PATH="$PWD/target/release:$PATH"
-cd "$(mktemp -d)"
+brew install kclejeune/tap/sparkles
 ```
+
+The optional Homebrew service listens on port `3030`. Skip this step for the walkthrough
+below, which starts its own server.
+
+```sh
+brew services start sparkles
+```
+
+On Apple Silicon macOS, the cask installs the desktop app.
+
+```sh
+brew install --cask kclejeune/tap/sparkles
+```
+
+Alternatively, install the server and CLI globally with mise.
+
+```sh
+mise use -g github:kclejeune/sparkles
+```
+
+[Installation](docs/get-started/install.md) covers the
+[source build](docs/get-started/install.md#source-build), Docker, Kubernetes, Nix,
+and language bindings.
 
 ### Local store
 
-Load a triple into a persistent local store, verify the count, insert a second triple,
-and confirm that the count rises from `1` to `2`:
+Start in an empty directory. Load a triple into a persistent local store, insert a
+second triple, and confirm that the count rises from `1` to `2`.
 
 ```sh
 cat > books.ttl <<'EOF'
@@ -151,14 +167,14 @@ sparkles query --store ./books --format csv 'SELECT (COUNT(*) AS ?n) { ?s ?p ?o 
 
 ### HTTP query
 
-Start the server against the same store (stop it with Ctrl+C before running another
-local command on `./books`):
+Start the server against the same store. If the Homebrew service is running, stop it
+first with `brew services stop sparkles` to free port `3030`.
 
 ```sh
 sparkles serve --data-dir ./data --mount books=./books
 ```
 
-In a second terminal, wait for dataset readiness and run the same count query over HTTP:
+In a second terminal, wait for dataset readiness and run the same count query over HTTP.
 
 ```sh
 curl --retry 5 -fsS 'http://localhost:3030/api/v1/datasets/books/ready'
@@ -166,10 +182,8 @@ curl -fsS http://localhost:3030/books/sparql -H 'Accept: text/csv' \
   --data-urlencode 'query=SELECT (COUNT(*) AS ?n) { ?s ?p ?o }'
 ```
 
-If a build fails, verify that the Rust toolchain matches
-[rust-toolchain.toml](rust-toolchain.toml) and system CA certificates are installed. Stop
-any server holding `sparkles.lock` before running a local command on the same directory,
-and pass a different `--port` if port `3030` is busy.
+The query returns `2`. Stop the server with Ctrl+C before running another local
+command on `./books`.
 
 Continue with the [quick start](docs/get-started/quick-start.md) to preview a graph change
 before committing, or browse [applied use cases](docs/learn/use-cases/README.md).
