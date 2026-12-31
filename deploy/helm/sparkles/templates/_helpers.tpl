@@ -177,8 +177,12 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and $plainUrl (regexMatch "[?#]" $v) }}
 {{- fail "Inline endpoints, notification URLs and source URLs must omit queries and fragments" }}
 {{- end }}
-{{- if and (eq $section "instances.*.url") (regexMatch "(?i)[;=]|%3[bd]" $v) }}
-{{- fail "Public instance URLs must omit path parameters" }}
+{{- if eq $section "instances.*.url" }}
+{{/* Match base_url: every percent must start a hex escape, and %25 would
+     leave a percent after one decode. */}}
+{{- if or (regexMatch "(?i)[;=]|%3[bd]|%25" $v) (contains "%" (regexReplaceAll "%[[:xdigit:]]{2}" $v "")) }}
+{{- fail "Public instance URLs must omit path parameters and malformed or nested percent escapes" }}
+{{- end }}
 {{- end }}
 {{- if regexMatch "^[a-zA-Z][a-zA-Z0-9+.-]*://" $v }}
 {{- $param := "(?i)[?&#;](((access|session|refresh)[_-]?)?token|api[_-]?key|key|secret|password|sig(nature)?|client[_-]?secret|auth(orization)?|x-amz-signature|x-goog-signature)=" }}

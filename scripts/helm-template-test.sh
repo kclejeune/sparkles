@@ -150,13 +150,16 @@ lacks_arg "$args" --watch-config=false nothing-to-watch
 instance_args=(--set server.allowOpenNetwork=true --set config.version=1
   --set config.instances.qa.kind=remote --set config.instances.qa.environment=staging)
 render "${instance_args[@]}" --set-string config.instances.qa.url=https://qa.test/team/sparkles > /dev/null
+render "${instance_args[@]}" --set-string config.instances.qa.url=https://qa.test/team%20one/caf%C3%A9 > /dev/null
 for prefix in 'graphs;jsessionid=SECRET' 'graphs%3Bjsessionid%3DSECRET' \
   'graphs;id_token=SECRET' 'graphs%3bid_token%3dSECRET' \
   'graphs;x-api-key=SECRET' 'graphs%3Bx-api-key%3DSECRET' \
   'graphs;token=SECRET' 'graphs%3btoken%3dSECRET' \
+  'graphs%253btoken%253DSECRET' 'graphs%253BSECRET' 'team/custom%253dSECRET' \
+  'graphs%25253bSECRET' 'team/SECRET%25' 'team/SECRET%' 'team/SECRET%2' 'team/SECRET%2g' \
   'team;flag/graphs' 'team%3bflag/graphs' 'team/custom=SECRET' 'team/custom%3DSECRET'; do
   if out=$(render "${instance_args[@]}" --set-string "config.instances.qa.url=https://qa.test/$prefix" 2>&1); then
-    fail "rendered an instance URL with path parameters"
+    fail "rendered an instance URL with path parameters or invalid escapes"
   elif [[ $out == *SECRET* ]]; then
     fail "instance URL rejection disclosed a credential"
   elif [[ $out != *"must omit path parameters"* ]]; then
