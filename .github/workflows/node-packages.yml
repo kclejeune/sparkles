@@ -512,6 +512,8 @@ jobs:
       id-token: write
       attestations: write
       artifact-metadata: write
+    outputs:
+      version: ${{ steps.check.outputs.version }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {ref: main, fetch-depth: 0, persist-credentials: false}
@@ -547,17 +549,27 @@ jobs:
               raise SystemExit("Release collection and dependency scan must have passed")
           with open(os.environ["GITHUB_ENV"], "a") as env:
               print(f"RELEASE_TAG={tag}", file=env)
+              print(f"SOURCE_SHA={sha}", file=env)
       - name: Check the tagged versions with the publisher from main
+        id: check
         run: |
           git restore --source="refs/tags/$RELEASE_TAG" -- Cargo.toml CHANGELOG.md deploy/helm/sparkles/Chart.yaml \
             crates/sparkles-{py,ffi,node}/Cargo.toml jvm/gradle.properties 'js/*/package.json'
-          GITHUB_REF_NAME="$RELEASE_TAG" python3 scripts/package_publish.py npm check
+          GITHUB_REF_NAME="$RELEASE_TAG" python3 scripts/package_publish.py npm check >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: npm-candidates
           run-id: ${{ inputs.publish_from_run_id }}
           github-token: ${{ github.token }}
           path: dist
+      - name: Verify every candidate against the original release attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for file in dist/*; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" --source-digest "$SOURCE_SHA" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/node-packages.yml" --source-ref "refs/tags/$RELEASE_TAG"
+          done
       - run: (cd dist && sha256sum --check --strict SHA256SUMS)
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with: {node-version: '24', registry-url: 'https://registry.npmjs.org'}
@@ -569,12 +581,13 @@ jobs:
       - run: GITHUB_REF_NAME="$RELEASE_TAG" python3 scripts/package_publish.py npm verify
 
   installed:
-    needs: publish
+    needs: [publish, publish-from-run]
+    if: ${{ !cancelled() && (needs.publish.result == 'success' || needs.publish-from-run.result == 'success') }}
     permissions: {contents: read, attestations: read}
     uses: ./.github/workflows/package-smoke.yml
     with:
       registry: npm
-      version: ${{ needs.publish.outputs.version }}
+      version: ${{ needs.publish.outputs.version || needs.publish-from-run.outputs.version }}
 
   # Each push to main saves new caches under keys that end in the commit's SHA or a lock
   # hash, and the earlier entries would stay until GitHub's 10 GB repository limit evicts

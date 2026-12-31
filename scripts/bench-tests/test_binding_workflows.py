@@ -174,10 +174,10 @@ class NpmPublishFromRun(unittest.TestCase):
             source.write_text(script)
             env = Path(directory, "env")
 
-            def validate(run_id="53035661987", *, ancestor=True, scan=True, **overrides):
+            def validate(run_id="53035661987", *, ancestor=True, source_jobs=jobs, **overrides):
                 env.unlink(missing_ok=True)
                 responses = [json.dumps(dict(run, **overrides)), sha + "\n",
-                             json.dumps({"jobs": jobs if scan else jobs[:1]})]
+                             json.dumps({"jobs": source_jobs})]
                 with (mock.patch.dict(os.environ, RUN_ID=run_id, GITHUB_REPOSITORY="owner/repo", GITHUB_ENV=str(env)),
                       mock.patch("subprocess.check_output", side_effect=responses) as query,
                       mock.patch("subprocess.run") as git):
@@ -191,7 +191,7 @@ class NpmPublishFromRun(unittest.TestCase):
                     ])
                     git.assert_called_once_with(["git", "merge-base", "--is-ancestor", sha,
                                                  "refs/remotes/origin/main"], check=True)
-                self.assertEqual(env.read_text(), "RELEASE_TAG=v0.1.0\n")
+                self.assertEqual(env.read_text(), f"RELEASE_TAG=v0.1.0\nSOURCE_SHA={sha}\n")
 
             validate()
             for run_id in ("", "42/jobs", "-1", "123\n", "１２"):
@@ -199,9 +199,18 @@ class NpmPublishFromRun(unittest.TestCase):
                     validate(run_id)
             for override in (dict(path=".github/workflows/other.yml"), dict(event="workflow_dispatch"),
                              dict(status="in_progress"), dict(head_branch="main"), dict(head_branch="node-v0.1.0"),
-                             dict(head_sha="b" * 40), dict(scan=False)):
+                             dict(head_sha="b" * 40)):
                 with self.subTest(override=override), self.assertRaises(SystemExit):
                     validate(**override)
+            for job in jobs:
+                for conclusion in ("missing", "failure", "cancelled", "skipped", None):
+                    with self.subTest(job=job["name"], conclusion=conclusion):
+                        source_jobs = [other for other in jobs if other != job]
+                        if conclusion != "missing":
+                            source_jobs.append(dict(job, conclusion=conclusion))
+                        with self.assertRaisesRegex(SystemExit, "collection and dependency scan"):
+                            validate(source_jobs=source_jobs)
+                        self.assertFalse(env.exists())
             with self.assertRaises(subprocess.CalledProcessError):
                 validate(ancestor=False)
             self.assertFalse(env.exists())
@@ -212,9 +221,10 @@ class NpmPublishFromRun(unittest.TestCase):
             "ref: main, fetch-depth: 0, persist-credentials: false",
             "RUN_ID: ${{ inputs.publish_from_run_id }}",
             'git restore --source="refs/tags/$RELEASE_TAG" -- Cargo.toml CHANGELOG.md',
-            publisher + "check",
+            publisher + 'check >> "$GITHUB_OUTPUT"',
             "actions/download-artifact@", "name: npm-candidates", "run-id: ${{ inputs.publish_from_run_id }}",
             "github-token: ${{ github.token }}", "path: dist",
+            'gh attestation verify "$file"',
             "(cd dist && sha256sum --check --strict SHA256SUMS)",
             "node-version: '24', registry-url: 'https://registry.npmjs.org'",
             "npm install --global npm@11.6.2", "NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}",
@@ -222,6 +232,45 @@ class NpmPublishFromRun(unittest.TestCase):
         ]
         positions = [self.retry.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
+
+    def test_retry_verifies_every_file_and_stops_on_a_bad_attestation(self):
+        step, = [step for step in self.retry.split("\n      - ") if "gh attestation verify" in step]
+        self.assertIn("GH_TOKEN: ${{ github.token }}", step)
+        script = textwrap.dedent(step.split("run: |\n")[1])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "dist").mkdir()
+            files = ["dist/SHA256SUMS", "dist/a.tgz", "dist/b.tgz"]
+            for file in files:
+                (root / file).touch()
+            sha = "a" * 40
+            env = dict(os.environ, GITHUB_REPOSITORY="owner/repo", SOURCE_SHA=sha, RELEASE_TAG="v0.1.0",
+                       GITHUB_SHA="b" * 40, LC_ALL="C")
+            stub = 'gh() { echo "$*"; [[ "$3" != "$REJECT" ]]; }\n'
+            for reject, status, checked in (("", 0, files), ("dist/a.tgz", 1, files[:2])):
+                with self.subTest(reject=reject):
+                    result = subprocess.run(["bash", "-e", "-c", stub + script], cwd=root, text=True,
+                                            capture_output=True, env=dict(env, REJECT=reject))
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), [
+                        f"attestation verify {file} --repo owner/repo --source-digest {sha} "
+                        "--signer-workflow owner/repo/.github/workflows/node-packages.yml --source-ref refs/tags/v0.1.0"
+                        for file in checked
+                    ])
+
+    def test_installed_smokes_the_checked_version_after_either_publisher_succeeds(self):
+        for publisher in ("publish", "publish-from-run"):
+            job = self.jobs[publisher]
+            self.assertIn("outputs:\n      version: ${{ steps.check.outputs.version }}", job)
+            self.assertIn("id: check", job)
+            self.assertIn('python3 scripts/package_publish.py npm check >> "$GITHUB_OUTPUT"', job)
+        installed = self.jobs["installed"]
+        self.assertIn("needs: [publish, publish-from-run]", installed)
+        self.assertIn("if: ${{ !cancelled() && (needs.publish.result == 'success' || "
+                      "needs.publish-from-run.result == 'success') }}", installed)
+        self.assertIn("uses: ./.github/workflows/package-smoke.yml", installed)
+        self.assertIn("registry: npm", installed)
+        self.assertIn("version: ${{ needs.publish.outputs.version || needs.publish-from-run.outputs.version }}", installed)
 
 
 class BindingWorkflows(unittest.TestCase):
