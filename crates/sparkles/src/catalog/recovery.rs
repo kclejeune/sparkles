@@ -38,6 +38,15 @@ pub(super) fn check_pending(dir: &Path) -> crate::Result<()> {
 pub struct Identity(u64, u64);
 
 pub fn identity(path: &Path) -> Result<Identity> {
+    file_identity(path, true)
+}
+
+/// Retained inputs may be shared and administered by a different user.
+pub fn input_identity(path: &Path) -> Result<Identity> {
+    file_identity(&path.canonicalize()?, false)
+}
+
+fn file_identity(path: &Path, private: bool) -> Result<Identity> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
         meta.is_file() || meta.is_dir(),
@@ -48,8 +57,9 @@ pub fn identity(path: &Path) -> Result<Identity> {
     {
         use std::os::unix::fs::MetadataExt;
         ensure!(
-            meta.uid() == rustix::process::geteuid().as_raw()
-                && (meta.is_dir() || meta.nlink() == 1),
+            !private
+                || meta.uid() == rustix::process::geteuid().as_raw()
+                    && (meta.is_dir() || meta.nlink() == 1),
             "foreign or shared entry {}",
             path.display()
         );
@@ -76,7 +86,8 @@ pub fn identity(path: &Path) -> Result<Identity> {
             return Err(std::io::Error::last_os_error().into());
         }
         ensure!(
-            info.dwFileAttributes & 0x400 == 0 && (meta.is_dir() || info.nNumberOfLinks == 1),
+            info.dwFileAttributes & 0x400 == 0
+                && (!private || meta.is_dir() || info.nNumberOfLinks == 1),
             "unsafe workspace entry"
         );
         Ok(Identity(
@@ -84,6 +95,50 @@ pub fn identity(path: &Path) -> Result<Identity> {
             (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
         ))
     }
+}
+
+pub(super) fn opened(root: &RecoveryDir, lock: &fs::File) -> Result<(Identity, Identity)> {
+    let path = root.path().join("catalog.lock");
+    let ids = (identity(root.path())?, identity(&path)?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = root.file.metadata()?;
+        ensure!(
+            ids.0 == Identity(meta.dev(), meta.ino()),
+            "catalog directory changed"
+        );
+        root.verify_entry("catalog.lock".as_ref(), lock)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the catalog owns this live lock and info is a complete record.
+        if unsafe { GetFileInformationByHandle(lock.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        ensure!(
+            ids.1
+                == Identity(
+                    info.dwVolumeSerialNumber.into(),
+                    (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)
+                ),
+            "catalog lock changed"
+        );
+    }
+    Ok(ids)
+}
+
+pub fn verify_open(path: &Path, catalog: &crate::Catalog) -> Result<()> {
+    ensure!(
+        catalog.inner.opened == Some((identity(path)?, identity(&path.join("catalog.lock"))?)),
+        "opened catalog changed"
+    );
+    Ok(())
 }
 
 pub fn same_mount(parent: &Path, path: &Path) -> Result<()> {
@@ -217,7 +272,16 @@ fn recognized(rel: &Path, name: &str, dir: bool) -> bool {
     if let Ok(path) = rel.strip_prefix("branches") {
         let mut parts = path.components();
         if parts.next().is_some() {
-            return recognized(parts.as_path(), name, dir);
+            let relative = parts.as_path();
+            if name == "link.json" {
+                return !dir
+                    && relative
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.starts_with("gen-"));
+            }
+            return !matches!(name, "branches" | "branches.json")
+                && recognized(relative, name, dir);
         }
     }
     if rel == Path::new("") {
@@ -303,8 +367,8 @@ fn names(dir: &RecoveryDir) -> Result<BTreeSet<String>> {
 }
 
 /// Capability discovery checks the tree without streaming index contents.
-pub fn eligible(path: &Path) -> bool {
-    inventory(path, false, &Ends::new()).is_ok()
+pub fn eligible(path: &Path, catalog: &crate::Catalog) -> bool {
+    live(path, catalog, false).is_ok()
 }
 
 pub fn inspect(path: &Path) -> Result<Inventory> {
@@ -312,6 +376,12 @@ pub fn inspect(path: &Path) -> Result<Inventory> {
 }
 
 pub fn inspect_live(path: &Path, catalog: &crate::Catalog) -> Result<Inventory> {
+    live(path, catalog, true)
+}
+
+fn live(path: &Path, catalog: &crate::Catalog, contents: bool) -> Result<Inventory> {
+    verify_open(path, catalog)?;
+    let mut ids = BTreeMap::new();
     let mut ends = Ends::new();
     for row in catalog.list() {
         super::check_name(&row.name)?;
@@ -320,10 +390,23 @@ pub fn inspect_live(path: &Path, catalog: &crate::Catalog) -> Result<Inventory> 
             !row.attached && row.path.as_ref() == Some(&expected),
             "not a managed dataset"
         );
-        let dataset = catalog.get(&row.name).context("dataset changed")?;
-        ends.extend(dataset.store().recovery_file_ends()?);
+        if contents {
+            let dataset = catalog.get(&row.name).context("dataset changed")?;
+            ends.extend(dataset.store().recovery_file_ends()?);
+        }
+        ids.insert(row.name, row.id);
     }
-    inventory(path, true, &ends)
+    let inv = inventory(path, contents, &ends)?;
+    ensure!(
+        catalog.inner.opened == Some((inv.root, inv.lock.id))
+            && ids.len() == inv.datasets.len()
+            && inv
+                .datasets
+                .iter()
+                .all(|(name, ds)| ids.get(name) == Some(&ds.id)),
+        "registry differs from the open catalog"
+    );
+    Ok(inv)
 }
 
 fn inventory(path: &Path, contents: bool, ends: &Ends) -> Result<Inventory> {
@@ -356,6 +439,18 @@ fn inventory(path: &Path, contents: bool, ends: &Ends) -> Result<Inventory> {
                 && files.contains_key(Path::new("CURRENT")),
             "incomplete active store"
         );
+        let mut members = sparkles_core::store::recovery_branches(dir.path(), id)?;
+        if let Some(branches) = delete::child_if_present(&dir, "branches".as_ref())? {
+            for member in names(&branches)? {
+                ensure!(members.remove(&member), "unregistered nested store");
+                let child = branches.child(member.as_ref())?;
+                ensure!(
+                    delete::dataset_id(&child)? == Some(Uuid::parse_str(&member)?),
+                    "branch store identity changed"
+                );
+            }
+        }
+        ensure!(members.is_empty(), "missing branch store");
         db.verify_child(row.name.as_ref(), &dir)?;
         datasets.insert(
             row.name,
@@ -384,10 +479,13 @@ fn inventory(path: &Path, contents: bool, ends: &Ends) -> Result<Inventory> {
 #[serde(deny_unknown_fields)]
 struct Manifest {
     version: u32,
+    cleanup_version: u32,
     inventory: Inventory,
     stage: Option<Identity>,
     committed: bool,
-    removing: Option<String>,
+    // One-based position in cleanup order. All earlier removals are synced.
+    // Only this one entry may be either present or absent after a crash.
+    removing: Option<usize>,
 }
 
 impl Manifest {
@@ -411,12 +509,33 @@ struct Lease {
     id: Uuid,
     dir: LockedDeleteDir,
     staged: bool,
+    remaining: Vec<PathBuf>,
+    lock_id: Identity,
+}
+#[cfg(test)]
+thread_local! {
+    static FAIL_RELOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 impl Lease {
+    fn relock(&mut self) -> Result<()> {
+        #[cfg(test)]
+        ensure!(!FAIL_RELOCK.get(), "injected lease contention");
+        let lock = self.dir.path().join("sparkles.lock");
+        ensure!(identity(&lock)? == self.lock_id, "lease identity changed");
+        self.dir.ensure_locked(self.id)?;
+        ensure!(identity(&lock)? == self.lock_id, "lease identity changed");
+        self.dir.verify_lease(self.id)?;
+        Ok(())
+    }
+
     fn transfer(&mut self, from: &RecoveryDir, to: &RecoveryDir) -> Result<()> {
         self.dir.move_to(from, to, &self.name)?;
         self.staged = !self.staged;
-        self.dir.ensure_locked(self.id)?;
+        #[cfg(test)]
+        if FAIL_RELOCK.get() {
+            self.dir.release_for_test();
+        }
+        self.relock()?;
         to.verify_child(self.name.as_ref(), self.dir.dir())?;
         self.dir.verify_lease(self.id)?;
         from.sync()?;
@@ -425,17 +544,63 @@ impl Lease {
     }
 }
 
-/// Acquire *all* live and staged store leases before changing any entry.
-/// After commit a subset of the files may already have been reclaimed.
-fn leases(db: &RecoveryDir, stage: Option<&RecoveryDir>, m: &Manifest) -> Result<Vec<Lease>> {
+// Reverse path order removes children before their parent. The store lock
+// comes last, followed by the dataset directory, quarantine and old registry.
+fn removal_order(files: &Tree) -> impl Iterator<Item = &PathBuf> {
+    let lock = Path::new("sparkles.lock");
+    files
+        .keys()
+        .rev()
+        .filter(move |p| *p != lock)
+        .chain(files.get_key_value(lock).map(|(key, _)| key))
+}
+
+/// Acquire all leases and validate the entire remaining suffix before cleanup.
+fn leases(
+    root: &RecoveryDir,
+    db: &RecoveryDir,
+    stage: Option<&RecoveryDir>,
+    m: &Manifest,
+) -> Result<(Vec<Lease>, usize)> {
     let mut live = names(db)?;
     let mut staged = stage.map(names).transpose()?.unwrap_or_default();
     if stage.is_some() {
         live.remove(STAGE);
     }
+    ensure!(
+        if m.committed {
+            m.stage.is_some()
+        } else {
+            m.removing.is_none() && (m.stage.is_none() || stage.is_some())
+        },
+        "invalid recovery state"
+    );
+    let mut position = 0;
+    let mut done = 0;
+    let mut check = |present: bool| -> Result<()> {
+        position += 1;
+        if present {
+            ensure!(
+                m.removing.is_none_or(|n| n <= position),
+                "removed entry reappeared"
+            );
+        } else {
+            ensure!(
+                m.removing.is_some_and(|n| n >= position),
+                "unexpected missing recovery entry"
+            );
+            done += 1;
+        }
+        Ok(())
+    };
     let mut leases = vec![];
     for (name, ds) in &m.inventory.datasets {
         super::check_name(name)?;
+        let lock_id = ds
+            .files
+            .get(Path::new("sparkles.lock"))
+            .context("incomplete lease inventory")?
+            .id;
         let moved = staged.remove(name);
         let present = live.remove(name);
         ensure!(
@@ -443,7 +608,9 @@ fn leases(db: &RecoveryDir, stage: Option<&RecoveryDir>, m: &Manifest) -> Result
             "unexpected live dataset"
         );
         if !present && !moved {
-            ensure!(m.committed, "missing dataset");
+            for _ in 0..=ds.files.len() {
+                check(false)?;
+            }
             continue;
         }
         let parent = if moved {
@@ -458,47 +625,96 @@ fn leases(db: &RecoveryDir, stage: Option<&RecoveryDir>, m: &Manifest) -> Result
         );
         let mut files = Tree::new();
         scan(&dir, Path::new(""), &mut files, true, &Ends::new())?;
-        let partial = m.committed && moved && m.removing.as_ref() == Some(name);
         ensure!(
-            files == ds.files || partial && files.iter().all(|(k, v)| ds.files.get(k) == Some(v)),
+            files.iter().all(|(k, v)| ds.files.get(k) == Some(v)),
             "dataset changed"
         );
-        let dir = LockedDeleteDir::resume(dir, ds.id, partial)?;
+        for key in removal_order(&ds.files) {
+            check(files.contains_key(key))?;
+        }
+        // A crash can follow an unlink but precede the parent sync. Sync
+        // the surviving parents before advancing beyond that removal.
+        if m.removing.is_some() && files.len() < ds.files.len() {
+            dir.sync()?;
+            for (key, item) in &files {
+                if item.hash.is_none() {
+                    RecoveryDir::open(&dir.path().join(key))?.sync()?;
+                }
+            }
+        }
+        check(true)?;
+        let dir = if files.is_empty() && m.committed {
+            LockedDeleteDir::empty(dir)
+        } else {
+            ensure!(
+                files.contains_key(Path::new("sparkles.lock")),
+                "missing lease"
+            );
+            LockedDeleteDir::resume(
+                dir,
+                ds.id,
+                m.committed && !files.contains_key(Path::new("dataset.json")),
+            )?
+        };
         parent.verify_child(name.as_ref(), dir.dir())?;
         leases.push(Lease {
             name: name.clone(),
             id: ds.id,
             dir,
             staged: moved,
+            remaining: removal_order(&files).cloned().collect(),
+            lock_id,
         });
     }
+    if m.committed {
+        if let Some(stage) = stage {
+            stage.sync()?;
+        }
+        db.sync()?;
+        check(stage.is_some())?;
+        check(names(root)?.contains(OLD))?;
+    }
+    ensure!(
+        m.removing.is_none_or(|n| (1..=position).contains(&n)),
+        "invalid cleanup progress"
+    );
     ensure!(
         live.is_empty() && staged.is_empty(),
         "unrecognized recovery entries"
     );
-    Ok(leases)
+    Ok((leases, done))
 }
 
-// Only remove entries matched to the preview. Never recursively remove
-// a new directory that appeared after the verification walk.
-fn clear(dir: &RecoveryDir, rel: &Path, expected: &Tree) -> Result<()> {
-    for name in names(dir)? {
-        if rel.as_os_str().is_empty() && name == "sparkles.lock" {
-            continue;
-        }
-        let key = rel.join(&name);
-        let item = expected.get(&key).context("unexpected staged entry")?;
-        ensure!(stamp(dir, &name)? == *item, "staged file changed");
-        if item.hash.is_none() {
-            let child = dir.child(name.as_ref())?;
-            clear(&child, &key, expected)?;
-            dir.verify_child(name.as_ref(), &child)?;
-            dir.remove_empty_child(&child)?;
-        } else {
-            dir.remove_file(name.as_ref())?;
-        }
+// Walk only paths from the verified scan, through pinned directory handles.
+fn remove_entry(dir: &RecoveryDir, key: &Path, files: &Tree) -> Result<()> {
+    let mut parent = dir;
+    let mut child;
+    let mut rel = PathBuf::new();
+    for part in key.parent().context("missing parent")? {
+        rel.push(part);
+        let next = parent.child(part)?;
+        ensure!(
+            identity(next.path())? == files[&rel].id,
+            "changed staged directory"
+        );
+        parent.verify_child(part, &next)?;
+        child = next;
+        parent = &child;
     }
-    dir.sync()?;
+    let name = key
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid entry")?;
+    let item = &files[key];
+    ensure!(stamp(parent, name)? == *item, "staged file changed");
+    if item.hash.is_none() {
+        let child = parent.child(name.as_ref())?;
+        parent.verify_child(name.as_ref(), &child)?;
+        parent.remove_empty_child(&child)?;
+    } else {
+        parent.remove_file(name.as_ref())?;
+    }
+    parent.sync()?;
     Ok(())
 }
 
@@ -507,14 +723,22 @@ fn finish(
     db: &RecoveryDir,
     stage: Option<&RecoveryDir>,
     m: &mut Manifest,
-    leases: Vec<Lease>,
+    (mut leases, mut done): (Vec<Lease>, usize),
+    mut boundary: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     let entries = names(root)?;
     let old = entries.contains(OLD);
     let current = entries.contains(CONFIG_FILE);
     ensure!(
         if m.committed {
-            !current
+            let total = m
+                .inventory
+                .datasets
+                .values()
+                .map(|ds| ds.files.len() + 1)
+                .sum::<usize>()
+                + 2;
+            !current && old == (done < total)
         } else {
             old != current
         },
@@ -526,40 +750,98 @@ fn finish(
             "registry changed"
         );
     }
+    let mut authorize = |m: &mut Manifest| -> Result<()> {
+        done += 1;
+        m.removing = Some(done);
+        m.publish(root, false)
+    };
     if let Some(stage) = stage {
         db.verify_child(STAGE.as_ref(), stage)?;
-        for mut lease in leases {
-            if lease.staged {
-                if m.committed {
-                    let ds = &m.inventory.datasets[&lease.name];
-                    ensure!(
-                        identity(lease.dir.path())? == ds.dir,
-                        "changed staged directory"
-                    );
-                    m.removing = Some(lease.name.clone());
-                    m.publish(root, false)?;
-                    lease
-                        .dir
-                        .remove_verified(stage, |dir| clear(dir, Path::new(""), &ds.files))?;
-                    stage.sync()?;
-                } else {
-                    lease.transfer(stage, db)?;
-                }
+        if let Some(expected) = m.stage {
+            ensure!(identity(stage.path())? == expected, "quarantine changed");
+        }
+        if !m.committed {
+            // Windows releases each file handle for the rename. A failure
+            // anywhere must restore exclusion for the whole set before undo.
+            for lease in &mut leases {
+                lease
+                    .relock()
+                    .context("Desktop recovery pending until all leases are available")?;
+                let parent = if lease.staged { stage } else { db };
+                parent.verify_child(lease.name.as_ref(), lease.dir.dir())?;
+                ensure!(
+                    identity(lease.dir.path())? == m.inventory.datasets[&lease.name].dir,
+                    "dataset moved"
+                );
             }
         }
+        for mut lease in leases {
+            if !lease.staged {
+                continue;
+            }
+            if !m.committed {
+                lease.transfer(stage, db)?;
+                continue;
+            }
+            let (dir, lock) = lease.dir.into_removal()?;
+            let name = &lease.name;
+            ensure!(
+                identity(dir.path())? == m.inventory.datasets[name].dir,
+                "changed staged directory"
+            );
+            for key in lease.remaining {
+                let path = dir.path().join(&key);
+                ensure!(
+                    identity(&path)? == m.inventory.datasets[name].files[&key].id,
+                    "staged entry changed"
+                );
+                authorize(m)?;
+                if key == Path::new("sparkles.lock") {
+                    dir.verify_lock(lock.as_ref().context("missing lease")?)?;
+                    #[cfg(not(unix))]
+                    drop(lock);
+                    remove_entry(&dir, &key, &m.inventory.datasets[name].files)?;
+                    boundary()?;
+                    break;
+                }
+                remove_entry(&dir, &key, &m.inventory.datasets[name].files)?;
+                boundary()?;
+            }
+            dir.sync()?;
+            stage.verify_child(name.as_ref(), &dir)?;
+            authorize(m)?;
+            stage.remove_empty_child(&dir)?;
+            stage.sync()?;
+            boundary()?;
+        }
+        stage.sync()?;
         db.verify_child(STAGE.as_ref(), stage)?;
+        if m.committed {
+            authorize(m)?;
+        } else {
+            m.stage = None;
+            m.publish(root, false)?;
+        }
         db.remove_empty_child(stage)?;
-        db.sync()?;
+        boundary()?;
     }
+    db.sync()?;
     if old {
         if m.committed {
+            ensure!(
+                stamp(root, OLD)? == m.inventory.registry,
+                "registry changed"
+            );
+            authorize(m)?;
             root.remove_file(OLD.as_ref())?;
+            boundary()?;
         } else {
             root.rename_file(OLD.as_ref(), CONFIG_FILE.as_ref())?;
         }
     }
     root.sync()?;
     root.remove_file(JOURNAL.as_ref())?;
+    boundary()?;
     root.sync()?;
     Ok(())
 }
@@ -582,11 +864,15 @@ fn verify(root: &RecoveryDir, db: &RecoveryDir, inv: &Inventory) -> Result<()> {
 pub fn recover(path: &Path) -> Result<()> {
     identity(&path.join("catalog.lock"))?;
     identity(&path.join(JOURNAL))?;
-    let _lock = super::recovery_lock(path)?;
+    let lock = super::recovery_lock(path)?;
     let root = RecoveryDir::open(path)?;
+    opened(&root, &lock)?;
     let db = root.child(DB.as_ref())?;
     let mut m: Manifest = serde_json::from_reader(root.open_file(JOURNAL.as_ref(), false)?)?;
-    ensure!(m.version == 1, "unsupported Desktop recovery version");
+    ensure!(
+        m.version == 1 && m.cleanup_version == 1,
+        "unsupported Desktop recovery version"
+    );
     verify(&root, &db, &m.inventory)?;
     let stage = delete::child_if_present(&db, STAGE.as_ref())?;
     if let Some(stage) = &stage {
@@ -597,10 +883,10 @@ pub fn recover(path: &Path) -> Result<()> {
             "quarantine changed"
         );
     }
-    let leases = leases(&db, stage.as_ref(), &m)?;
+    let leases = leases(&root, &db, stage.as_ref(), &m)?;
     // A failed marker sync may have left a visible but unsynced decision.
     root.sync()?;
-    finish(&root, &db, stage.as_ref(), &mut m, leases)
+    finish(&root, &db, stage.as_ref(), &mut m, leases, || Ok(()))
 }
 
 pub fn offline<T>(
@@ -615,8 +901,7 @@ pub fn offline<T>(
     let lock = super::recovery_lock(path)?;
     check_pending(path)?;
     let root = RecoveryDir::open(path)?;
-    #[cfg(unix)]
-    root.verify_entry("catalog.lock".as_ref(), &lock)?;
+    opened(&root, &lock)?;
     ensure!(
         &inspect(path)? == inventory,
         "workspace changed since preview"
@@ -642,12 +927,13 @@ fn wipe_locked(
     let db = root.child(DB.as_ref())?;
     let mut m = Manifest {
         version: 1,
+        cleanup_version: 1,
         inventory: inventory.clone(),
         committed: false,
         removing: None,
         stage: None,
     };
-    let mut held = leases(&db, None, &m)?;
+    let (mut held, _) = leases(&root, &db, None, &m)?;
     ensure!(
         &inspect(path)? == inventory,
         "workspace changed under lease"
@@ -688,7 +974,7 @@ fn wipe_locked(
         Ok(())
     })();
     if let Err(e) = moved {
-        finish(&root, &db, Some(&stage), &mut m, held)?;
+        finish(&root, &db, Some(&stage), &mut m, (held, 0), || Ok(()))?;
         return Err(e);
     }
     m.committed = true;
@@ -697,17 +983,22 @@ fn wipe_locked(
         // roll back across it. Recovery will sync it before any deletion.
         let disk: Manifest = serde_json::from_reader(root.open_file(JOURNAL.as_ref(), false)?)?;
         if disk.version == 1
+            && disk.cleanup_version == 1
             && !disk.committed
             && disk.inventory == *inventory
             && disk.stage == m.stage
         {
             m.committed = false;
-            finish(&root, &db, Some(&stage), &mut m, held)?;
+            finish(&root, &db, Some(&stage), &mut m, (held, 0), || Ok(()))?;
         }
         return Err(error);
     }
     boundary(held.len() + 2)?;
-    finish(&root, &db, Some(&stage), &mut m, held)
+    let mut point = held.len() + 2;
+    finish(&root, &db, Some(&stage), &mut m, (held, 0), || {
+        point += 1;
+        boundary(point)
+    })
 }
 
 #[cfg(test)]
@@ -760,6 +1051,114 @@ mod tests {
             catalog.create(name, &Default::default())?;
         }
         Ok(dir)
+    }
+
+    #[test]
+    fn unrelated_store_under_branches_survives_with_its_own_lease() -> Result<()> {
+        let dir = fixture()?;
+        let path = dir.path();
+        let inventory = inspect(path)?;
+        let main = path.join("databases/main");
+        let nested = main.join("branches").join(Uuid::new_v4().to_string());
+        let _writer = Store::open(&nested, Default::default())?;
+        let snapshot = || -> Result<Tree> {
+            let mut files = Tree::new();
+            scan(
+                &RecoveryDir::open(&main)?,
+                Path::new(""),
+                &mut files,
+                true,
+                &Ends::new(),
+            )?;
+            Ok(files)
+        };
+        let before = snapshot()?;
+        let error = inspect(path).unwrap_err();
+        assert!(
+            error.to_string().contains("unregistered nested store"),
+            "{error:#}"
+        );
+        assert!(wipe(path, &inventory, || Ok(())).is_err());
+        assert!(!path.join(JOURNAL).exists() && !path.join(DB).join(STAGE).exists());
+        assert_eq!(snapshot()?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn only_verified_branch_members_are_eligible() -> Result<()> {
+        let dir = fixture()?;
+        let path = dir.path();
+        let main = path.join("databases/main");
+        let store = Store::open(&main, Default::default())?;
+        let branch = store.create_branch("child", &Default::default())?;
+        drop(store);
+        inspect(path)?;
+        let file = main
+            .join("branches")
+            .join(branch.id.to_string())
+            .join("branch.json");
+        let mut descriptor: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+        descriptor["datasetId"] = serde_json::json!(Uuid::new_v4());
+        fs::write(&file, serde_json::to_vec(&descriptor)?)?;
+        assert!(inspect(path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn live_inventory_rejects_replaced_catalog_lock_root_and_registry() -> Result<()> {
+        let dir = fixture()?;
+        let path = dir.path();
+        let catalog = Catalog::open(path, Default::default())?;
+        assert!(eligible(path, &catalog));
+        let check = || {
+            assert!(!eligible(path, &catalog));
+            assert!(inspect_live(path, &catalog).is_err());
+        };
+        let other = fixture()?;
+        let lock = path.join("catalog.lock");
+        let saved = other.path().join("saved.lock");
+        fs::rename(&lock, &saved)?;
+        fs::write(&lock, b"other")?;
+        check();
+        fs::remove_file(&lock)?;
+        fs::rename(saved, &lock)?;
+        let outside = tempfile::tempdir()?;
+        for name in [DB, CONFIG_FILE] {
+            fs::rename(path.join(name), outside.path().join(name))?;
+            fs::rename(other.path().join(name), path.join(name))?;
+        }
+        inspect(path)?;
+        check();
+        for name in [DB, CONFIG_FILE] {
+            fs::rename(path.join(name), other.path().join(name))?;
+            fs::rename(outside.path().join(name), path.join(name))?;
+        }
+        assert!(eligible(path, &catalog));
+        fs::rename(path, outside.path().join("original"))?;
+        fs::create_dir(path)?;
+        for entry in fs::read_dir(outside.path().join("original"))? {
+            let entry = entry?;
+            fs::rename(entry.path(), path.join(entry.file_name()))?;
+        }
+        check();
+        Ok(())
+    }
+
+    #[test]
+    fn failed_post_rename_relock_leaves_pending_recovery() -> Result<()> {
+        let dir = fixture()?;
+        let path = dir.path();
+        let before = inspect(path)?;
+        FAIL_RELOCK.set(true);
+        let error = wipe(path, &before, || Ok(())).unwrap_err();
+        FAIL_RELOCK.set(false);
+        assert!(error.to_string().contains("recovery pending"), "{error:#}");
+        assert!(path.join(JOURNAL).exists());
+        assert!(path.join(DB).join(STAGE).join("main/CURRENT").exists());
+        assert!(path.join(DB).join("second/CURRENT").exists());
+        recover(path)?;
+        assert_eq!(inspect(path)?, before);
+        Ok(())
     }
 
     #[test]
@@ -846,6 +1245,59 @@ mod tests {
     }
 
     #[test]
+    fn committed_cleanup_refuses_unexpected_disappearance() -> Result<()> {
+        for missing in ["main", "second", "stage", "registry", "file"] {
+            let dir = fixture()?;
+            let p = dir.path();
+            let first = inspect(p)?.datasets["main"].files.len();
+            let point = match missing {
+                "second" => 4 + first + 1,
+                "file" => 5,
+                _ => 4,
+            };
+            crash(p, point)?;
+            let stage = p.join(DB).join(STAGE);
+            let target = match missing {
+                "stage" => stage.clone(),
+                "registry" => p.join(OLD),
+                "file" => stage.join("main/CURRENT"),
+                name => stage.join(name),
+            };
+            fs::rename(&target, p.join("displaced"))?;
+            let journal = fs::read(p.join(JOURNAL))?;
+            assert!(recover(p).is_err(), "{missing}");
+            assert_eq!(fs::read(p.join(JOURNAL))?, journal);
+            fs::rename(p.join("displaced"), target)?;
+            recover(p)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_resumes_after_file_lock_directory_and_journal_removal() -> Result<()> {
+        let dir = fixture()?;
+        let inv = inspect(dir.path())?;
+        let first = inv.datasets["main"].files.len();
+        let last = 4 + inv
+            .datasets
+            .values()
+            .map(|ds| ds.files.len() + 1)
+            .sum::<usize>();
+        for point in [5, 4 + first, 5 + first, last, last + 1, last + 2, last + 3] {
+            let dir = fixture()?;
+            let p = dir.path();
+            crash(p, point)?;
+            if point != last + 3 {
+                assert!(p.join(JOURNAL).exists());
+                recover(p)?;
+            }
+            assert!(!p.join(JOURNAL).exists());
+            assert!(Catalog::open(p, Default::default())?.list().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn busy_staged_store_blocks_rollback_and_cleanup() -> Result<()> {
         for point in [2, 4] {
             let dir = fixture()?;
@@ -897,7 +1349,7 @@ mod tests {
         let journal = p.join(JOURNAL);
         let original = fs::read(&journal)?;
         let mut j: Manifest = serde_json::from_slice(&original)?;
-        j.version = 2;
+        j.version = 99;
         fs::write(&journal, serde_json::to_vec(&j)?)?;
         assert!(recover(p).is_err());
         fs::write(&journal, original)?;

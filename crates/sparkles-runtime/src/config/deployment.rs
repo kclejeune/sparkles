@@ -229,6 +229,74 @@ pub fn decode(docs: &mut Documents, insecure: bool) -> Result<(Deployment, Publi
     Ok((deployment, resolved.published))
 }
 
+impl Deployment {
+    /// Resolve storage and retained policy references relative to the file
+    /// declaring each section, without opening any server resources.
+    #[doc(hidden)]
+    pub fn recovery_paths(&self, docs: &Documents) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        let resolve = |section: &str, path: &PathBuf| -> Result<PathBuf> {
+            let dir = docs
+                .origins
+                .get(section)
+                .and_then(|p| p.parent())
+                .context("missing deployment origin")?;
+            Ok(dir.join(path))
+        };
+        let mut storage = Vec::new();
+        let mut policy = Vec::new();
+        let server = &self.server;
+        if let Some(path) = &server.data {
+            storage.push(resolve("server", path)?);
+        }
+        for path in [
+            &server.settings,
+            &server.auth_config,
+            &server.backup_config,
+            &server.segment_tier_config,
+            &server.replication_config,
+            &server.rate_limit_config,
+            &server.model_config,
+            &server.fuseki_config,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            policy.push(resolve("server", path)?);
+        }
+        for ds in &self.datasets {
+            if let Storage::Persistent(path) = &ds.storage {
+                storage.push(resolve("datasets", path)?);
+            }
+            for setting in [&ds.text, &ds.geo, &ds.guard].into_iter().flatten() {
+                if let Setting::File(path) = setting {
+                    policy.push(resolve("datasets", path)?);
+                }
+            }
+        }
+        for (section, input) in [
+            ("settings", &self.settings),
+            ("models", &self.models),
+            ("connections", &self.connections),
+            ("sources", &self.sources),
+            ("rateLimits", &self.rate_limits),
+        ] {
+            if let Some(Input::File(path)) = input {
+                policy.push(resolve(section, path)?);
+            }
+        }
+        for (section, path) in [
+            ("auth", &self.auth),
+            ("backup", &self.backup),
+            ("replication", &self.replication),
+        ] {
+            if let Some(path) = path {
+                policy.push(resolve(section, path)?);
+            }
+        }
+        Ok((storage, policy))
+    }
+}
+
 /// Read only client targets after validating the complete deployment document.
 pub fn client(docs: &mut Documents, insecure: bool) -> Result<Instances> {
     let (d, published) = decode(docs, insecure)?;
@@ -245,6 +313,34 @@ pub fn client(docs: &mut Documents, insecure: bool) -> Result<Instances> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn recovery_paths_use_each_sections_source() -> Result<()> {
+        let mut docs = Documents::read_using(&["root/app.json".into()], |path| {
+            Ok(if path.ends_with("app.json") {
+                json!({"version":1,"include":["shared/site.json"],"server":{"data":"catalog"}})
+            } else {
+                json!({"version":1,"auth":"rules.json","datasets":[{"name":"foo","storage":{"persistent":"store"},"guard":{"file":"guard.json"}}]})
+            })
+        })?;
+        let (deployment, _) = decode(&mut docs, false)?;
+        let (storage, policy) = deployment.recovery_paths(&docs)?;
+        assert_eq!(
+            storage,
+            [
+                PathBuf::from("root/catalog"),
+                PathBuf::from("root/shared/store")
+            ]
+        );
+        assert_eq!(
+            policy,
+            [
+                PathBuf::from("root/shared/guard.json"),
+                PathBuf::from("root/shared/rules.json")
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn client_rejects_positional_structs() {

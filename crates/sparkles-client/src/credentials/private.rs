@@ -121,6 +121,13 @@ pub fn lock(path: &Path) -> io::Result<File> {
     Ok(f)
 }
 
+/// Take an owner-only lock without waiting for another process.
+pub fn try_lock(path: &Path) -> io::Result<File> {
+    let f = open(path, true)?;
+    f.try_lock()?;
+    Ok(f)
+}
+
 /// Check whether a sender still holds its private lock, without blocking.
 pub fn is_locked(path: &Path) -> io::Result<bool> {
     let file = open(path, false)?;

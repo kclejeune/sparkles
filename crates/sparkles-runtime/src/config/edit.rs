@@ -191,6 +191,24 @@ fn lock(path: &Path, is_root: bool) -> Result<Option<File>> {
     Ok(Some(lock))
 }
 
+/// Serialize a Desktop reset with CLI edits even when startup is retained.
+/// Read-only inputs still undergo identity and content checks in the callback.
+#[doc(hidden)]
+pub fn guard_inputs(paths: &[PathBuf], action: impl FnOnce() -> Result<()>) -> Result<()> {
+    let inputs = Documents::read(paths)?
+        .files
+        .into_iter()
+        .map(|path| path.canonicalize())
+        .collect::<std::io::Result<std::collections::BTreeSet<_>>>()?;
+    let mut locks = Vec::new();
+    for path in inputs {
+        if let Some(lock) = lock(&path, false)? {
+            locks.push(lock);
+        }
+    }
+    action()
+}
+
 /// Lock stable siblings across replacement. An implicit first edit publishes
 /// with no-clobber semantics so a newly created document always wins.
 pub fn commit(

@@ -48,3 +48,16 @@ test('both actions wait for native consent, cancellation and errors permit retry
   expect(buttons.every((b) => !b.disabled)).toBe(true);
   await unmount(component);
 });
+
+test('an accepted restart keeps both actions disabled until the window closes', async () => {
+  const { target, component } = show(true);
+  const buttons = [...target.querySelectorAll('button')];
+  native.resetPreview.mockClear().mockResolvedValue(Response.json({ id: 'accepted' }));
+  native.resetCommit.mockResolvedValue(new Response(null, { status: 202 }));
+  buttons[1].click();
+  await vi.waitFor(() => expect(target.textContent).toContain('closing this workspace'));
+  expect(buttons.every((button) => button.disabled)).toBe(true);
+  buttons[0].click();
+  expect(native.resetPreview).toHaveBeenCalledTimes(1);
+  await unmount(component);
+});

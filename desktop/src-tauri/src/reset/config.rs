@@ -29,10 +29,36 @@ pub(super) struct Config {
     startup: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preferences {
+    version: u32,
+    theme: String,
+}
+
+fn validate(rel: &Path, bytes: &[u8]) -> Result<()> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    ensure!(value.is_object(), "invalid Desktop state");
+    if rel == Path::new(HISTORY) {
+        let history: crate::workspace::Recent = serde_json::from_value(value)?;
+        ensure!(history.version == 1, "unknown history version");
+    } else {
+        let prefs: Preferences = serde_json::from_value(value)?;
+        ensure!(
+            prefs.version == 1 && matches!(prefs.theme.as_str(), "light" | "dark" | "system"),
+            "unknown Desktop preferences"
+        );
+    }
+    Ok(())
+}
+
 fn read(path: &Path) -> Result<(Identity, Vec<u8>)> {
-    let id = recovery::identity(path)?;
+    let id = recovery::input_identity(path)?;
     let bytes = fs::read(path)?;
-    ensure!(id == recovery::identity(path)?, "changed configuration");
+    ensure!(
+        id == recovery::input_identity(path)?,
+        "changed configuration"
+    );
     Ok((id, bytes))
 }
 
@@ -45,10 +71,21 @@ fn paths(name: &str) -> [PathBuf; 2] {
 
 impl Config {
     pub(super) fn inspect(dir: PathBuf, name: &str, roots: &[PathBuf]) -> Result<Self> {
-        let docs = Documents::read(roots)?;
         let mut inputs = BTreeMap::new();
-        for path in &docs.files {
-            inputs.insert(path.clone(), read(path)?);
+        let mut retained = Vec::new();
+        let mut docs = Documents::read_using(roots, |path| {
+            let input = read(path)?;
+            let value = sparkles_runtime::config::parse(path, std::str::from_utf8(&input.1)?)?;
+            retained.push(input.0);
+            inputs.insert(path.to_owned(), input);
+            Ok(value)
+        })?;
+        let (deployment, _) = deployment::decode(&mut docs, false)?;
+        let (_, policy) = deployment.recovery_paths(&docs)?;
+        for path in policy {
+            if path.try_exists()? || path.is_symlink() {
+                retained.push(recovery::input_identity(&path)?);
+            }
         }
         let mut files = BTreeMap::new();
         for rel in paths(name) {
@@ -56,8 +93,12 @@ impl Config {
             if p.try_exists()? || p.is_symlink() {
                 ensure!(unlinked(&p)?, "linked Desktop state");
                 let (id, bytes) = read(&p)?;
-                let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-                ensure!(value["version"] == 1, "unknown Desktop settings version");
+                ensure!(
+                    !retained.contains(&id),
+                    "Desktop state overlaps retained configuration"
+                );
+                ensure!(recovery::identity(&p)? == id, "unsafe Desktop state");
+                validate(&rel, &bytes)?;
                 files.insert(rel, id);
                 inputs.insert(p, (id, bytes));
             }
@@ -66,7 +107,7 @@ impl Config {
         // creation receipt for this exact file can authorize a startup edit.
         let mut startup = None;
         if let Some(root) = docs.origins.get("startupInstance")
-            && docs.fields["startupInstance"].as_str() == Some(name)
+            && deployment.startup_instance.as_deref() == Some(name)
             && roots.contains(root)
             && root.parent() == Some(dir.as_path())
             && let Some(file) = root.file_name().and_then(|n| n.to_str())
@@ -76,7 +117,11 @@ impl Config {
         {
             let receipt: Created = serde_json::from_slice(&bytes)?;
             ensure!(receipt.version == 1, "unknown Desktop root receipt");
-            if receipt.root == recovery::identity(root)? {
+            if receipt.root == recovery::input_identity(root)? {
+                ensure!(
+                    retained.iter().filter(|id| **id == receipt.root).count() == 1,
+                    "startup root overlaps retained configuration"
+                );
                 private::read(root)?.context("root disappeared")?;
                 startup = Some(file.into());
             }
@@ -104,10 +149,10 @@ impl Config {
         paths.join("\n")
     }
 
-    pub(super) fn apply(&self, name: &str, roots: &[PathBuf]) -> Result<()> {
+    pub(super) fn apply(&self, name: &str, roots: &[PathBuf], expires: Instant) -> Result<()> {
         let dir = &self.dir;
         private::directory(dir)?;
-        let _lock = private::lock(&dir.join(".desktop-reset.lock"))?;
+        let _lock = private::try_lock(&dir.join(".desktop-reset.lock"))?;
         ensure!(
             !dir.join(JOURNAL).try_exists()?,
             "configuration recovery pending"
@@ -132,6 +177,8 @@ impl Config {
                     recovery::identity(tmp)?,
                 ));
             }
+            // The CLI invokes this callback under all composition locks.
+            ensure!(Instant::now() < expires, "reset preview expired");
             journal.save(dir)?;
             for (path, id) in &self.files {
                 let src = dir.join(path);
@@ -159,7 +206,7 @@ impl Config {
                 |tmp| stage(Some(tmp)),
             )
         } else {
-            stage(None)
+            edit::guard_inputs(roots, || stage(None))
         };
         finish(dir)?;
         result
@@ -196,7 +243,7 @@ pub(crate) fn recover(dir: &Path) -> Result<()> {
     if !dir.join(JOURNAL).try_exists()? && !dir.join(JOURNAL).is_symlink() {
         return Ok(());
     }
-    let _lock = private::lock(&dir.join(".desktop-reset.lock"))?;
+    let _lock = private::try_lock(&dir.join(".desktop-reset.lock"))?;
     finish(dir)
 }
 fn finish(dir: &Path) -> Result<()> {
@@ -266,6 +313,79 @@ mod tests {
     }
 
     #[test]
+    fn preferences_cannot_remove_a_root_include_or_policy() -> Result<()> {
+        let (_dir, root) = fixture()?;
+        let prefs = root.join(&paths("desk")[1]);
+        let file = root.join("sparkles.json");
+        let roots = std::slice::from_ref(&file);
+        let bytes = br#"{"version":1,"server":{"readOnly":true}}"#;
+        private::replace(&prefs, bytes)?;
+        assert!(Config::inspect(root.clone(), "desk", &[]).is_err());
+        assert!(Config::inspect(root.clone(), "desk", std::slice::from_ref(&prefs)).is_err());
+        fs::write(
+            &file,
+            br#"{"version":1,"include":["instances/desk/preferences.json"]}"#,
+        )?;
+        assert!(Config::inspect(root.clone(), "desk", roots).is_err());
+        assert_eq!(fs::read(&prefs)?, bytes);
+        let valid = br#"{"version":1,"theme":"dark"}"#;
+        private::replace(&prefs, valid)?;
+        fs::write(
+            &file,
+            br#"{"version":1,"settings":"instances/desk/preferences.json"}"#,
+        )?;
+        assert!(Config::inspect(root.clone(), "desk", roots).is_err());
+        assert_eq!(fs::read(&prefs)?, valid);
+        assert!(root.join(HISTORY).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn retained_shared_configuration_is_read_only() -> Result<()> {
+        let (temp, root) = fixture()?;
+        let file = temp.path().join("startup.json");
+        let team = temp.path().join("team.json");
+        let source = br#"{"version":1,"include":["team.json"],"startupInstance":"desk"}"#;
+        let shared =
+            br#"{"version":1,"instances":{"desk":{"kind":"embedded","environment":"local"}}}"#;
+        fs::write(&file, source)?;
+        fs::write(&team, shared)?;
+        fs::hard_link(&team, temp.path().join("shared.json"))?;
+        fs::hard_link(&file, temp.path().join("shared-startup.json"))?;
+        let roots = std::slice::from_ref(&file);
+        let plan = Config::inspect(root.clone(), "desk", roots)?;
+        let edit_lock = fs::File::create(team.with_extension("json.lock"))?;
+        edit_lock.try_lock()?;
+        assert!(
+            plan.apply("desk", roots, Instant::now() + Duration::from_secs(60))
+                .is_err()
+        );
+        assert!(root.join(HISTORY).exists());
+        drop(edit_lock);
+        plan.apply("desk", roots, Instant::now() + Duration::from_secs(60))?;
+        assert_eq!(fs::read(file)?, source);
+        assert_eq!(fs::read(team)?, shared);
+        assert!(!root.join(HISTORY).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn busy_lock_and_expired_plan_never_stage() -> Result<()> {
+        let (_temp, root) = fixture()?;
+        let plan = Config::inspect(root.clone(), "desk", &[])?;
+        let held = private::lock(&root.join(".desktop-reset.lock"))?;
+        assert!(
+            plan.apply("desk", &[], Instant::now() + Duration::from_secs(60))
+                .is_err()
+        );
+        drop(held);
+        assert!(plan.apply("desk", &[], Instant::now()).is_err());
+        assert_eq!(plan, Config::inspect(root.clone(), "desk", &[])?);
+        assert!(!root.join(JOURNAL).exists());
+        Ok(())
+    }
+
+    #[test]
     fn only_owned_active_startup_is_edited_losslessly() -> Result<()> {
         for (owned, active) in [(false, true), (true, false), (true, true)] {
             let (dir, root) = fixture()?;
@@ -292,7 +412,11 @@ mod tests {
                 )?;
             }
             let roots = std::slice::from_ref(&file);
-            Config::inspect(root.clone(), "desk", roots)?.apply("desk", roots)?;
+            Config::inspect(root.clone(), "desk", roots)?.apply(
+                "desk",
+                roots,
+                Instant::now() + Duration::from_secs(60),
+            )?;
             let result = fs::read_to_string(&file)?;
             if owned && active {
                 assert!(!result.contains("startupInstance"));

@@ -426,10 +426,9 @@ fn open_files(app: &AppHandle, paths: Vec<PathBuf>) {
 }
 
 fn launch(app: &AppHandle, request: Launch, pending: Option<ipc::Pending>) -> Result<()> {
-    reset::config::recover(&request.layout.config()?)?;
-    app.manage(Mutex::new(Workspaces::new(
-        request.layout.desktop()?.history,
-    )?));
+    let layout = workspace::effective_layout(&request)?;
+    reset::config::recover(&layout.config()?)?;
+    app.manage(Mutex::new(Workspaces::new(layout.desktop()?.history)?));
     if let Some(pending) = pending {
         launch::handoff(app, pending)?;
     } else {
@@ -455,14 +454,15 @@ fn choose_workspace(app: &AppHandle, config: Vec<PathBuf>) -> Result<()> {
         && populated_alternative(dir, &other)?
     {
         let handle = app.clone();
-        let selected = request.layout.desktop()?;
-        let alternate = request.layout.other().desktop()?;
+        let layout = workspace::effective_layout(&request)?;
+        let selected = layout.desktop()?;
+        let alternate = layout.other().desktop()?;
         app.dialog().message(format!("Another layout contains data. No files will be moved.\n\nYes opens {}. History: {}\nNo opens {}. History: {}",dir.display(),selected.history.display(),other.display(),alternate.history.display()))
             .title("Choose a Sparkles workspace").buttons(MessageDialogButtons::YesNoCancel)
             .show_with_result(move|choice|{
                 match choice{
                     MessageDialogResult::Yes=>(),
-                    MessageDialogResult::No=>{request.selected.target=Target::Catalog(other);request.layout=request.layout.other();},
+                    MessageDialogResult::No=>{request.selected.target=Target::Catalog(other);request.layout=layout.other();},
                     _=>return handle.exit(0),
                 }
                 tauri::async_runtime::spawn_blocking(move||{
@@ -583,7 +583,12 @@ fn main() -> Result<()> {
                 label,
                 event: WindowEvent::Focused(true),
                 ..
-            } => workspaces(app).last_focused = Some(label),
+            } => {
+                let changed = workspaces(app).focus(label);
+                if changed {
+                    report(app, menu::refresh(app));
+                }
+            }
             RunEvent::WindowEvent {
                 label,
                 event: WindowEvent::CloseRequested { api, .. },

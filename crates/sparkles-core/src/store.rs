@@ -180,7 +180,7 @@ pub(crate) use branching::BRANCH_FILE as BRANCH_FILE_NAME;
 pub(crate) use branching::write_initial_table;
 pub use branching::{
     BRANCHES_DIR, BRANCHES_FILE, BranchCommit, BranchSet, BranchStore, ListedBranches,
-    MAX_REQUIRED_SUITES, RequiredSuite, read_branch_table,
+    MAX_REQUIRED_SUITES, RequiredSuite, read_branch_table, recovery_branches,
 };
 pub use changelog::{
     CHANGE_LOG_FILE, CHANGES_DIR, ChangeCommit, ChangeLog, ChangeLogSettings, ChangeLogStatus,
@@ -4485,22 +4485,22 @@ fn record_holder(lock: &ProcessLock) -> Result<()> {
     Ok(())
 }
 
-/// Standalone writers do not take catalog.lock. Check the physical
-/// parent before creating a missing store as well as under its own lock.
+/// Resolve the store itself, including aliases, before opening and under the
+/// verified lease. For creation resolve as much of the parent chain as exists.
 fn check_recovery(root: &Path) -> Result<()> {
-    let Some(parent) = root
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| root.is_relative().then_some(Path::new(".")))
-    else {
-        return Ok(());
-    };
-    let parent = match parent.canonicalize() {
-        Ok(path) => path,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::path::absolute(parent)?,
-        Err(e) => return Err(e.into()),
-    };
-    for db in parent.ancestors().filter(|p| p.ends_with("databases")) {
+    let absolute = std::path::absolute(root)?;
+    let mut physical = absolute.clone();
+    for ancestor in absolute.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(path) => {
+                physical = path.join(absolute.strip_prefix(ancestor).unwrap());
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    for db in physical.ancestors().filter(|p| p.ends_with("databases")) {
         if let Some(catalog) = db.parent() {
             let path = catalog.join(".desktop-recovery.json");
             match std::fs::symlink_metadata(&path) {

@@ -521,7 +521,7 @@ impl LockedDeleteDir {
 
     pub(super) fn verify_lease(&self, id: Uuid) -> Result<()> {
         self.dir
-            .verify_lock(self.lock.as_ref().expect("dataset lease"))?;
+            .verify_lock(self.lock.as_ref().ok_or(Error::WriterBusy)?)?;
         require_identity(&self.dir, id, false)
     }
 
@@ -535,10 +535,7 @@ impl LockedDeleteDir {
         dest: &RecoveryDir,
         to: &str,
     ) -> Result<()> {
-        let lock = self
-            .lock
-            .as_ref()
-            .expect("delete rename holds the store lock");
+        let lock = self.lock.as_ref().ok_or(Error::WriterBusy)?;
         self.dir.verify_lock(lock)?;
         crate::store::Store::pin_before_root_move(self.dir.path())?;
         // On Windows, the directory cannot be renamed with a child handle open.
@@ -548,17 +545,25 @@ impl LockedDeleteDir {
         Ok(parent.move_child(&mut self.dir, dest, OsStr::new(to))?)
     }
 
-    pub(super) fn remove_verified(
-        self,
-        parent: &RecoveryDir,
-        clear: impl FnOnce(&RecoveryDir) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        let lock = self.lock.expect("verified store lease");
-        self.dir.verify_lock(&lock)?;
-        crate::store::Store::pin_before_root_move(self.dir.path())?;
-        clear(&self.dir)?;
-        self.dir.verify_lock(&lock)?;
-        Ok(parent.remove_locked_child(&self.dir, lock)?)
+    #[cfg(test)]
+    pub(super) fn release_for_test(&mut self) {
+        self.lock.take();
+    }
+
+    /// An interrupted Desktop cleanup can leave only the empty directory.
+    /// Never recreate its already removed lock file.
+    pub(super) fn empty(dir: RecoveryDir) -> Self {
+        Self { dir, lock: None }
+    }
+
+    pub(super) fn into_removal(self) -> Result<(RecoveryDir, Option<ProcessLock>)> {
+        if let Some(lock) = &self.lock {
+            self.dir.verify_lock(lock)?;
+            crate::store::Store::pin_before_root_move(self.dir.path())?;
+        } else if self.dir.names()?.next().is_some() {
+            return Err(Error::WriterBusy);
+        }
+        Ok((self.dir, self.lock))
     }
 
     pub(super) fn remove(mut self, parent: &RecoveryDir, id: Uuid) -> Result<()> {

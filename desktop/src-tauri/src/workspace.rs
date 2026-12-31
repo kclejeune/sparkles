@@ -3,7 +3,9 @@ use anyhow::{Context, Result, ensure};
 use axum::Router;
 use serde::{Deserialize, Serialize};
 use sparkles_runtime::config::{
+    Documents, deployment,
     launch::{Launch, Target},
+    layout::Layout,
     session::DesktopOwner,
 };
 use std::{
@@ -15,8 +17,9 @@ use std::{
 };
 
 #[derive(Serialize, Deserialize)]
-struct Recent {
-    version: u32,
+#[serde(deny_unknown_fields)]
+pub(crate) struct Recent {
+    pub(crate) version: u32,
     paths: Vec<PathBuf>,
 }
 
@@ -63,7 +66,24 @@ pub enum WindowRequest {
     },
 }
 
+pub(crate) fn effective_layout(req: &Launch) -> Result<Layout> {
+    if req
+        .choices
+        .get(&req.selected.name)
+        .is_some_and(|c| c.target == req.selected.target)
+    {
+        let instances = deployment::client(&mut Documents::read(&req.config)?, false)?;
+        let instance = instances
+            .entries
+            .get(&req.selected.name)
+            .context("instance disappeared")?;
+        return Ok(instance.layout(req.layout));
+    }
+    Ok(req.layout)
+}
+
 pub struct View {
+    history: Option<PathBuf>,
     pub request: Option<WindowRequest>,
     path: PathBuf,
     pub dataset: Option<String>,
@@ -77,6 +97,7 @@ impl View {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            history: None,
             request: None,
             dataset: None,
             pending: vec![],
@@ -109,7 +130,7 @@ impl View {
 
 pub struct Workspaces {
     history: PathBuf,
-    recent: Recent,
+    histories: HashMap<PathBuf, Recent>,
     servers: HashMap<PathBuf, Server>,
     draining: HashMap<PathBuf, Server>,
     shutdown: Option<Shutdown>,
@@ -122,7 +143,7 @@ pub struct Workspaces {
 impl Workspaces {
     pub fn new(history: PathBuf) -> Result<Self> {
         Ok(Self {
-            recent: Recent::read(&history)?,
+            histories: HashMap::from([(history.clone(), Recent::read(&history)?)]),
             history,
             servers: HashMap::new(),
             draining: HashMap::new(),
@@ -147,6 +168,7 @@ impl Workspaces {
                     && d.path.as_ref() == Some(&path.join("databases").join(&d.name))),
             "unavailable or mounted datasets"
         );
+        sparkles_runtime::config::launch::recovery::verify_open(path, &s.catalog)?;
         Ok(s)
     }
 
@@ -163,13 +185,13 @@ impl Workspaces {
     }
 
     pub fn clear_history(&mut self, history: &Path) {
-        if history == self.history {
-            self.recent.paths.clear();
+        if let Some(recent) = self.histories.get_mut(history) {
+            recent.paths.clear();
         }
     }
 
     pub fn recent(&self) -> &[PathBuf] {
-        &self.recent.paths
+        &self.histories[&self.history].paths
     }
 
     #[cfg(test)]
@@ -261,7 +283,35 @@ impl Workspaces {
             return Ok(());
         }
         ensure!(!self.frozen, "recovery in progress");
-        self.recent.record(&view.path, &self.history)
+        let history = match view.launch() {
+            Some(req) => effective_layout(req)?.desktop()?.history,
+            None => self.history.clone(),
+        };
+        if !self.histories.contains_key(&history) {
+            self.histories
+                .insert(history.clone(), Recent::read(&history)?);
+        }
+        self.histories
+            .get_mut(&history)
+            .unwrap()
+            .record(&view.path, &history)?;
+        self.views.get_mut(label).unwrap().history = Some(history.clone());
+        self.history = history;
+        Ok(())
+    }
+
+    pub fn focus(&mut self, label: String) -> bool {
+        self.last_focused = Some(label.clone());
+        if let Some(history) = self
+            .views
+            .get(&label)
+            .and_then(|view| view.history.as_ref())
+            && *history != self.history
+        {
+            self.history = history.clone();
+            return true;
+        }
+        false
     }
 
     pub fn path(&self, label: &str) -> Option<&Path> {

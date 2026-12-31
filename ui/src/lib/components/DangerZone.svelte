@@ -7,6 +7,7 @@
   async function start(action: 'config' | 'wipe') {
     if (!desktop || !instances.list?.reset || busy) return;
     busy = true;
+    let accepted = false;
     error = '';
     message = 'Review the changes in Sparkles Desktop.';
     try {
@@ -19,13 +20,14 @@
       const { id } = await preview.json();
       if (typeof id !== 'string' || !id || !instances.list?.reset) throw new Error();
       const result = await desktop.resetCommit(id);
-      if (!result.ok) throw new Error();
+      if (result.status !== 202) throw new Error();
+      accepted = true;
       message = 'Desktop is closing this workspace. Check the native window for the result.';
     } catch {
       message = '';
       error = 'Desktop could not confirm the request. Check the workspace and start a new preview.';
     } finally {
-      busy = false;
+      if (!accepted) busy = false;
     }
   }
 </script>

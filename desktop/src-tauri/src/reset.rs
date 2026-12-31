@@ -42,16 +42,48 @@ struct Owner {
     name: String,
 }
 
+// Resolve existing ancestors too, so an alias followed by a missing child
+// cannot hide a configured storage root inside the workspace.
+fn physical(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    for ancestor in absolute.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(mut resolved) => {
+                for part in absolute.strip_prefix(ancestor)?.components() {
+                    match part {
+                        std::path::Component::ParentDir => {
+                            resolved.pop();
+                        }
+                        std::path::Component::Normal(name) => resolved.push(name),
+                        _ => (),
+                    }
+                }
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !ancestor.is_symlink() => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("cannot resolve storage path")
+}
+
 fn separate(path: &Path, other: &Path) -> Result<()> {
-    let other = if other.try_exists()? {
-        other.canonicalize()?
-    } else {
-        other.into()
-    };
-    ensure!(
-        !other.starts_with(path) && !path.starts_with(&other),
-        "overlapping workspace"
-    );
+    let path = physical(path)?;
+    let other = physical(other)?;
+    for (root, child) in [(&path, &other), (&other, &path)] {
+        ensure!(!child.starts_with(root), "overlapping workspace");
+        if root.try_exists()? {
+            let id = recovery::input_identity(root)?;
+            for ancestor in child.ancestors() {
+                if ancestor.try_exists()? {
+                    ensure!(
+                        recovery::input_identity(ancestor)? != id,
+                        "aliased workspace"
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -65,11 +97,18 @@ fn managed(req: &Launch) -> Result<(PathBuf, Layout)> {
         "invalid managed workspace"
     );
     let mut docs = Documents::read(&req.config)?;
-    let entries = deployment::client(&mut docs, false)?;
+    let (deployment, _) = deployment::decode(&mut docs, false)?;
+    let (storage, policy) = deployment.recovery_paths(&docs)?;
+    for other in storage.iter().chain(&policy) {
+        separate(path, other)?;
+    }
     let layout = if name == "desktop" {
         req.layout
     } else {
-        let entry = entries.entries.get(name).context("unmanaged directory")?;
+        let entry = deployment
+            .instances
+            .get(name)
+            .context("unmanaged directory")?;
         ensure!(
             req.choices.get(name).is_some_and(
                 |choice| choice.target == req.selected.target && choice.alternative.is_some()
@@ -88,7 +127,7 @@ fn managed(req: &Launch) -> Result<(PathBuf, Layout)> {
         layout.workspace(name)?
     };
     ensure!(*path == expected, "unmanaged directory");
-    for (other, entry) in entries.entries {
+    for (other, entry) in deployment.instances {
         if other != *name && matches!(entry, Instance::Embedded { .. }) {
             separate(path, &entry.catalog(&other, req.layout)?)?;
         }
@@ -303,7 +342,8 @@ pub fn eligible(app: &AppHandle, window: &server::Window) -> bool {
         let (req, path, _) = active(&workspaces(app), &window.label)?;
         let (expected, layout) = managed(&req)?;
         verify(&expected, layout, &req.selected.name)?;
-        Ok(path == expected.canonicalize()? && recovery::eligible(&path))
+        let state = workspaces(app).check_local(&path)?;
+        Ok(path == expected.canonicalize()? && recovery::eligible(&path, &state.catalog))
     };
     check().unwrap_or(false) && window.while_current(|| ()).is_some()
 }
@@ -355,11 +395,19 @@ impl Plan {
     }
 }
 
+fn consent(
+    continued: bool,
+    phrase: &str,
+    prompt: impl FnOnce() -> Result<Option<String>>,
+) -> Result<bool> {
+    Ok(continued && prompt()?.as_deref() == Some(phrase))
+}
+
 // No listener or application content in the confirmation window. Its
 // navigation hook consumes button signals locally and denies all navigation.
 fn confirm(app: &AppHandle, parent: &WebviewWindow, plan: &Plan, name: &str) -> Result<bool> {
     let label = plan.action.label();
-    if !app
+    let continued = app
         .dialog()
         .message(plan.message(&crate::launch::request(app, parent.label()).context("closed")?))
         .parent(parent)
@@ -368,59 +416,58 @@ fn confirm(app: &AppHandle, parent: &WebviewWindow, plan: &Plan, name: &str) -> 
             "Continue".into(),
             "Cancel".into(),
         ))
-        .blocking_show()
-    {
-        return Ok(false);
-    }
+        .blocking_show();
     let phrase = plan.action.phrase(name);
-    let script = include_str!("reset/confirm.js")
-        .replace("__PHRASE__", &serde_json::to_string(&phrase)?)
-        .replace("__ACTION__", &serde_json::to_string(label)?);
-    let (send, recv) = mpsc::channel();
-    let cancel = send.clone();
-    let dialog = WebviewWindowBuilder::new(
-        app,
-        "reset-confirm",
-        WebviewUrl::External("about:blank".parse()?),
-    )
-    .parent(parent)?
-    .title(label)
-    .inner_size(610., 220.)
-    .resizable(false)
-    .center()
-    .initialization_script(script)
-    .on_navigation(move |url| {
-        if url.as_str() == "about:blank" {
-            return true;
-        }
-        let _ = send.send(url.as_str() == "https://confirm.invalid/");
-        false
+    consent(continued, &phrase, || {
+        let script = include_str!("reset/confirm.js")
+            .replace("__PHRASE__", &serde_json::to_string(&phrase)?)
+            .replace("__ACTION__", &serde_json::to_string(label)?);
+        let (send, recv) = mpsc::channel();
+        let cancel = send.clone();
+        let dialog = WebviewWindowBuilder::new(
+            app,
+            "reset-confirm",
+            WebviewUrl::External("about:blank".parse()?),
+        )
+        .parent(parent)?
+        .title(label)
+        .inner_size(610., 220.)
+        .resizable(false)
+        .center()
+        .initialization_script(script)
+        .on_navigation(move |url| {
+            if url.as_str() == "about:blank" {
+                return true;
+            }
+            let _ = send.send(url.as_str() == "https://confirm.invalid/");
+            false
+        })
+        .build()?;
+        dialog.on_window_event(move |event| {
+            if matches!(
+                event,
+                tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. }
+            ) {
+                let _ = cancel.send(false);
+            }
+        });
+        let ok = recv
+            .recv_timeout(plan.expires.saturating_duration_since(Instant::now()))
+            .unwrap_or(false);
+        let typed = if ok {
+            let (tx, rx) = mpsc::channel();
+            dialog.eval_with_callback("document.querySelector('input').value", move |s| {
+                let _ = tx.send(s);
+            })?;
+            rx.recv_timeout(Duration::from_secs(2))
+                .ok()
+                .and_then(|s| serde_json::from_str::<String>(&s).ok())
+        } else {
+            None
+        };
+        let _ = dialog.destroy();
+        Ok(typed)
     })
-    .build()?;
-    dialog.on_window_event(move |event| {
-        if matches!(
-            event,
-            tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. }
-        ) {
-            let _ = cancel.send(false);
-        }
-    });
-    let ok = recv
-        .recv_timeout(plan.expires.saturating_duration_since(Instant::now()))
-        .unwrap_or(false);
-    let typed = if ok {
-        let (tx, rx) = mpsc::channel();
-        dialog.eval_with_callback("document.querySelector('input').value", move |s| {
-            let _ = tx.send(s);
-        })?;
-        rx.recv_timeout(Duration::from_secs(2))
-            .ok()
-            .and_then(|s| serde_json::from_str::<String>(&s).ok())
-    } else {
-        None
-    };
-    let _ = dialog.destroy();
-    Ok(typed.as_deref() == Some(&phrase))
 }
 
 fn preview(
@@ -445,14 +492,22 @@ fn preview(
     };
     let confirmed =
         confirm(app, &parent, &plan, &req.selected.name).map_err(|_| StatusCode::CONFLICT)?;
+    complete_preview(&mut workspaces(app), &window, plan, confirmed)
+}
+
+fn complete_preview(
+    work: &mut Workspaces,
+    window: &server::Window,
+    plan: Plan,
+    confirmed: bool,
+) -> Result<Response, StatusCode> {
     plan.check(&plan.id, window.generation)
         .map_err(|_| StatusCode::CONFLICT)?;
     if !confirmed {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let id = plan.id.clone();
-    let mut work = workspaces(app);
-    if active(&work, &window.label)
+    if active(work, &window.label)
         .map_err(|_| StatusCode::CONFLICT)?
         .2
         != plan.snapshot.windows
@@ -473,26 +528,36 @@ fn preview(
         .into_response())
 }
 
+// Consume the ticket before any revalidation. A failed attempt requires
+// a new native confirmation, even when the caller supplied an invalid ID.
+fn consume(
+    work: &mut Workspaces,
+    window: &server::Window,
+    input: &Commit,
+) -> Result<Plan, StatusCode> {
+    let plan = work
+        .views
+        .get_mut(&window.label)
+        .and_then(|v| v.plan.take())
+        .ok_or(StatusCode::CONFLICT)?;
+    plan.check(&input.id, window.generation)
+        .map_err(|_| StatusCode::CONFLICT)?;
+    window.while_current(|| plan).ok_or(StatusCode::CONFLICT)
+}
+
 fn commit(
     app: &AppHandle,
     window: server::Window,
     input: Commit,
 ) -> Result<StatusCode, StatusCode> {
-    // Consume the ticket even if the new inventory fails validation. A
-    // workspace that changed after confirmation requires a fresh preview.
-    let plan = workspaces(app)
-        .views
-        .get_mut(&window.label)
-        .and_then(|v| v.plan.take());
-    let Some(plan) = plan else {
-        return Err(if eligible(app, &window) {
-            StatusCode::CONFLICT
+    let ticket = consume(&mut workspaces(app), &window, &input);
+    let plan = ticket.map_err(|status| {
+        if eligible(app, &window) {
+            status
         } else {
             StatusCode::FORBIDDEN
-        });
-    };
-    plan.check(&input.id, window.generation)
-        .map_err(|_| StatusCode::CONFLICT)?;
+        }
+    })?;
     let (req, current) = snapshot(app, &window, plan.action).map_err(|_| StatusCode::CONFLICT)?;
     if current != plan.snapshot {
         return Err(StatusCode::CONFLICT);
@@ -535,40 +600,62 @@ fn commit(
     let app = app.clone();
     // The POST must return before waiting for this very listener to drain.
     tauri::async_runtime::spawn_blocking(move || {
-        let result = execute(&app, server, req, plan, &windows);
-        workspaces(&app).frozen = false;
-        app.state::<closing::Guard>().release();
+        let guard = RecoveryGuard(&app);
+        let result = execute(&app, server, req.clone(), plan, &windows);
+        drop(guard);
         if let Err(error) = result {
-            for view in windows {
-                let _ = view.set_enabled(true);
+            // The old listener and its grants have been revoked. Only a
+            // fresh native launch can recover the journal and issue a grant.
+            let reopen = app.dialog().message(format!(
+                "Workspace closed at {}.\n\n{error:#}\n\nReopen to resume pending recovery. If the workspace is busy, wait for it to close and try again from File.",
+                current.path.display()
+            )).title("Desktop recovery")
+              .buttons(MessageDialogButtons::OkCancelCustom("Reopen workspace".into(), "Close".into()))
+              .blocking_show();
+            if reopen {
+                report(&app, crate::open_request(&app, req));
             }
-            report(
-                &app,
-                Err(error.context(format!(
-                    "Workspace closed. Check recovery at {} before reopening.",
-                    current.path.display()
-                ))),
-            );
+            for view in windows {
+                let _ = view.destroy();
+            }
         }
     });
     Ok(StatusCode::ACCEPTED)
 }
 
+struct RecoveryGuard<'a>(&'a AppHandle);
+impl Drop for RecoveryGuard<'_> {
+    fn drop(&mut self) {
+        workspaces(self.0).frozen = false;
+        self.0.state::<closing::Guard>().release();
+    }
+}
+
+fn drain(
+    mut server: server::Server,
+    timeout: Duration,
+    retain: impl FnOnce(server::Server),
+) -> Result<()> {
+    server.stop();
+    match server.completion(timeout) {
+        Some(result) => result,
+        None => {
+            retain(server);
+            bail!("Workspace shutdown exceeded the deadline. Start a new preview.")
+        }
+    }
+}
+
 fn execute(
     app: &AppHandle,
-    mut server: server::Server,
+    server: server::Server,
     mut req: Launch,
     plan: Plan,
     windows: &[WebviewWindow],
 ) -> Result<()> {
-    server.stop();
-    match server.completion(server::SHUTDOWN_WAIT) {
-        Some(result) => result?,
-        None => {
-            workspaces(app).retain_draining(plan.snapshot.path.clone(), server);
-            bail!("Workspace shutdown exceeded the deadline. Start a new preview.")
-        }
-    }
+    drain(server, server::SHUTDOWN_WAIT, |pending| {
+        workspaces(app).retain_draining(plan.snapshot.path.clone(), pending)
+    })?;
     let snapshot = &plan.snapshot;
     let path = &snapshot.path;
     let name = &req.selected.name;
@@ -587,7 +674,7 @@ fn execute(
         let config_dir = snapshot.layout.config()?;
         recovery::offline(path, &snapshot.inventory, || {
             ready()?;
-            settings.apply(name, &req.config)
+            settings.apply(name, &req.config, plan.expires)
         })
         .with_context(|| format!("Check Desktop settings at {}", config_dir.display()))?;
         workspaces(app).clear_history(&snapshot.layout.desktop()?.history);
@@ -666,6 +753,106 @@ mod tests {
         fs::copy(p.join(recovery::OWNER), old.join(recovery::OWNER))?;
         assert!(verify(&old, Layout::Native, "desktop").is_err());
         assert!(separate(&p, &p.join("overlap")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn deployment_storage_in_an_include_excludes_managed_workspace() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("sparkles.json");
+        let include = temp.path().join("shared/site.json");
+        fs::create_dir(include.parent().unwrap())?;
+        fs::write(&root, br#"{"version":1,"include":["shared/site.json"]}"#)?;
+        let path = Layout::Native.desktop()?.workspace;
+        for doc in [
+            serde_json::json!({"version":1,"server":{"data":path}}),
+            serde_json::json!({"version":1,"datasets":[{"name":"other","storage":{"persistent":path.join("databases/main")}}]}),
+        ] {
+            fs::write(&include, serde_json::to_vec(&doc)?)?;
+            let req = Launch::resolve(vec![root.clone()], None, None, None)?;
+            assert!(managed(&req).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn history_follows_instance_overrides_in_both_directions() -> Result<()> {
+        use crate::workspace::{View, WindowRequest, effective_layout};
+        if std::env::var_os("SPARKLES_HISTORY_TEST").is_none() {
+            let home = tempfile::tempdir()?;
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "reset::tests::history_follows_instance_overrides_in_both_directions",
+                    "--nocapture",
+                ])
+                .env("SPARKLES_HISTORY_TEST", "1")
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", home.path().join("config"))
+                .env("XDG_DATA_HOME", home.path().join("data"))
+                .env_remove("SPARKLES_CONFIG")
+                .output()?;
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{result:?}"
+            );
+            return Ok(());
+        }
+        let file = std::env::home_dir().unwrap().join("site.json");
+        for layout in [Layout::Native, Layout::Xdg] {
+            let other = layout.other();
+            let active = layout.desktop()?.history;
+            let retained = other.desktop()?.history;
+            for (path, sentinel) in [(&active, "active"), (&retained, "keep")] {
+                private::directory(path.parent().unwrap())?;
+                private::replace(
+                    path,
+                    &serde_json::to_vec(&serde_json::json!({"version":1,"paths":[sentinel]}))?,
+                )?;
+            }
+            let before = fs::read(&retained)?;
+            fs::write(
+                &file,
+                serde_json::to_vec(&serde_json::json!({
+                "version":1, "storage":{"layout":other}, "instances":{
+                    "desk":{"kind":"embedded","environment":"local","storage":{"layout":layout}}
+                }}))?,
+            )?;
+            let req = Launch::resolve(vec![file.clone()], Some("desk".into()), None, None)?;
+            assert_eq!(effective_layout(&req)?, layout);
+            let (path, selected) = managed(&req)?;
+            assert_eq!(selected, layout);
+            let mut work = Workspaces::new(retained.clone())?;
+            let mut original = View::new(other.workspace("original")?);
+            original.request = Some(WindowRequest::Launch(Launch::resolve(
+                vec![file.clone()],
+                None,
+                None,
+                None,
+            )?));
+            work.views.insert("other".into(), original);
+            work.remember("other")?;
+            let old = fs::read(&retained)?;
+            assert_ne!(old, before);
+            let mut view = View::new(path.clone());
+            view.request = Some(WindowRequest::Launch(req.clone()));
+            work.views.insert("active".into(), view);
+            work.remember("active")?;
+            assert_eq!(work.recent(), &[path, PathBuf::from("active")]);
+            assert!(work.focus("other".into()));
+            config::Config::inspect(layout.config()?, "desk", &req.config)?.apply(
+                "desk",
+                &req.config,
+                Instant::now() + Duration::from_secs(60),
+            )?;
+            work.clear_history(&active);
+            assert_eq!(fs::read(&retained)?, old);
+            assert_eq!(work.recent().last(), Some(&PathBuf::from("keep")));
+            assert!(work.focus("active".into()));
+            assert!(work.recent().is_empty() && !active.exists());
+        }
         Ok(())
     }
 
@@ -796,7 +983,13 @@ mod tests {
         server.stop();
         server.join()?;
         assert!(Connection::open(&share).is_err());
-        recovery::offline(&path, &inventory, || settings.apply("desktop", &req.config))?;
+        recovery::offline(&path, &inventory, || {
+            settings.apply(
+                "desktop",
+                &req.config,
+                Instant::now() + Duration::from_secs(60),
+            )
+        })?;
         assert!(!paths.history.exists());
         let mut reopened = Server::open(path, Router::new(), Router::new())?;
         let result = client
@@ -814,6 +1007,100 @@ mod tests {
         );
         reopened.stop();
         reopened.join()
+    }
+
+    #[test]
+    fn cancellation_replay_and_shutdown_timeout_do_not_authorize_a_wipe() -> Result<()> {
+        use crate::workspace::WindowRequest;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("workspace");
+        initialize(&path, Layout::Native, "desktop")?;
+        let mut work = Workspaces::new(temp.path().join("history"))?;
+        let (tx, rx) = mpsc::channel();
+        let bridge = Router::new().route(
+            server::PREVIEW,
+            post(
+                move |Extension(window): Extension<server::Window>| async move {
+                    tx.send(window).unwrap();
+                    StatusCode::OK
+                },
+            ),
+        );
+        let (label, session, grant) = work.open(&path, Router::new(), bridge)?;
+        let req = Launch::resolve(vec![], None, None, Some(Target::Catalog(path.clone())))?;
+        work.views.get_mut(&label).unwrap().request = Some(WindowRequest::Launch(req));
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()?
+            .post(format!("{}{}", session.origin, server::PREVIEW))
+            .bearer_auth(&session.token)
+            .header("origin", &session.origin)
+            .header("x-sparkles-window", &label)
+            .header("x-sparkles-generation", grant.generation)
+            .header("x-sparkles-capability", grant.capability)
+            .send()?
+            .error_for_status()?;
+        let window = rx.recv_timeout(Duration::from_secs(2))?;
+        let state = work.check_local(&path)?;
+        let inventory = flushed_inventory(state.clone())?;
+        let windows = active(&work, &label)?.2;
+        let plan = || Plan {
+            id: "once".into(),
+            generation: window.generation,
+            action: Action::Wipe,
+            expires: Instant::now() + Duration::from_secs(60),
+            snapshot: Snapshot {
+                path: path.clone(),
+                layout: Layout::Native,
+                inventory: inventory.clone(),
+                windows: windows.clone(),
+                settings: None,
+            },
+        };
+        let input = Commit { id: "once".into() };
+        let phrase = Action::Wipe.phrase("desktop");
+        for cancelled in [
+            consent(false, &phrase, || panic!("second dialog opened"))?,
+            consent(true, &phrase, || Ok(None))?,
+            consent(true, &phrase, || Ok(Some("WIPE DATA desktop ".into())))?,
+        ] {
+            assert_eq!(
+                complete_preview(&mut work, &window, plan(), cancelled)
+                    .unwrap()
+                    .status(),
+                StatusCode::NO_CONTENT
+            );
+            assert!(matches!(
+                consume(&mut work, &window, &input),
+                Err(StatusCode::CONFLICT)
+            ));
+        }
+        let confirmed = consent(true, &phrase, || Ok(Some(phrase.clone())))?;
+        assert_eq!(
+            complete_preview(&mut work, &window, plan(), confirmed)
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let accepted = consume(&mut work, &window, &input).unwrap();
+        assert!(matches!(
+            consume(&mut work, &window, &input),
+            Err(StatusCode::CONFLICT)
+        ));
+        let server = work.freeze(&path)?;
+        let result = drain(server, Duration::ZERO, |pending| {
+            work.retain_draining(path.clone(), pending)
+        })
+        .and_then(|()| recovery::wipe(&path, &accepted.snapshot.inventory, || Ok(())));
+        assert!(result.unwrap_err().to_string().contains("deadline"));
+        assert!(window.while_current(|| ()).is_none());
+        assert!(!path.join(recovery::JOURNAL).exists());
+        drop(state);
+        work.frozen = false;
+        work.begin_shutdown()
+            .wait(|| panic!("server failed to drain"))?;
+        assert_eq!(recovery::inspect(&path)?, inventory);
+        Ok(())
     }
 
     #[test]

@@ -614,6 +614,27 @@ pub(crate) fn write_initial_table(root: &Path, id: uuid::Uuid, next_ordinal: u64
     write_table(root, &t)
 }
 
+/// Verify live and retired members without opening or repairing a store.
+#[doc(hidden)]
+pub fn recovery_branches(root: &Path, dataset: uuid::Uuid) -> Result<HashSet<String>> {
+    let mut members = HashSet::new();
+    if let Some(table) = read_table(root)? {
+        if table.dataset_id != dataset {
+            return Err(Error::Corrupt("foreign branch table".into()));
+        }
+        for entry in table.all() {
+            let name = entry.id.to_string();
+            let member = root.join(BRANCHES_DIR).join(&name);
+            let descriptor = require_family_branch_file(&member, dataset, entry)?;
+            if descriptor.name != entry.name || !members.insert(name) || entry.id == dataset {
+                return Err(Error::Corrupt("ambiguous branch identity".into()));
+            }
+            check_existing_root(&member, Some(entry.id), true)?;
+        }
+    }
+    Ok(members)
+}
+
 /// The branch table of a database directory, read without opening it (`None` when the
 /// dataset has no branches).
 pub fn read_branch_table(root: &Path) -> Result<Option<serde_json::Value>> {

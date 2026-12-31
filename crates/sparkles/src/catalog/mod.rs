@@ -358,6 +358,7 @@ pub(crate) struct Inner {
     pub(crate) repositories: Mutex<Option<crate::backup::Repositories>>,
     #[cfg(feature = "failpoints")]
     fail_next_restore_registry_sync: std::sync::atomic::AtomicBool,
+    opened: Option<(recovery::Identity, recovery::Identity)>,
     // Drop the lock only after the stores have closed.
     _lock: Option<ProcessLock>,
     // Fields drop in declaration order. Disconnect observers only after unlocking.
@@ -534,6 +535,9 @@ impl Catalog {
         std::fs::create_dir_all(&dir)?;
         let lock = lock_dir(&dir)?;
         let catalog_dir = RecoveryDir::open(&dir)?;
+        // Recovery additionally requires a private root and the exact lock
+        // acquired here. Ordinary catalogs need not meet Desktop policy.
+        let opened = recovery::opened(&catalog_dir, &lock).ok();
         let intents = delete::read_intents_at(&catalog_dir)?;
         let mut records = BTreeMap::new();
         let registry = match read_registry_with_locations(&catalog_dir, Some(&mut records))? {
@@ -605,6 +609,7 @@ impl Catalog {
                 repositories: Mutex::new(None),
                 #[cfg(feature = "failpoints")]
                 fail_next_restore_registry_sync: std::sync::atomic::AtomicBool::new(false),
+                opened,
                 _lock: Some(lock),
                 release_observers: Default::default(),
             }),
@@ -885,6 +890,7 @@ impl Catalog {
                 repositories: Mutex::new(None),
                 #[cfg(feature = "failpoints")]
                 fail_next_restore_registry_sync: std::sync::atomic::AtomicBool::new(false),
+                opened: None,
                 _lock: None,
                 release_observers: Default::default(),
             }),

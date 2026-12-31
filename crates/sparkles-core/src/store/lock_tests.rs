@@ -366,3 +366,30 @@ fn a_forked_child_dropping_the_guard_keeps_the_parents_lock() {
     drop(guard);
     assert!(lock_database(dir.path()).is_ok());
 }
+
+#[cfg(unix)]
+#[test]
+fn desktop_recovery_guards_physical_roots_before_and_under_lock() -> Result<()> {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir()?;
+    let journal = temp.path().join(".desktop-recovery.json");
+    for rel in ["databases/live", "databases/.desktop-quarantine/staged"] {
+        let root = temp.path().join(rel);
+        drop(Store::open(&root, Default::default())?);
+        let alias = temp.path().join(root.file_name().unwrap());
+        symlink(&root, &alias)?;
+        fs::write(root.join("sparkles.lock"), b"unchanged")?;
+        fs::write(&journal, b"pending")?;
+        assert!(Store::open(&alias, Default::default()).is_err());
+        assert!(Store::open(&alias.join("missing/new"), Default::default()).is_err());
+        assert!(!root.join("missing").exists());
+        fs::remove_file(&journal)?;
+        let marker = journal.clone();
+        set_after_open(move || fs::write(marker, b"pending").unwrap());
+        assert!(Store::open(&alias, Default::default()).is_err());
+        assert_eq!(fs::read(root.join("sparkles.lock"))?, b"unchanged");
+        fs::remove_file(&journal)?;
+    }
+    Ok(())
+}
