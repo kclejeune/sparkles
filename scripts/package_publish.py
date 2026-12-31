@@ -375,6 +375,9 @@ def central_bundle(dist, files, bundle):
 def central_receipts():
     """Each run attempt saves one ID per line, including any earlier uploads."""
     override = os.getenv("MAVEN_DEPLOYMENT_ID")
+    if override == "none":
+        # Ignore dropped IDs, but require confirmation even on a first attempt.
+        return set(), True
     if override:
         return {value.strip() for value in override.split(",")}, False
     receipts = set()
@@ -387,6 +390,24 @@ def central_receipts():
 
 def stage_maven(dist, version):
     """Stage independent user-managed deployments and wait for all to validate."""
+    plan = central_plan(dist, version)
+    deployments = {}
+    states = {}
+    try:
+        _stage_maven(dist, plan, deployments, states)
+    finally:
+        if summary := os.getenv("GITHUB_STEP_SUMMARY"):
+            with open(summary, "a") as output:
+                print("## Maven Central deployments\n", file=output)
+                print("| Deployment | Deployment ID | Validation status |", file=output)
+                print("| --- | --- | --- |", file=output)
+                for name in plan:
+                    deployment = deployments.get(name, "unconfirmed")
+                    state = states.get(name, "Unknown")
+                    print(f"| `{name}` | `{deployment}` | {state} |", file=output)
+
+
+def _stage_maven(dist, plan, deployments, states):
     token = base64.b64encode(
         f"{os.environ['MAVEN_USERNAME']}:{os.environ['MAVEN_PASSWORD']}".encode()
     ).decode()
@@ -409,8 +430,6 @@ def stage_maven(dist, version):
             input=f"Authorization: Bearer {token}\n".encode(),
         )
 
-    plan = central_plan(dist, version)
-    deployments = {}
     pending = set()
 
     def check_status(deployment, expected=None):
@@ -420,14 +439,19 @@ def stage_maven(dist, version):
             status["deploymentId"] == deployment and name in plan and (expected is None or name == expected),
             "different staged deployment",
         )
+        if expected is None:
+            require(name not in deployments, f"ambiguous Central deployments for {name}")
+            deployments[name] = deployment
         state = status["deploymentState"]
         print(f"Central deployment {deployment} ({name}): {state}", flush=True)
         if state in ("PENDING", "VALIDATING"):
             pending.add(name)
-        else:
-            require(state in ("VALIDATED", "PUBLISHING", "PUBLISHED"), f"Central rejected deployment {deployment}")
+        elif state in ("VALIDATED", "PUBLISHING", "PUBLISHED"):
             pending.discard(name)
-        return name
+        else:
+            states[name] = "FAILED" if state == "FAILED" else "Unknown"
+            raise ValueError(f"Central rejected deployment {deployment}")
+        states[name] = state
 
     def save_receipt(uncertain=False):
         lines = list(deployments.values())
@@ -439,9 +463,7 @@ def stage_maven(dist, version):
     ids, uncertain = central_receipts()
     for deployment in sorted(ids):
         require(DEPLOYMENT_ID.fullmatch(deployment), "invalid deployment ID")
-        name = check_status(deployment)
-        require(name not in deployments, f"ambiguous Central deployments for {name}")
-        deployments[name] = deployment
+        check_status(deployment)
 
     missing = [name for name in plan if name not in deployments]
     attempt = os.getenv("GITHUB_RUN_ATTEMPT", "1")

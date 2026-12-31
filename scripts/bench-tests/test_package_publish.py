@@ -49,6 +49,8 @@ class Packages(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.summary = self.root / "summary.md"
+        self.enterContext(patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(self.summary)))
         self.source = self.root / "candidates"
         self.build = self.source / "build"
         self.build.mkdir(parents=True)
@@ -429,6 +431,11 @@ class Packages(unittest.TestCase):
         sleep.assert_called_once_with(15)
         self.assertIsNone(next(responses, None))
         self.assertEqual(Path("deployment.txt").read_text().splitlines(), ids)
+        summary = self.summary.read_text()
+        self.assertIn("| Deployment | Deployment ID | Validation status |", summary)
+        for name, deployment in zip(names, ids):
+            self.assertIn(f"| `{name}` | `{deployment}` | VALIDATED |", summary)
+        self.assertNotIn("VALIDATING", summary)
         self.assertEqual(len(contents), 2)
         self.assertTrue({Path(f).parent for f in contents[0]}.isdisjoint(Path(f).parent for f in contents[1]))
         self.assertCountEqual(contents[0] + contents[1], [
@@ -469,6 +476,9 @@ class Packages(unittest.TestCase):
             receipt.parent.mkdir(parents=True)
             Path("deployment.txt").rename(receipt)
             self.assertEqual(receipt.read_text().splitlines(), [ids[0], "unconfirmed"])
+            summary = self.summary.read_text()
+            self.assertIn(f"| `{names[0]}` | `{ids[0]}` | Unknown |", summary)
+            self.assertIn(f"| `{names[1]}` | `unconfirmed` | Unknown |", summary)
             bundle.reset_mock()
             os.environ["GITHUB_RUN_ATTEMPT"] = "2"
             portal.side_effect = [status(0)]
@@ -487,6 +497,40 @@ class Packages(unittest.TestCase):
             pub.stage_maven(self.dist, VERSION)
             bundle.assert_called_once()
             self.assertEqual(bundle.call_args.args[1], pub.central_plan(self.dist, VERSION)[names[1]])
+            self.assertEqual(Path("deployment.txt").read_text().splitlines(), ids)
+
+    def test_split_maven_dropped_deployment_requires_confirmed_empty_override(self):
+        names, ids, status = self.split_maven()
+        dropped = "deadbeef-1234-5678-90ab-123456789abc"
+        receipt = Path("receipts/central-deployment-1/deployment.txt")
+        receipt.parent.mkdir(parents=True)
+        receipt.write_text(f"{dropped}\nunconfirmed\n")
+        os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+        with (
+            patch.object(pub, "central_bundle") as bundle,
+            patch.object(pub.subprocess, "check_output") as portal,
+        ):
+            portal.return_value = status(0, "FAILED").replace(ids[0].encode(), dropped.encode())
+            with self.assertRaisesRegex(ValueError, "rejected"):
+                pub.stage_maven(self.dist, VERSION)
+            self.assertIn("status?id=" + dropped, portal.call_args.args[0][-1])
+            self.assertIn(f"| `{names[0]}` | `{dropped}` | FAILED |", self.summary.read_text())
+
+            # After dropping the failed deployment, neither part exists in the Portal.
+            portal.reset_mock()
+            os.environ["MAVEN_DEPLOYMENT_ID"] = "none"
+            for attempt, confirmation in (("3", ""), ("3", "123/2"), ("3", "456/3"), ("1", "")):
+                with patch.dict(os.environ, GITHUB_RUN_ATTEMPT=attempt, MAVEN_CONFIRMED_ABSENT=confirmation):
+                    with self.assertRaisesRegex(ValueError, "uncertain"):
+                        pub.stage_maven(self.dist, VERSION)
+            portal.assert_not_called()
+            bundle.assert_not_called()
+
+            portal.side_effect = [ids[0].encode(), ids[1].encode(), status(0), status(1)]
+            with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="3", MAVEN_CONFIRMED_ABSENT="123/3"):
+                pub.stage_maven(self.dist, VERSION)
+            self.assertEqual(bundle.call_count, 2)
+            self.assertNotIn(dropped, str(portal.call_args_list))
             self.assertEqual(Path("deployment.txt").read_text().splitlines(), ids)
 
     def test_split_maven_rejects_conflicting_or_failed_deployments(self):

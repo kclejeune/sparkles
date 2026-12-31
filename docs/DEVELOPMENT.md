@@ -1485,21 +1485,30 @@ ZIP headers and checks that every completed ZIP is below 900,000,000 bytes
 before uploading any of them. This leaves room below the
 [Portal upload limit](https://central.sonatype.org/publish/publish-portal-upload/).
 Each ZIP creates a separate [user-managed deployment](https://central.sonatype.org/publish/publish-portal-api/).
+The GitHub Actions summary lists each planned deployment, its ID and its last
+known validation status, even if staging fails. An `unconfirmed` ID means
+the publisher could not verify an ID for that part.
 Wait for all deployments to validate, check their contents and release each
 one in the Portal. A partial public release blocks another upload.
 
 A retry within the same run reads the deployment IDs from `deployment.txt`,
 one per line. A separate `jvm-vX.Y.Z` run, a missing receipt or an uncertain
-upload requires a Portal check. To override the receipts, set
-`MAVEN_DEPLOYMENT_ID` in the `maven` environment to all known IDs separated
-by commas. Each deployment name must match the version, manifest digest and
-part number when the release spans several ZIPs.
+upload requires a Portal check. An empty `MAVEN_DEPLOYMENT_ID` uses the
+receipts. To replace them, set this variable in the `maven` environment to
+all surviving deployment IDs separated by commas. Each deployment name must
+match the version, manifest digest and part number when the release spans
+several ZIPs.
 
-Only after confirming that the remaining deployments are absent in the Portal,
-set `MAVEN_CONFIRMED_ABSENT` to the run ID and attempt number separated by a
-slash, for example `123456/2` for the first rerun. The publisher uploads only
-the missing parts. Set the variables before approving or rerunning the job
-and clear them after use. A later attempt needs its own confirmation.
+If a deployment failed validation, drop it in the Portal and check every
+part, including uploads without a recorded ID. If no deployments remain,
+set `MAVEN_DEPLOYMENT_ID=none` to ignore the dropped IDs. This override
+always requires `MAVEN_CONFIRMED_ABSENT`.
+
+Only after confirming that every missing part is absent in the Portal, set
+`MAVEN_CONFIRMED_ABSENT` to the run ID and upcoming attempt number separated
+by a slash, for example `123456/2` for the first rerun. The publisher uploads
+only the missing parts. Set the variables before approving or rerunning the
+job and clear them after use. A later attempt needs its own confirmation.
 
 `package-smoke.yml` checks public packages weekly, on demand, and immediately after PyPI
 and npm publishes or GitHub releases (Maven Central requires Portal release first, then a

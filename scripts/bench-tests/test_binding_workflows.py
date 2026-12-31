@@ -73,6 +73,17 @@ class BindingWorkflows(unittest.TestCase):
             self.assertIn("name: jvm-kotlin, path: target/jvm/uniffi", block)
             self.assertNotIn("uniffi-bindgen", block)
 
+    def test_jvm_publish_keeps_recovery_receipt_even_if_staging_fails(self):
+        publish = JVM.split("\n  publish:\n", 1)[1].split("\n\n", 1)[0]
+        stage, receipt = publish.split("run: python3 scripts/package_publish.py maven publish", 1)
+        self.assertIn("pattern: 'central-deployment-*', path: receipts", stage)
+        for variable in ("MAVEN_DEPLOYMENT_ID", "MAVEN_CONFIRMED_ABSENT"):
+            self.assertIn(f"{variable}: ${{{{ vars.{variable} }}}}", stage)
+        self.assertIn("actions/upload-artifact@", receipt)
+        self.assertIn("if: always() && hashFiles('deployment.txt') != ''", receipt)
+        self.assertIn("name: central-deployment-${{ github.run_attempt }}", receipt)
+        self.assertIn("path: deployment.txt", receipt)
+
     def test_node_cache_is_exact_and_only_main_saves_a_tested_server(self):
         job = NODE.split("\n  client-server:\n")[1].split("\n  musl:\n")[0]
         self.assertNotIn("server-debug", job)
