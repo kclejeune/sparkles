@@ -8,17 +8,17 @@ A Semantic Web stack merges facts across independent sources under global identi
 
 ## End-to-end example
 
-The foundational guides build a clinical pharmacology graph (`bio-kb.trig`) to answer one multi-layer question: which drugs reach an oncogenic signaling pathway, carry audited clinical evidence and required registry references, and align safely with external regulatory and clinical vocabularies?
+The foundational guides build a Software Bill of Materials (SBOM) graph (`sbom-kb.trig`) to answer one multi-layer question: which releases depend on a vulnerable component, carry audited advisory provenance and review tickets, and align safely with external vocabularies?
 
-In `bio-kb.trig`, the default graph links imatinib through BCR-ABL1 to the STAT5 oncogenic pathway, links pimozide directly to that pathway, and links asciminib to the alias `bio:abl1-fusion` without a registry reference. Named graph `bio:literature-feed` equates that alias with BCR-ABL1 via `owl:sameAs` and records a cardiotoxicity signal.
+In `sbom-kb.trig`, the default graph links Gateway API through TLS Core to ASN.1 Parser (affected by `sbom:cve-2026-4102`), links Billing Worker directly to ASN.1 Parser, and links Auth Proxy to `sbom:libasn1-legacy` without a review ticket. Named graph `sbom:advisory-feed` equates that alias with ASN.1 Parser via `owl:sameAs` and records a revocation notice.
 
-- [Graphs, IRIs, and triples](rdf-graphs.md) stores drugs, targets, and pathways under global IRIs and isolates `bio:literature-feed` in a named graph.
-- [RDF 1.2, provenance, and time](statements-and-provenance.md) attaches PubMed citations, confidence scores, revision chains, and valid-time bounds to indication and approval edges while keeping retired claims unasserted.
-- [Querying and updating with SPARQL](sparql.md) traces `bio:affects+` paths, queries named graphs and annotations, surfaces missing registry links, and shows atomic alias normalization in a separate mutation example.
-- [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) and [Logic foundations](logic-foundations.md) define pathway hierarchies, transitive targeting, safety-signal chains, and `bio:OncologyCandidate` rules grounded in open-world model theory and complexity bounds.
-- [Inference, profiles, and proofs](reasoning-and-proofs.md) closes both original `bio-kb.trig` graphs combined with the pharmacology ontology under OWL 2 RL when reasoning is enabled, classifying imatinib, pimozide, and asciminib as `bio:OncologyCandidate`, tracing asciminib's six-rule proof, and flagging disjoint `bio:NonOncologyAgent` conflicts.
-- [Validation with SHACL and ShEx](validation-and-shapes.md) catches asciminib's missing `bio:registryRef` and checks `bio:clinicalTrial` links on inferred candidates when reasoning is enabled over the selected graphs.
-- [Ontology alignment](ontology-alignment.md) aligns pharmacology, pharmacovigilance, and clinical vocabularies with Basic Formal Ontology (BFO), SKOS, SSSOM, and locality modules. Classifying the combined ontologies and bridge axioms detects an erroneous equivalence between reaction processes and safety reports under BFO disjointness.
+- [Graphs, IRIs, and triples](rdf-graphs.md) stores release artifacts, libraries, vulnerable components, and advisories under global IRIs and isolates `sbom:advisory-feed` in a named graph.
+- [RDF 1.2, provenance, and time](statements-and-provenance.md) attaches OSV and NVD citations, confidence scores, revision chains, and valid-time bounds to advisory edges while keeping retired claims unasserted.
+- [Querying and updating with SPARQL](sparql.md) traces `sbom:dependsOn+` paths, queries named graphs and annotations, surfaces missing review tickets, and shows atomic alias normalization.
+- [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) and [Logic foundations](logic-foundations.md) define component and advisory hierarchies, transitive dependencies, advisory chains, and `sbom:AffectedArtifact` rules grounded in open-world model theory and complexity bounds.
+- [Inference, profiles, and proofs](reasoning-and-proofs.md) closes both `sbom-kb.trig` graphs with the supply-chain ontology under OWL 2 RL, classifying Gateway API, Billing Worker, and Auth Proxy as `sbom:AffectedArtifact`, tracing Auth Proxy's six-rule proof, and flagging disjoint `sbom:VerifiedClean` conflicts.
+- [Validation with SHACL and ShEx](validation-and-shapes.md) catches Auth Proxy's missing `sbom:reviewTicket` on inferred `sbom:AffectedArtifact` releases when reasoning is enabled over the selected graphs.
+- [Ontology alignment](ontology-alignment.md) aligns SBOM, advisory, and build vocabularies with Basic Formal Ontology (BFO), SKOS, SSSOM, and locality modules. Classifying the combined ontologies and bridge axioms detects an erroneous equivalence between disclosure or build processes and published security notices under BFO disjointness.
 
 ## Applied architectures
 
@@ -75,4 +75,4 @@ Each layer has a familiar database or schema counterpart.
 
 ## Running the examples
 
-[Graphs, IRIs, and triples](rdf-graphs.md) through [Validation with SHACL and ShEx](validation-and-shapes.md) share `bio-kb.trig`, which [Ontology alignment](ontology-alignment.md) extends with pharmacovigilance and clinical vocabularies. Examples use W3C syntax, though RDF 1.2, SPARQL 1.2, reasoning, and ShEx require a store supporting those features. Each foundational guide ends with an **In Sparkles** section linking to its feature guide. See [Install](../get-started/install.md) to run the examples locally.
+[Graphs, IRIs, and triples](rdf-graphs.md) through [Validation with SHACL and ShEx](validation-and-shapes.md) share `sbom-kb.trig`, which [Ontology alignment](ontology-alignment.md) extends with security advisory and build-process vocabularies. Examples use W3C syntax, though RDF 1.2, SPARQL 1.2, reasoning, and ShEx require a store supporting those features. Each foundational guide ends with an **In Sparkles** section linking to its feature guide. See [Install](../get-started/install.md) to run the examples locally.

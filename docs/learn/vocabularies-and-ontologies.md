@@ -6,7 +6,7 @@ description: Learn how RDFS, SKOS, and OWL 2 encode shared domain rules directly
 
 An RDF graph stores assertions about individual entities, while the meaning of its classes and relationships stays implicit unless a shared vocabulary defines them formally. Without a machine-readable terminology layer, every downstream query duplicates domain classifications, subclass chains, and equivalence rules in application code, drifting out of sync as the taxonomy grows.
 
-A Semantic Web **ontology** separates shared domain terminology (its schema layer, called a **TBox**) from instance data (**ABox**) while storing both inside the RDF graph ([Graphs, IRIs, and triples](rdf-graphs.md#graph-databases-ontologies-and-knowledge-graphs)). In [Querying and updating with SPARQL](sparql.md), tracing whether asciminib reaches the STAT5 pathway across `bio-kb.trig` and `bio:literature-feed` required a hand-written path alternating `bio:affects` and `owl:sameAs` edges. Encoding those class hierarchies, transitive properties, and classification rules once in RDFS and OWL 2 lets a reasoner supporting the required OWL 2 rules, such as OWL 2 RL, derive the same memberships directly from the graph. Lighter profiles such as RDFS and OWL 2 QL do not cover all OWL 2 constructs, including transitive property closure.
+A Semantic Web **ontology** separates shared domain terminology (its schema layer, called a **TBox**) from instance data (**ABox**) while storing both inside the RDF graph ([Graphs, IRIs, and triples](rdf-graphs.md#graph-databases-ontologies-and-knowledge-graphs)). In [Querying and updating with SPARQL](sparql.md), tracing whether Auth Proxy reaches CVE-2026-4102 across `sbom-kb.trig` and `sbom:advisory-feed` required a hand-written path alternating `sbom:dependsOn` and `owl:sameAs` edges before crossing `sbom:affectedBy`. Encoding those class hierarchies, transitive properties, and classification rules once in RDFS and OWL 2 lets a reasoner supporting the required OWL 2 rules, such as OWL 2 RL, derive the same memberships directly from the graph. Lighter profiles such as RDFS and OWL 2 QL do not cover all OWL 2 constructs, including transitive property closure.
 
 ## Schemas vs. ontologies
 
@@ -30,24 +30,24 @@ RDF and OWL omit two assumptions built into relational databases and object-orie
 
 ### Open-World Assumption (OWA)
 
-Relational databases follow the **Closed-World Assumption (CWA)**: if a row is absent from a drug-registry table, the database concludes that the compound has no registry reference and rejects a constraint requiring one.
+Relational databases follow the **Closed-World Assumption (CWA)**: if a row is absent from a security-review table, the database concludes that the release artifact has no review ticket and rejects a constraint requiring one.
 
-RDFS and OWL 2 use the **Open-World Assumption (OWA)**: the absence of a triple means the fact is **unknown**, never that it is false. In the pharmacology knowledge base (`bio-kb.trig`), `bio:asciminib` has no `bio:registryRef` triple. Under OWA, an OWL axiom stating that every drug has at least one registry reference raises no error, because another curated graph might supply that reference tomorrow.
+RDFS and OWL 2 use the **Open-World Assumption (OWA)**: the absence of a triple means the fact is **unknown**, never that it is false. In the software supply-chain knowledge base (`sbom-kb.trig`), `sbom:auth-proxy` has no `sbom:reviewTicket` triple. Under OWA, an OWL axiom stating that every affected artifact has at least one review ticket raises no error, because another security graph might supply that ticket tomorrow.
 
 OWA guarantees **monotonicity**: adding new triples to a graph can produce additional entailments, and can reveal contradictions, while never invalidating a previously proven logical consequence. Monotonicity is what makes merging graphs from separate organizations safe.
 
 ### No Unique-Name Assumption (No-UNA)
 
-Relational tables enforce the **Unique-Name Assumption (UNA)**: two distinct primary keys (`target_id = 12` and `target_id = 19`) always denote two distinct entities.
+Relational tables enforce the **Unique-Name Assumption (UNA)**: two distinct primary keys (`package_id = 12` and `package_id = 19`) always denote two distinct packages.
 
-OWL 2 makes **no Unique-Name Assumption (No-UNA)**. Two different IRIs such as `bio:abl1-fusion` and `bio:bcr-abl` might name two separate proteins or the same fusion kinase from different catalogs. Until explicit assertions (`owl:sameAs`, `owl:differentFrom`) or logical axioms prove them equal or distinct, a reasoner leaves their identity open.
+OWL 2 makes **no Unique-Name Assumption (No-UNA)**. Two different IRIs such as `sbom:libasn1-legacy` and `sbom:asn1-parser` might name two separate libraries or the same parser from different build manifests. Until explicit assertions (`owl:sameAs`, `owl:differentFrom`) or logical axioms prove them equal or distinct, a reasoner leaves their identity open.
 
 | Case | Closed-world (SQL) | Open-world (OWL 2) |
 |---|---|---|
-| Missing `bio:registryRef` on `bio:asciminib` | Treated as absent or false; required constraints fail immediately. | Treated as unknown (OWA); another feed can supply the fact later. |
-| Two IRIs (`bio:abl1-fusion`, `bio:bcr-abl`) | Treated as two separate entities by primary key (UNA). | Identity stays open (No-UNA) until `owl:sameAs`, `owl:differentFrom`, or axioms decide it. |
+| Missing `sbom:reviewTicket` on `sbom:auth-proxy` | Treated as absent or false; required constraints fail immediately. | Treated as unknown (OWA); another feed can supply the fact later. |
+| Two IRIs (`sbom:libasn1-legacy`, `sbom:asn1-parser`) | Treated as two separate packages by primary key (UNA). | Identity stays open (No-UNA) until `owl:sameAs`, `owl:differentFrom`, or axioms decide it. |
 
-No-UNA turns cross-database entity resolution into a native logical operation. When `bio:literature-feed` asserts `bio:abl1-fusion owl:sameAs bio:bcr-abl`, every fact about one IRI applies to the other without rewriting historical records or mutating upstream feeds.
+No-UNA turns cross-inventory entity resolution into a native logical operation. When `sbom:advisory-feed` asserts `sbom:libasn1-legacy owl:sameAs sbom:asn1-parser`, every fact about one IRI applies to the other without rewriting historical SBOMs or mutating upstream feeds.
 
 See [Logic foundations](logic-foundations.md) for the formal definitions of interpretations, models, entailment, monotonicity, soundness, completeness, and decidability.
 
@@ -55,9 +55,9 @@ See [Logic foundations](logic-foundations.md) for the formal definitions of inte
 
 Ontology literature borrows three shorthand names from [Description Logic](https://arxiv.org/abs/1201.4089) (the formal logic behind [OWL 2](https://www.w3.org/TR/owl2-primer/), introduced below) to divide an ontological knowledge base into schema rules and instance facts, even though all three are serialized as RDF triples:
 
-- **TBox (Terminological Box):** vocabulary and schema-level axioms defining classes and how categories relate (for example, stating that every `bio:OncogenicPathway` is a `bio:ClinicalPathway`).
-- **RBox (Role Box):** schema-level axioms specifically about properties, such as declaring `bio:affects` transitive or composing a property chain. Many introductions group the RBox with the TBox.
-- **ABox (Assertional Box):** instance-level assertions about concrete individuals (for example, `bio:stat5-pathway a bio:OncogenicPathway` and `bio:imatinib bio:affects bio:bcr-abl`).
+- **TBox (Terminological Box):** vocabulary and schema-level axioms defining classes and how categories relate (for example, stating that every `sbom:CriticalVulnComponent` is a `sbom:VulnerableComponent`).
+- **RBox (Role Box):** schema-level axioms specifically about properties, such as declaring `sbom:dependsOn` transitive or composing a property chain. Many introductions group the RBox with the TBox.
+- **ABox (Assertional Box):** instance-level assertions about concrete individuals (for example, `sbom:asn1-parser a sbom:CriticalVulnComponent` and `sbom:gateway-api sbom:dependsOn sbom:tls-core`).
 
 Separating terminology from instance assertions allows ontology authors to verify and classify a TBox *before a single instance record exists*. If a class definition contradicts itself in the TBox, an automated classifier catches the design defect immediately, and multiple independent ABoxes can reuse one audited TBox.
 
@@ -70,35 +70,36 @@ Separating terminology from instance assertions allows ontology authors to verif
 - **Domain (`rdfs:domain`):** whenever a triple uses predicate $P$, its subject is inferred to belong to the declared domain class.
 - **Range (`rdfs:range`):** whenever a triple uses predicate $P$, its object is inferred to belong to the declared range class (or datatype).
 
-The RDFS TBox below groups biological target classes under shared parents, treats `bio:inhibits` edges as `bio:affects` links, and classifies their endpoints as bioactive and biological entities. Together with `bio-kb.trig`, it entails that the STAT5 pathway is both a `bio:ClinicalPathway` and a `bio:BiologicalEntity` without editing the dataset:
+The RDFS TBox below groups software component and advisory classes under shared parents, treats `sbom:runtimeDependsOn` edges as `sbom:dependsOn` links, and classifies their endpoints as software artifacts and components. Together with `sbom-kb.trig`, it entails that ASN.1 Parser is both a `sbom:VulnerableComponent` and a `sbom:SoftwareComponent` without editing the dataset:
 
 ```turtle
-PREFIX bio:  <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
-bio:ClinicalPathway  rdfs:subClassOf bio:BiologicalEntity .
-bio:OncogenicPathway rdfs:subClassOf bio:ClinicalPathway .
-bio:ReceptorKinase   rdfs:subClassOf bio:BiologicalEntity .
+sbom:VulnerableComponent   rdfs:subClassOf sbom:SoftwareComponent .
+sbom:CriticalVulnComponent rdfs:subClassOf sbom:VulnerableComponent .
+sbom:UtilityLibrary        rdfs:subClassOf sbom:SoftwareComponent .
+sbom:SecurityAdvisory      rdfs:subClassOf sbom:Advisory .
 
-bio:inhibits rdfs:subPropertyOf bio:affects .
-bio:affects  rdfs:domain bio:BioactiveEntity ;
-             rdfs:range  bio:BiologicalEntity .
+sbom:runtimeDependsOn rdfs:subPropertyOf sbom:dependsOn .
+sbom:dependsOn        rdfs:domain sbom:SoftwareArtifact ;
+                      rdfs:range  sbom:SoftwareComponent .
 ```
 
 ### Domain and range as inference rules
 
 Because RDFS uses open-world entailment, `rdfs:domain` and `rdfs:range` **infer types** instead of validating inputs.
 
-Suppose a new triple asserts that `bio:compound-9` affects `bio:stat5-pathway` without assigning any class to the compound. RDFS never rejects the write; it entails that `bio:compound-9` belongs to `bio:BioactiveEntity`.
+Suppose a new triple asserts that `sbom:pkg-9` depends on `sbom:asn1-parser` without assigning any class to the package. RDFS never rejects the write; it entails that `sbom:pkg-9` belongs to `sbom:SoftwareArtifact`.
 
 The same rule creates a subtle modeling hazard: overly narrow `rdfs:domain` declarations pollute graphs with unintended types whenever predicates are reused broadly across unrelated resources.
 
-> **Check your intuition:** The pharmacology TBox declares `bio:affects rdfs:domain bio:BioactiveEntity`. If an import accidentally asserts that `bio:curator-oncology` affects `bio:stat5-pathway`, does RDFS reject the triple?
+> **Check your intuition:** The supply-chain TBox declares `sbom:dependsOn rdfs:domain sbom:SoftwareArtifact`. If an import accidentally asserts that `sbom:secops-team` depends on `sbom:asn1-parser`, does RDFS reject the triple?
 
 <details>
 <summary>Reveal answer</summary>
 
-No. Under open-world semantics, `rdfs:domain` is an inference rule instead of a write check, so RDFS entails `bio:curator-oncology a bio:BioactiveEntity` instead of raising an error.
+No. Under open-world semantics, `rdfs:domain` is an inference rule instead of a write check, so RDFS entails `sbom:secops-team a sbom:SoftwareArtifact` instead of raising an error.
 
 </details>
 
@@ -106,11 +107,11 @@ No. Under open-world semantics, `rdfs:domain` is an inference rule instead of a 
 
 RDFS keeps its rule set small so closure computation stays fast, leaving several modeling requirements outside the language:
 
-1. **Transitivity and inverse edges:** RDFS cannot state that `bio:affects` chains across multiple hops (connecting `bio:imatinib` to `bio:stat5-pathway`), nor that `bio:affectedBy` is its exact reverse.
-2. **Multi-predicate property chains:** RDFS cannot compose two distinct predicates into one relationship, such as inferring that a drug affecting a target with an adverse event signal is `bio:flaggedBySignal` that event.
-3. **Entity identity:** RDFS has no equality primitive (`owl:sameAs`) and no inequality primitive (`owl:differentFrom`), so `bio:abl1-fusion` and `bio:bcr-abl` remain disconnected nodes.
-4. **Mutually exclusive classes and contradictions:** RDFS has no class negation or disjointness, so it cannot forbid overlap between `bio:NonOncologyAgent` and `bio:OncologyCandidate`. Outside datatype clashes under D-entailment (the semantics of recognized datatypes, including value equality and ill-typed literals, defined independently of RDFS), RDFS cannot express contradictions.
-5. **Intensional class definitions:** RDFS supports only **extensional** membership (explicitly asserting instance types or inheriting up `rdfs:subClassOf`). It cannot define a class by logical conditions on its outgoing edges, such as "every bioactive entity that affects at least one clinical pathway."
+1. **Transitivity and inverse edges:** RDFS cannot state that `sbom:dependsOn` chains across multiple hops (connecting `sbom:gateway-api` to `sbom:asn1-parser`), nor that `sbom:dependedOnBy` is its exact reverse.
+2. **Multi-predicate property chains:** RDFS cannot compose two distinct predicates into one relationship, such as inferring that a release depending on a vulnerable component is `sbom:affectedBy` its advisory or `sbom:flaggedByNotice` its security notice.
+3. **Entity identity:** RDFS has no equality primitive (`owl:sameAs`) and no inequality primitive (`owl:differentFrom`), so `sbom:libasn1-legacy` and `sbom:asn1-parser` remain disconnected nodes.
+4. **Mutually exclusive classes and contradictions:** RDFS has no class negation or disjointness, so it cannot forbid overlap between `sbom:VerifiedClean` and `sbom:AffectedArtifact`. Outside datatype clashes under D-entailment (the semantics of recognized datatypes, including value equality and ill-typed literals, defined independently of RDFS), RDFS cannot express contradictions.
+5. **Intensional class definitions:** RDFS supports only **extensional** membership (explicitly asserting instance types or inheriting up `rdfs:subClassOf`). It cannot define a class by logical conditions on its outgoing edges, such as "every release artifact affected by at least one advisory."
 
 ## SKOS taxonomies vs. OWL classes
 
@@ -122,18 +123,18 @@ Before reaching for formal logic, teams often need controlled vocabularies for n
 | Hierarchy relation | `skos:broader` and `skos:narrower` (loose topic grouping). | `rdfs:subClassOf` (strict mathematical subset). |
 | Instance link | Resources link via domain predicates like `dcterms:subject`. | Individuals belong to classes via `rdf:type`. |
 
-Consider a biomedical literature taxonomy where `"Oncology"` is `skos:broader` than `"Biomarker screening"`. That link helps a search interface group related articles. Modeling the same pair with `rdfs:subClassOf` would be logically false, because a screening protocol is not a kind of oncology.
+Consider a security-documentation taxonomy where `"Supply chain security"` is `skos:broader` than `"License auditing"`. That link helps a search interface group related articles. Modeling the same pair with `rdfs:subClassOf` would be logically false, because a license audit is not a kind of supply chain security.
 
-For pharmacology indexing, a SKOS concept scheme groups tyrosine kinase therapy (`bio:topic-kinase-therapy`) under a broader oncology topic (`bio:topic-oncology`) alongside search synonyms:
+For SBOM catalog indexing, a SKOS concept scheme groups SBOM vulnerability triage (`sbom:topic-sbom-triage`) under a broader supply-chain security topic (`sbom:topic-supply-chain-security`) alongside search synonyms:
 
 ```turtle
-PREFIX bio:  <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
 
-bio:topic-kinase-therapy a skos:Concept ;
-    skos:prefLabel "Tyrosine kinase therapy"@en ;
-    skos:altLabel "TKI therapy"@en ;
-    skos:broader bio:topic-oncology .
+sbom:topic-sbom-triage a skos:Concept ;
+    skos:prefLabel "SBOM vulnerability triage"@en ;
+    skos:altLabel "Dependency CVE triage"@en ;
+    skos:broader sbom:topic-supply-chain-security .
 ```
 
 Use SKOS for editorial thesauri, facets, and synonym lists. Use OWL classes when every member of a subclass must strictly satisfy every logical axiom declared on its superclass.
@@ -148,7 +149,7 @@ Description Logic builds every axiom from three primitives: **classes** (unary p
 
 ### Extensional vs. intensional definitions
 
-Manually tagging every drug with `bio:OncologyCandidate` is an **extensional** definition: membership is defined solely by listing instances one by one. Whenever a target or pathway annotation changes, manual tags go stale.
+Manually tagging every release artifact with `sbom:AffectedArtifact` is an **extensional** definition: membership is defined solely by listing instances one by one. Whenever a dependency edge or advisory annotation changes, manual tags go stale.
 
 An **intensional** definition specifies the logical criteria that qualify an individual for class membership:
 
@@ -159,40 +160,40 @@ An **intensional** definition specifies the logical criteria that qualify an ind
 
 OWL 2 enriches predicates (distinguishing **object properties** linking individuals from **datatype properties** linking individuals to literals) with algebraic axioms:
 
-- **Transitivity (`owl:TransitiveProperty`):** if $P(x, y)$ and $P(y, z)$, then $P(x, z)$. Declaring `bio:affects` transitive closes multi-hop target-to-pathway chains automatically.
-- **Inverse properties (`owl:inverseOf`, written $P^-$):** $P(x, y)$ implies $Q(y, x)$. Exposing `bio:affectedBy` as the inverse of `bio:affects` answers reverse-target lookups without storing duplicate edges.
-- **Symmetry (`owl:SymmetricProperty`):** $P(x, y)$ implies $P(y, x)$ (useful for molecular interaction or co-expression links).
+- **Transitivity (`owl:TransitiveProperty`):** if $P(x, y)$ and $P(y, z)$, then $P(x, z)$. Declaring `sbom:dependsOn` transitive closes multi-hop dependency chains automatically.
+- **Inverse properties (`owl:inverseOf`, written $P^-$):** $P(x, y)$ implies $Q(y, x)$. Exposing `sbom:dependedOnBy` as the inverse of `sbom:dependsOn` answers reverse-dependency lookups without storing duplicate edges.
+- **Symmetry (`owl:SymmetricProperty`):** $P(x, y)$ implies $P(y, x)$ (useful for peer-mirror or co-packaged component links).
 - **Functionality (`owl:FunctionalProperty`):** each subject has at most one value for $P$. Under No-UNA, linking $x$ to both $a$ and $b$ via a functional object property infers `a owl:sameAs b`. A contradiction arises only when axioms prove $a$ and $b$ distinct (via `owl:differentFrom`, disjoint classes, or distinct literal values on a functional datatype property).
-- **Property chains (`owl:propertyChainAxiom`, written $P_1 \circ P_2 \sqsubseteq R$, where $\circ$ means "followed by"):** composes distinct predicates into one relation. Chaining `bio:affects` with `bio:hasSignal` into `bio:flaggedBySignal` propagates target safety signals upstream to every drug affecting that target.
+- **Property chains (`owl:propertyChainAxiom`, written $P_1 \circ P_2 \sqsubseteq R$, where $\circ$ means "followed by"):** composes distinct predicates into one relation. Chaining `sbom:dependsOn` with `sbom:affectedBy` propagates upstream advisories across dependencies, and an analogous chain propagates component security notices upstream to dependent releases via `sbom:flaggedByNotice`.
 
 ### Existential vs. universal restrictions
 
 Description Logic builds anonymous class expressions by restricting what an individual connects to along a property. Two quantifiers form the core of OWL 2 class expressions, and confusing them is the single most common modeling mistake in OWL:
 
-- **Existential restriction ($\exists P.C$, `owl:someValuesFrom`):** denotes the set of all individuals having **at least one** $P$ edge pointing to an instance of $C$. Declaring $\exists \text{affects}.\text{ClinicalPathway}$ as a subclass of `bio:OncologyCandidate` captures every compound affecting at least one clinical pathway.
+- **Existential restriction ($\exists P.C$, `owl:someValuesFrom`):** denotes the set of all individuals having **at least one** $P$ edge pointing to an instance of $C$. Declaring $\exists \text{affectedBy}.\text{Advisory}$ as part of a subclass condition for `sbom:AffectedArtifact` captures every release artifact exposed to at least one advisory.
 - **Universal restriction ($\forall P.C$, `owl:allValuesFrom`):** denotes the set of all individuals whose $P$ edges, **if any exist at all**, point **only** to instances of $C$.
 
-Suppose `bio:VerifiedTarget` and `bio:UnverifiedTarget` are declared disjoint. Evaluating existential and universal restrictions across three candidate graphs shows how the Open-World Assumption separates them:
+Suppose `sbom:VerifiedComponent` and `sbom:UnverifiedComponent` are declared disjoint. Evaluating existential and universal restrictions across three candidate graphs shows how the Open-World Assumption separates them:
 
-| Candidate graph | Asserted `bio:affects` edges | $\exists\,\text{affects}.\text{VerifiedTarget}$ | $\forall\,\text{affects}.\text{VerifiedTarget}$ |
+| Candidate graph | Asserted `sbom:dependsOn` edges | $\exists\,\text{dependsOn}.\text{VerifiedComponent}$ | $\forall\,\text{dependsOn}.\text{VerifiedComponent}$ |
 |---|---|---|---|
-| Compound A | Two edges to `VerifiedTarget` | Entailed (witness exists). | Unknown (an unseen edge may fail). |
-| Compound B | One `VerifiedTarget`, one `UnverifiedTarget` | Entailed (witness exists). | Falsified (disjoint target violates $\forall$). |
-| Compound C | Zero asserted edges | Unknown (no witness asserted). | Unknown (zero triples do not prove zero edges). |
+| Release A | Two edges to `VerifiedComponent` | Entailed (witness exists). | Unknown (an unseen edge may fail). |
+| Release B | One `VerifiedComponent`, one `UnverifiedComponent` | Entailed (witness exists). | Falsified (disjoint component violates $\forall$). |
+| Release C | Zero asserted edges | Unknown (no witness asserted). | Unknown (zero triples do not prove zero edges). |
 
 Under the Open-World Assumption, universal and existential restrictions diverge on missing edges:
 
-1. **Vacuous truth versus missing triples:** inside an interpretation where an individual has zero `bio:affects` edges, it satisfies $\forall \text{affects}.\text{VerifiedTarget}$ vacuously and fails $\exists \text{affects}.\text{VerifiedTarget}$.
+1. **Vacuous truth versus missing triples:** inside an interpretation where an individual has zero `sbom:dependsOn` edges, it satisfies $\forall \text{dependsOn}.\text{VerifiedComponent}$ vacuously and fails $\exists \text{dependsOn}.\text{VerifiedComponent}$.
 
-   In an OWL graph, however, omitting `bio:affects` triples entails neither one, because other models can add unasserted target links. Entailing $\forall \text{affects}.\text{VerifiedTarget}$ requires axioms guaranteeing every target is verified, such as `rdfs:range`, a closure axiom, or max-0 cardinality on a simple (non-transitive) property. Applying a global `rdfs:range bio:VerifiedTarget` flips $\forall$ to entailed for Compounds A and C, while inferring Compound B's `UnverifiedTarget` is also verified and triggering a disjointness inconsistency.
+   In an OWL graph, however, omitting `sbom:dependsOn` triples entails neither one, because other models can add unasserted dependency links. Entailing $\forall \text{dependsOn}.\text{VerifiedComponent}$ requires axioms guaranteeing every dependency is verified, such as `rdfs:range`, a closure axiom, or max-0 cardinality on a simple (non-transitive) property. Applying a global `rdfs:range sbom:VerifiedComponent` flips $\forall$ to entailed for Releases A and C, while inferring Release B's `UnverifiedComponent` is also verified and triggering a disjointness inconsistency.
 2. **Propagation versus recognition:** asserting that $x$ belongs to $\forall P.C$ beside an edge $P(x, y)$ forces the reasoner to infer that $y$ belongs to $C$. Seeing two edges from $x$ along $P$ whose targets all belong to $C$ still does *not* prove $x$ satisfies $\forall P.C$ under OWA, because an unknown third edge might exist.
 
-> **Check your intuition:** Consider an unannotated compound with no asserted `bio:affects` triples in an OWL graph. Does the ontology entail membership in $\forall \text{affects}.\text{VerifiedTarget}$, membership in $\exists \text{affects}.\text{VerifiedTarget}$, both, or neither?
+> **Check your intuition:** Consider an unannotated release with no asserted `sbom:dependsOn` triples in an OWL graph. Does the ontology entail membership in $\forall \text{dependsOn}.\text{VerifiedComponent}$, membership in $\exists \text{dependsOn}.\text{VerifiedComponent}$, both, or neither?
 
 <details>
 <summary>Reveal answer</summary>
 
-Neither. Under the Open-World Assumption, having no asserted triples rules out neither an unasserted unverified target (which falsifies $\forall$) nor the absence of any verified target (which falsifies $\exists$). Vacuous truth of $\forall \text{affects}.\text{VerifiedTarget}$ holds inside an interpretation known to have no successors, while in an OWL knowledge base the universal restriction is entailed when axioms guarantee every target is a `bio:VerifiedTarget` (such as `bio:affects rdfs:range bio:VerifiedTarget`), even if successors remain unknown.
+Neither. Under the Open-World Assumption, having no asserted triples rules out neither an unasserted unverified dependency (which falsifies $\forall$) nor the absence of any verified dependency (which falsifies $\exists$). Vacuous truth of $\forall \text{dependsOn}.\text{VerifiedComponent}$ holds inside an interpretation known to have no successors, while in an OWL knowledge base the universal restriction is entailed when axioms guarantee every dependency is a `sbom:VerifiedComponent` (such as `sbom:dependsOn rdfs:range sbom:VerifiedComponent`), even if successors remain unknown.
 
 </details>
 
@@ -204,52 +205,56 @@ OWL 2 combines named classes and restrictions using set-theoretic operators and 
 - **Union ($A \sqcup B$, `owl:unionOf`):** individuals belonging to $A$, $B$, or both.
 - **Complement ($\neg A$, `owl:complementOf`):** every individual in the domain that does not belong to $A$.
 - **Disjointness ($A \sqcap B \sqsubseteq \bot$, where $\bot$ is the empty class `owl:Nothing`, written `owl:disjointWith`):** declares that no individual can belong to both classes simultaneously. Asserting membership in both turns the ontology inconsistent.
-- **Qualified cardinality (${\ge}\,n\,P.C$, ${\le}\,n\,P.C$, ${=}\,n\,P.C$):** constrains how many *distinct* instances of $C$ an individual relates to via a simple (non-transitive) property $P$ (such as defining a multi-kinase inhibitor via ${\ge}\,2\,\text{directTarget}.\text{KinaseTarget}$).
+- **Qualified cardinality (${\ge}\,n\,P.C$, ${\le}\,n\,P.C$, ${=}\,n\,P.C$):** constrains how many *distinct* instances of $C$ an individual relates to via a simple (non-transitive) property $P$ (such as defining a multi-library bundle via ${\ge}\,2\,\text{directDependency}.\text{Library}$).
 
-  Under No-UNA, proving ${\ge}\,2$ requires proving that two targets are distinct (via `owl:differentFrom` or disjoint classes), and ${\le}\,1$ merges two targets via `owl:sameAs` unless axioms prove them distinct.
+  Under No-UNA, proving ${\ge}\,2$ requires proving that two libraries are distinct (via `owl:differentFrom` or disjoint classes), and ${\le}\,1$ merges two libraries via `owl:sameAs` unless axioms prove them distinct.
 
-### Pharmacology rules in OWL 2
+### Supply-chain rules in OWL 2
 
-Combining these axioms encodes the classification and safety-signal rules directly in RDF Turtle:
+Combining these axioms encodes the vulnerability-exposure and security-notice rules directly in RDF Turtle:
 
 ```turtle
-PREFIX bio:  <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 PREFIX owl:  <http://www.w3.org/2002/07/owl#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
 # Class hierarchy
-bio:ClinicalPathway  rdfs:subClassOf bio:BiologicalEntity .
-bio:OncogenicPathway rdfs:subClassOf bio:ClinicalPathway .
-bio:ReceptorKinase   rdfs:subClassOf bio:BiologicalEntity .
+sbom:VulnerableComponent   rdfs:subClassOf sbom:SoftwareComponent .
+sbom:CriticalVulnComponent rdfs:subClassOf sbom:VulnerableComponent .
+sbom:Library               rdfs:subClassOf sbom:SoftwareComponent .
+sbom:UtilityLibrary        rdfs:subClassOf sbom:SoftwareComponent .
+sbom:SecurityAdvisory      rdfs:subClassOf sbom:Advisory .
 
 # Property axioms: transitivity, inverses, and composition
-bio:affects a owl:ObjectProperty , owl:TransitiveProperty .
-bio:affectedBy a owl:ObjectProperty ;
-    owl:inverseOf bio:affects .
-bio:hasSignal a owl:ObjectProperty ;
-    owl:inverseOf bio:reportedFor .
-bio:flaggedBySignal a owl:ObjectProperty ;
-    owl:propertyChainAxiom ( bio:affects bio:hasSignal ) .
+sbom:dependsOn a owl:ObjectProperty , owl:TransitiveProperty .
+sbom:dependedOnBy a owl:ObjectProperty ;
+    owl:inverseOf sbom:dependsOn .
+sbom:affectedBy a owl:ObjectProperty ;
+    owl:propertyChainAxiom ( sbom:dependsOn sbom:affectedBy ) .
+sbom:hasNotice a owl:ObjectProperty ;
+    owl:inverseOf sbom:reportedFor .
+sbom:flaggedByNotice a owl:ObjectProperty ;
+    owl:propertyChainAxiom ( sbom:dependsOn sbom:hasNotice ) .
 
 # Sufficient condition via left-hand intersection and existential (valid in OWL 2 RL)
-bio:OncologyCandidate a owl:Class .
+sbom:AffectedArtifact a owl:Class .
 [ a owl:Class ;
   owl:intersectionOf (
-      bio:Drug
+      sbom:ReleaseArtifact
       [ a owl:Restriction ;
-        owl:onProperty bio:affects ;
-        owl:someValuesFrom bio:ClinicalPathway ]
+        owl:onProperty sbom:affectedBy ;
+        owl:someValuesFrom sbom:Advisory ]
   ) ]
-    rdfs:subClassOf bio:OncologyCandidate .
+    rdfs:subClassOf sbom:AffectedArtifact .
 
 # Mutual exclusion for contradiction detection
-bio:NonOncologyAgent a owl:Class ;
-    owl:disjointWith bio:OncologyCandidate .
+sbom:VerifiedClean a owl:Class ;
+    owl:disjointWith sbom:AffectedArtifact .
 ```
 
-Writing the candidate rule as a one-way subclass inclusion ($\text{Drug} \sqcap \exists \text{affects}.\text{ClinicalPathway} \sqsubseteq \text{OncologyCandidate}$) keeps the TBox inside the tractable OWL 2 RL profile (a restricted subset with polynomial-time data complexity for fixed rules and queries, covered in [Inference, profiles, and proofs](reasoning-and-proofs.md)). OWL 2 RL allows existential restrictions on the left-hand side of subclass axioms and forbids them on the right-hand side or inside `owl:equivalentClass`.
+Writing the exposure rule as a one-way subclass inclusion ($\text{ReleaseArtifact} \sqcap \exists \text{affectedBy}.\text{Advisory} \sqsubseteq \text{AffectedArtifact}$) keeps the TBox inside the tractable OWL 2 RL profile (a restricted subset with polynomial-time data complexity for fixed rules and queries, covered in [Inference, profiles, and proofs](reasoning-and-proofs.md)). OWL 2 RL allows existential restrictions on the left-hand side of subclass axioms and forbids them on the right-hand side or inside `owl:equivalentClass`.
 
-Nothing in these triples mentions `bio:asciminib` or `bio:imatinib` by name, yet together with `bio-kb.trig` and `bio:literature-feed` they entail every indirect oncology pathway link and flag conflicting `bio:NonOncologyAgent` tags. Combining this TBox with the dataset from [Graphs, IRIs, and triples](rdf-graphs.md) illustrates how formal ontologies feed model-theoretic entailment in [Logic foundations](logic-foundations.md) and automated derivation in [Inference, profiles, and proofs](reasoning-and-proofs.md).
+Nothing in these triples mentions `sbom:auth-proxy` or `sbom:gateway-api` by name, yet together with `sbom-kb.trig` and `sbom:advisory-feed` they entail every indirect advisory exposure and flag conflicting `sbom:VerifiedClean` tags. Combining this TBox with the dataset from [Graphs, IRIs, and triples](rdf-graphs.md) illustrates how formal ontologies feed model-theoretic entailment in [Logic foundations](logic-foundations.md) and automated derivation in [Inference, profiles, and proofs](reasoning-and-proofs.md).
 
 ## In Sparkles
 

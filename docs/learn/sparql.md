@@ -6,7 +6,7 @@ description: Learn SPARQL 1.2 from first principles, covering graph pattern matc
 
 Querying a knowledge graph means traversing variable-depth class hierarchies and relationships, matching incomplete entities without rigid table joins, inspecting statement provenance, and scoping lookups across named graphs. Relational SQL requires recursive common table expressions, explicit foreign-key join chains, and `NULL`-padded outer joins to express patterns that graphs represent directly as connected edges.
 
-**SPARQL** (SPARQL Protocol and RDF Query Language, specified in [SPARQL 1.2 Query](https://www.w3.org/TR/sparql12-query/) and [SPARQL 1.2 Update](https://www.w3.org/TR/sparql12-update/)) matches declarative graph patterns against an RDF dataset, combining multi-hop property paths, optional matching, named-graph selection, RDF 1.2 annotation queries, aggregation, and atomic graph updates in one language. Against `bio-kb.trig` from [Graphs, IRIs, and triples](rdf-graphs.md), the `bio:imatinib` provenance annotations from [RDF 1.2, provenance, and time](statements-and-provenance.md), and `bio:literature-feed`, the queries below trace transitive pathway links, read statement annotations, count affected targets, and rewrite edges atomically.
+**SPARQL** (SPARQL Protocol and RDF Query Language, specified in [SPARQL 1.2 Query](https://www.w3.org/TR/sparql12-query/) and [SPARQL 1.2 Update](https://www.w3.org/TR/sparql12-update/)) matches declarative graph patterns against an RDF dataset, combining multi-hop property paths, optional matching, named-graph selection, RDF 1.2 annotation queries, aggregation, and atomic graph updates in one language. Against `sbom-kb.trig` from [Graphs, IRIs, and triples](rdf-graphs.md), the `sbom:asn1-parser` provenance annotations from [RDF 1.2, provenance, and time](statements-and-provenance.md), and `sbom:advisory-feed`, the queries below trace transitive dependency links, read statement annotations, count reachable packages, and rewrite edges atomically.
 
 ## Basic graph patterns and homomorphisms
 
@@ -14,16 +14,15 @@ The atomic building block of SPARQL is a **triple pattern**: a triple in which a
 
 To evaluate a BGP, the engine finds every way to fill in the pattern's variables with RDF terms from the graph so that every resulting triple exists in the graph. In graph theory, this structure-preserving match is a **graph homomorphism**.
 
-Each valid variable assignment $\mu$ is called a **solution mapping**, and the query returns a **multiset** (a bag that allows duplicate rows, like SQL results without `DISTINCT`). Matching the single triple pattern `(?entity, bio:affects, ?target)` against the default graph of `bio-kb.trig` produces one solution mapping per matching edge:
+Each valid variable assignment $\mu$ is called a **solution mapping**, and the query returns a **multiset** (a bag that allows duplicate rows, like SQL results without `DISTINCT`). Matching the single triple pattern `(?component, sbom:dependsOn, ?dep)` against the default graph of `sbom-kb.trig` produces one solution mapping per matching edge:
 
-| Solution | `?entity` | `?target` |
+| Solution | `?component` | `?dep` |
 |---|---|---|
-| $\mu_1$ | `bio:imatinib` | `bio:bcr-abl` |
-| $\mu_2$ | `bio:imatinib` | `bio:kit` |
-| $\mu_3$ | `bio:bcr-abl` | `bio:stat5-pathway` |
-| $\mu_4$ | `bio:pimozide` | `bio:stat5-pathway` |
-| $\mu_5$ | `bio:asciminib` | `bio:abl1-fusion` |
-| $\mu_6$ | `bio:sorafenib` | `bio:kit` |
+| $\mu_1$ | `sbom:gateway-api` | `sbom:tls-core` |
+| $\mu_2$ | `sbom:gateway-api` | `sbom:metrics-sdk` |
+| $\mu_3$ | `sbom:tls-core` | `sbom:asn1-parser` |
+| $\mu_4$ | `sbom:billing-worker` | `sbom:asn1-parser` |
+| $\mu_5$ | `sbom:auth-proxy` | `sbom:libasn1-legacy` |
 
 Because SPARQL uses **homomorphisms** instead of graph isomorphisms (one-to-one matches that forbid two variables from sharing a node), two distinct variables in one pattern can bind to the same RDF node if the graph contains a self-loop or converging edges. Queries that require distinct endpoints state that explicitly with a filter such as `FILTER(?a != ?b)`.
 
@@ -32,77 +31,77 @@ Because SPARQL uses **homomorphisms** instead of graph isomorphisms (one-to-one 
 Repeating the same variable name across multiple triple patterns requires $\mu$ to assign that variable one identical RDF term everywhere it appears. Shared variables therefore express relational **inner equijoins** (keeping only rows where both patterns match the same value) with no explicit `JOIN ... ON` clause:
 
 ```sparql
-PREFIX bio:  <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
-SELECT ?drug ?label ?target WHERE {
-  ?drug a bio:Drug ;
-        rdfs:label ?label ;
-        bio:affects ?target .
+SELECT ?artifact ?label ?dep WHERE {
+  ?artifact a sbom:ReleaseArtifact ;
+            rdfs:label ?label ;
+            sbom:dependsOn ?dep .
 }
-ORDER BY ?drug ?target
+ORDER BY ?artifact ?dep
 ```
 
-Here `?drug` joins three separate edge lookups: class membership, label, and affected target. A compound that lacks any one of those edges fails to produce a complete homomorphism and drops out of the result.
+Here `?artifact` joins three separate edge lookups: class membership, label, and direct dependency. A release that lacks any one of those edges fails to produce a complete homomorphism and drops out of the result.
 
-Because BGP results form a **multiset** instead of a strict set, projecting away a variable that differed across two matches can yield duplicate rows (for instance, `SELECT ?drug` when `bio:imatinib` has two labels and two affected targets). Adding `SELECT DISTINCT` collapses duplicate solution rows.
+Because BGP results form a **multiset** instead of a strict set, projecting away a variable that differed across two matches can yield duplicate rows (for instance, `SELECT ?artifact` when `sbom:gateway-api` has two labels and two direct dependencies). Adding `SELECT DISTINCT` collapses duplicate solution rows.
 
 ## Filters and three-valued logic
 
 Graph patterns match exact RDF terms, while `FILTER` evaluates boolean expressions over bound values: numeric comparisons, language-tag checks, string matching, regular expressions, and datatype tests.
 
 ```sparql
-PREFIX bio:  <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
-SELECT ?drug ?label ?mw WHERE {
-  ?drug a bio:Drug ;
-        rdfs:label ?label ;
-        bio:molecularWeight ?mw .
-  FILTER(LANG(?label) = "en" && ?mw >= 464.0)
+SELECT ?artifact ?label ?sizeKb WHERE {
+  ?artifact a sbom:ReleaseArtifact ;
+            rdfs:label ?label ;
+            sbom:packageSizeKb ?sizeKb .
+  FILTER(LANG(?label) = "en" && ?sizeKb >= 600.0)
 }
-ORDER BY DESC(?mw)
+ORDER BY DESC(?sizeKb)
 ```
 
-SPARQL filters evaluate under **three-valued logic** ([SPARQL 1.2 expression evaluation](https://www.w3.org/TR/sparql12-query/#expressions)): every filter expression produces **true**, **false**, or **error**. Errors arise when an operator receives an unbound variable or incompatible datatypes, such as comparing an `xsd:date` literal with `464.0`.
+SPARQL filters evaluate under **three-valued logic** ([SPARQL 1.2 expression evaluation](https://www.w3.org/TR/sparql12-query/#expressions)): every filter expression produces **true**, **false**, or **error**. Errors arise when an operator receives an unbound variable or incompatible datatypes, such as comparing an `xsd:date` literal with `600.0`.
 
 Three-valued logic prevents a single unexpected literal in an open, schema-free graph from aborting an entire query:
 
 - **Filter retention:** a `FILTER` keeps a solution only when its expression evaluates to **true**. Both **false** and **error** discard the solution without raising an error.
-- **Negation of errors:** logical negation preserves errors (`!error = error`). Consequently, `FILTER(?mw < 464.0)` and `FILTER(!(?mw < 464.0))` both discard any drug whose `?mw` is unbound or typed as a string.
+- **Negation of errors:** logical negation preserves errors (`!error = error`). Consequently, `FILTER(?sizeKb < 600.0)` and `FILTER(!(?sizeKb < 600.0))` both discard any artifact whose `?sizeKb` is unbound or typed as a string.
 - **Explicit bound checks:** use `BOUND(?var)` inside a filter whenever missing values must pass through an alternative branch.
 
-> **Check your intuition:** In `bio-kb.trig`, `bio:asciminib` has no `bio:molecularWeight` triple. Does it survive `FILTER(?mw < 464.0)` or `FILTER(!(?mw < 464.0))`?
+> **Check your intuition:** In `sbom-kb.trig`, `sbom:auth-proxy` has no `sbom:packageSizeKb` triple. Does it survive `FILTER(?sizeKb < 600.0)` or `FILTER(!(?sizeKb < 600.0))`?
 
 <details>
 <summary>Reveal answer</summary>
 
-Neither. Evaluating a comparison on an unbound `?mw` yields *error* under three-valued logic, negating *error* still yields *error*, and `FILTER` drops both *false* and *error*. Use `BOUND(?mw)` explicitly when missing values must stay in the result.
+Neither. Evaluating a comparison on an unbound `?sizeKb` yields *error* under three-valued logic, negating *error* still yields *error*, and `FILTER` drops both *false* and *error*. Use `BOUND(?sizeKb)` explicitly when missing values must stay in the result.
 
 </details>
 
 ## Optional patterns, negation, and alternatives
 
-Plain triple patterns behave as inner joins: querying `?drug bio:registryRef ?ref` drops `bio:asciminib` immediately because no registry reference triple exists for it. SPARQL provides dedicated operators for incomplete graphs, exclusions, branching patterns, and computed values.
+Plain triple patterns behave as inner joins: querying `?artifact sbom:reviewTicket ?ticket` drops `sbom:auth-proxy` immediately because no review ticket triple exists for it. SPARQL provides dedicated operators for incomplete graphs, exclusions, branching patterns, and computed values.
 
 ### Left outer joins with `OPTIONAL`
 
 Wrapping a subpattern in `OPTIONAL { ... }` computes a **left outer join**. Every solution from the left-hand pattern is preserved; when the optional pattern matches compatibly, its bindings extend the row, and when it fails to match, its variables stay unbound:
 
 ```sparql
-PREFIX bio:  <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
-SELECT ?name ?ref WHERE {
-  ?drug a bio:Drug ;
-        rdfs:label ?name .
-  OPTIONAL { ?drug bio:registryRef ?ref }
+SELECT ?name ?ticket WHERE {
+  ?artifact a sbom:ReleaseArtifact ;
+            rdfs:label ?name .
+  OPTIONAL { ?artifact sbom:reviewTicket ?ticket }
   FILTER(LANG(?name) = "en")
 }
 ORDER BY ?name
 ```
 
-`bio:asciminib` appears in the result with an unbound `?ref` cell instead of vanishing.
+`sbom:auth-proxy` appears in the result with an unbound `?ticket` cell instead of vanishing.
 
 ### Negation with `MINUS` and `FILTER NOT EXISTS`
 
@@ -111,22 +110,22 @@ SPARQL provides two negation operators with different variable-scoping rules:
 - **Set-difference negation (`MINUS`):** evaluates the left and right patterns independently, then removes any left-hand solution that is compatible with a right-hand solution **and shares at least one bound variable** with it. If the two patterns share no variables in common, `MINUS` removes nothing.
 - **Correlated negation (`FILTER NOT EXISTS`):** substitutes each left-hand solution into the inner pattern and keeps the row only when no match exists in the graph. It handles outer-variable correlation and disjoint variables.
 
-The following query lists non-multikinase drugs lacking a curated registry reference using both forms:
+The following query lists non-MIT components lacking a security review ticket using both forms:
 
 ```sparql
-PREFIX bio:  <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
 SELECT ?name WHERE {
-  ?drug a bio:Drug ;
-        rdfs:label ?name .
-  MINUS { ?drug bio:drugClass bio:multikinase-inhibitor }
-  FILTER NOT EXISTS { ?drug bio:registryRef ?r }
+  ?component sbom:license ?license ;
+             rdfs:label ?name .
+  MINUS { ?component sbom:license "MIT" }
+  FILTER NOT EXISTS { ?component sbom:reviewTicket ?t }
   FILTER(LANG(?name) = "en")
 }
 ```
 
-> **Check your intuition:** Suppose a left-hand pattern binds only `?drug`, followed by `MINUS { ?other bio:drugClass bio:multikinase-inhibitor }`. How many rows does `MINUS` remove?
+> **Check your intuition:** Suppose a left-hand pattern binds only `?component`, followed by `MINUS { ?other sbom:license "MIT" }`. How many rows does `MINUS` remove?
 
 <details>
 <summary>Reveal answer</summary>
@@ -140,19 +139,19 @@ Zero. Set-difference negation with `MINUS` removes a left-hand solution only whe
 `UNION` merges the solution multisets of two alternative patterns, while `BIND` computes a new variable per row and `VALUES` supplies an inline table of constant bindings:
 
 ```sparql
-PREFIX bio: <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 
-SELECT ?target ?kind WHERE {
-  { ?target a bio:OncogenicPathway . BIND("oncogenic" AS ?kind) }
+SELECT ?component ?kind WHERE {
+  { ?component a sbom:CriticalVulnComponent . BIND("vulnerable" AS ?kind) }
   UNION
-  { ?target a bio:ReceptorKinase .   BIND("receptor" AS ?kind) }
+  { ?component a sbom:UtilityLibrary .        BIND("utility" AS ?kind) }
 }
 ORDER BY ?kind
 ```
 
 ## Property paths
 
-Fixed-hop triple patterns break whenever a signaling cascade or taxonomy grows deeper. Writing `?d bio:affects ?m . ?m bio:affects ?p` misses both one-hop and three-hop pathways.
+Fixed-hop triple patterns break whenever a dependency tree or package hierarchy grows deeper. Writing `?a sbom:dependsOn ?m . ?m sbom:dependsOn ?c` misses both one-hop and three-hop dependencies.
 
 A **[property path](https://www.w3.org/TR/sparql12-query/#propertypaths)** generalizes a predicate into a regular expression over directed graph edges:
 
@@ -166,20 +165,20 @@ A **[property path](https://www.w3.org/TR/sparql12-query/#propertypaths)** gener
 | `p\|q` | Either a `p` edge or a `q` edge. |
 | `!p` | Any single predicate IRI other than `p`. |
 
-Finding every drug that reaches an oncogenic pathway across any number of hops takes one path expression:
+Finding every release artifact that reaches a critically vulnerable component across any number of hops takes one path expression:
 
 ```sparql
-PREFIX bio: <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 
-SELECT ?drug ?pathway WHERE {
-  ?drug a bio:Drug ;
-        bio:affects+ ?pathway .
-  ?pathway a bio:OncogenicPathway .
+SELECT ?artifact ?component WHERE {
+  ?artifact a sbom:ReleaseArtifact ;
+            sbom:dependsOn+ ?component .
+  ?component a sbom:CriticalVulnComponent .
 }
-ORDER BY ?drug
+ORDER BY ?artifact
 ```
 
-Both `bio:pimozide` (one hop) and `bio:imatinib` (two hops) match `bio:stat5-pathway`.
+Both `sbom:billing-worker` (one hop) and `sbom:gateway-api` (two hops) match `sbom:asn1-parser`.
 
 Path semantics control runtime cost. Fixed operators (`/` and `|`) expand into joins and unions that keep path multiplicity. Arbitrary-length operators (`+` and `*`) compute **reachability** (each reachable pair once) in polynomial time ($O(|V| + |E|)$ per start node, proportional to the vertices and edges visited), because counting every walk across a cycle would be infinite or exponential.
 
@@ -189,9 +188,9 @@ Evaluating a fixed BGP join has polynomial data complexity in the graph size. In
 
 ## Named graphs and RDF 1.2 annotations
 
-Every SPARQL query runs against an **RDF dataset** containing one active default graph and zero or more named graphs. Plain triple patterns inspect only the default graph, so the query above cannot see `bio:literature-feed`.
+Every SPARQL query runs against an **RDF dataset** containing one active default graph and zero or more named graphs. Plain triple patterns inspect only the default graph, so the query above cannot see `sbom:advisory-feed`.
 
-Even after merging `bio:literature-feed` into the active default graph, `bio:affects+` still misses `bio:asciminib` because SPARQL treats `owl:sameAs` as an ordinary predicate.
+Even after merging `sbom:advisory-feed` into the active default graph, `sbom:dependsOn+` still misses `sbom:auth-proxy` because SPARQL treats `owl:sameAs` as an ordinary predicate.
 
 Under W3C [SPARQL 1.1 Entailment Regimes](https://www.w3.org/TR/sparql11-entailment/#PropertyPathsLimitations), arbitrary-length property paths run directly on the active graph, so crossing aliases needs either path alternation or a materialized OWL closure (precomputed implied facts, covered in [Inference, profiles, and proofs](reasoning-and-proofs.md)).
 
@@ -210,10 +209,10 @@ Dataset clauses shape what the query sees before `WHERE` runs: `FROM <iri>` merg
 
 ```mermaid
 flowchart TD
-    dg["Stored default graph<br/>(curated KB)"] -->|"FROM &lt;urn:x-arq:DefaultGraph&gt;<br/>(merges)"| adg["Active Default Graph"]
-    tf["Named graph:<br/>bio:literature-feed"] -->|"FROM bio:literature-feed<br/>(merges)"| adg
+    dg["Stored default graph<br/>(SBOM inventory)"] -->|"FROM &lt;urn:x-arq:DefaultGraph&gt;<br/>(merges)"| adg["Active Default Graph"]
+    tf["Named graph:<br/>sbom:advisory-feed"] -->|"FROM sbom:advisory-feed<br/>(merges)"| adg
     tf -->|"FROM NAMED"| slots["Named Graph Slots"]
-    ar["Named graph:<br/>bio:archive"] -->|"FROM NAMED"| slots
+    ar["Named graph:<br/>sbom:archive"] -->|"FROM NAMED"| slots
     adg --> bgp["Plain BGP<br/>{ ?s ?p ?o }"]
     slots --> gclause["GRAPH ?g<br/>{ ?s ?p ?o }"]
 ```
@@ -223,25 +222,25 @@ flowchart TD
 SPARQL 1.2 mirrors Turtle 1.2's annotation braces `{| ... |}` and triple terms `<<( ?s ?p ?o )>>`, allowing one query to read both live edges and their attached provenance reifiers:
 
 ```sparql
-PREFIX bio:  <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 PREFIX prov: <http://www.w3.org/ns/prov#>
 
-SELECT ?disease ?paper ?confidence WHERE {
-  bio:imatinib bio:treats ?disease
-    {| prov:wasDerivedFrom ?paper ;
-       bio:confidence ?confidence |} .
+SELECT ?advisory ?source ?confidence WHERE {
+  sbom:asn1-parser sbom:affectedBy ?advisory
+    {| prov:wasDerivedFrom ?source ;
+       sbom:confidence ?confidence |} .
 }
 ```
 
-To inspect unasserted historical claims (such as superseded regulatory approval records from [RDF 1.2, provenance, and time](statements-and-provenance.md)), match `rdf:reifies` directly against a triple-term pattern without asserting the base triple pattern:
+To inspect unasserted historical claims (such as superseded advisory triage records from [RDF 1.2, provenance, and time](statements-and-provenance.md)), match `rdf:reifies` directly against a triple-term pattern without asserting the base triple pattern:
 
 ```sparql
-PREFIX bio:  <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 PREFIX prov: <http://www.w3.org/ns/prov#>
 PREFIX rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 
 SELECT ?claim ?oldStatus ?ended WHERE {
-  ?claim rdf:reifies <<( bio:imatinib bio:approvalStatus ?oldStatus )>> ;
+  ?claim rdf:reifies <<( sbom:asn1-parser sbom:advisoryStatus ?oldStatus )>> ;
          prov:invalidatedAtTime ?ended .
 }
 ```
@@ -255,15 +254,15 @@ A grouped query may project only its grouping variables and aggregate expression
 Solution modifiers execute in a defined sequence: `ORDER BY` sorts solution mappings *before* `SELECT` projection (allowing queries to order by unprojected variables), followed by duplicate elimination and pagination with `OFFSET` and `LIMIT`:
 
 ```sparql
-PREFIX bio: <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 
-SELECT ?drug (COUNT(DISTINCT ?target) AS ?targetCount) WHERE {
-  ?drug a bio:Drug ;
-        bio:affects+ ?target .
+SELECT ?artifact (COUNT(DISTINCT ?dep) AS ?depCount) WHERE {
+  ?artifact a sbom:ReleaseArtifact ;
+            sbom:dependsOn+ ?dep .
 }
-GROUP BY ?drug
-HAVING(COUNT(DISTINCT ?target) > 1)
-ORDER BY DESC(?targetCount)
+GROUP BY ?artifact
+HAVING(COUNT(DISTINCT ?dep) > 1)
+ORDER BY DESC(?depCount)
 LIMIT 10
 ```
 
@@ -276,17 +275,17 @@ SPARQL defines four query forms producing tabular bindings, a boolean answer, or
 - **`CONSTRUCT`:** instantiates an RDF triple template once per solution mapping and returns the resulting **RDF graph** (a set of deduplicated triples). Because `CONSTRUCT` outputs valid RDF, queries compose into multi-stage data pipelines.
 - **`DESCRIBE`:** returns an RDF graph describing one or more named or bound resources. The W3C standard deliberately leaves the exact subgraph boundary to the server, most commonly a **[Concise Bounded Description](https://www.w3.org/Submission/CBD/)** (all outgoing triples of the resource, recursively expanding blank nodes).
 
-The following `CONSTRUCT` query derives a compact summary graph classifying which target kinds each drug reaches:
+The following `CONSTRUCT` query derives a compact summary graph classifying which component kinds each release artifact reaches:
 
 ```sparql
-PREFIX bio: <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 
-CONSTRUCT { ?drug bio:reachesTargetKind ?kind }
+CONSTRUCT { ?artifact sbom:reachesComponentKind ?kind }
 WHERE {
-  ?drug a bio:Drug ;
-        bio:affects+ ?target .
-  ?target a ?kind .
-  FILTER(?kind != bio:Drug)
+  ?artifact a sbom:ReleaseArtifact ;
+            sbom:dependsOn+ ?dep .
+  ?dep a ?kind .
+  FILTER(?kind != sbom:ReleaseArtifact)
 }
 ```
 
@@ -299,15 +298,15 @@ Writing clear SPARQL relies on knowing which structural choices a cost-based que
 A compact idiom retrieves every outgoing triple for every resource matching a selective path or class:
 
 ```sparql
-PREFIX bio: <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 
 SELECT ?s ?p ?o {
   ?s ?p ?o ;
-     bio:affects+ bio:stat5-pathway .
+     sbom:dependsOn+ sbom:asn1-parser .
 }
 ```
 
-The same structure fetches the direct outgoing triples of every subclass of cellular component (`GO:0005575`) in the [Gene Ontology](https://geneontology.org/) (a standard biomedical vocabulary of biological processes, molecular functions, and cellular components) without recursively extracting blank-node restrictions or full ontology subgraphs:
+The same structure fetches the direct outgoing triples of every subclass of cellular component (`GO:0005575`) in the [Gene Ontology](https://geneontology.org/) (a standard public ontology of biological processes, molecular functions, and cellular components) without recursively extracting blank-node restrictions or full ontology subgraphs:
 
 ```sparql
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
@@ -343,7 +342,7 @@ Cost-based SPARQL planners apply several optimizations automatically:
 Some query shapes create work that join reordering cannot remove:
 
 - **Disconnected Cartesian products:** two patterns sharing no variable multiply their row counts ($|A| \times |B|$), often caused by a misspelled variable name.
-- **Leading-wildcard regular expressions:** patterns such as `REGEX(?label, ".*kinase")` defeat prefix scans and inspect every candidate literal.
+- **Leading-wildcard regular expressions:** patterns such as `REGEX(?label, ".*parser")` defeat prefix scans and inspect every candidate literal.
 - **Deep `OPTIONAL` chains:** stacking optional blocks over multi-valued predicates multiplies rows and blocks reordering because left outer joins are non-associative (reordering them can change which rows keep unbound variables).
 - **Fully open transitive closures:** unbounded paths like `?x :p* ?y` with both endpoints free compute the full transitive closure (all node pairs reachable across zero or more hops) and can enumerate quadratic pairs (up to every pair of nodes in a dense component).
 
@@ -365,19 +364,19 @@ Reading a graph and writing changes in two steps risks race conditions and parti
 - **Conditional rewrites (`DELETE ... INSERT ... WHERE`):** evaluate `WHERE` against the pre-update graph state, apply all matched deletions, and apply all insertions as one atomic operation.
 - **Graph management (`LOAD`, `CLEAR`, `DROP`, and graph copy/move operations):** manage whole named graphs in bulk.
 
-Normalizing a non-canonical target alias (`bio:abl1-fusion`) to its canonical kinase IRI (`bio:bcr-abl`) executes as one atomic operation, and under snapshot isolation (where concurrent readers keep seeing a consistent point-in-time view) no concurrent reader observes zero targets for `bio:asciminib`:
+Normalizing a non-canonical package alias (`sbom:libasn1-legacy`) to its canonical library IRI (`sbom:asn1-parser`) executes as one atomic operation, and under snapshot isolation (where concurrent readers keep seeing a consistent point-in-time view) no concurrent reader observes zero dependencies for `sbom:auth-proxy`:
 
 ```sparql
-PREFIX bio: <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 
-DELETE { bio:asciminib bio:affects bio:abl1-fusion }
-INSERT { bio:asciminib bio:affects bio:bcr-abl }
-WHERE  { bio:asciminib bio:affects bio:abl1-fusion }
+DELETE { sbom:auth-proxy sbom:dependsOn sbom:libasn1-legacy }
+INSERT { sbom:auth-proxy sbom:dependsOn sbom:asn1-parser }
+WHERE  { sbom:auth-proxy sbom:dependsOn sbom:libasn1-legacy }
 ```
 
 Deleting an asserted triple removes only that edge; any `rdf:reifies` provenance reifiers attached to its triple term stay in the graph as historical audit evidence unless deleted explicitly.
 
-Together, these operators cover the full query workflow on `bio-kb.trig`: property paths trace multi-hop pathway links to `bio:stat5-pathway`, optional patterns surface the missing registry reference on `bio:asciminib`, named-graph clauses inspect `bio:literature-feed`, annotation patterns read literature citations, and atomic updates normalize live edges safely.
+Together, these operators cover the full query workflow on `sbom-kb.trig`: property paths trace multi-hop dependency links to `sbom:asn1-parser`, optional patterns surface the missing review ticket on `sbom:auth-proxy`, named-graph clauses inspect `sbom:advisory-feed`, annotation patterns read advisory citations, and atomic updates normalize live edges safely.
 
 ## In Sparkles
 
@@ -385,20 +384,20 @@ Sparkles executes SPARQL 1.2 queries and atomic updates over local directories a
 
 Its planner orders triple-pattern leaves before property paths within one BGP, applies cursor-based early stopping for `LIMIT` only when ordering and whole-input execution do not apply, falls back from top-k heaps to external sort under spill pressure or spilling `DISTINCT`, and prints estimated cardinalities in `EXPLAIN` without executing the query.
 
-Its default `DESCRIBE` implementation returns Concise Bounded Descriptions together with attached RDF 1.2 reifiers, and the special IRI `<urn:x-arq:DefaultGraph>` lets a `FROM` clause merge the store's default graph with a named graph such as `bio:literature-feed`:
+Its default `DESCRIBE` implementation returns Concise Bounded Descriptions together with attached RDF 1.2 reifiers, and the special IRI `<urn:x-arq:DefaultGraph>` lets a `FROM` clause merge the store's default graph with a named graph such as `sbom:advisory-feed`:
 
 ```sparql
-PREFIX bio: <https://bio.example/>
-PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX sbom: <https://example.org/sbom#>
+PREFIX owl:  <http://www.w3.org/2002/07/owl#>
 
 ASK
 FROM <urn:x-arq:DefaultGraph>
-FROM bio:literature-feed
+FROM sbom:advisory-feed
 WHERE {
-  bio:asciminib (bio:affects|owl:sameAs|^owl:sameAs)+/a bio:OncogenicPathway
+  sbom:auth-proxy (sbom:dependsOn|owl:sameAs|^owl:sameAs)+/sbom:affectedBy/a sbom:SecurityAdvisory
 }
 ```
 
 For execution options, [Apache Jena ARQ](https://jena.apache.org/documentation/query/) (Apache Jena's SPARQL engine) extensions, [federated `SERVICE` calls](https://www.w3.org/TR/sparql12-federated-query/) (dispatching subqueries to remote SPARQL endpoints over HTTP), and query plans, see [SPARQL, protocols, and execution](../features/sparql-and-execution.md).
 
-Hand-coding `(bio:affects|owl:sameAs|^owl:sameAs)+` inside every query duplicates domain rules across every caller. Continue to [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) to encode class hierarchies, equivalence rules, and formal definitions directly in the graph.
+Hand-coding `(sbom:dependsOn|owl:sameAs|^owl:sameAs)+` inside every query duplicates domain rules across every caller. Continue to [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) to encode class hierarchies, equivalence rules, and formal definitions directly in the graph.
