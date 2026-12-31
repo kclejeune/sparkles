@@ -6,16 +6,16 @@ description: Learn how to enforce required fields, datatypes, and cardinality co
 
 Knowledge graphs built from external imports, curated ontologies, and automated pipelines must verify that incoming RDF graphs satisfy structural contracts: required properties must be present, literals must carry expected datatypes and ranges, and cardinalities must stay within bounds. RDFS and OWL 2 cannot enforce those checks because they operate under the **Open-World Assumption (OWA)**, where a missing triple is unknown, and **No Unique-Name Assumption (No-UNA)**, where two distinct IRIs may denote the same entity.
 
-Checking required fields, datatypes, and counts (analogous to SQL `NOT NULL` or [JSON Schema](https://json-schema.org/)) requires a dedicated **closed-world validation** layer. On the running pharmacology dataset (`bio-kb.trig`) and ontology from [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md), OWL 2 RL ([Inference, profiles, and proofs](reasoning-and-proofs.md)) infers that `bio:asciminib` belongs to `bio:OncologyCandidate` while leaving its missing `bio:registryRef` triple unreported. Two RDF shape languages, **[SHACL](https://www.w3.org/TR/shacl/)** (Shapes Constraint Language) and **[ShEx](https://shex.io/shex-semantics/)** (Shape Expressions), check both asserted and inferred triples against explicit structural shapes before commit.
+Checking required fields, datatypes, and counts (analogous to SQL `NOT NULL` or [JSON Schema](https://json-schema.org/)) requires a dedicated **closed-world validation** layer. On the running supply-chain dataset (`sbom-kb.trig`) and ontology from [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md), OWL 2 RL ([Inference, profiles, and proofs](reasoning-and-proofs.md)) infers that `sbom:auth-proxy` belongs to `sbom:AffectedArtifact` while leaving its missing `sbom:reviewTicket` triple unreported. Two RDF shape languages, **[SHACL](https://www.w3.org/TR/shacl/)** (Shapes Constraint Language) and **[ShEx](https://shex.io/shex-semantics/)** (Shape Expressions), check both asserted and inferred triples against explicit structural shapes before commit.
 
 ## Inference vs. validation
 
 Ontologies and shape languages answer opposite questions about the same RDF dataset:
 
-- **Open-world reasoning (RDFS / OWL 2):** treats the graph as an incomplete description of the world. A missing `bio:registryRef` triple is unknown, and two distinct target IRIs might refer to the same kinase via `owl:sameAs`.
-- **Closed-world validation (SHACL / ShEx):** treats a concrete graph snapshot as complete for the contract being checked, and treats distinct RDF terms as distinct values (Closed-World Assumption plus Unique-Name Assumption). A missing `bio:registryRef` fails immediately with a structured violation naming the offending focus node (the graph node being validated) and property path.
+- **Open-world reasoning (RDFS / OWL 2):** treats the graph as an incomplete description of the world. A missing `sbom:reviewTicket` triple is unknown, and two distinct package IRIs might refer to the same library via `owl:sameAs`.
+- **Closed-world validation (SHACL / ShEx):** treats a concrete graph snapshot as complete for the contract being checked, and treats distinct RDF terms as distinct values (Closed-World Assumption plus Unique-Name Assumption). A missing `sbom:reviewTicket` fails immediately with a structured violation naming the offending focus node (the graph node being validated) and property path.
 
-| Task | Engine | Missing `bio:registryRef` |
+| Task | Engine | Missing `sbom:reviewTicket` |
 |---|---|---|
 | Derive implicit facts from the graph | RDFS / OWL reasoner | Treated as unknown; no error. |
 | Check required fields, types, and counts | SHACL / ShEx validator | Violation naming focus node and path. |
@@ -29,15 +29,15 @@ Pipelines place validation either before or after reasoning depending on what th
 
 ```mermaid
 flowchart TD
-    data["Asserted graph<br/>(bio-kb.trig)"] --> owl["1. Open-world reasoner<br/>(OWL)"]
-    owl --> derived["Entailed types<br/>(asciminib a<br/>OncologyCandidate)"]
+    data["Asserted graph<br/>(sbom-kb.trig)"] --> owl["1. Open-world reasoner<br/>(OWL)"]
+    owl --> derived["Entailed types<br/>(auth-proxy a<br/>AffectedArtifact)"]
     data --> val["2. Closed-world validator<br/>(SHACL / ShEx)"]
     derived --> val
     val -->|"conforms"| ok["Snapshot accepted"]
     val -->|"violation"| err["Validation report<br/>(focus node + path)"]
 ```
 
-Validating the entailed graph turns indirect logical facts into enforceable contracts. A shape targeting `bio:OncologyCandidate` checks `bio:asciminib` for a clinical trial IRI even though no asserted triple ever tagged `bio:asciminib` with that class directly; OWL inferred the class across the literature alias and transitive pathway chain, and SHACL enforced the closed-world rule on the inferred result.
+Validating the entailed graph turns indirect logical facts into enforceable contracts. A shape targeting `sbom:AffectedArtifact` checks `sbom:auth-proxy` for a security review ticket even though no asserted triple ever tagged `sbom:auth-proxy` with that class directly; OWL inferred the class across the advisory-feed alias and dependency-advisory chain, and SHACL enforced the closed-world rule on the inferred result.
 
 ## SHACL
 
@@ -54,55 +54,49 @@ SHACL defines node shapes and property shapes:
 
 By default, SHACL shapes are **open** with respect to unlisted predicates (a resource may carry extra properties not mentioned in the shape). Setting `sh:closed true` closes a shape so any unexpected predicate produces a violation.
 
-Save the following shapes graph as `bio-shapes.ttl` to enforce labels, therapeutic class, and a mandatory registry reference on every drug (`bio:DrugShape`), plus at least one clinical trial IRI (`bio:clinicalTrial`) on every inferred oncology candidate (`bio:OncologyCandidateShape`):
+Save the following shapes graph as `sbom-shapes.ttl` to enforce unique language labels and a mandatory license string on every release artifact (`sbom:ReleaseArtifactShape`), plus a mandatory security review ticket (`sbom:reviewTicket`) on every inferred affected artifact (`sbom:AffectedArtifactShape`):
 
 ```turtle
-PREFIX bio:  <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX sh:   <http://www.w3.org/ns/shacl#>
 PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
 
-bio:DrugShape a sh:NodeShape ;
-    sh:targetClass bio:Drug ;
+sbom:ReleaseArtifactShape a sh:NodeShape ;
+    sh:targetClass sbom:ReleaseArtifact ;
     sh:property [
         sh:path rdfs:label ;
-        sh:minCount 1 ;
         sh:uniqueLang true
     ] ;
     sh:property [
-        sh:path bio:drugClass ;
+        sh:path sbom:license ;
         sh:minCount 1 ;
         sh:maxCount 1 ;
-        sh:nodeKind sh:IRI
-    ] ;
-    sh:property [
-        sh:path bio:registryRef ;
-        sh:minCount 1 ;
-        sh:maxCount 1 ;
-        sh:nodeKind sh:IRI ;
-        sh:message "Every drug needs exactly one registry reference IRI."
+        sh:datatype xsd:string ;
+        sh:message "Every release artifact needs exactly one SPDX license string."
     ] .
 
-bio:OncologyCandidateShape a sh:NodeShape ;
-    sh:targetClass bio:OncologyCandidate ;
+sbom:AffectedArtifactShape a sh:NodeShape ;
+    sh:targetClass sbom:AffectedArtifact ;
     sh:property [
-        sh:path bio:clinicalTrial ;
+        sh:path sbom:reviewTicket ;
         sh:minCount 1 ;
-        sh:nodeKind sh:IRI ;
-        sh:message "Oncology candidates need at least one clinical trial IRI."
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:message "Every affected release artifact needs a security review ticket."
     ] .
 ```
 
-When evaluated against `bio-kb.trig`, `bio:DrugShape` fails with one `MinCountConstraintComponent` violation on `bio:asciminib` for the missing registry reference path.
+When evaluated against raw `sbom-kb.trig`, `sbom:ReleaseArtifactShape` passes on all three release artifacts because each declares `sbom:license "Apache-2.0"`, and `sbom:AffectedArtifactShape` sees zero focus nodes.
 
-When evaluated against the entailed graph produced by OWL 2 RL over `bio-kb.trig`, `bio:literature-feed`, and the pharmacology ontology, `bio:OncologyCandidateShape` also flags all three inferred oncology candidates (imatinib, pimozide, and asciminib) until each records a `bio:clinicalTrial` IRI.
+When evaluated against the entailed graph produced by OWL 2 RL over `sbom-kb.trig`, `sbom:advisory-feed`, and the supply-chain ontology, gateway-api (SEC-1042) and billing-worker (SEC-1043) pass, while `sbom:AffectedArtifactShape` fails with one `MinCountConstraintComponent` violation on `sbom:auth-proxy` for its missing review ticket.
 
-> **Check your intuition:** `bio:OncologyCandidateShape` targets `bio:OncologyCandidate` and requires a `bio:clinicalTrial`. If that shape runs strictly against raw `bio-kb.trig` without reasoning, does it flag `bio:asciminib`?
+> **Check your intuition:** `sbom:AffectedArtifactShape` targets `sbom:AffectedArtifact` and requires an `sbom:reviewTicket`. If that shape runs strictly against raw `sbom-kb.trig` without reasoning, does it flag `sbom:auth-proxy`?
 
 <details>
 <summary>Reveal answer</summary>
 
-No. No asserted triple in `bio-kb.trig` tags `bio:asciminib` as `bio:OncologyCandidate`. That membership appears only after OWL reasoning closes the literature alias and transitive pathway chain, so policy shapes targeting inferred classes must validate the entailed graph.
+No. No asserted triple in `sbom-kb.trig` tags `sbom:auth-proxy` as `sbom:AffectedArtifact`. That membership appears only after OWL reasoning closes the advisory-feed alias and dependency-advisory chain, so policy shapes targeting inferred classes must validate the entailed graph.
 
 </details>
 
@@ -111,19 +105,23 @@ No. No asserted triple in `bio-kb.trig` tags `bio:asciminib` as `bio:OncologyCan
 Authoring nested blank nodes in Turtle becomes verbose on large schemas. **[SHACL Compact Syntax (SHACLC)](https://w3c.github.io/shacl/shacl-compact-syntax/)** expresses the same SHACL core constraints in a concise grammar without manual blank nodes:
 
 ```text
-PREFIX bio:  <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
 
-shape bio:DrugShape -> bio:Drug {
-  rdfs:label uniqueLang=true [1..*] .
-  bio:drugClass IRI [1..1] .
-  bio:registryRef IRI [1..1] .
+shape sbom:ReleaseArtifactShape -> sbom:ReleaseArtifact {
+  rdfs:label uniqueLang=true [0..*] .
+  sbom:license xsd:string [1..1] .
+}
+
+shape sbom:AffectedArtifactShape -> sbom:AffectedArtifact {
+  sbom:reviewTicket xsd:string [1..1] .
 }
 ```
 
-**SHACL Core** (the built-in declarative vocabulary of constraint components in W3C SHACL) handles direct property-pair comparisons on the same node (such as `sh:lessThanOrEquals` between a trial's enrollment start date and completion date).
+**SHACL Core** (the built-in declarative vocabulary of constraint components in W3C SHACL) handles direct property-pair comparisons on the same node (such as `sh:lessThanOrEquals` between an advisory's disclosure date and its remediation deadline).
 
-For multi-hop or arithmetic domain rules that core constraint components cannot express (such as verifying that a drug's dosing regimen `bio:doseMg` does not exceed the safety ceiling declared on its `bio:drugClass`), **[SHACL-SPARQL](https://www.w3.org/TR/shacl/#sparql-constraints)** embeds a SPARQL `SELECT` query directly inside a shape to flag matching violations.
+For multi-hop or arithmetic domain rules that core constraint components cannot express (such as verifying that no transitive dependency of a release artifact carries an `sbom:cvssScore` above the policy ceiling without an exception waiver), **[SHACL-SPARQL](https://www.w3.org/TR/shacl/#sparql-constraints)** embeds a SPARQL `SELECT` query directly inside a shape to flag matching violations.
 
 ## ShEx
 
@@ -134,7 +132,7 @@ For multi-hop or arithmetic domain rules that core constraint components cannot 
 SHACL embeds target selection inside the shapes graph (`sh:targetClass`), binding validation to global classes. ShEx separates shape structure from node selection:
 
 - **ShEx schema:** defines reusable structural blueprints describing the allowed outgoing (and inverse incoming) edges, value types, and cardinalities of a node, without hard-coding which graph nodes must match each shape.
-- **Shape map:** pairs concrete graph nodes (or query patterns such as `{FOCUS a bio:Drug}`) with shape names at validation time, following the [ShapeMap](https://shexspec.github.io/shape-map/) specification.
+- **Shape map:** pairs concrete graph nodes (or query patterns such as `{FOCUS a sbom:ReleaseArtifact}`) with shape names at validation time, following the [ShapeMap](https://shexspec.github.io/shape-map/) specification.
 
 This separation fits data-exchange boundaries where one RDF graph serves multiple consumers with different structural expectations: an ingestion pipeline validates strict completeness against one shape map, while a lightweight export validates a minimal subset against another.
 
@@ -160,7 +158,7 @@ flowchart TD
     shaclTrack ~~~ shexTrack
 ```
 
-> **Check your intuition:** Suppose one RDF dataset must satisfy a strict completeness schema on internal ingest and a narrower subset schema when exported to an external consortium. Which validation mechanism keeps node targeting separate from shape structure?
+> **Check your intuition:** Suppose one RDF dataset must satisfy a strict completeness schema on internal release gates and a narrower subset schema when exported to an external partner. Which validation mechanism keeps node targeting separate from shape structure?
 
 <details>
 <summary>Reveal answer</summary>
@@ -171,41 +169,41 @@ ShEx with external shape maps. Because a ShEx schema defines structural blueprin
 
 ### ShEx Compact Syntax
 
-Here is the drug, molecular target, and oncology candidate contract (`bio:DrugShape`, `bio:TargetShape`, and `bio:OncologyCandidateShape`) written in **[ShEx Compact Syntax](https://shex.io/shex-semantics/#shexc)** (`bio-schema.shex`):
+Here is the release artifact, dependency component, and affected artifact contract (`sbom:ReleaseArtifactShape`, `sbom:ComponentShape`, and `sbom:AffectedArtifactShape`) written in **[ShEx Compact Syntax](https://shex.io/shex-semantics/#shexc)** (`sbom-schema.shex`):
 
 ```text
-PREFIX bio:  <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 PREFIX rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
 
-bio:DrugShape EXTRA a {
-  a [bio:Drug] ;
-  rdfs:label rdf:langString + ;
-  bio:drugClass IRI ;
-  bio:registryRef IRI ;
-  bio:molecularWeight xsd:decimal ? ;
-  bio:affects @bio:TargetShape *
+sbom:ReleaseArtifactShape EXTRA a {
+  a [sbom:ReleaseArtifact] ;
+  rdfs:label rdf:langString * ;
+  sbom:license xsd:string ;
+  sbom:reviewTicket xsd:string ? ;
+  sbom:dependsOn @sbom:ComponentShape *
 }
 
-bio:TargetShape {
-  rdfs:label rdf:langString *
+sbom:ComponentShape {
+  rdfs:label rdf:langString * ;
+  sbom:cvssScore xsd:decimal ?
 }
 
-bio:OncologyCandidateShape {
-  bio:clinicalTrial IRI +
+sbom:AffectedArtifactShape {
+  sbom:reviewTicket xsd:string
 }
 ```
 
 Each triple constraint uses regular-expression cardinality markers: omitted means exactly one, `?` means zero or one, `+` means one or more, and `*` means zero or more.
 
-The modifier `EXTRA a` lets a drug hold additional `rdf:type` values (such as inferred `bio:OncologyCandidate`) while still matching the shape.
+The modifier `EXTRA a` lets a release artifact hold additional `rdf:type` values (such as inferred `sbom:AffectedArtifact`) while still matching the shape.
 
-The nested `@bio:TargetShape` reference is **acyclic** (pointing from drugs to targets, not back) and checks target labels as language-tagged strings. Zero-or-more cardinality allows unlabelled aliases such as `bio:abl1-fusion` before alias reasoning merges them.
+The nested `@sbom:ComponentShape` reference is **acyclic** (pointing from release artifacts to direct dependencies, not back) and checks component labels as language-tagged strings alongside optional decimal CVSS scores. Zero-or-more label cardinality allows unlabelled aliases such as `sbom:libasn1-legacy` before alias reasoning merges them.
 
-Like `bio-shapes.ttl`, this schema rejects `bio:asciminib` on raw `bio-kb.trig` for its missing `bio:registryRef` and rejects inferred `bio:OncologyCandidate` entries lacking `bio:clinicalTrial`.
+Like `sbom-shapes.ttl`, this schema accepts all three release artifacts under `sbom:ReleaseArtifactShape` and rejects `sbom:auth-proxy` under `sbom:AffectedArtifactShape` on the entailed graph for its missing `sbom:reviewTicket`.
 
-It also checks `rdf:langString` datatypes, optional `xsd:decimal` molecular weights, and nested target labels, while omitting SHACL's `sh:uniqueLang true` (which core ShEx does not express natively).
+It also checks `rdf:langString` datatypes, optional `xsd:decimal` CVSS scores, and nested component shapes, while omitting SHACL's `sh:uniqueLang true` (which core ShEx does not express natively).
 
 ## SHACL vs. ShEx
 
@@ -225,7 +223,7 @@ Choose **SHACL** when validation contracts live inside the RDF dataset beside th
 Validation cost depends on whether shapes reference each other cyclically and whether triple expressions require non-deterministic choice.
 
 - **Non-recursive SHACL Core shapes:** checking local property constraints and acyclic nested shapes runs in polynomial time ($\text{PTIME}$ data complexity, scaling polynomially in graph size), inspecting each focus node's reachable neighborhood deterministically.
-- **Recursive shapes and cyclic negation:** suppose `bio:VerifiedEntityShape` requires every `bio:affects` target to satisfy that same shape, or combines cyclic references with negation (`sh:not` in SHACL or `NOT` in ShEx).
+- **Recursive shapes and cyclic negation:** suppose `sbom:VerifiedComponentShape` requires every `sbom:dependsOn` dependency to satisfy that same shape, or combines cyclic references with negation (`sh:not` in SHACL or `NOT` in ShEx).
 
   Under proposed recursive extensions to SHACL, such as assignment-based semantics ([Corman, Reutter, and Savković, 2018](https://doi.org/10.1007/978-3-030-00671-6_19)) and stable-model semantics ([Andreşel et al., 2020, *Stable Model Semantics for Recursive SHACL*](https://bia.unibz.it/esploro/outputs/conferenceProceeding/Stable-Model-Semantics-for-Recursive-SHACL/991006938875501241)), validating recursive shapes is **$\text{NP}$-complete** in data complexity (with no known polynomial worst-case algorithm), and unstratified cyclic negation (cycles that pass through negation) can yield zero consistent assignments or multiple conflicting ones.
 
@@ -240,14 +238,14 @@ Batch SHACL or ShEx audits catch broken triples only after downstream queries an
 - **Write-time guards:** check shapes incrementally on the affected neighborhood of each update before commit, rejecting invalid writes immediately while optionally grandfathering existing violations during migrations.
 - **Protected branch gates:** combine SHACL or ShEx suites, OWL consistency and unsatisfiability checks, and regression SPARQL queries on staging branches so ontology edits, shapes, and data merge together only when all checks pass.
 
-Across the full curation pipeline, RDF 1.2 stores the pharmacology knowledge base, literature feed, and citation provenance; SPARQL queries and updates them atomically; OWL 2 RL derives `bio:OncologyCandidate` with inspectable proofs; and SHACL or ShEx write guards block missing registry references and clinical trial links on asserted and inferred classes.
+Across the full release pipeline, RDF 1.2 stores the supply-chain knowledge base, advisory feed, and disclosure provenance; SPARQL queries and updates them atomically; OWL 2 RL derives `sbom:AffectedArtifact` with inspectable proofs; and SHACL or ShEx write guards block missing SPDX licenses and security review tickets on asserted and inferred classes.
 
 ## In Sparkles
 
-Sparkles validates local stores and live HTTP datasets against SHACL Turtle, SHACL Compact Syntax (`.shaclc`), and ShEx schemas with shape maps. Validate the local `./bio-book` store created in [Graphs, IRIs, and triples](rdf-graphs.md):
+Sparkles validates local stores and live HTTP datasets against SHACL Turtle, SHACL Compact Syntax (`.shaclc`), and ShEx schemas with shape maps. Validate the local `./sbom-book` store created in [Graphs, IRIs, and triples](rdf-graphs.md) after closing OWL 2 RL entailments over `sbom-kb.trig` and `sbom:advisory-feed`:
 
 ```sh
-sparkles graph validate shacl --store ./bio-book --shapes bio-shapes.ttl --format text
+sparkles graph validate shacl --store ./sbom-book --shapes sbom-shapes.ttl --format text
 ```
 
 Plain-text output from the CLI renderer (blank-node IDs depend on parse order):
@@ -255,21 +253,21 @@ Plain-text output from the CLI renderer (blank-node IDs depend on parse order):
 ```text
 conforms: false (1 results)
 Violation[SHACL]
-  --> bio:asciminib
+  --> sbom:auth-proxy
    |
    | constraint  sh:MinCountConstraintComponent
    |      shape  _:b2
-   |       path  bio:registryRef
-   |    message  Every drug needs exactly one registry reference IRI.
-   |      trace  bio:asciminib ──bio:registryRef──▶ (missing)  ✗ sh:MinCountConstraintComponent
+   |       path  sbom:reviewTicket
+   |    message  Every affected release artifact needs a security review ticket.
+   |      trace  sbom:auth-proxy ──sbom:reviewTicket──▶ (missing)  ✗ sh:MinCountConstraintComponent
 ```
 
-Run the corresponding ShEx check over `bio:Drug` instances with an inline shape map (pair `{FOCUS a bio:OncologyCandidate}@bio:OncologyCandidateShape` on an entailed graph to check clinical trial links):
+Run the corresponding ShEx check over inferred `sbom:AffectedArtifact` instances with an inline shape map (pair `{FOCUS a sbom:ReleaseArtifact}@sbom:ReleaseArtifactShape` to check license fields and nested dependency shapes):
 
 ```sh
-sparkles graph validate shex --store ./bio-book \
-  --schema bio-schema.shex \
-  --shape-map '{FOCUS a bio:Drug}@bio:DrugShape'
+sparkles graph validate shex --store ./sbom-book \
+  --schema sbom-schema.shex \
+  --shape-map '{FOCUS a sbom:AffectedArtifact}@sbom:AffectedArtifactShape'
 ```
 
 Sparkles also enforces SHACL and ShEx schemas as incremental write-time guards (returning [HTTP 422 Unprocessable Content](https://www.rfc-editor.org/rfc/rfc9110.html#status.422) on violation), compiles OWL-derived constraints into closed-world guards, and ships a multi-shape demo in `docs/demo/network.shex` and `docs/demo/network.smap`. See [SHACL, ShEx, and write guards](../features/validation-and-guards.md).

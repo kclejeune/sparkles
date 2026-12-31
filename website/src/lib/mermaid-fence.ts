@@ -98,7 +98,7 @@ const summaries = new Map([
   ["participant Comp as Compactor", "Compaction pins a snapshot and catch-up log while readers continue unblocked, builds a replacement generation, catches up new writes, and switches generations atomically."],
   ["1. RDF 1.2 Graphs and Provenance", "Four Semantic Web layers connect RDF 1.2 graphs and RDFS or OWL vocabularies through deterministic reasoning into SPARQL queries and SHACL or ShEx shape validation."],
   ["Subject (Node)", "An RDF triple connects a subject node through a directed predicate IRI to an object node or literal value."],
-  ["[eq-rep-o]<br/>asciminib<br/>affects bcr-abl", "A six-rule proof tree combines asserted target links, an owl:sameAs alias, transitivity, an existential restriction, a class intersection, and subclass axioms to derive that asciminib is an oncology candidate."],
+  ["[eq-rep-o]<br/>auth-proxy<br/>dependsOn asn1-parser", "A six-rule proof tree combines an asserted dependency, an owl:sameAs alias, a property chain with affectedBy, an existential restriction, a class intersection, and subclass axioms to derive that auth-proxy is an affected artifact."],
   ["1. Open-world reasoner<br/>(OWL)", "Open-world OWL reasoning derives new types from the asserted graph before closed-world SHACL or ShEx validation accepts or rejects the commit."],
   ["Open-World Assumption (OWL)", "OWL treats a missing triple as unknown under the Open-World Assumption and allows two IRIs to denote the same entity unless separated with owl:differentFrom."],
   ["Upper and Bridge<br/>Alignments", "Semantic Web architecture connecting RDF 1.2 graphs, OWL 2 ontologies, and alignment bridges through open-world reasoning into SPARQL queries and closed-world SHACL or ShEx validation."],

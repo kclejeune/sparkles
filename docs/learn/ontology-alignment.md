@@ -4,15 +4,16 @@ description: Learn how to connect independent vocabularies without breaking reas
 
 # Ontology alignment
 
-Domain ontologies authored independently rarely share class hierarchies or modeling commitments, even when they describe overlapping concepts with identical labels. Merging two RDF graphs succeeds syntactically, yet logical reasoning breaks as soon as a bridge axiom equates classes from incompatible ontological categories, such as a physiological process and an information artifact that happen to share the label `"Adverse event"`.
+Domain ontologies authored independently rarely share class hierarchies or modeling commitments, even when they describe overlapping concepts with identical labels. Merging two RDF graphs succeeds syntactically, yet logical reasoning breaks as soon as a bridge axiom equates classes from incompatible ontological categories, such as a coordinated vulnerability disclosure process and an advisory document that happen to share the label `"Vulnerability disclosure"`.
 
 **Ontology alignment** connects overlapping vocabularies without breaking entailments or introducing unsatisfiable classes. Safe alignment grounds domain classes beneath a shared upper ontology, selects the weakest sufficient mapping relation, imports logically preserving locality modules instead of full upstream files, isolates clashes with minimal justifications, and governs persistent identifiers across versions.
 
-The worked examples below align three biomedical and regulatory vocabularies that illustrate these clashes:
+The worked examples below align four software supply-chain and vulnerability vocabularies (grounded in [SPDX 3.0](https://spdx.dev/), [CycloneDX](https://cyclonedx.org/), and [OSV](https://osv.dev/) / [NVD](https://nvd.nist.gov/) concepts) that illustrate these clashes:
 
-- **Pharmacology ontology (`bio:`, `https://bio.example/`):** carried forward from the earlier guides, where `bio:Drug` denotes a therapeutic compound and `bio:AdverseEvent` denotes a physiological adverse reaction unfolding in a patient over time.
-- **Pharmacovigilance reporting registry (`reg:`, `https://registry.example/`):** models submitted Individual Case Safety Reports (`reg:AdverseEvent`, a structured report document filed with a regulator) and regulated therapeutic categories (`reg:ControlledOncologyAgent`).
-- **Clinical terminology (`clin:`, `https://clinical.example/`):** models patient cohorts (`clin:Patient`), clinical observations, and curated oncology pathway classifications (`clin:RegulatedOncologyPathway`).
+- **Supply-chain ontology (`sbom:`, `https://example.org/sbom#`):** carried forward from the earlier guides, where `sbom:ReleaseArtifact` denotes a built software package and `sbom:Disclosure` denotes a coordinated vulnerability disclosure process unfolding over time.
+- **CycloneDX VEX vocabulary (`cdx:`, `https://example.org/cyclonedx#`):** models structured vulnerability disclosure and exploitability documents (`cdx:Disclosure`, a VEX advisory document published by a vendor) and compliance auditor roles.
+- **SPDX 3.0 vocabulary (`spdx:`, `https://example.org/spdx#`):** models software packages (`spdx:SoftwarePackage`), build metadata, and regulated vulnerability tiers (`spdx:VulnerablePackage`).
+- **NVD / OSV advisory vocabulary (`osv:`, `https://example.org/osv#`):** models external vulnerability records, affected component severities (`osv:CriticalComponent`), and maintainer records.
 
 ## Ontology collisions
 
@@ -22,62 +23,62 @@ Combining independent ontologies fails when matching labels hide incompatible ca
 
 Lexical matching aligns terms by string similarity on `rdfs:label` or local names, which fails on homonyms and synonyms:
 
-- **Homonyms (same label, different category):** both `bio:AdverseEvent` and `reg:AdverseEvent` carry the label "Adverse event", yet one denotes a physiological reaction unfolding in a patient over time while the other denotes a structured safety report document filed in a registry. Similarly, `bio:Protocol` can denote a laboratory assay procedure while `clin:Protocol` denotes a written clinical-trial specification document.
-- **Synonyms (different identifiers, same domain concept):** one knowledge base names a signaling tier `bio:OncogenicPathway` while a clinical terminology names the same set of pathways `clin:RegulatedOncologyPathway`, hiding an overlap that lexical matching misses when labels diverge.
+- **Homonyms (same label, different category):** both `sbom:Disclosure` and `cdx:Disclosure` carry the label "Vulnerability disclosure", yet one denotes a coordinated disclosure process unfolding over time while the other denotes a structured vendor advisory document filed in a VEX feed. Similarly, `sbom:Build` can denote a CI build execution process while `spdx:Build` in a catalog can denote a static build-manifest record.
+- **Synonyms (different identifiers, same domain concept):** one knowledge base names a risk tier `sbom:CriticalVulnComponent` while an NVD/OSV vocabulary names the same set of components `osv:CriticalComponent`, hiding an overlap that lexical matching misses when labels diverge.
 
-Deeper collisions stem from **ontological category mismatches**, where two organizations model the same real-world phenomenon as different kinds of entities (illustrated below with clinical directory `clin:` and clinical trial `trial:` vocabularies alongside `bio:` and `reg:`):
+Deeper collisions stem from **ontological category mismatches**, where two organizations model the same real-world phenomenon as different kinds of entities (illustrated below with corporate directory `org:` alongside `sbom:`, `cdx:`, and `spdx:`):
 
-- **Object versus role:** a hospital directory models `clin:Patient` as a permanent class of human beings, whereas a clinical trials ontology models `trial:Patient` as a temporary role a person holds only during care.
-- **Process versus information record:** a pharmacology graph models `bio:AdverseEvent` as a clinical process with an onset time and duration, whereas a pharmacovigilance registry models `reg:AdverseEvent` as a mutable document with an author and revision count.
-- **Type versus instance:** a chemical ontology models `bio:Imatinib` as a class of drug molecules or doses, whereas a hospital formulary models it as a single named individual representing one catalog entry.
+- **Object versus role:** a corporate directory models `org:Maintainer` as a permanent class of employees, whereas a supply-chain governance ontology models `sbom:MaintainerRole` as a temporary role a developer holds only while owning a package.
+- **Process versus information record:** the supply-chain ontology models `sbom:Disclosure` as an operational process with an embargo window and disclosure timeline, whereas a CycloneDX VEX feed models `cdx:Disclosure` as a mutable document with an author and revision count.
+- **Type versus instance:** a package taxonomy models `spdx:TlsCore` as a class of all builds and installations of TLS Core, whereas a release catalog models `sbom:tls-core` as a single named individual representing one versioned library entry.
 
 ### Equivalence and property clashes
 
 Faced with matching labels, a hasty integration links the two vocabularies directly using `owl:equivalentClass` (for classes) or `owl:sameAs` (for individuals). Both axioms are bidirectional equivalence relations: class equivalence asserts mutual subclassing ($A \sqsubseteq B$ and $B \sqsubseteq A$), while individual equality merges every asserted and inferred property of two individuals in both directions.
 
-Suppose `bio:` declares adverse events as clinical processes disjoint from documents, `reg:` declares safety reports as documents, and a naive alignment bridge equates the two `"Adverse event"` classes:
+Suppose `sbom:` declares disclosures as operational processes disjoint from documents, `cdx:` declares VEX disclosures as documents, and a naive alignment bridge equates the two `"Vulnerability disclosure"` classes:
 
 ```turtle
-PREFIX bio:  <https://bio.example/>
-PREFIX reg:  <https://registry.example/>
+PREFIX sbom: <https://example.org/sbom#>
+PREFIX cdx:  <https://example.org/cyclonedx#>
 PREFIX owl:  <http://www.w3.org/2002/07/owl#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
-# Pharmacology ontology: adverse events are clinical processes, disjoint from documents
-bio:AdverseEvent rdfs:subClassOf bio:ClinicalProcess .
-bio:ClinicalProcess owl:disjointWith bio:Document .
+# Supply-chain ontology: disclosures are operational processes, disjoint from documents
+sbom:Disclosure rdfs:subClassOf sbom:OperationalProcess .
+sbom:OperationalProcess owl:disjointWith sbom:Document .
 
-# Reporting registry: adverse events are safety report documents
-reg:AdverseEvent rdfs:subClassOf bio:Document .
+# CycloneDX VEX feed: disclosures are structured advisory documents
+cdx:Disclosure rdfs:subClassOf sbom:Document .
 
 # Naive alignment bridge equating matching labels
-bio:AdverseEvent owl:equivalentClass reg:AdverseEvent .
+sbom:Disclosure owl:equivalentClass cdx:Disclosure .
 ```
 
-The bidirectional equivalence forces every `bio:AdverseEvent` to be a `reg:AdverseEvent`, hence a `bio:Document`, while also remaining a `bio:ClinicalProcess`. Because processes and documents are mutually disjoint, no individual can satisfy both constraints simultaneously.
+The bidirectional equivalence forces every `sbom:Disclosure` to be a `cdx:Disclosure`, hence a `sbom:Document`, while also remaining a `sbom:OperationalProcess`. Because processes and documents are mutually disjoint, no individual can satisfy both constraints simultaneously.
 
-An OWL 2 classifier immediately marks both adverse-event classes **unsatisfiable** (equivalent to `owl:Nothing`, written $\bot$). If the ABox (the set of asserted instance facts) contains even one asserted event such as `bio:ae-77 a bio:AdverseEvent`, the entire merged knowledge base becomes **inconsistent** and entails every statement by logical explosion.
+An OWL 2 classifier immediately marks both disclosure classes **unsatisfiable** (equivalent to `owl:Nothing`, written $\bot$). If the ABox (the set of asserted instance facts) contains even one asserted event such as `sbom:disc-4102 a sbom:Disclosure`, the entire merged knowledge base becomes **inconsistent** and entails every statement by logical explosion.
 
-Even without explicit disjointness, careless `owl:sameAs` links trigger cascading merges across datasets. Equating a patient's physiological reaction with its filed safety report merges clinical severity grades with document submission dates, and transitivity spreads that conflation to every third dataset linked to either IRI.
+Even without explicit disjointness, careless `owl:sameAs` links trigger cascading merges across datasets. Equating a coordinated disclosure process with its published VEX document merges embargo durations with JSON schema versions, and transitivity spreads that conflation to every third dataset linked to either IRI.
 
 Property reuse can trigger collisions without any equivalence axiom at all. In RDFS and OWL, multiple domain or range declarations on the same property intersect instead of taking a union, inferring membership in every declared class.
 
-Suppose both vocabularies reuse one review property (`bio:reviewedBy`): pharmacology declares it from clinical processes to safety boards, the registry declares it from documents to regulatory agencies, and an assertion links event `bio:ae-77` to `bio:board-oncology`:
+Suppose both vocabularies reuse one review property (`sbom:reviewedBy`): the supply-chain ontology declares it from operational processes to incident response teams, CycloneDX declares it from documents to compliance auditors, and an assertion links disclosure `sbom:disc-4102` to `sbom:team-secops`:
 
 ```turtle
-PREFIX bio:  <https://bio.example/>
-PREFIX reg:  <https://registry.example/>
+PREFIX sbom: <https://example.org/sbom#>
+PREFIX cdx:  <https://example.org/cyclonedx#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
-bio:reviewedBy rdfs:domain bio:ClinicalProcess ;
-               rdfs:range bio:SafetyBoard .
-bio:reviewedBy rdfs:domain bio:Document ;
-               rdfs:range reg:RegulatoryAgency .
+sbom:reviewedBy rdfs:domain sbom:OperationalProcess ;
+                rdfs:range sbom:IncidentResponseTeam .
+sbom:reviewedBy rdfs:domain sbom:Document ;
+                rdfs:range cdx:ComplianceAuditor .
 
-bio:ae-77 bio:reviewedBy bio:board-oncology .
+sbom:disc-4102 sbom:reviewedBy sbom:team-secops .
 ```
 
-Asserting that single triple infers `bio:ae-77` as both a clinical process and a document, while inferring `bio:board-oncology` as both a safety board and a regulatory agency. RDFS alone derives those intersecting types silently; once paired with the earlier OWL disjointness axiom between `bio:ClinicalProcess` and `bio:Document`, an OWL classifier marks the merged graph inconsistent immediately.
+Asserting that single triple infers `sbom:disc-4102` as both an operational process and a document, while inferring `sbom:team-secops` as both an incident response team and a compliance auditor. RDFS alone derives those intersecting types silently; once paired with the earlier OWL disjointness axiom between `sbom:OperationalProcess` and `sbom:Document`, an OWL classifier marks the merged graph inconsistent immediately.
 
 ## Upper ontologies and BFO
 
@@ -91,58 +92,58 @@ BFO publishes opaque persistent IRIs under `http://purl.obolibrary.org/obo/` (fo
 
 Every entity under `bfo:Entity` (`BFO_0000001`) falls into exactly one of two mutually disjoint top-level branches:
 
-- **Continuant (`BFO_0000002`):** an entity that persists through time while maintaining its identity and is wholly present at any instant it exists. A human organism, a protein molecule, a patient role, and a safety report document have no temporal parts.
+- **Continuant (`BFO_0000002`):** an entity that persists through time while maintaining its identity and is wholly present at any instant it exists. A physical build server, a hardware security module, a maintainer role, and a CycloneDX advisory document have no temporal parts.
 - **Occurrent (`BFO_0000003`):** an entity that unfolds in time, marks the instantaneous start or end of an unfolding entity, or is a temporal or spatiotemporal region.
 
-  Extended processes such as an adverse reaction, a clinical visit, and a surgical procedure have temporal parts (the first hour of a reaction is a temporal part of that reaction), whereas instantaneous process boundaries and zero-dimensional temporal instants occur at a single point in time without proper temporal parts.
+  Extended processes such as a vulnerability disclosure, a CI build execution, and a security audit have temporal parts (the triage phase of a disclosure is a temporal part of that disclosure), whereas instantaneous process boundaries and zero-dimensional temporal instants occur at a single point in time without proper temporal parts.
 
 BFO subdivides continuants and occurrents into disjoint branches separating bearers, attributes, copyable information artifacts, and unfolding events:
 
-| BFO branch | BFO IRI | Category | Biomedical alignment |
+| BFO branch | BFO IRI | Category | Supply-chain alignment |
 |---|---|---|---|
-| Independent continuant | `BFO_0000004` | Bearer existing on its own. | Human organism, organ, cell, molecule. |
+| Independent continuant | `BFO_0000004` | Bearer existing on its own, including material entity (`BFO_0000040`). | Build runner host, hardware security module, deployed server. |
 | Specifically dependent continuant | `BFO_0000020` | Inheres in one specific bearer. | Quality (`BFO_0000019`), role (`BFO_0000023`), disposition (`BFO_0000016`). |
-| Generically dependent continuant | `BFO_0000031` | Copyable information artifact. | Safety report (`reg:AdverseEvent`), clinical guideline. |
-| Process | `BFO_0000015` | Extended occurrent unfolding in time. | Physiological reaction (`bio:AdverseEvent`), clinical visit. |
-| Process boundary | `BFO_0000035` | Instantaneous temporal boundary of a process. | Reaction onset, dose completion. |
-| Temporal region | `BFO_0000008` | Instants, intervals, and disconnected collections of them, such as a temporal instant (`BFO_0000203`) or temporal interval (`BFO_0000202`). | Instant of onset, dosing interval. |
-| Spatiotemporal region | `BFO_0000011` | Part of spacetime, including extents occupied by a process or an instantaneous process boundary. | Spacetime extent of a clinical visit. |
+| Generically dependent continuant | `BFO_0000031` | Copyable information artifact. | Advisory document (`cdx:Disclosure`), SBOM manifest, software package artifact. |
+| Process | `BFO_0000015` | Extended occurrent unfolding in time. | Disclosure event (`sbom:Disclosure`), CI build run. |
+| Process boundary | `BFO_0000035` | Instantaneous temporal boundary of a process. | Advisory publication instant, build completion. |
+| Temporal region | `BFO_0000008` | Instants, intervals, and disconnected collections of them, such as a temporal instant (`BFO_0000203`) or temporal interval (`BFO_0000202`). | Disclosure instant, patch SLA window. |
+| Spatiotemporal region | `BFO_0000011` | Part of spacetime, including extents occupied by a process or an instantaneous process boundary. | Spacetime extent of a build run on a host. |
 
 Because `bfo:Continuant` (`BFO_0000002`) and `bfo:Occurrent` (`BFO_0000003`) are disjoint, any domain ontology that aligns its core classes beneath BFO inherits a built-in type checker across organizations that have never coordinated directly.
 
 ### Disjointness checks across teams
 
-When both the pharmacology ontology and the pharmacovigilance registry align their vocabularies to BFO independently, neither organization needs to know the other's classes in advance:
+When both the supply-chain ontology and the CycloneDX VEX vocabulary align their classes to BFO independently, neither organization needs to know the other's classes in advance:
 
 ```turtle
 PREFIX bfo:  <http://purl.obolibrary.org/obo/>
-PREFIX bio:  <https://bio.example/>
-PREFIX reg:  <https://registry.example/>
+PREFIX sbom: <https://example.org/sbom#>
+PREFIX cdx:  <https://example.org/cyclonedx#>
 PREFIX owl:  <http://www.w3.org/2002/07/owl#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
-# BFO top-level disjointness and hierarchy (simplified excerpt)
+# BFO 2020 top-level disjointness and hierarchy (simplified excerpt)
 # Continuant disjoint from Occurrent
 bfo:BFO_0000002 owl:disjointWith bfo:BFO_0000003 .
 # GenericallyDependentContinuant and Process branches
 bfo:BFO_0000031 rdfs:subClassOf bfo:BFO_0000002 .
 bfo:BFO_0000015 rdfs:subClassOf bfo:BFO_0000003 .
 
-# Independent domain alignments (physiological process vs. safety report artifact)
-bio:AdverseEvent rdfs:subClassOf bfo:BFO_0000015 .
-reg:AdverseEvent rdfs:subClassOf bfo:BFO_0000031 .
+# Independent domain alignments (disclosure process vs. advisory document artifact)
+sbom:Disclosure rdfs:subClassOf bfo:BFO_0000015 .
+cdx:Disclosure  rdfs:subClassOf bfo:BFO_0000031 .
 ```
 
-Now suppose an integration script mistakenly asserts `bio:AdverseEvent owl:equivalentClass reg:AdverseEvent`. The OWL 2 classifier detects the disjointness clash automatically at the TBox (schema of classes and properties) level before any instance data enters production, flagging both classes unsatisfiable.
+Now suppose an integration script mistakenly asserts `sbom:Disclosure owl:equivalentClass cdx:Disclosure`. The OWL 2 classifier detects the disjointness clash automatically at the TBox (schema of classes and properties) level before any instance data enters production, flagging both classes unsatisfiable.
 
-Instead of equating the two classes, the vocabularies relate them through an explicit domain predicate such as `reg:reportsEvent` (linking a safety report artifact to the physiological adverse event process it documents).
+Instead of equating the two classes, the vocabularies relate them through an explicit domain predicate such as `cdx:documentsDisclosure` (linking a VEX advisory document artifact to the vulnerability disclosure process it records).
 
-> **Check your intuition:** A hospital ontology aligns to BFO and needs to represent patients. Should `clin:PatientRole` inherit from `bfo:Role` (a specifically dependent continuant borne by a person during care) or should `clin:Patient` be declared equivalent to `clin:Human`?
+> **Check your intuition:** An engineering ontology aligns to BFO and needs to represent package maintainers. Should `sbom:MaintainerRole` inherit from `bfo:Role` (a specifically dependent continuant borne by a person while owning a package) or should `sbom:Maintainer` be declared equivalent to `org:Engineer`?
 
 <details>
 <summary>Reveal answer</summary>
 
-Model `clin:PatientRole` under `bfo:Role`, or define a patient as a `clin:Human` bearing that role. Declaring `owl:equivalentClass` between patient and human guarantees identical class extensions in every model, entailing that every human is a patient and every patient is a human. That axiom alone does not formally express temporal permanence or equate the patient role with an independent continuant, yet it causes downstream modeling failures by classifying healthy non-patients as patients and applying care-only constraints to every human.
+Model `sbom:MaintainerRole` under `bfo:Role`, or define a maintainer as an `org:Engineer` bearing that role. Declaring `owl:equivalentClass` between maintainer and engineer guarantees identical class extensions in every model, entailing that every engineer is a maintainer and every maintainer is an engineer. That axiom alone does not formally express temporal permanence or equate the maintainer role with an independent continuant, yet it causes downstream modeling failures by classifying non-maintainers as maintainers and applying package-ownership constraints to every engineer.
 
 </details>
 
@@ -186,7 +187,7 @@ When teams first map two vocabularies, many correspondences are approximate, gen
 
 - **SKOS exact and close matches:** [SKOS mapping predicates](https://www.w3.org/TR/skos-reference/#mapping) are OWL object properties under `skos:mappingRelation` that carry symmetry, transitivity, or disjointness rules without asserting OWL class equivalence or `owl:sameAs`. `skos:exactMatch` is symmetric and transitive for high-confidence interchangeability, whereas `skos:closeMatch` is symmetric and non-transitive so approximate matches do not chain.
 - **SKOS hierarchical and associative matches:** `skos:broadMatch` and `skos:narrowMatch` are mutual OWL inverses for cross-scheme hierarchy, while `skos:relatedMatch` is symmetric and disjoint from transitive hierarchical relations, keeping editorial links separate from class subsumption.
-- **[SSSOM](https://mapping-commons.github.io/sssom/) (Simple Standard for Sharing Ontological Mappings):** stores mappings as governed metadata records in a portable tab-separated values (TSV) format, with JSON and RDF serializations, paired with a YAML header declaring metadata and custom [CURIE](https://www.w3.org/TR/curie/) prefixes (Compact URIs written as `prefix:name` identifiers like `bio:AdverseEvent`).
+- **[SSSOM](https://mapping-commons.github.io/sssom/) (Simple Standard for Sharing Ontological Mappings):** stores mappings as governed metadata records in a portable tab-separated values (TSV) format, with JSON and RDF serializations, paired with a YAML header declaring metadata and custom [CURIE](https://www.w3.org/TR/curie/) prefixes (Compact URIs written as `prefix:name` identifiers like `sbom:Disclosure`).
 
 Every SSSOM row requires four slots: `subject_id`, `predicate_id`, `object_id`, and `mapping_justification` (using standardized terms from the [SEMAPV](https://mapping-commons.github.io/semantic-mapping-vocabulary/) Semantic Mapping Vocabulary to record how a link was created, such as manual curation or lexical matching).
 
@@ -194,8 +195,8 @@ Optional metadata slots such as `confidence` (from 0.0 to 1.0), `author_id`, and
 
 ```text
 subject_id	predicate_id	object_id	mapping_justification
-bio:AdverseEvent	skos:relatedMatch	reg:AdverseEvent	semapv:ManualMappingCuration
-bio:OncogenicPathway	skos:closeMatch	clin:RegulatedOncologyPathway	semapv:LexicalMatching
+sbom:Disclosure	skos:relatedMatch	cdx:Disclosure	semapv:ManualMappingCuration
+sbom:CriticalVulnComponent	skos:closeMatch	osv:CriticalComponent	semapv:LexicalMatching
 ```
 
 Because SSSOM stores mapping justification beside every link, along with confidence when supplied, downstream pipelines can use unreviewed lexical matches for search expansion while promoting only manually curated, high-confidence rows into logical bridge axioms.
@@ -206,16 +207,16 @@ Once a correspondence is vetted for logical reasoning, a dedicated **bridge onto
 
 ```turtle
 PREFIX bfo:  <http://purl.obolibrary.org/obo/>
-PREFIX bio:  <https://bio.example/>
-PREFIX reg:  <https://registry.example/>
+PREFIX sbom: <https://example.org/sbom#>
+PREFIX spdx: <https://example.org/spdx#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
 # One-way bridge axioms in a dedicated alignment graph
-bio:OncologyCandidate rdfs:subClassOf reg:ControlledOncologyAgent .
-bio:AdverseEvent rdfs:subClassOf bfo:BFO_0000015 .
+sbom:AffectedArtifact rdfs:subClassOf spdx:VulnerablePackage .
+sbom:Disclosure rdfs:subClassOf bfo:BFO_0000015 .
 ```
 
-One-way subclass bridging is directional: asserting $A \sqsubseteq B$ does not by itself entail $B \sqsubseteq A$. Every `bio:OncologyCandidate` inherits regulatory axioms from `reg:ControlledOncologyAgent` without pushing pharmacology constraints onto unrelated regulatory classes.
+One-way subclass bridging is directional: asserting $A \sqsubseteq B$ does not by itself entail $B \sqsubseteq A$. Every `sbom:AffectedArtifact` inherits compliance axioms from `spdx:VulnerablePackage` without pushing internal release-gate constraints onto unrelated SPDX package classes.
 
 Directional bridges still do **not** guarantee **conservativity** (introducing no new logical consequences over the original vocabulary of each source ontology).
 
@@ -273,23 +274,23 @@ Because syntactic locality is a sufficient test, `STAR` is not always globally m
 
 ### Unsatisfiable classes and justifications
 
-When two aligned ontologies clash, the classifier reports unsatisfiable classes ($C \sqsubseteq \bot$) or an inconsistent knowledge base. Resolving those errors efficiently depends on separating root defects from cascading noise. Suppose the pharmacology ontology also defines `bio:CardiotoxicEvent` as a specialized subclass of `bio:AdverseEvent` and uses `bio:triggeredBy` to link a clinical safety alert to the adverse event that caused it:
+When two aligned ontologies clash, the classifier reports unsatisfiable classes ($C \sqsubseteq \bot$) or an inconsistent knowledge base. Resolving those errors efficiently depends on separating root defects from cascading noise. Suppose the supply-chain ontology also defines `sbom:ZeroDayDisclosure` as a specialized subclass of `sbom:Disclosure` and uses `sbom:triggeredBy` to link an emergency release freeze to the disclosure process that caused it:
 
-- **Root versus derived unsatisfiability:** if `bio:AdverseEvent` becomes unsatisfiable, every subclass such as `bio:CardiotoxicEvent` collapses to $\bot$, along with any class constrained by an existential restriction such as $\exists \text{triggeredBy}.\text{AdverseEvent}$, because an existential restriction requires at least one filler.
+- **Root versus derived unsatisfiability:** if `sbom:Disclosure` becomes unsatisfiable, every subclass such as `sbom:ZeroDayDisclosure` collapses to $\bot$, along with any class constrained by an existential restriction such as $\exists \text{triggeredBy}.\text{Disclosure}$, because an existential restriction requires at least one filler.
 
-  A universal restriction alone ($\forall \text{triggeredBy}.\text{AdverseEvent}$) remains satisfiable because an individual with no matching edges satisfies it vacuously. Always repair **root unsatisfiable classes** first, because fixing one root often restores dozens of derived classes at once.
+  A universal restriction alone ($\forall \text{triggeredBy}.\text{Disclosure}$) remains satisfiable because an individual with no matching edges satisfies it vacuously. Always repair **root unsatisfiable classes** first, because fixing one root often restores dozens of derived classes at once.
 - **Justifications and MUPS:** a **justification**, also called a **Minimal Unsatisfiability-Preserving Subset (MUPS)** for an unsatisfiable class $C$ ([Horridge, Parsia, and Sattler, 2008](https://doi.org/10.1007/978-3-540-88564-1_21)), is an inclusion-minimal subset of axioms $\mathcal{J} \subseteq \mathcal{O}$ such that $\mathcal{J} \models C \sqsubseteq \bot$ and removing any single axiom from $\mathcal{J}$ makes $C$ satisfiable again.
 
-For the colliding `bio:AdverseEvent` and `reg:AdverseEvent` example aligned to BFO above, a classifier extracts one six-axiom justification pinning down the conflict:
+For the colliding `sbom:Disclosure` and `cdx:Disclosure` example aligned to BFO above, a classifier extracts one six-axiom justification pinning down the conflict:
 
 ```text
-Justification 1 for bio:AdverseEvent SubClassOf owl:Nothing (6 axioms):
-  1. SubClassOf(bio:AdverseEvent bfo:BFO_0000015)     [bio alignment]
-  2. SubClassOf(bfo:BFO_0000015 bfo:BFO_0000003)      [Process -> Occurrent]
-  3. SubClassOf(reg:AdverseEvent bfo:BFO_0000031)     [reg alignment]
-  4. SubClassOf(bfo:BFO_0000031 bfo:BFO_0000002)      [GDC -> Continuant]
-  5. DisjointClasses(bfo:BFO_0000002 bfo:BFO_0000003) [Continuant disjoint from Occurrent]
-  6. EquivalentClasses(bio:AdverseEvent reg:AdverseEvent) [faulty bridge]
+Justification 1 for sbom:Disclosure SubClassOf owl:Nothing (6 axioms):
+  1. SubClassOf(sbom:Disclosure bfo:BFO_0000015)          [sbom alignment]
+  2. SubClassOf(bfo:BFO_0000015 bfo:BFO_0000003)          [Process -> Occurrent]
+  3. SubClassOf(cdx:Disclosure bfo:BFO_0000031)           [cdx alignment]
+  4. SubClassOf(bfo:BFO_0000031 bfo:BFO_0000002)          [GDC -> Continuant]
+  5. DisjointClasses(bfo:BFO_0000002 bfo:BFO_0000003)     [Continuant disjoint from Occurrent]
+  6. EquivalentClasses(sbom:Disclosure cdx:Disclosure)    [faulty bridge]
 ```
 
 Every axiom in the list is required to derive $\bot$, and removing axiom 6 (the faulty bridge) breaks the contradiction while keeping both domain alignments intact. An unsatisfiable class can have **multiple** distinct justifications when several independent paths contradict, so teams reclassify after each edit until no unsatisfiable classes remain.
@@ -308,17 +309,17 @@ Reproducible builds therefore pin `owl:imports` to version IRIs, mirror the impo
 PREFIX owl:     <http://www.w3.org/2002/07/owl#>
 PREFIX dcterms: <http://purl.org/dc/terms/>
 
-<https://bio.example/ontology/bridge> a owl:Ontology ;
-    owl:versionIRI <https://bio.example/ontology/bridge/2026-10-01> ;
-    dcterms:title "Pharmacology and Pharmacovigilance Alignment Bridge"@en ;
+<https://example.org/sbom/ontology/bridge> a owl:Ontology ;
+    owl:versionIRI <https://example.org/sbom/ontology/bridge/2026-10-01> ;
+    dcterms:title "SBOM, SPDX, CycloneDX, and OSV Alignment Bridge"@en ;
     owl:imports <http://purl.obolibrary.org/obo/bfo/2020/bfo-core.owl> ,
-                <https://bio.example/ontology/2026-09-15> ,
-                <https://registry.example/ontology/2026-09-20> .
+                <https://example.org/sbom/ontology/2026-09-15> ,
+                <https://example.org/cyclonedx/ontology/2026-09-20> .
 ```
 
-Long-lived vocabularies also depend on identifier stability. Human-readable IRIs (`bio:TyrosineKinaseEnzyme`) create pressure to rename terms when scientific nomenclature evolves, or leave misleading names behind when kept frozen.
+Long-lived vocabularies also depend on identifier stability. Human-readable IRIs (`sbom:HighRiskLibrary`) create pressure to rename terms when security terminology evolves, or leave misleading names behind when kept frozen.
 
-Consortia such as the [Open Biological and Biomedical Ontology (OBO) Foundry](https://obofoundry.org/) mint **opaque persistent IRIs** (`bio:BIO_0001042`) and put display names in `rdfs:label` and synonym annotations so wording edits never break identifier-based queries, though queries matching an exact `rdfs:label` string can still break.
+Consortia such as the [Open Biological and Biomedical Ontology (OBO) Foundry](https://obofoundry.org/) mint **opaque persistent IRIs** (`sbom:SBOM_0001042`) and put display names in `rdfs:label` and synonym annotations so wording edits never break identifier-based queries, though queries matching an exact `rdfs:label` string can still break.
 
 ### Deprecation and replacement
 
@@ -327,28 +328,28 @@ Published IRIs are permanent public contracts. Deleting an obsolete class leaves
 Safe deprecation keeps the IRI resolvable while removing it from active logical hierarchies:
 
 ```turtle
-PREFIX bio:  <https://bio.example/>
+PREFIX sbom: <https://example.org/sbom#>
 PREFIX obo:  <http://purl.obolibrary.org/obo/>
 PREFIX owl:  <http://www.w3.org/2002/07/owl#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
-bio:UnspecifiedKinase a owl:Class ;
+sbom:LegacyDependency a owl:Class ;
     owl:deprecated true ;
-    rdfs:label "obsolete unspecified kinase"@en ;
-    rdfs:comment "Replaced by bio:ProteinKinase after enzyme hierarchy revision."@en ;
-    obo:IAO_0100001 bio:ProteinKinase .
+    rdfs:label "obsolete legacy dependency"@en ;
+    rdfs:comment "Replaced by sbom:Library after component hierarchy revision."@en ;
+    obo:IAO_0100001 sbom:Library .
 ```
 
 Setting `owl:deprecated true` signals tools and search indexes to demote the term, while stripping its logical `rdfs:subClassOf` and `owl:equivalentClass` axioms prevents it from polluting inferred trees.
 
 Linking the retired class to its successor with `obo:IAO_0100001` ("term replaced by" from the [Information Artifact Ontology](https://obofoundry.org/ontology/iao.html), or `dcterms:isReplacedBy` from [Dublin Core Terms](https://www.dublincore.org/specifications/dublin-core/dcmi-terms/) outside OBO) gives downstream migrations a machine-readable upgrade path. In Sparkles, the deprecation refactor adds `owl:deprecated` and `obo:IAO_0100001` while retaining existing logical triples, so removing subclass or equivalence axioms requires a separate axiom edit.
 
-> **Check your intuition:** An ontology maintainer deletes `bio:UnspecifiedKinase` from the next release and immediately mints the same IRI for a new small-molecule drug class. Local classification passes with no errors. What breaks downstream?
+> **Check your intuition:** An ontology maintainer deletes `sbom:LegacyDependency` from the next release and immediately mints the same IRI for a new security advisory class. Local classification passes with no errors. What breaks downstream?
 
 <details>
 <summary>Reveal answer</summary>
 
-Reusing `bio:UnspecifiedKinase` changes how every historical assertion and external alignment referencing that IRI is interpreted upon merge, reclassifying old enzyme annotations as small-molecule drugs and corrupting historical queries. A disjointness violation does not follow automatically from reuse alone; it occurs whenever an assertion or inference also places one of those same individuals in a class declared disjoint from the new small-molecule drug class (such as a protein class retained from an older graph).
+Reusing `sbom:LegacyDependency` changes how every historical assertion and external alignment referencing that IRI is interpreted upon merge, reclassifying old library dependency records as security advisories and corrupting historical queries. A disjointness violation does not follow automatically from reuse alone; it occurs whenever an assertion or inference also places one of those same individuals in a class declared disjoint from the new security advisory class (such as a software component class retained from an older graph).
 
 </details>
 
@@ -377,9 +378,9 @@ Sparkles supports ontology imports, locality module extraction, unsatisfiability
 Against a standalone ontology file containing the alignment axioms (or against a local store's default graph with `--store`, using `--graph` when axioms live in named graphs), extract a bottom-locality module to keep the seed class and its upward superclass definitions:
 
 ```sh
-sparkles graph ontology module --input ./bio-alignment.ttl \
-  --seed https://bio.example/AdverseEvent --kind bot \
-  --annotations > adverse-event-module.ofn
+sparkles graph ontology module --input ./sbom-alignment.ttl \
+  --seed https://example.org/sbom#Disclosure --kind bot \
+  --annotations > disclosure-module.ofn
 ```
 
 - **Strict classification and unsatisfiability debugging:** pass `--strict` to `graph reason classify` so any run that would omit or partially apply an axiom fails with an error instead of returning an incomplete taxonomy.
