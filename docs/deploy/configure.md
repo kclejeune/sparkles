@@ -54,9 +54,14 @@ hosts and matches against the auth file's `server.public_url`. Without that
 setting it omits matches against the request host and logs a warning.
 Invalid reloads retain the previous list.
 
-The ingress must preserve the host, strip the prefix from all requests
-and restore it on local redirects. The first `/ui` segment marks the UI root.
 All [server information](../API.md#server) callers see published names and URLs.
+Published prefixes must omit `/ui` segments and credential parameters, even
+when percent-encoded.
+
+The ingress preserves the host, strips the request prefix and restores it
+on redirects to `/ui/`. For OIDC on `qa`, set `server.public_url` to
+`https://qa.example.org/graphs` in its auth file. [OIDC redirects](../API.md#configuration)
+already include the prefix.
 
 ### Dry-run verification
 

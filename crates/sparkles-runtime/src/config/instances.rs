@@ -107,6 +107,29 @@ fn hostname(url: &url::Url) -> Result<&str> {
     Ok(host)
 }
 
+/// The bootstrap identifies the workbench by its first /ui path segment.
+/// Inspect decoded segments so escapes cannot disguise a mount or a credential.
+pub(crate) fn check_web_path(base: &url::Url) -> Result<()> {
+    // Keep the parameter names in sync with sparkles.public in the Helm chart.
+    static CREDENTIAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)(?:^|[?&#;])(((access|session|refresh)[_-]?)?token|api[_-]?key|key|secret|password|sig(nature)?|client[_-]?secret|auth(orization)?|x-amz-signature|x-goog-signature)=",
+        ).unwrap()
+    });
+    for segment in base.path().split('/') {
+        let decoded = percent_encoding::percent_decode_str(segment).decode_utf8()?;
+        ensure!(
+            decoded != "ui",
+            "the deployment prefix must omit /ui segments"
+        );
+        ensure!(
+            !CREDENTIAL.is_match(&decoded),
+            "public URLs must omit credentials"
+        );
+    }
+    Ok(())
+}
+
 impl Published {
     fn resolve(web: &Web, entries: &BTreeMap<String, Instance>) -> Result<Self> {
         ensure!(valid_name(&web.name), "invalid web.name");
@@ -121,6 +144,7 @@ impl Published {
                 anyhow::bail!("web.publish requires declared remote instances");
             };
             let base = url::Url::parse(url)?;
+            check_web_path(&base)?;
             let host = hostname(&base)?;
             let loopback = match base.host() {
                 Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
@@ -473,6 +497,19 @@ mod tests {
             "https://[::ffff:127.0.0.1]",
         ] {
             assert!(check(url, &["qa", "other"]).is_err(), "{url}");
+        }
+        for path in [
+            "graphs;token=SECRET",
+            "graphs%3baccess%5ftoken%3DSECRET",
+            "a/%61pi-key=SECRET/b",
+            "a&X-Amz-Signature=SECRET",
+            "a;client-Secret%3dSECRET",
+            "team/ui/graphs",
+            "team/%75i",
+        ] {
+            let url = format!("https://other.test/{path}");
+            let error = check(&url, &["other"]).err().expect("invalid public path");
+            assert!(!format!("{error:#}").contains("SECRET"));
         }
         for names in [
             vec!["unknown"],

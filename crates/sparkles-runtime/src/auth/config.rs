@@ -855,19 +855,11 @@ pub fn parse_duration(s: &str) -> Result<i64> {
     i64::try_from(d.as_secs()).with_context(|| format!("duration '{s}' is too long"))
 }
 
-/// A public URL: `http(s)://host[:port]` without a path; `http` only for loopback hosts.
+/// The external HTTP(S) deployment base, including an optional ingress prefix.
 pub fn check_public_url(u: &str) -> Result<()> {
-    let url = reqwest::Url::parse(u)
-        .with_context(|| format!("server.public_url '{u}' is not an absolute URL"))?;
-    if !matches!(url.path(), "" | "/") || url.query().is_some() || !url.username().is_empty() {
-        bail!("server.public_url '{u}' must be scheme://host[:port] without a path");
-    }
-    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    match url.scheme() {
-        "https" => Ok(()),
-        "http" if loopback => Ok(()),
-        _ => bail!("server.public_url must use https (http is allowed only for localhost)"),
-    }
+    use crate::config::instances::{base_url, check_web_path};
+    let base = base_url(u, false).context("invalid server.public_url")?;
+    check_web_path(&reqwest::Url::parse(&base)?).context("invalid server.public_url")
 }
 
 /// `sha256:<64 lowercase hex>` → the digest.
@@ -1121,11 +1113,12 @@ impl FileConfig {
         if let Some(c) = &self.cloudflare_access {
             jwks_max_stale_age(&c.jwks_max_stale_age)
                 .context("cloudflare_access.jwks_max_stale_age")?;
-            check_public_url(&c.team_domain).map_err(|_| {
-                anyhow::anyhow!(
-                    "cloudflare_access.team_domain must be https://<team>.cloudflareaccess.com"
-                )
-            })?;
+            // Access team domains are origins, never path-prefixed deployments.
+            if check_public_url(&c.team_domain).is_err()
+                || reqwest::Url::parse(&c.team_domain)?.path() != "/"
+            {
+                bail!("cloudflare_access.team_domain must be https://<team>.cloudflareaccess.com");
+            }
             if c.audience.is_empty() || c.audience.iter().any(|a| a.is_empty()) {
                 bail!("cloudflare_access.audience needs the application's AUD tag");
             }
@@ -1329,6 +1322,34 @@ impl FileConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_url_accepts_only_safe_deployment_prefixes() {
+        assert!(check_public_url("https://qa.example.org/team/graphs/").is_ok());
+        for url in [
+            "http://qa.example.org/graphs",
+            "https://qa.example.org/team/ui/graphs",
+            "https://qa.example.org/team/%75i/graphs",
+            "https://qa.example.org/team/%2e%2e",
+            "https://qa.example.org/team%2fgraphs",
+            "https://qa.example.org/graphs%3bpassword=SECRET",
+            "https://qa.example.org/graphs#SECRET",
+            "https://user:SECRET@qa.example.org/graphs",
+        ] {
+            let error = check_public_url(url).unwrap_err();
+            assert!(!format!("{error:#}").contains("SECRET"));
+        }
+        assert!(
+            FileConfig::parse(
+                r#"version = 1
+[cloudflare_access]
+team_domain = "https://example.cloudflareaccess.com/graphs"
+audience = ["test"]
+"#
+            )
+            .is_err()
+        );
+    }
 
     const HASH: &str = "sha256:6b3a55e0261b0304143f805a24924d0c1c44524821305f31d9277843b8a10f4e";
 

@@ -1,13 +1,19 @@
 <script lang="ts">
   import type { ServerInstances } from '$lib/api';
   import { environmentLabel as label } from '$lib/instances.svelte';
+  import { isWorkbenchUrl } from '$lib/deployment';
   import Modal from './Modal.svelte';
 
   let { instances }: { instances: ServerInstances | null } = $props();
+  const peers = $derived(
+    Array.isArray(instances?.peers)
+      ? instances.peers.filter((peer) => isWorkbenchUrl(peer?.uiBase))
+      : [],
+  );
   let open = $state(false);
 </script>
 
-{#if instances?.peers?.length}
+{#if instances?.current && peers.length}
   <button class="btn sm instance-switcher" aria-haspopup="dialog" onclick={() => (open = true)}>
     <span class="name">{instances.current.name}</span>
     {#if instances.current.environment}<strong>{label(instances.current.environment)}</strong>{/if}
@@ -15,7 +21,7 @@
   </button>
   <Modal bind:open title="Switch instance">
     <nav aria-label="Published instances">
-      {#each instances.peers as peer (peer.id)}
+      {#each peers as peer (peer.id)}
         <a href={peer.uiBase} rel="noreferrer" referrerpolicy="no-referrer" data-sveltekit-reload>
           <span>{peer.name} <strong>{label(peer.environment)}</strong></span>
           <small>{peer.uiBase}</small>

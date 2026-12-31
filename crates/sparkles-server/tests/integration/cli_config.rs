@@ -868,6 +868,9 @@ fn web_publication_checks_the_auth_public_url() {
     for url in [
         "https://QA.test/graphs",
         "https://qa.test:8443",
+        "https://other.test/graphs;token=SECRET",
+        "https://other.test/graphs%3Bapi_key%3DSECRET",
+        "https://other.test/team/ui/graphs",
         "https://other.test",
     ] {
         let doc = serde_json::json!({"version":1,"auth":"auth.toml",
@@ -875,6 +878,7 @@ fn web_publication_checks_the_auth_public_url() {
             "web":{"name":"east","environment":"local","publish":["qa"]}});
         std::fs::write(dir.join("web.json"), doc.to_string()).unwrap();
         let check = run(dir, &["serve", "--config", "web.json", "--dry-run"]);
+        assert!(!err(&check).contains("SECRET"));
         assert_eq!(
             check.status.success(),
             url == "https://other.test",

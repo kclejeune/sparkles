@@ -4,6 +4,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fetchLocal, startServer, stopServer } from '../../scripts/server-process.mjs';
+import { BROWSE_TURTLE, CELLO } from '../browse-fixture';
+import { browseTermUrl } from '../helpers/workbench';
 import { USER, PASSWORD } from './data';
 
 test('switching hosts preserves independent sessions and a path-prefixed workbench', async ({
@@ -15,13 +17,15 @@ test('switching hosts preserves independent sessions and a path-prefixed workben
     process.env.SPARKLES_BIN ?? resolve(import.meta.dirname, '../../../target/debug/sparkles');
   const dir = mkdtempSync(join(tmpdir(), 'sparkles-peers-'));
   const children: ChildProcess[] = [];
+  const ingress = new AbortController();
+  const eastName = 'east'.padEnd(63, 'x');
   const east = 'https://east.test';
   const qa = 'https://qa.test/graphs';
   const traffic: string[] = [];
   const invalid: string[] = [];
   const cookieHeaders: string[] = [];
   try {
-    const hash = execFileSync(bin, ['auth', 'hash'], {
+    const hash = execFileSync(bin, ['auth', 'config', 'hash'], {
       input: PASSWORD + '\n',
       encoding: 'utf8',
     }).trim();
@@ -36,7 +40,7 @@ test('switching hosts preserves independent sessions and a path-prefixed workben
         auth,
         `version = 1
 [server]
-public_url = "${origin}"
+public_url = "${base}"
 [[users]]
 name = "${USER}"
 password = "${hash}"
@@ -49,14 +53,18 @@ datasets = { books = "write" }
           version: 1,
           auth,
           instances: { [other]: { kind: 'remote', environment: 'staging', url: destination } },
-          web: { name, environment: name === 'east' ? 'prod' : 'local', publish: [other] },
+          web: {
+            name: name === 'east' ? eastName : name,
+            environment: name === 'east' ? 'prod' : 'local',
+            publish: [other],
+          },
         }),
       );
       const server = await startServer(
         bin,
         [
           'serve',
-          '--data',
+          '--data-dir',
           join(dir, name),
           '--host',
           '127.0.0.1',
@@ -97,6 +105,7 @@ datasets = { books = "write" }
         const response = await fetchLocal(
           new Request(server.url + url.slice(base.length), {
             method: request.method(),
+            signal: ingress.signal,
             headers,
             body: request.postData(),
           }),
@@ -119,19 +128,50 @@ datasets = { books = "write" }
     await page.goto(east + '/ui/query?ds=books');
     await login();
     await expect(page.locator('.shell')).toHaveAttribute('data-current-dataset', 'books');
-    const choose = page.getByRole('button', { name: /east Production/ });
+    const loaded = await page.evaluate(async (body) => {
+      const { csrfToken } = await (await fetch('/api/v1/auth/me')).json();
+      const result = await fetch('/books/data', {
+        method: 'POST',
+        headers: { 'content-type': 'text/turtle', 'x-sparkles-csrf': csrfToken },
+        body,
+      });
+      return result.ok;
+    }, BROWSE_TURTLE);
+    expect(loaded).toBe(true);
+    await page.goto(east + browseTermUrl('books', CELLO(5), '&edit=1'));
+    const definition = page.getByRole('textbox', { name: 'Definition', exact: true });
+    await expect(definition).toHaveValue(/self-replicating organelle/);
+    const original = await definition.inputValue();
+    const draft = 'Unpublished changes to the definition';
+    await definition.fill(draft);
+    const editorUrl = page.url();
+    const choose = page.getByRole('button', { name: eastName + ' Production' });
     await choose.press('Enter');
     const link = page.getByRole('link', { name: /qa staging/ });
     await expect(link).toHaveAttribute('href', qa + '/ui/');
-    await page.evaluate(() =>
-      window.addEventListener('beforeunload', (e) => e.preventDefault(), { once: true }),
-    );
-    const guarded = page.waitForEvent('dialog').then(async (dialog) => {
+
+    const viewport = page.viewportSize()!;
+    await page.setViewportSize({ width: 320, height: 640 });
+    const modal = page.getByRole('dialog', { name: 'Switch instance' });
+    await expect(modal.getByRole('button', { name: 'Close' })).toBeInViewport({ ratio: 1 });
+    await expect(modal.locator('.badge')).toContainText('Production');
+    expect(
+      await modal.locator('.head').evaluate((head) => head.scrollWidth <= head.clientWidth),
+    ).toBe(true);
+    await page.setViewportSize(viewport);
+
+    const guarded = page.waitForEvent('dialog', { timeout: 5000 }).then(async (dialog) => {
       await dialog.dismiss();
-      expect(dialog.type()).toBe('beforeunload');
+      expect(dialog.type()).toBe('confirm');
+      expect(dialog.message()).toContain('discard the changes you have not previewed');
     });
     await Promise.all([guarded, link.press('Enter')]);
-    await expect(page).toHaveURL(east + '/ui/query?ds=books');
+    await expect(page).toHaveURL(editorUrl);
+    await modal.getByRole('button', { name: 'Close' }).click();
+    await expect(definition).toHaveValue(draft);
+    await definition.fill(original);
+    await expect(page.locator('[data-edit-form][data-dirty="true"]')).toHaveCount(0);
+    await choose.press('Enter');
     await link.press('Enter');
     await expect(page).toHaveURL(
       /^https:\/\/qa\.test\/graphs\/ui\/login\?return_to=%2Fgraphs%2Fui%2F/,
@@ -141,7 +181,7 @@ datasets = { books = "write" }
     await login();
     await expect(page.locator('.shell')).toHaveAttribute('data-current-dataset', 'books');
     await expect(page.getByRole('button', { name: /qa local/ })).toBeVisible();
-    await expect(page).toHaveURL(qa + '/ui/query');
+    await expect(page).toHaveURL(qa + '/ui/query?ds=books');
     const sessions = async () =>
       (await context.cookies())
         .filter((c) => c.name.startsWith('__Host-'))
@@ -157,7 +197,14 @@ datasets = { books = "write" }
     await expect(account).toBeVisible();
     expect(invalid).toEqual([]);
   } finally {
-    await Promise.all(children.map((child) => stopServer(child)));
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      // Live feeds can outlast the page. Stop forwarding before cancelling them.
+      await page.close();
+      await context.unrouteAll({ behavior: 'ignoreErrors' });
+    } finally {
+      ingress.abort();
+      await Promise.all(children.map((child) => stopServer(child)));
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });

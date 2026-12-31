@@ -15983,8 +15983,9 @@ With auth, the server refuses unsafe requests, and any request that needs `write
 `admin` or `server-admin`, with `403 cross-origin request refused` in two cases. The
 first is a request that sends `Sec-Fetch-Site: cross-site`. The second is a request whose
 `Origin` is neither the server's own nor in `cors.origins` or `--cors-origin`. The
-server's own origin is `server.public_url`, or else the request's own origin. An allowed
-origin passes, even though its pages are cross-site.
+server uses the scheme, host and port of `server.public_url` when configured,
+or the request's own origin otherwise. An allowed origin passes, even though
+its pages are cross-site.
 
 Session and proxy principals must also send `X-Sparkles-CSRF: <whoami csrfToken>` on
 unsafe requests, or get `403 CSRF token missing or invalid`. CORS then allows only
@@ -16050,7 +16051,8 @@ routes return `404`. `token` is listed only when `session.token_login` is on.
   `email_verified` from UserInfo. A failure to read that address does not end the
   sign-in. The callback then answers `303`
   to `return_to` with a session cookie. Failures go to
-  `/ui/login?error=state|idp|idp_unavailable|not_allowed|changed`. The code `changed`
+  `/ui/login?error=state|idp|idp_unavailable|not_allowed|changed`. Sparkles adds
+  the deployment prefix from `server.public_url` to both paths. The code `changed`
   means policy reloads kept overlapping the sign-in, and the user can sign in again.
 * `POST /api/v1/auth/logout` returns `{"redirect": url | null}`. The URL is the provider's
   end-session URL for OIDC sessions, and `proxy.logout_url` for proxy users, or
@@ -16327,10 +16329,12 @@ logout_url = "https://auth.example.org/logout"
 origins = ["https://yasgui.example.org"]     # default: none
 ```
 
-The OIDC redirect URI to register at the provider is
+Set `server.public_url` to the external deployment base, including any prefix
+the ingress strips from requests. The OIDC redirect URI to register at the provider is
 `{public_url}/api/v1/auth/oidc/callback`, and the back-channel logout URI is
 `{public_url}/api/v1/auth/oidc/backchannel-logout`. A provider that supports only front-channel
-logout takes `{public_url}/api/v1/auth/oidc/frontchannel-logout`.
+logout takes `{public_url}/api/v1/auth/oidc/frontchannel-logout`. The post-logout
+redirect URI is `{public_url}/ui/`.
 
 **Forward-auth proxies.** The proxy must overwrite or strip client-supplied identity
 headers on every route, including routes it lets through without authentication. Trust

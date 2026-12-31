@@ -143,7 +143,8 @@ fn whole_dataset(route: &str, method: &Method) -> bool {
 /// scheme, and `Host`).
 fn own_origin(origin: &str, h: &HeaderMap, public_url: Option<&str>) -> bool {
     if let Some(u) = public_url {
-        return origin.eq_ignore_ascii_case(u.trim_end_matches('/'));
+        return url::Url::parse(u)
+            .is_ok_and(|base| origin.eq_ignore_ascii_case(&base[..url::Position::BeforePath]));
     }
     let Some(host) = h.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return false;

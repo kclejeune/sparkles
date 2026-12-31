@@ -111,7 +111,11 @@ pub fn safe_return_to(r: Option<&str>) -> String {
             if r.starts_with("/ui/")
                 && !r.starts_with("//")
                 && !r.contains(['\\', '\r', '\n'])
-                && !r.contains("/..") =>
+                && !r.contains("/..")
+                // Browsers collapse encoded dot segments before following Location.
+                && !r.split(['?', '#']).next().unwrap_or_default().split('/').any(|part| {
+                    percent_encoding::percent_decode_str(part).eq(b"..".iter().copied())
+                }) =>
         {
             r.to_string()
         }
@@ -493,9 +497,22 @@ fn proxy_logout_url(policy: &Policy) -> Option<String> {
 
 // ------------------------------------------------------------------------- OIDC ------
 
-fn login_error(code: &str) -> Response {
+// The UI sends a deployment-relative /ui/... return path. Only the configured
+// public URL may supply the external prefix, never a request header or parameter.
+fn ui_redirect(policy: &Policy, path: &str) -> String {
+    let public = policy
+        .public_url
+        .as_deref()
+        .and_then(|u| url::Url::parse(u).ok());
+    let prefix = public
+        .as_ref()
+        .map_or("", |u| u.path().trim_end_matches('/'));
+    format!("{prefix}{path}")
+}
+
+fn login_error(policy: &Policy, code: &str) -> Response {
     let mut r = StatusCode::SEE_OTHER.into_response();
-    if let Ok(v) = HeaderValue::from_str(&format!("/ui/login?error={code}")) {
+    if let Ok(v) = HeaderValue::from_str(&ui_redirect(policy, &format!("/ui/login?error={code}"))) {
         r.headers_mut().insert(header::LOCATION, v);
     }
     no_store(r)
@@ -521,7 +538,7 @@ async fn oidc_login(
         Err(e) => {
             tracing::warn!(target: "sparkles::auth::handlers", "OIDC login unavailable: {e:#}");
             auth.count_login(Method::Oidc, "error");
-            return login_error("idp_unavailable");
+            return login_error(&auth.policy(), "idp_unavailable");
         }
     };
     let mut r = StatusCode::FOUND.into_response();
@@ -583,7 +600,7 @@ async fn oidc_callback(
             },
         );
         tracing::info!(target: "sparkles::audit", event = "login", method = "oidc", result = code);
-        let mut r = login_error(code);
+        let mut r = login_error(&policy, code);
         // a forged or replayed state, or a code the provider refused; an authority
         // change that kept overlapping the sign-in is not a failed credential
         if !matches!(failure, Failure::NotAllowed | Failure::Changed) {
@@ -711,7 +728,7 @@ async fn oidc_callback(
     auth.count_login(Method::Oidc, "ok");
     tracing::info!(target: "sparkles::audit", event = "login", method = "oidc", principal = log.as_str(), result = "ok");
     let mut r = StatusCode::SEE_OTHER.into_response();
-    if let Ok(v) = HeaderValue::from_str(&pending.return_to) {
+    if let Ok(v) = HeaderValue::from_str(&ui_redirect(&policy, &pending.return_to)) {
         r.headers_mut().insert(header::LOCATION, v);
     }
     r.headers_mut().append(
@@ -1551,6 +1568,8 @@ mod tests {
         assert_eq!(safe_return_to(Some("https://evil.example")), "/ui/");
         assert_eq!(safe_return_to(Some("//evil.example/ui/")), "/ui/");
         assert_eq!(safe_return_to(Some("/ui/../$/x")), "/ui/");
+        assert_eq!(safe_return_to(Some("/ui/%2e%2E/%2e./outside")), "/ui/");
+        assert_eq!(safe_return_to(Some("/ui/%2e%2e/%2e%2e/ui/")), "/ui/");
         assert_eq!(safe_return_to(None), "/ui/");
         assert_eq!(
             loopback_port("http://127.0.0.1:50123/callback"),

@@ -409,7 +409,8 @@ impl Policy {
                 .server
                 .public_url
                 .as_ref()
-                .map(|u| u.trim_end_matches('/').to_string()),
+                .map(|u| crate::config::instances::base_url(u, false))
+                .transpose()?,
             anonymous,
             users,
             static_tokens,

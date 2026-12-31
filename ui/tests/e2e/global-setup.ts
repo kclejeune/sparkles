@@ -174,7 +174,7 @@ function serve(bin: string, data: string, log: string, extra: string[], offset =
   const port = fixedPort == null || fixedPort === 0 ? 0 : fixedPort + offset;
   return startServer(
     bin,
-    ['serve', '--data', data, '--host', '127.0.0.1', '--port', String(port), ...extra],
+    ['serve', '--data-dir', data, '--host', '127.0.0.1', '--port', String(port), ...extra],
     log,
   );
 }
@@ -192,8 +192,11 @@ export default async function globalSetup(_config: FullConfig) {
   // for the embedding map's (U11 A8), and the hr graph and the inferred graph of
   // why-limited, for the hidden premise of U10 A9
   const limited = `spk_${randomBytes(32).toString('base64url')}`;
-  const hashed = spawnSync(bin, ['auth', 'hash'], { input: `${PASSWORD}\n`, encoding: 'utf8' });
-  if (hashed.status !== 0) throw new Error(`sparkles auth hash failed: ${hashed.stderr}`);
+  const hashed = spawnSync(bin, ['auth', 'config', 'hash'], {
+    input: `${PASSWORD}\n`,
+    encoding: 'utf8',
+  });
+  if (hashed.status !== 0) throw new Error(`sparkles auth config hash failed: ${hashed.stderr}`);
   const authConfig = join(dir, 'auth.toml');
   writeFileSync(
     authConfig,

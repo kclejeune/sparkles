@@ -238,12 +238,16 @@ async fn oidc_server() -> (AuthServer, Arc<Mock>) {
 
 /// An OIDC server with more `[oidc]` settings (`api_audience = …`) and sections after.
 pub(super) async fn oidc_server_with(more: &str) -> (AuthServer, Arc<Mock>) {
+    oidc_server_at(PUBLIC, more).await
+}
+
+async fn oidc_server_at(public_url: &'static str, more: &str) -> (AuthServer, Arc<Mock>) {
     let m = start_mock().await;
     let dir_secret = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(dir_secret.path(), format!("{SECRET}\n")).unwrap();
     let (_, secret_path) = dir_secret.keep().unwrap();
     let s = build(Fixture {
-        public_url: PUBLIC,
+        public_url,
         extra: format!(
             r#"
 [oidc]
@@ -347,6 +351,61 @@ async fn login_redirects_to_the_provider() {
             .unwrap()
             .iter()
             .any(|m| m == "oidc")
+    );
+}
+
+#[tokio::test]
+async fn oidc_keeps_the_deployment_prefix_through_login_and_logout() {
+    let (s, _m) = oidc_server_at("https://sparql.example.org/graphs/", "").await;
+    let (url, cookie, _) = begin(&s, "/ui/datasets").await;
+    assert_eq!(
+        query_of(&url)["redirect_uri"],
+        format!("{PUBLIC}/graphs/api/v1/auth/oidc/callback")
+    );
+    // The ingress strips /graphs on the request to Sparkles.
+    let path = provider(&url).await;
+    let path = path.strip_prefix("/graphs").unwrap();
+    let response = callback(&s, path, &cookie).await;
+    assert_eq!(response.header("location"), "/graphs/ui/datasets");
+    assert_eq!(
+        callback(&s, path, &cookie).await.header("location"),
+        "/graphs/ui/login?error=state"
+    );
+
+    let session = response.cookie("sparkles_session").unwrap();
+    let who = call(
+        &s.app,
+        "GET",
+        "/api/v1/auth/me",
+        &[("cookie", &session)],
+        "",
+    )
+    .await
+    .json();
+    let csrf = who["csrfToken"].as_str().unwrap();
+    let logout = async |origin: &str| {
+        call(
+            &s.app,
+            "POST",
+            "/api/v1/auth/logout",
+            &[
+                ("cookie", &session),
+                ("x-sparkles-csrf", csrf),
+                ("origin", origin),
+            ],
+            "",
+        )
+        .await
+    };
+    assert_eq!(
+        logout("https://other.example.org").await.status,
+        StatusCode::FORBIDDEN
+    );
+    let response = logout(PUBLIC).await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+    assert_eq!(
+        query_of(response.json()["redirect"].as_str().unwrap())["post_logout_redirect_uri"],
+        format!("{PUBLIC}/graphs/ui/")
     );
 }
 

@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import { currentLabel } from '$lib/instances.svelte';
+  import { currentLabel, environmentLabel, instances } from '$lib/instances.svelte';
   import Icon from './Icon.svelte';
 
   let {
@@ -21,6 +21,7 @@
     actions?: Snippet;
   } = $props();
 
+  const current = $derived(instances.list?.current);
   let dialog: HTMLDialogElement | undefined = $state();
   // Each instance names itself, so a dialog stacked over another announces its own title.
   const uid = $props.id();
@@ -64,7 +65,11 @@
   {#if open}
     <div class="head">
       <h2 id={titleId}>{title}</h2>
-      {#if currentLabel()}<span class="badge">{currentLabel()}</span>{/if}
+      {#if current?.environment}
+        <span class="badge" title={currentLabel()}>
+          <span class="name">{current.name}</span> · {environmentLabel(current.environment)}
+        </span>
+      {/if}
       <button class="btn ghost icon sm" onclick={close} aria-label="Close" disabled={closeDisabled}
         ><Icon name="x" size={14} /></button
       >
@@ -123,6 +128,17 @@
   }
   .head h2 {
     font-size: var(--fs-md);
+    overflow-wrap: anywhere;
+  }
+  .head .badge {
+    min-width: 0;
+  }
+  .head .name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .head button {
+    flex: none;
   }
   .body {
     flex: 1 1 auto;
@@ -160,7 +176,15 @@
       }
     }
     .head {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
       padding-top: var(--sp-4);
+    }
+    .head .badge {
+      grid-row: 2;
+      grid-column: 1 / -1;
+      justify-self: start;
+      max-width: 100%;
     }
     .actions {
       padding-bottom: calc(var(--sp-3) + env(safe-area-inset-bottom));
