@@ -28,7 +28,8 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BINDING_TARGETS = [
     "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
-    "aarch64-apple-darwin", "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
 ]
 NODE_TARGETS = [*BINDING_TARGETS, "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
 # The server list matches Node's. The UI adds the formatter Wasm.
@@ -373,7 +374,7 @@ def fence(text):
 
 BINARY_INTRO = (
     "The `sparkles` binary links the crates below (the dependencies of `sparkles-server` "
-    "on Linux and macOS, and of `sparkles-fmt-wasm`, the formatter's WebAssembly module "
+    "on Linux, macOS and Windows, and of `sparkles-fmt-wasm`, the formatter's WebAssembly module "
     "in the web UI). The default server includes local embeddings, OCR and encrypted backup support. "
     "Their licenses, notices and patent notices follow, each text once, with the crates "
     "that ship it. The binary also includes EPSG-derived coordinate reference system "
@@ -382,15 +383,16 @@ BINARY_INTRO = (
 
 WHEEL_INTRO = (
     "The `sparkles` Python package (its extension module, built from `crates/sparkles-py`) "
-    "links the crates below on Linux and macOS. Their licenses and notices follow, each "
+    "links the crates below on Linux, macOS and Windows. Their licenses and notices follow, each "
     "text once, with the crates that ship it.\n"
 )
 
 
 JAR_INTRO = (
-    "The `sparkles-jena` jar carries the native library built from `crates/sparkles-ffi`, "
-    "which links the crates below on Linux and macOS. Their licenses and notices follow, "
-    "each text once, with the crates that ship it. The jar's Kotlin bindings of the "
+    "The `sparkles-jena-natives` and `sparkles-jena-all` jars carry the native library built "
+    "from `crates/sparkles-ffi`, which links the crates below on Linux, macOS and Windows. "
+    "Their licenses and notices follow, "
+    "each text once, with the crates that ship it. The Kotlin bindings of the "
     "library are generated from UniFFI's templates and keep UniFFI's MPL-2.0 license.\n"
 )
 

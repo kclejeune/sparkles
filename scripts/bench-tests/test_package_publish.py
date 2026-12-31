@@ -238,6 +238,8 @@ class Packages(unittest.TestCase):
             path = self.source / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"artifact")
+            if path.name == f"sparkles-jena-{VERSION}.jar":
+                native_jar(path, [])
             if path.name in (f"sparkles-jena-natives-{VERSION}.jar", f"sparkles-jena-all-{VERSION}.jar"):
                 native_jar(path, pub.JVM)
             for platform in pub.JVM:
@@ -274,6 +276,44 @@ class Packages(unittest.TestCase):
         jar.unlink()
         with self.assertRaises(FileNotFoundError):
             self.collect("maven")
+
+    def test_maven_rejects_duplicate_native_entries_even_when_last_copy_is_valid(self):
+        platform = "linux-x86_64"
+        name = f"io/github/kclejeune/sparkles/native/{platform}/{pub.JVM[platform]}"
+        for duplicate in (name, name + ".sha256"):
+            with self.subTest(duplicate=duplicate):
+                path = self.build / "duplicate.jar"
+                with self.assertWarnsRegex(UserWarning, "Duplicate name"), zipfile.ZipFile(path, "w") as jar:
+                    jar.writestr(duplicate, b"bad")
+                    jar.writestr(name, b"native")
+                    jar.writestr(name + ".sha256", hashlib.sha256(b"native").hexdigest())
+                with self.assertRaisesRegex(ValueError, "native"):
+                    pub.check_jar(path, [platform])
+
+    def test_maven_rejects_orphan_and_misplaced_native_resources(self):
+        root = "io/github/kclejeune/sparkles/native/"
+        for artifact, extra in (
+            (f"sparkles-jena-natives-{VERSION}-linux-x86_64.jar", root + "linux-x86_64/other.sha256"),
+            (f"sparkles-jena-natives-{VERSION}.jar", root + "macos-x86_64/libsparkles_ffi.dylib.sha256"),
+            (f"sparkles-jena-all-{VERSION}.jar", "copied/libsparkles_ffi.so"),
+            (f"sparkles-jena-all-{VERSION}.jar", "copied/libsparkles_ffi.dylib.sha256"),
+            (f"sparkles-jena-{VERSION}.jar", "copied/sparkles_ffi.dll"),
+        ):
+            with self.subTest(extra=extra):
+                self.maven()
+                self.dist = self.root / extra.replace("/", "_")
+                with zipfile.ZipFile(next(self.source.rglob(artifact)), "a") as jar:
+                    jar.writestr(extra, b"extra")
+                with self.assertRaisesRegex(ValueError, "native"):
+                    self.collect("maven")
+                self.assertFalse(self.dist.exists())
+
+    def test_maven_bundle_allows_jna_and_directory_entries(self):
+        self.maven()
+        with zipfile.ZipFile(next(self.source.rglob(f"sparkles-jena-all-{VERSION}.jar")), "a") as jar:
+            jar.writestr("io/github/kclejeune/sparkles/native/linux-x86_64/", b"")
+            jar.writestr("com/sun/jna/linux-x86-64/libjnidispatch.so", b"jna")
+        self.collect("maven")
 
     def test_maven_partial_release_blocks_redeployment(self):
         self.maven()

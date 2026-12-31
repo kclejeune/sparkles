@@ -177,11 +177,23 @@ def jvm_paths(version):
 
 
 def check_jar(path, platforms):
+    root = "io/github/kclejeune/sparkles/native/"
+    libraries = {platform: f"{root}{platform}/{JVM[platform]}" for platform in platforms}
+    remaining = {entry for name in libraries.values() for entry in (name, name + ".sha256")}
     checksums = {}
     with zipfile.ZipFile(path) as jar:
-        root = "io/github/kclejeune/sparkles/native/"
-        for platform in platforms:
-            name = root + platform + "/" + JVM[platform]
+        # Name lookups hide duplicate ZIP entries. Check each resource once before
+        # reading it, leaving unrelated libraries such as JNA's dispatchers alone.
+        for entry in jar.infolist():
+            if entry.is_dir():
+                continue
+            name = entry.filename
+            basename = name.rsplit("/", 1)[-1].removesuffix(".sha256")
+            if name.startswith(root) or basename in JVM.values():
+                require(name in remaining, f"unexpected or duplicate native resource {name} in {path}")
+                remaining.remove(name)
+        require(not remaining, f"missing native resources {sorted(remaining)} in {path}")
+        for platform, name in libraries.items():
             with jar.open(name) as library:
                 actual = hashlib.file_digest(library, "sha256").hexdigest()
             checksums[platform] = actual
@@ -189,8 +201,6 @@ def check_jar(path, platforms):
                 jar.getinfo(name).file_size and jar.read(name + ".sha256").decode().strip() == actual,
                 f"wrong native checksum for {platform}",
             )
-        found = [n for n in jar.namelist() if n.startswith(root) and n.endswith((".dll", ".so", ".dylib"))]
-        require(len(found) == len(platforms), f"wrong native set in {path}")
     return checksums
 
 
@@ -201,6 +211,7 @@ def collect(registry, source, out, version):
         for relative in jvm_paths(version):
             path = source / relative
             files[path.name] = path
+        check_jar(files[f"sparkles-jena-{version}.jar"], [])
         expected = check_jar(files[f"sparkles-jena-natives-{version}.jar"], JVM)
         require(check_jar(files[f"sparkles-jena-all-{version}.jar"], JVM) == expected, "inconsistent bundle")
         for platform in JVM:
