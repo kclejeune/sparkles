@@ -165,7 +165,7 @@ If a stale curation import later asserts `bio:asciminib a bio:NonOncologyAgent`,
 
 To guarantee termination in forward chaining, OWL 2 RL forbids **right-hand existential restrictions** ($\text{Drug} \sqsubseteq \exists \text{registryRef}.\text{RegistryRecord}$) and **right-hand disjunctions** ($A \sqsubseteq B \sqcup C$).
 
-Forward chaining materializes concrete triples, so a right-hand existential forces the engine to mint a fresh blank node ("some anonymous registry record"). When two existential rules form a cycle (every drug has a registry record that references a drug), forward chaining mints blank nodes forever.
+Forward chaining materializes concrete triples, so without an existing witness a right-hand existential can cause naïve forward chaining to mint a fresh blank node for an anonymous registry record. Although a finite model can satisfy cyclic existential rules when existing individuals already witness both restrictions, naïve forward chaining can generate unbounded fresh witnesses and loses any general termination guarantee for rule-based materialization in OWL 2 RL.
 
 Forbidding right-hand existentials and disjunctions guarantees a finite fixpoint in $\text{PTIME}$ data complexity. That is why [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) writes $\text{Drug} \sqcap \exists \text{affects}.\text{ClinicalPathway} \sqsubseteq \text{OncologyCandidate}$ as a one-way `rdfs:subClassOf` axiom instead of `owl:equivalentClass`, which would add a forbidden right-hand existential in reverse.
 
@@ -176,7 +176,7 @@ Choose OWL 2 RL for pharmacology knowledge graphs, entity resolution with `owl:s
 <details>
 <summary>Reveal answer</summary>
 
-Forward chaining materializes concrete triples in the ABox. Materializing a right-hand existential forces the engine to mint a fresh blank node, and cyclic rules would mint new blank nodes forever instead of terminating in a finite $\text{PTIME}$ Datalog fixpoint.
+Forward chaining materializes concrete triples in the ABox. Even though a finite model can exist when existing individuals already satisfy the restrictions, naïve forward chaining over right-hand existentials can generate unbounded fresh witnesses, preventing a general termination guarantee in a finite $\text{PTIME}$ Datalog fixpoint.
 
 </details>
 
