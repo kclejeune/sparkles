@@ -4,7 +4,7 @@ description: A practical, first-principles guide to RDF graphs, provenance, SPAR
 
 # The Semantic Web book
 
-A Semantic Web stack merges facts across independent sources under global identifiers, tracks statement provenance, derives implied classifications with auditable proofs, enforces structural contracts, and aligns external vocabularies on one graph model. Standard W3C layers store these rules beside the data. No prior Semantic Web background is required. The guides build every layer from first principles on one shared dataset.
+A Semantic Web stack merges facts across independent sources under global identifiers, tracks statement provenance, derives implied classifications with auditable proofs, enforces structural contracts, and aligns external vocabularies on one graph model. These layers store rules beside the data. No prior background is required. The guides build every layer from first principles on one dataset.
 
 ## End-to-end example
 
@@ -14,23 +14,25 @@ In `bio-kb.trig`, the default graph links imatinib through BCR-ABL1 to the STAT5
 
 - [Graphs, IRIs, and triples](rdf-graphs.md) stores drugs, targets, and pathways under global IRIs and isolates `bio:literature-feed` in a named graph.
 - [RDF 1.2, provenance, and time](statements-and-provenance.md) attaches PubMed citations, confidence scores, revision chains, and valid-time bounds to indication and approval edges while keeping retired claims unasserted.
-- [Querying and updating with SPARQL](sparql.md) traces `bio:affects+` paths, queries named graphs and annotations, surfaces missing registry links, and normalizes edges atomically.
+- [Querying and updating with SPARQL](sparql.md) traces `bio:affects+` paths, queries named graphs and annotations, surfaces missing registry links, and shows atomic alias normalization in a separate mutation example.
 - [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) and [Logic foundations](logic-foundations.md) define pathway hierarchies, transitive targeting, safety-signal chains, and `bio:OncologyCandidate` rules grounded in open-world model theory and complexity bounds.
-- [Inference, profiles, and proofs](reasoning-and-proofs.md) closes both selected graphs under OWL 2 RL when reasoning is enabled, classifying imatinib, pimozide, and asciminib as `bio:OncologyCandidate`, tracing asciminib's six-rule proof, and flagging disjoint `bio:NonOncologyAgent` conflicts.
+- [Inference, profiles, and proofs](reasoning-and-proofs.md) closes both original `bio-kb.trig` graphs combined with the pharmacology ontology under OWL 2 RL when reasoning is enabled, classifying imatinib, pimozide, and asciminib as `bio:OncologyCandidate`, tracing asciminib's six-rule proof, and flagging disjoint `bio:NonOncologyAgent` conflicts.
 - [Validation with SHACL and ShEx](validation-and-shapes.md) catches asciminib's missing `bio:registryRef` and checks `bio:clinicalTrial` links on inferred candidates when reasoning is enabled over the selected graphs.
-- [Ontology alignment](ontology-alignment.md) aligns pharmacology with pharmacovigilance and clinical vocabularies via Basic Formal Ontology, SKOS, SSSOM, and locality modules so reaction processes and safety reports cannot clash silently.
+- [Ontology alignment](ontology-alignment.md) aligns pharmacology, pharmacovigilance, and clinical vocabularies with Basic Formal Ontology (BFO), SKOS, SSSOM, and locality modules. Classifying the combined ontologies and bridge axioms detects an erroneous equivalence between reaction processes and safety reports under BFO disjointness.
 
 ## Applied architectures
 
-Five worked architectures in [Applied use cases](use-cases/README.md) apply the full stack to production workloads.
+[Applied use cases](use-cases/README.md) applies the full stack to five production workloads.
 
 - [Biomedical ontologies](use-cases/biomedical-ontology.md) classifies anatomy and disease axioms with OWL 2 EL and DL, runs Manchester DL queries, isolates unsatisfiability justifications, and enforces SHACL gates on ROBOT-compatible releases.
-- [Cited agent memory](use-cases/agent-memory.md) and [Document QA and GraphRAG](use-cases/document-qa-graphrag.md) store span-cited RDF 1.2 PROV-O claims in per-source and audience-scoped graphs with revision chains, BM25 and vector retrieval, and Leiden community reports.
-- [Geospatial networks](use-cases/geospatial-network.md) and [Software operations](use-cases/software-operations.md) chain GeoSPARQL proximity lookups into weighted RDF 1.2 routing and trace vulnerability blast radius across service dependencies and package aliases on patch branches.
+- [Cited agent memory](use-cases/agent-memory.md) stores PROV-O claims in per-source graphs with revision chains, review inboxes, and cited recall.
+- [Document QA and GraphRAG](use-cases/document-qa-graphrag.md) pairs span-verified claims in audience-scoped graphs with BM25, vector retrieval, and Leiden reports.
+- [Geospatial networks](use-cases/geospatial-network.md) chains GeoSPARQL proximity lookups into weighted RDF 1.2 shortest-path routing.
+- [Software operations](use-cases/software-operations.md) traces vulnerability blast radius across service dependencies and package aliases on staged patch branches.
 
 ## Reading order
 
-The guides below proceed bottom-up from atomic triples to applied architectures. Readers familiar with RDF and SPARQL can start at [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md), [Logic foundations](logic-foundations.md), [Validation with SHACL and ShEx](validation-and-shapes.md), or [Applied use cases](use-cases/README.md).
+The guides proceed bottom-up from triples to applied architectures. Readers familiar with RDF and SPARQL can start at [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md), [Logic foundations](logic-foundations.md), [Validation with SHACL and ShEx](validation-and-shapes.md), or [Applied use cases](use-cases/README.md).
 
 | Guide | Topics |
 |---|---|
@@ -48,7 +50,7 @@ The guides below proceed bottom-up from atomic triples to applied architectures.
 
 ### Layer data flow
 
-Every layer operates on the same graph model. When reasoning is enabled and the relevant graphs are selected, inferred facts feed into queries and entailed-graph validation.
+Every layer shares the same graph model. When reasoning is enabled over selected graphs, inferred facts feed queries and entailed-graph validation.
 
 ```mermaid
 flowchart TD
@@ -61,9 +63,9 @@ flowchart TD
 
 ### Familiar equivalents
 
-Each W3C standard extends a familiar database or schema tool for connected data.
+Each layer has a familiar database or schema counterpart.
 
-| Standard | Familiar equivalent | What it adds |
+| Layer | Familiar equivalent | What it adds |
 |---|---|---|
 | RDF triples and IRIs | Database rows with global keys | Merges independent datasets without fixed tables, local key collisions, or schema migrations. |
 | Named graphs and provenance | Source partitions and audit tables | Stores feed boundaries, sources, and effective dates directly in the graph for querying. |
