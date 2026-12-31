@@ -25,7 +25,7 @@ exception, such as memory caps for full DBpedia, separate hosts, or model evalua
 - **Isolation:** each engine runs alone in a 12 GiB systemd scope without swap. The client uses CPU 11 (last performance core) while servers run unpinned.
 - **Storage:** `fstrim` runs before each timed batch. Older legacy runs relied on weekly trim.
 - **Page cache:** warm OS page cache except cold runs, which restart the server and evict engine files via `posix_fadvise`.
-- **Query latency:** Hyperfine 1.20 times SPARQL HTTP POSTs (TSV, mean ± σ ms, 10 runs after 2 warm-ups, ~3.5 ms `curl` overhead).
+- **Query latency:** Hyperfine 1.20 times SPARQL HTTP POSTs (TSV, $\text{mean} \pm \sigma$ ms, 10 runs after 2 warm-ups, ~3.5 ms `curl` overhead).
 - **Serialization:** SELECT timers request TSV. Fluree returns unquoted TSV while typed checks use JSON, so Fluree latencies are native endpoint times rather than format-matched ratios.
 - **Update latency:** untimed `DELETE DATA` precedes single-triple `INSERT DATA` into a named graph, with ASK verifying state before and after.
 - **Throughput and memory:** sixteen unpinned `curl` clients send 160 `star-join` requests. Peak RSS during the run and RSS 2 s later are recorded.
@@ -70,7 +70,7 @@ Reports keep verified failures visible as engine results instead of omitting the
 
 - English DBpedia (1.24B lines, 28.7 GiB index under a 14 GiB cap) is the only dataset
   exceeding RAM.
-- QLever targets 10⁹ to 10¹¹ triples where FSST and IRI encoding dominate; Sparkles' FSST
+- QLever targets $10^9$ to $10^{11}$ triples where FSST and IRI encoding dominate; Sparkles' FSST
   runs stop at DBpedia 50M.
 - Cursor sorts, groupings, DISTINCT, and joins spill when enabled; eager state above its
   budget fails.

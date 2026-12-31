@@ -6,7 +6,7 @@ description: Internals of Sparkles rule reasoning, OWL 2 EL/Horn/DL classificati
 
 Sparkles splits inference and closed-world validation across four specialized crates:
 `sparkles-reasoner` (parallel semi-naive rule evaluation, demand derivation, RDFS on read,
-and OWL 2 QL rewriting), `sparkles-owl` (consequence-based OWL 2 EL, Horn-SHIQ, and bounded
+and OWL 2 QL rewriting), `sparkles-owl` (consequence-based OWL 2 EL, Horn-$\mathcal{SHIQ}$, and bounded
 DL classification), and `sparkles-shacl` / `sparkles-shex` (compiled shape evaluators and
 write-time guards). Asserted graphs are never mutated; derived facts live in a separate
 virtual graph or compute on demand. For everyday CLI workflows, see
@@ -144,7 +144,7 @@ waiting for the writer, and before opening the source.
 ## Tiered OWL 2 EL, Horn, and DL classification
 
 `sparkles-owl` classifies ontologies using consequence-based saturation for OWL 2 EL and
-Horn-SHIQ, coupled with bounded Horn approximation and SROIQ(D) module tableau checks for
+Horn-$\mathcal{SHIQ}$, coupled with bounded Horn approximation and $\mathcal{SROIQ}(\mathcal{D})$ module tableau checks for
 disjunctive OWL 2 DL ontologies.
 
 ```mermaid

@@ -28,7 +28,7 @@ cover queries each engine completes.
 
 ## Synthetic suite
 
-Times use the [reference setup](../reference/README.md#setup) (mean ± σ in ms, including
+Times use the [reference setup](../reference/README.md#setup) ($\text{mean} \pm \sigma$ in ms, including
 ~3.5 ms `curl` overhead, Fluree plain TSV not format-matched). Bold marks the lowest mean.
 Recovered Jena `knows-reach` cells use a 256 MiB JVM stack instead of Fuseki's default
 (which throws `StackOverflowError`), and Fluree's 10.5M `count-all` uses an isolated

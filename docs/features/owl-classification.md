@@ -15,7 +15,7 @@ Sparkles selects the lowest consequence-based tier required by the ontology's ax
 | Tier | OWL 2 constructs | Budget fallback |
 |---|---|---|
 | Tier E (OWL 2 EL) | Intersections, existentials, property chains, transitivity, reflexivity, self restrictions, EL datatypes, keys, individuals. | Always active; selectable alone with EL-only mode. |
-| Tier H (Horn-SHIQ) | Inverses, universals, positive cardinality-1 maxima, simple-role minima, property characteristics, OWL 2 DL datatypes. | Bounded memory; falls back to EL (`horn_over_budget`). |
+| Tier H (Horn-$\mathcal{SHIQ}$) | Inverses, universals, positive cardinality-1 maxima, simple-role minima, property characteristics, OWL 2 DL datatypes. | Bounded memory; falls back to EL (`horn_over_budget`). |
 | Tier D (Disjunctive DL) | Unions, complements, left-hand universals, data restrictions, bounded counting, rooted individuals. | Bounded work and width; falls back to Horn (`dl_over_budget`). |
 
 On an idle Intel Core i5-13500 workstation, Sparkles classifies ChEBI lite (238,150 classes) in 393 ms at 8 threads versus 2,591 ms for ELK 0.6.0. It finishes 580 common strict ORE 2015 DL ontologies at 4 threads in 184.26 s versus 904.27 s for Konclude 0.7.0-1138 ([OWL 2 EL](../benchmarks/owl-el.md), [OWL 2 DL](../benchmarks/owl-dl.md)).

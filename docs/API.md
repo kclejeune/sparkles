@@ -1267,7 +1267,7 @@ on it.
 | Setting | Default | Trigger |
 |---|---|---|
 | `minDeltaQuads` | 10,000 | The relative and idle triggers need a delta at least this large. |
-| `deltaRatio` | 0.05 | The relative trigger adapts up to `minDeltaQuads + deltaRatio × base quads`. |
+| `deltaRatio` | 0.05 | The relative trigger adapts up to $\texttt{minDeltaQuads} + \texttt{deltaRatio} \times \text{base quads}$. |
 | `maxDeltaQuads` | 1,000,000 | The delta reaches this size, whatever the base. |
 | `maxDeltaMb` | 512 | The delta and its new terms take about this many MiB of memory. |
 | `maxWalMb` | 1024 | The write-ahead log of the current generation passes this many MiB. |
@@ -1641,7 +1641,7 @@ A report is never returned partially.
 
 The counts come from one ordered pass over the PSO index and one over the POS index per
 predicate, so a report costs about two sequential reads of the selected triples. When the
-selection is a set of graphs that hold at most 2^20 quads and at most an eighth of the
+selection is a set of graphs that hold at most $2^{20}$ quads and at most an eighth of the
 store, such as a small named graph, their quads are read once from the GSPO index and
 sorted in memory instead, so the report does not read the rest of the store.
 
@@ -3809,7 +3809,7 @@ response `text/plain`, so that a browser shows it.
 Graph Store writes and uploads read the same syntaxes, and Jena's N3 media types
 (`text/rdf+n3`, `text/n3`, `application/n3`) as Turtle. RDF Thrift and RDF Protobuf bodies
 may use prefix names, values (`valInteger`, `valDecimal`, `valDouble`) and triple terms,
-as Jena writes them. A `valDecimal` whose scale is outside ±1000 is refused, since its plain
+as Jena writes them. A `valDecimal` whose scale is outside $\pm 1000$ is refused, since its plain
 form would have a digit for each unit of the scale. An upload takes them by the file name extensions `.rt`, `.trdf`,
 `.rpb`, `.pbrdf`, `.rj` and `.trix`, compressed or not (`data.trix.gz`).
 
@@ -10139,7 +10139,7 @@ are backed up too, each through its temporary copy on disk.
   characters. A name that is taken gets `-2`, `-3`, …
 * **Retention** considers only the policy's own backups in its repository, per dataset
   id, newest `completed` first. The first `minCount` are always kept. Each of the others
-  is deleted if its position is ≥ `maxCount` or it completed more than `expireAfter` ago.
+  is deleted if its position is $\ge$ `maxCount` or it completed more than `expireAfter` ago.
   A backup that a restore or verification is using at that moment is kept until the next
   run. Deleting a backup removes its manifest, and GC removes the blobs. With
   `gcAfterRetention`, a run whose retention deleted something starts a `backup-gc` task,
@@ -10883,8 +10883,8 @@ exactly.
   `gen-NNNN/vectors/<name>.spkv` and maps it from there, also after a restart. A file
   that is damaged, or was built for another configuration or generation, is built again.
   Changing only `efSearch`, `exactThreshold` or `model` keeps the build.
-* **Memory.** Packed vectors take `4·dim + 28` bytes per row. The graph takes about `(2M
-  + 1)·4 + 4` bytes per vector, 136 bytes with the default M, because it does not copy
+* **Memory:** Packed vectors take $4 \cdot \text{dim} + 28$ bytes per row. The graph takes about
+  $(2M + 1) \cdot 4 + 4$ bytes per vector, 136 bytes with the default $M$, because it does not copy
   the vectors. Both count against `--vector-memory-mb`, mapped or not. A build that
   would pass the budget leaves the index `over-budget`, and searches then scan exactly
   within the same budget. Vectors inserted into the graph since the base stay in memory
@@ -11144,7 +11144,7 @@ embedded as it was without chunking. `size` may be at most 1,000,000 characters,
 the affected texts again, since their inputs change.
 
 **Rate limits.** After each batch, the worker waits `60 / requestsPerMinute` seconds
-before the next one, and `60 × tokens / tokensPerMinute` seconds, where `tokens` is
+before the next one, and $60 \times \texttt{tokens} / \texttt{tokensPerMinute}$ seconds, where `tokens` is
 the batch's characters divided by four. The longer wait applies. Searches with text are
 not limited.
 
@@ -11393,7 +11393,7 @@ described under "Edges from a pattern" below.
   enumerating longer paths.
   Weights are added with about twice the precision of a double, so two paths whose
   weights have equal sums tie whatever order the weights come in, as long as the weights
-  lie within a factor of 2^28 of each other. With weights further apart, the sums are
+  lie within a factor of $2^{28}$ of each other. With weights further apart, the sums are
   added from the source and can round, so an equally cheap path can be missed. Lengths
   still count edges.
 * **Graphs and access.** The search reads the active graph, as a triple pattern would.
@@ -11504,9 +11504,9 @@ once for each named graph, and `algo:limit` applies to the rows of each graph, n
 all of them together.
 
 An integer parameter such as `seed` or `maxIterations` keeps its exact value when it is
-written as an integer, also above 2^53. A decimal or double value is accepted for an
-integer parameter only when it is whole and at most 2^53, where it is exact, and is
-refused otherwise. An integer written as an integer ranges from 0 to 2^63 - 1, and a
+written as an integer, also above $2^{53}$. A decimal or double value is accepted for an
+integer parameter only when it is whole and at most $2^{53}$, where it is exact, and is
+refused otherwise. An integer written as an integer ranges from $0$ to $2^{63} - 1$, and a
 larger one is refused with a message that names that range. `maxIterations` and
 `maxLevels` are held in 32 bits, so a value above 4294967295 is refused and not
 reduced.
@@ -11580,7 +11580,7 @@ as a dangling node. Other algorithms retain their own weight domains.
 ### Results
 
 * **Doubles.** A score is an `xsd:double` whose lowest four mantissa bits are zero, a
-  relative difference below 2^-48 from the computed value. This keeps every score
+  relative difference below $2^{-48}$ from the computed value. This keeps every score
   inline in the index, so a run over millions of nodes adds nothing to the vocabulary.
 * **Limits.** `algo:limit N` keeps the N rows with the highest value of the algorithm's
   main measure before the rows are joined with the rest of the group. Ties go to the node
@@ -12125,8 +12125,8 @@ clones leave them out, and they are deleted with their generation or by
 point of the index. A configuration that a request, `serve --geo NAME` or `sparkles index
 geo build` creates has it on unless it says `"wgs84": false`. A dataset's existing
 `geo.json` and a file of `serve --geo NAME=FILE` that leave the member out keep it off. A subject with several of either gives every combination, as in
-Jena. Values are numbers of any XSD numeric type, or strings that hold one, within ±90°
-and ±180°. Other pairs are not points. A point lives while both of its quads do. The
+Jena. Values are numbers of any XSD numeric type, or strings that hold one, within $\pm 90^\circ$
+and $\pm 180^\circ$. Other pairs are not points. A point lives while both of its quads do. The
 `spatial:` functions find such a subject as a feature without a feature link, and the map
 view reports it. `geof:` FILTERs do not see the pairs, because there is no geometry
 literal, so they are not pushed down for them either.
@@ -12248,15 +12248,15 @@ datatype or CRS may be an IRI, an `xsd:anyURI` literal or a plain string.
 
 | Function | Result |
 |---|---|
-| `convertLatLon(lat, lon)` | EPSG:4326 `POINT(lat lon)`. The arguments are numbers or numeric strings, with the latitude within ±90 and the longitude within ±180. |
+| `convertLatLon(lat, lon)` | EPSG:4326 `POINT(lat lon)`. The arguments are numbers or numeric strings, with the latitude within $\pm 90$ and the longitude within $\pm 180$. |
 | `convertLatLonBox(latMin, lonMin, latMax, lonMax)` | EPSG:4326 `POLYGON` |
 | `equals(g1, g2)` | `geof:sfEquals` |
 | `nearby(g1, g2, radius, unit)`, `withinCircle` | `xsd:boolean`: distance `<` radius |
 | `distance(g1, g2, unit)` | `geof:distance` |
 | `greatCircle(lat1, lon1, lat2, lon2, unit)` | `xsd:double` in a length unit, under the dataset's distance model. The model is geodesic by default, and `haversine` gives Jena's numbers. |
 | `greatCircleGeom(g1, g2, unit)` | The same, between the closest points. Projected geometries are measured on WGS 84. |
-| `angle(x1, y1, x2, y2)`, `angleDeg` | Direction clockwise from the y axis, in radians in [0, 2π) or in degrees. Degrees are rounded to 6 decimals, as in Jena. Jena's implementation is a quarter turn off south-east and north-west of the first point. Sparkles follows the documented meaning. |
-| `azimuth(lat1, lon1, lat2, lon2)`, `azimuthDeg` | Initial great-circle bearing clockwise from north, in radians in [0, 2π) or in degrees. |
+| `angle(x1, y1, x2, y2)`, `angleDeg` | Clockwise direction from the $y$ axis, in $[0, 2\pi)$ radians or degrees (rounded to 6 decimals, as in Jena). Sparkles follows the documented meaning; Jena is a quarter turn off south-east and north-west. |
+| `azimuth(lat1, lon1, lat2, lon2)`, `azimuthDeg` | Initial great-circle bearing clockwise from north, in radians in $[0, 2\pi)$ or in degrees. |
 | `transform(g, datatype, crs)`, `transformDatatype(g, datatype)`, `transformSRS(g, crs)` | `g` in another datatype (`geo:wktLiteral`, `geo:geoJSONLiteral`, `geo:gmlLiteral`, `geo:kmlLiteral`), another CRS, or both. |
 
 **UTM.** The 120 UTM zones on WGS 84 are built-in CRSs. They run from
@@ -12487,8 +12487,8 @@ geometries and geometry literals in the same way, and never matches asserted tri
 `sparkles graph reason run --store DB --profile rdfs --vocab geosparql`, or from `POST /api/v1/datasets/{ds}/reasoning`
 with `"vocabularies": ["geosparql"]`. It adds the GeoSPARQL 1.1 and Simple Features class
 and property axioms to the profile's rules. These include
-`sf:Polygon ⊑ sf:Surface ⊑ sf:Geometry ⊑ geo:Geometry`,
-`geo:asWKT ⊑ geo:hasSerialization`, `geo:hasDefaultGeometry ⊑ geo:hasGeometry`, and the
+$\texttt{sf:Polygon} \sqsubseteq \texttt{sf:Surface} \sqsubseteq \texttt{sf:Geometry} \sqsubseteq \texttt{geo:Geometry}$,
+$\texttt{geo:asWKT} \sqsubseteq \texttt{geo:hasSerialization}$, $\texttt{geo:hasDefaultGeometry} \sqsubseteq \texttt{geo:hasGeometry}$, and the
 domains and ranges of the feature, geometry and topological properties. The axioms were
 written for Sparkles from the standard, and no OGC file is shipped. The axioms, and what
 the rules derive from them, go to `urn:x-sparkles:inferred`, never to the data's graphs.
@@ -12503,8 +12503,7 @@ The vocabulary also types geometries from their serializations. A geometry whose
 declares a polygon gets `rdf:type sf:Polygon`, and so on for the other Simple Features
 types. A GML literal also gives the GML type of its root element, such as `gml:Polygon`.
 The GML classes come with their hierarchy, which follows the substitution groups of the
-GML 3.2 schemas (`gml:Polygon ⊑ gml:AbstractSurface ⊑ gml:AbstractGeometricPrimitive ⊑
-gml:AbstractGeometry ⊑ geo:Geometry`). The type is read from the WKT keyword, the GeoJSON
+GML 3.2 schemas ($\texttt{gml:Polygon} \sqsubseteq \texttt{gml:AbstractSurface} \sqsubseteq \texttt{gml:AbstractGeometricPrimitive} \sqsubseteq \texttt{gml:AbstractGeometry} \sqsubseteq \texttt{geo:Geometry}$). The type is read from the WKT keyword, the GeoJSON
 `type` member or the XML root element, without checking the coordinates, and an empty
 WKT literal declares no type. These rules use the Sparkles rule builtins
 `geoSfType(?literal, ?type)` and `geoGmlType(?literal, ?type)`, which `--rules` files
@@ -14067,7 +14066,7 @@ the shapes graph in the request body, with Fuseki's semantics:
   incompatible combinations return `400`. The usual SHACL authorization, result budgets,
   historical reads and cancellation apply.
 * **`reasoning=true|false`.** When the dataset has materialized inferences, validation
-  runs over data ∪ `urn:x-sparkles:inferred` unless `reasoning=false`. With `false`, the
+  runs over $\text{data} \cup \texttt{urn:x-sparkles:inferred}$ unless `reasoning=false`. With `false`, the
   inferred graph is also left out of `graph=union`.
 * **`timeout=<seconds>`.** Works as for queries, with the server default otherwise. A
   timeout returns `408`.

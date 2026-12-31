@@ -88,7 +88,7 @@ Export any grant-filtered CSR projection pinned to a commit as Apache Arrow tabl
 ## Tradeoffs and limits
 
 - **Open predicate scans:** calling `path:search` without restricting predicates scans every triple; specify predicates whenever possible.
-- **Weight bounds:** path weights lose exact tie precision above a 2^28 ratio, and weighted betweenness requires finite positive weights; unbounded multi-target paths and cycle-closing Yen spurs run one-sided.
+- **Weight bounds:** path weights lose exact tie precision above a $2^{28}$ ratio, and weighted betweenness requires finite positive weights; unbounded multi-target paths and cycle-closing Yen spurs run one-sided.
 - **Language and protocol scope:** openCypher queries cannot call graph algorithms, Sparkles omits standalone Datalog queries, and Node.js and JVM bindings omit Arrow projection export.
 
 ## Reference

@@ -17,7 +17,7 @@ completing `q5a` within 600 s and finishes `q4` in 10.8 s (2.8× faster than the
 
 ## SP²Bench on Forge
 
-Times are mean ± σ in ms under the [reference setup](../reference/README.md#setup), where
+Times are $\text{mean} \pm \sigma$ in ms under the [reference setup](../reference/README.md#setup), where
 Fluree's plain TSV SELECT responses are not format-matched against standard SPARQL TSV and
 ASK requests use JSON. Sparkles cells come from the quiet-`forge` `27b2cd3` refresh with
 all 17 answers verified ([record.json](runs/2026-12-28-forge-27b2cd3-q2-verified/record.json)

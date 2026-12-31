@@ -33,7 +33,7 @@ Sparkles preserves these Jena behaviors from the audit baseline:
 * **Data model.** IRIs, blank nodes, literals with a language tag or datatype, RDF 1.2
   triple terms and base direction, triples and quads, and datasets with a default graph,
   named graphs and the union default graph option.
-* **XSD value space.** The numeric tower (integer ⊂ decimal ⊂ float ⊂ double, plus the
+* **XSD value space.** The numeric tower ($\text{integer} \subset \text{decimal} \subset \text{float} \subset \text{double}$, plus the
   derived integer types), dateTime, date, time, durations, booleans and strings. ORDER BY
   orders values as `ValueSpace` does.
 * **RIOT.** Sparkles reads and writes Turtle, N-Triples, N-Quads, TriG, RDF/XML and

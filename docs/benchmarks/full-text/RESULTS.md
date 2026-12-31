@@ -13,7 +13,7 @@ On build `eeff6c3`, Sparkles leads Fuseki across all seven queries at 1.05M and 
 
 ## Full-text search
 
-HTTP TSV means ± σ in ms under the [reference setup](../reference/README.md#setup)
+HTTP TSV means ${}\pm \sigma$ in ms under the [reference setup](../reference/README.md#setup)
 (see [Run environment](#run-environment)).
 Sparkles and Fuseki index three predicates while QLever indexes all literals and returns
 unhighlighted text for `highlight`. `common-top10` and `highlight` verify counts only.

@@ -823,7 +823,7 @@ files under 20 ms. Table lists files above 40 ms on 1 thread plus two assertion-
 
 ### Link products in runs
 
-Single-run Atlas scaling on `ore_ont_8737` (2,544,786 `C ⊑ ∃r.D` axioms over a transitive
+Single-run Atlas scaling on `ore_ont_8737` (2,544,786 $C \sqsubseteq \exists r.D$ axioms over a transitive
 symmetric role, 13 GiB limit). Konclude took 9.49–9.73 s (plus 13.7–14.2 s parse) at
 6.7 GiB RSS across 1, 4 and 12 workers:
 

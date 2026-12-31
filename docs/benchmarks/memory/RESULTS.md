@@ -309,7 +309,7 @@ Namespace streaming/eager ratios for parallel block-morsel filters (7-round medi
 | STRSTARTS on names, 49,837 rows | **0.94** | **0.90** |
 | LANGMATCHES on titles, 500,000 rows | **0.95** | **0.88** |
 
-Sparkles and its bindings use **mimalloc** (`--idle-release-ms` 1 s) for higher throughput at roughly 10–30% higher resident memory (a laptop 10.5M check measured 190 vs 144 q/s and 920 vs 838 MiB RSS against glibc, and [Node.js bindings](../../specs/P05-node-bindings.md#outcome) covers binding memory). Routing ≤8-byte-aligned buffers through mimalloc's plain entry points (`crates/sparkles-alloc`) avoids power-of-two size-class rounding on 256 KiB decoded block columns (Forge medians via `scripts/x08-gates/a1.sh`, where `--cache-mb 32` is mostly the separate result cache).
+Sparkles and its bindings use **mimalloc** (`--idle-release-ms` 1 s) for higher throughput at roughly 10–30% higher resident memory (a laptop 10.5M check measured 190 vs 144 q/s and 920 vs 838 MiB RSS against glibc, and [Node.js bindings](../../specs/P05-node-bindings.md#outcome) covers binding memory). Routing $\le 8$-byte-aligned buffers through mimalloc's plain entry points (`crates/sparkles-alloc`) avoids power-of-two size-class rounding on 256 KiB decoded block columns (Forge medians via `scripts/x08-gates/a1.sh`, where `--cache-mb 32` is mostly the separate result cache).
 
 | `--cache-mb` | Datasets | Cache bytes | `RssAnon`, plain entry | VmRSS, plain entry |
 |--:|--:|--:|--:|--:|

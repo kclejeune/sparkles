@@ -67,7 +67,7 @@ format defaults.
 | `crates/sparkles-reasoner` | RDFS, OWL 2 RL and Jena rules via semi-naive forward chaining and demand derivation | jena-core `reasoner` |
 | `crates/sparkles-shacl`, `crates/sparkles-shaclc`, `crates/sparkles-shex` | SHACL, SHACLC and ShEx validation over store snapshots | jena-shacl, jena-shex |
 | `crates/sparkles-ontology` | OWL 2 structural axiom model, vocabulary, validation, functional-style reader and RDF forward writer | jena-ontapi |
-| `crates/sparkles-owl` | OWL 2 RDF graph reverse mapping, EL/QL/RL/DL profile checks and concurrent EL, Horn-SHIQ and bounded DL classification | jena-ontapi |
+| `crates/sparkles-owl` | OWL 2 RDF graph reverse mapping, EL/QL/RL/DL profile checks and concurrent EL, Horn-$\mathcal{SHIQ}$ and bounded DL classification | jena-ontapi |
 | `crates/sparkles-backup` | Incremental, deduplicated backup repositories on filesystem or S3 (with optional encryption) | Fuseki `/$/backup` |
 | `crates/sparkles-graphql` | GraphQL-to-SPARQL compiler and generated mutations | — |
 | `crates/sparkles-cypher` | Read-only openCypher parser, compiler to SPARQL algebra and result shaper | — |

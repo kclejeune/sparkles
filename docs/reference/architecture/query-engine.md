@@ -41,7 +41,7 @@ two block decodes) and estimates join and filter cardinalities from the followin
   0.02 to 0.08 ms cached sampling cost.
 - **Subject characteristic sets and remainders (`characteristic_sets`, `set_remainders`):**
   bulk load and compaction collect the top 32,768 subject predicate/class signatures
-  (admitting up to 2^20 candidates or three-quarters of the collector budget) and fold
+  (admitting up to $2^{20}$ candidates or three-quarters of the collector budget) and fold
   remaining subjects into one remainder record assuming predicate independence. On WatDiv
   1.1M, C3 drops from 1.48 ms to 0.65 ms and C2 from 0.21 ms to 0.03 ms; on WatDiv
   scale-100, remainder accounting trims S3 estimation error within 2x and S5 from 1,041x to
@@ -106,7 +106,7 @@ estimation applies QLever's 0.7 factor.
   - `probed_optional` probes distinct left keys into a sorted right pattern in eager mode
     (BSBM Explore `q7`/`q8`: 5.2 / 5.8 ms to 3.8 ms).
   - `keyed_left_join` matches disjoint-variable `OPTIONAL` with `FILTER(?a = ?b)` via
-    equality keys in 64K-pair chunks (SP²Bench `q6` at 10M triples: 1.58 x 10^12 product
+    equality keys in 64K-pair chunks (SP²Bench `q6` at 10M triples: $1.58 \times 10^{12}$ product
     rows narrowed to 7.4M pairs).
   - `keyed_join` links FILTER-equality groups and alternates inputs from 64 rows on large
     `ASK`; eager `ASK` over pure `UNION` orders branches by work-to-first-answer.
@@ -122,7 +122,7 @@ estimation applies QLever's 0.7 factor.
     end, storing visited `(node, instruction)` state per start so short cursor pulls stop
     mid-step. Simple `p*` and `p+` batch large BFS frontiers into one merged index pass,
     and fused reachability counts promote visited hash sets to a 1-bit-per-term
-    base-vocabulary bitmap (up to 2^31 terms) without increasing peak memory.
+    base-vocabulary bitmap (up to $2^{31}$ terms) without increasing peak memory.
 
 ## Scan, filter, aggregate, and wire fast paths
 
@@ -159,13 +159,13 @@ estimation applies QLever's 0.7 factor.
     `CountJoinFromRuns` count directly from index metadata or sorted key runs.
   - Incremental `GROUP BY` maintains running `COUNT`, `SUM` (inline exact 64-bit integer),
     `AVG`, `MIN`, `MAX`, and `SAMPLE` per ID key. Grouped `BIND` with `COUNT(*)` evaluates
-    once per distinct input ID (up to 16,384 values, <= 75% distinctness).
+    once per distinct input ID (up to 16,384 values, $\le 75\%$ distinctness).
   - `ORDER BY ... LIMIT k` uses a bounded top-k heap (`topk_heap`), first-key screening
     (`topk_first_key`), `BIND` key reuse (`bound_order_keys`), ordered-scan early stop
-    (`IndexTopK` when reading <= 50% of rows), and deferred `SUM`/`AVG` evaluation in
+    (`IndexTopK` when reading $\le 50\%$ of rows), and deferred `SUM`/`AVG` evaluation in
     1,024-row batches for only the kept `k` groups.
 - **Set-oriented `GRAPH`, `IN`, and federation:** eligible `GRAPH ?g` runs set-oriented
-  over quad indexes, and large constant `IN (...)` lists probe hashed ID sets in O(1).
+  over quad indexes, and large constant `IN (...)` lists probe hashed ID sets in $O(1)$.
   Federated `SERVICE` pushes bound outer rows as remote `VALUES` clauses and supports
   `loop:`, `bulk:`, and `cache:` enhancers.
 - **Pipelined wire rendering (`grow_input`, `rendered.rs`):** result writers pull up to 8
