@@ -246,6 +246,20 @@ class Packages(unittest.TestCase):
                 if path.name.endswith(f"-{platform}.jar"):
                     native_jar(path, [platform])
 
+    def test_npm_publish_resolves_relative_dist_tarballs(self):
+        self.npm()
+        self.collect("npm")
+        with (
+            contextlib.chdir(self.root),
+            patch.object(pub, "remote", return_value=None),
+            patch.object(pub.subprocess, "run") as run,
+        ):
+            pending = pub.missing("npm", Path("dist"), VERSION)
+            self.assertEqual(len(pending), len(pub.NPM))
+            pub.publish_npm(pending, VERSION)
+            for call, path in zip(run.call_args_list, pending, strict=True):
+                self.assertEqual(call.args[0][:3], ["npm", "publish", str(path.resolve())])
+
     def test_npm_backfill_preserves_latest_and_uses_provenance(self):
         for candidate, expected in (("0.1.0", ["latest", "release-0.1.0"]), ("0.1.0-rc.1", ["release-0.1.0-rc.1", "release-0.1.0-rc.1"])):
             with self.subTest(version=candidate):

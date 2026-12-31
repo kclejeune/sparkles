@@ -314,7 +314,8 @@ def publish_npm(pending, version):
             require(re.fullmatch(r"\d+\.\d+\.\d+", latest["version"]), "unexpected npm latest version")
             published.append("v" + latest["version"])
         tag = "latest" if "latest" in release_tags(version, "", published) else f"release-{version}"
-        plan.append((path, tag))
+        # npm can interpret dist/name.tgz as a GitHub owner/repository.
+        plan.append((str(path.resolve()), tag))
     for path, tag in plan:
         subprocess.run(
             ["npm", "publish", path, "--tag", tag, "--ignore-scripts", "--access", "public", "--provenance"],

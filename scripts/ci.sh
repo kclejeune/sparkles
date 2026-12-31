@@ -279,20 +279,22 @@ main() {
     done
     return 0
   }
-  # Bash can retire a completed job notification before wait -n observes it.
-  # Its recorded PID still retains the status for an explicit wait. The wait names the
-  # task PIDs, because the lease holder is a job too and ends only with this script.
+  # Once Bash has reported a completed task, wait -n can block on the live lease
+  # holder even with a list of task PIDs. Collect finished tasks by PID first.
   wait_recorded() {
-    done_pid=
-    set +e
-    wait -n -p done_pid "${!pids[@]}"
-    rc=$?
-    if [ -z "${done_pid:-}" ]; then
-      for done_pid in "${!pids[@]}"; do break; done
-      wait "$done_pid"
-      rc=$?
-    fi
-    set -e
+    rc=0
+    for done_pid in "${!pids[@]}"; do
+      if [ ${#pids[@]} -eq 1 ] || ! kill -0 "$done_pid" 2> /dev/null; then
+        wait "$done_pid" || rc=$?
+        return
+      fi
+    done
+    wait -n -p done_pid "${!pids[@]}" || rc=$?
+    [ -z "${done_pid:-}" ] || return 0
+    # A notification retired during the wait still leaves a status by PID.
+    for done_pid in "${!pids[@]}"; do break; done
+    rc=0
+    wait "$done_pid" || rc=$?
   }
 
   # reap: wait for one running task and record its result.

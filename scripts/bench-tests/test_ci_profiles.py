@@ -42,15 +42,17 @@ class CiProfiles(unittest.TestCase):
             (root / "scripts/ci-retain-junit.py").write_bytes((ROOT / "scripts/ci-retain-junit.py").read_bytes())
             source = (ROOT / "scripts/ci.sh").read_text()
             if notify_completed:
-                # Retire completed job notifications before wait -n. Explicit wait
-                # must still collect each recorded PID and preserve its status.
+                # Notify Bash of each completion with the lease holder still running.
+                # A DEBUG trap or an external sleep can clear the notified jobs
+                # before wait -n sees them, hiding the hang on Bash 5.2.
+                hook = "  wait_recorded() {\n"
+                self.assertIn(hook, source)
                 source = source.replace(
-                    "  set -m\n",
-                    "  set -m\n  set -T\n"
-                    "  trap 'if [[ $BASH_COMMAND == \"wait -n -p done_pid\"* ]]; then "
-                    "for ci_pid in \"${!pids[@]}\"; do "
-                    "while kill -0 \"$ci_pid\" 2>/dev/null; do sleep 0.001; done; done; "
-                    "jobs > /dev/null; fi' DEBUG\n",
+                    hook,
+                    hook + '    for ci_pid in "${!pids[@]}"; do\n'
+                    '      while kill -0 "$ci_pid" 2>/dev/null; do :; done\n'
+                    '    done\n'
+                    '    jobs > /dev/null\n',
                 )
             script.write_text(source)
             frontend = root / "bin/mise"

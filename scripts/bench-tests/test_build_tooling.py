@@ -2,6 +2,7 @@
 import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -391,18 +392,46 @@ class JvmBindingContracts(unittest.TestCase):
 
 
 class ExplicitTargetTasks(unittest.TestCase):
+    @staticmethod
+    def target_calls(script):
+        # Keep a quoted bash -ec body with its wrapper, but check any command
+        # after the closing quote independently.
+        if "--target-dir target" not in script:
+            return
+        separators = "\n;&|"
+        tokens = shlex.shlex(script + "\n", posix=True, punctuation_chars=separators)
+        tokens.whitespace = " \t"
+        tokens.whitespace_split = True
+        tokens.commenters = ""  # shlex otherwise consumes the newline after a comment.
+        words = []
+        for token in tokens:
+            if token.strip(separators):
+                words.append(token)
+                continue
+            if "--target-dir target" in " ".join(words):
+                yield words
+            words = []
+
+    def test_lease_does_not_cover_a_command_after_the_quoted_script(self):
+        script = (
+            "mbx sparkles-task -- bash -ec '\n  mbx test --target-dir target\n'\n"
+            "mbx build --target-dir target"
+        )
+        leased, bare = self.target_calls(script)
+        self.assertEqual(leased[:3], ["mbx", "sparkles-task", "--"])
+        self.assertEqual(bare, ["mbx", "build", "--target-dir", "target"])
+
     def test_every_explicit_root_target_cargo_call_holds_the_task_lease(self):
         tasks = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]
         calls = []
         for name, task in tasks.items():
             run = task.get("run", [])
-            for line in "\n".join(run if isinstance(run, list) else [run]).splitlines():
-                if "--target-dir target" in line and line.lstrip().startswith("mbx "):
-                    calls.append((name, line.strip()))
+            for script in run if isinstance(run, list) else [run]:
+                calls.extend((name, call) for call in self.target_calls(script))
         self.assertTrue(calls)
-        for name, line in calls:
+        for name, call in calls:
             with self.subTest(task=name):
-                self.assertTrue(line.startswith("mbx sparkles-task -- "), line)
+                self.assertEqual(call[:3], ["mbx", "sparkles-task", "--"], call)
 
 
 class ArtifactRetentionContracts(unittest.TestCase):
