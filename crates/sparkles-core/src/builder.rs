@@ -1432,7 +1432,27 @@ impl Builder {
             }
         }
         impl lines::LineSink for TrackedSink<'_, Lent<'_, '_>> {
-            fn record(&mut self, row: lines::Record<'_>) -> Result<()> {
+            fn records(&mut self, rows: &[lines::Record<'_>]) -> Result<()> {
+                // Probe object IRIs together before chasing the candidates'
+                // key bytes. Subjects and predicates have last-value caches.
+                if let [row] = rows {
+                    return self.encode(*row, None);
+                }
+                let mut probes = [None; lines::LOOKUP_WINDOW];
+                let probes = &mut probes[..rows.len()];
+                for (row, slot) in rows.iter().zip(probes.iter_mut()) {
+                    if let lines::Object::Iri(iri) = row.object {
+                        *slot = Some(self.inner.encoder.probe_iri(iri));
+                    }
+                }
+                for (&row, &probe) in rows.iter().zip(probes.iter()) {
+                    self.encode(row, probe)?;
+                }
+                Ok(())
+            }
+        }
+        impl TrackedSink<'_, Lent<'_, '_>> {
+            fn encode(&mut self, row: lines::Record<'_>, probe: Option<IriProbe>) -> Result<()> {
                 if row.graph == lines::Graph::Iri(crate::guard::RUNS_GRAPH)
                     && self.src.graph.is_none()
                     && !self.src.triples_only
@@ -1456,7 +1476,7 @@ impl Builder {
                 }
                 let encoder = &mut self.inner.encoder;
                 encoder
-                    .encode_record(row, graph, self.src.stored_nodes)
+                    .encode_record(row, graph, self.src.stored_nodes, probe)
                     .map_err(|e| {
                         encoder.b.record_failure(&e);
                         self.sink_err.lock().get_or_insert(e);
@@ -1642,14 +1662,7 @@ impl Builder {
         // of one batch per thread does not fill the filter of seen keys. Its keys are
         // not recorded as seen either, which loses little on a load of many batches.
         if self.memory.hot_key_bytes > 0 && id >= self.opts.threads.max(1) {
-            rank.par_iter_mut()
-                .enumerate()
-                .with_min_len(1 << 12)
-                .for_each(|(i, r)| {
-                    if let Some(h) = self.hot.classify(keys.key(i as u32)) {
-                        *r = h;
-                    }
-                });
+            self.hot.classify_batch(keys, rank);
             order.extend((0..key_count).filter(|&i| rank[i as usize] == NOT_HOT));
         } else {
             order.extend(0..key_count);
@@ -3234,6 +3247,12 @@ fn key_at<'k>(bytes: &'k [u8], starts: &[usize], id: u32) -> &'k [u8] {
 
 const IRI_CACHE: usize = 512;
 
+#[derive(Clone, Copy)]
+struct IriProbe {
+    hash: u64,
+    candidate: Option<u32>,
+}
+
 /// Per-chunk encoder: terms → ids, vocabulary terms → batch-local ids.
 pub struct Encoder<'b> {
     b: &'b Builder,
@@ -3451,9 +3470,32 @@ impl Encoder<'_> {
     }
 
     #[inline]
+    fn probe_iri(&self, iri: &str) -> IriProbe {
+        let hash = KeySet::hash_prefixed(b'<', iri.as_bytes());
+        let (cached, id) = self.iri_cache[hash as usize & (IRI_CACHE - 1)];
+        let candidate = if cached == hash && id != u32::MAX {
+            Some(id)
+        } else {
+            self.keys.table.iter_hash(hash).next().copied()
+        };
+        IriProbe { hash, candidate }
+    }
+
+    #[inline]
     fn iri_local(&mut self, iri: &str) -> u32 {
+        let hash = KeySet::hash_prefixed(b'<', iri.as_bytes());
+        self.intern_iri(
+            iri,
+            IriProbe {
+                hash,
+                candidate: None,
+            },
+        )
+    }
+
+    #[inline]
+    fn intern_iri(&mut self, iri: &str, IriProbe { hash, candidate }: IriProbe) -> u32 {
         let rest = iri.as_bytes();
-        let hash = KeySet::hash_prefixed(b'<', rest);
         let idx = (hash as usize) & (IRI_CACHE - 1);
         let (cached_hash, cached_id) = self.iri_cache[idx];
         if cached_id != u32::MAX
@@ -3462,7 +3504,16 @@ impl Encoder<'_> {
         {
             return cached_id;
         }
-        let id = self.keys.id_prefixed_hashed(hash, b'<', rest);
+        // A probe can collide, or an earlier row (or prepare) can flush
+        // and reuse its local id. Only exact matches in this batch count.
+        let id = if let Some(id) = candidate
+            && (id as usize) < self.keys.len()
+            && self.keys.eq_prefixed(id, b'<', rest)
+        {
+            id
+        } else {
+            self.keys.id_prefixed_hashed(hash, b'<', rest)
+        };
         self.iri_cache[idx] = (hash, id);
         id
     }
@@ -3549,6 +3600,7 @@ impl Encoder<'_> {
         row: lines::Record<'_>,
         graph: lines::Graph<'_>,
         stored: Option<crate::io::StoredNodes>,
+        probe: Option<IriProbe>,
     ) -> Result<()> {
         if let lines::Graph::Iri(g) = graph {
             self.check_graph(g)?;
@@ -3579,7 +3631,10 @@ impl Encoder<'_> {
         let p = self.iri_cached(row.predicate, 1);
         let o = match (row.object, inline) {
             (_, Some(id)) => id.0,
-            (lines::Object::Iri(iri), _) => self.iri(iri),
+            (lines::Object::Iri(iri), _) => match probe {
+                Some(probe) => Id::local(self.intern_iri(iri, probe) as u64).0,
+                None => self.iri(iri),
+            },
             (lines::Object::Blank(label), _) => self.resolve_bnode(label, stored)?,
             (lines::Object::Literal(l), _) => {
                 self.keybuf.clear();
@@ -5065,6 +5120,101 @@ _:b1 ex:p ex:a .
         assert_eq!(pstat.count, 5);
         assert_eq!(pstat.distinct_subjects, 3);
         assert_eq!(pstat.distinct_objects, 4);
+    }
+
+    #[test]
+    fn lookup_windows_preserve_batch_bytes_and_blank_node_order() {
+        use crate::io::ParseMode;
+        let mut data = String::new();
+        for i in 0..43 {
+            data += &format!("<urn:s{i}> <urn:p> <urn:o{}> .\n", i % 4);
+            if i % 5 == 0 {
+                data += &format!("_:s{i} <urn:q> _:o{i} _:g{i} .\n");
+            }
+        }
+        let build = |mode| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut opts = BuildOptions::new().with_threads(1);
+            opts.batch_quads = Some(7);
+            opts.hot_key_bytes = Some(0);
+            let b = Builder::new(dir.path(), opts).unwrap();
+            let mut src = Source::from_bytes(data.as_bytes().to_vec(), RdfFormat::NQuads, None);
+            src.lenient = true;
+            src.parse_mode = mode;
+            b.add_source(&src).unwrap();
+            assert_eq!(
+                b.next_bnode.load(Ordering::Relaxed),
+                b.opts.first_bnode + 27
+            );
+            let batches = b.batches.lock();
+            assert_eq!(
+                batches.iter().map(|x| x.quads).collect::<Vec<_>>(),
+                [7, 7, 7, 7, 7, 7, 7, 3]
+            );
+            batches
+                .iter()
+                .map(|x| {
+                    let read =
+                        |ext| std::fs::read(b.tmp.path().join(format!("b{}.{ext}", x.id))).unwrap();
+                    (read("voc"), read("q"))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(build(ParseMode::Auto), build(ParseMode::Buffered));
+    }
+
+    #[test]
+    fn lookup_window_reports_sink_failure_before_malformed_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = Builder::new(dir.path(), BuildOptions::new().with_threads(1)).unwrap();
+        b.cap_preview(1);
+        let mut src = Source::from_bytes(
+            b"_:a <urn:p> <urn:o> .\n_:b <urn:p> <urn:o> .\n_:c <urn:p> <urn:o> .\nbroken\n"
+                .to_vec(),
+            RdfFormat::NTriples,
+            None,
+        );
+        src.lenient = true;
+        let error = b.add_source(&src).unwrap_err().to_string();
+        assert!(error.contains("bulk preview exceeds 1 quads"), "{error}");
+        assert_eq!(b.next_bnode.load(Ordering::Relaxed), b.opts.first_bnode + 1);
+    }
+
+    #[test]
+    fn lenient_external_load_matches_buffered_index_and_statistics() {
+        use crate::io::ParseMode;
+        let mut data = String::new();
+        for i in 0..12_345 {
+            let s = i % 1901;
+            let o = (i * 7) % 2053;
+            data += &format!("<urn:s{s}> <urn:p{}> <urn:o{o}> <urn:g> .\n", i % 5);
+            if i % 31 == 0 {
+                data += &format!("<urn:s{s}> <urn:p\\u0030> \"雪\\n{i}\"@en .\n");
+            }
+        }
+        let build = |mode, hot| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut opts = BuildOptions::new().with_threads(1);
+            opts.batch_quads = Some(1536);
+            opts.sort_mem_quads = Some(3072);
+            opts.hot_key_bytes = Some(hot);
+            let b = Builder::new(dir.path(), opts).unwrap();
+            let mut src = Source::from_bytes(data.as_bytes().to_vec(), RdfFormat::NQuads, None);
+            src.lenient = true;
+            src.parse_mode = mode;
+            b.add_source(&src).unwrap();
+            let meta = b.finish_partitioned(uuid::Uuid::new_v4(), 1, true).unwrap();
+            let d = meta.directory.unwrap();
+            d.verify(dir.path(), true, || Ok(())).unwrap();
+            d.files()
+                .into_iter()
+                .map(|(_, f)| f.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            build(ParseMode::Auto, 1 << 20),
+            build(ParseMode::Buffered, 0)
+        );
     }
 
     #[test]

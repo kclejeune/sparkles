@@ -42,6 +42,51 @@ pub(super) struct Sample {
     degrees: Vec<(u64, AtomicU64, AtomicU64)>,
 }
 
+pub(super) fn sample_edges(
+    spo: &Columns,
+    rows: u64,
+    n: usize,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Vec<[u64; 3]>> {
+    let mut edges = Vec::with_capacity(n);
+    let mut buf = super::ColumnBuffer::default();
+    let mut start = 0;
+    let mut positions = (0..n).map(|i| position(i, rows, n)).peekable();
+    // Below one sample per segment, jump straight to the frame containing
+    // each midpoint. Dense samples share a single read per block column.
+    let width = spo.segs.seg_rows;
+    let sparse = spo.resident.is_none() && rows > n as u64 * width as u64;
+    for (b, meta) in spo.blocks.iter().enumerate() {
+        check()?;
+        let end = start + u64::from(meta.rows);
+        while let Some(&next) = positions.peek()
+            && next < end
+        {
+            let at = (next - start) as usize;
+            let segment = at / width;
+            let (from, to) = if sparse {
+                spo.segment_rows(b, segment)
+            } else {
+                (0, meta.rows as usize)
+            };
+            let mut column = |c| {
+                if sparse {
+                    spo.segment(b, c, segment, &mut buf)
+                } else {
+                    spo.column(b, c, &mut buf)
+                }
+            };
+            let (s, p, o) = (column(0)?, column(1)?, column(2)?);
+            while let Some(row) = positions.next_if(|&row| row < start + to as u64) {
+                let i = (row - start) as usize - from;
+                edges.push([s[i], p[i], o[i]]);
+            }
+        }
+        start = end;
+    }
+    Ok(edges)
+}
+
 impl Sample {
     pub(super) fn new(
         spo: &Columns,
@@ -57,24 +102,7 @@ impl Sample {
             }
             edges
         } else {
-            let mut edges = Vec::with_capacity(n);
-            let mut start = 0;
-            let mut buf = super::ColumnBuffer::default();
-            for (b, meta) in spo.blocks.iter().enumerate() {
-                check()?;
-                let end = start + u64::from(meta.rows);
-                if edges.len() < n && position(edges.len(), rows, n) < end {
-                    let s = spo.column(b, 0, &mut buf)?;
-                    let p = spo.column(b, 1, &mut buf)?;
-                    let o = spo.column(b, 2, &mut buf)?;
-                    while edges.len() < n && position(edges.len(), rows, n) < end {
-                        let i = (position(edges.len(), rows, n) - start) as usize;
-                        edges.push([s[i], p[i], o[i]]);
-                    }
-                }
-                start = end;
-            }
-            edges
+            sample_edges(spo, rows, n, check)?
         };
         let mut nodes = Vec::with_capacity(2 * n);
         for &[s, _, o] in &edges {

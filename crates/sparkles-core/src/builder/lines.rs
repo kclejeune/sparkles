@@ -136,17 +136,23 @@ pub(super) fn lanes(sources: &[Source], plan: BuildPlan) -> Vec<Lanes> {
     out
 }
 
+pub(super) const LOOKUP_WINDOW: usize = 8;
+
 pub(super) trait LineSink: QuadSink {
-    fn record(&mut self, record: Record<'_>) -> Result<()>;
+    fn records(&mut self, rows: &[Record<'_>]) -> Result<()>;
+
+    fn record(&mut self, row: Record<'_>) -> Result<()> {
+        self.records(std::slice::from_ref(&row))
+    }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Subject<'a> {
     Iri(&'a str),
     Blank(&'a str),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Object<'a> {
     Iri(&'a str),
     Blank(&'a str),
@@ -160,7 +166,7 @@ pub(super) enum Graph<'a> {
     Blank(&'a str),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Record<'a> {
     pub subject: Subject<'a>,
     pub predicate: &'a str,
@@ -190,6 +196,10 @@ impl LineScratch {
 
     #[inline]
     fn release_oversized(&mut self) {
+        self.trim(Self::MAX_RETAINED);
+    }
+
+    fn trim(&mut self, limit: usize) {
         for buf in [
             &mut self.s,
             &mut self.p,
@@ -198,7 +208,7 @@ impl LineScratch {
             &mut self.lang,
             &mut self.g,
         ] {
-            if buf.capacity() > Self::MAX_RETAINED {
+            if buf.capacity() > limit {
                 *buf = String::new();
             }
         }
@@ -248,8 +258,14 @@ const LENIENT_IRI_OK: [bool; 256] = {
 };
 
 #[inline]
-fn valid_lenient_iri_bytes(bytes: &[u8]) -> bool {
-    bytes.iter().all(|&b| LENIENT_IRI_OK[b as usize])
+fn iri_boundary(bytes: &[u8], lenient: bool) -> Option<usize> {
+    if lenient {
+        // Both the terminator and the escape marker stop the scan. Every
+        // other disallowed byte sends the record to the general parser.
+        bytes.iter().position(|&b| !LENIENT_IRI_OK[b as usize])
+    } else {
+        memchr::memchr3(b'>', b'\\', b'<', bytes)
+    }
 }
 
 #[inline]
@@ -314,27 +330,23 @@ fn fast_valid_strict_http_iri(iri: &str) -> bool {
 }
 
 #[inline]
-fn valid_iri(iri: &str, lenient: bool) -> bool {
-    if lenient {
-        valid_lenient_iri_bytes(iri.as_bytes())
-    } else {
-        fast_valid_strict_http_iri(iri) || oxrdf::NamedNodeRef::new(iri).is_ok()
-    }
+fn valid_strict_iri(iri: &str) -> bool {
+    fast_valid_strict_http_iri(iri) || oxrdf::NamedNodeRef::new(iri).is_ok()
 }
 
 fn take_iri<'a>(rest: &mut &'a str, lenient: bool, scratch: &'a mut String) -> Option<&'a str> {
     let text = rest.strip_prefix('<')?;
     let bytes = text.as_bytes();
-    let first = memchr::memchr3(b'>', b'\\', b'<', bytes)?;
+    let first = iri_boundary(bytes, lenient)?;
     if bytes[first] == b'>' {
         let iri = &text[..first];
         *rest = &text[first + 1..];
-        if !valid_iri(iri, lenient) {
+        if !lenient && !valid_strict_iri(iri) {
             return None;
         }
         return Some(iri);
     }
-    if bytes[first] == b'<' {
+    if bytes[first] != b'\\' {
         return None;
     }
     // Slow path: IRI contains \uXXXX / \UXXXXXXXX escapes; unescape into reusable scratch.
@@ -350,7 +362,6 @@ fn take_iri<'a>(rest: &mut &'a str, lenient: bool, scratch: &'a mut String) -> O
                 *rest = &text[scan + 1..];
                 break;
             }
-            b'<' => return None,
             b'\\' => {
                 let kind = *bytes.get(scan + 1)?;
                 let (len, ch) = match kind {
@@ -366,11 +377,11 @@ fn take_iri<'a>(rest: &mut &'a str, lenient: bool, scratch: &'a mut String) -> O
                 scratch.push(ch);
                 pos = scan + len;
             }
-            _ => unreachable!(),
+            _ => return None,
         }
-        scan = pos + memchr::memchr3(b'>', b'\\', b'<', &bytes[pos..])?;
+        scan = pos + iri_boundary(&bytes[pos..], lenient)?;
     }
-    if !valid_iri(scratch, lenient) {
+    if !lenient && !valid_strict_iri(scratch) {
         return None;
     }
     Some(scratch.as_str())
@@ -682,39 +693,58 @@ fn fast_prefix<S: LineSink, const NQ: bool, const LENIENT: bool>(
     cancelled: Option<&AtomicBool>,
 ) -> Result<usize> {
     let chunk_str = std::str::from_utf8(bytes).ok();
-    let mut scratch = LineScratch::default();
-    let mut start = 0;
-    for (i, end) in memchr::memchr2_iter(b'\r', b'\n', bytes)
+    // Share the old retained string allowance across the window. A long
+    // line ends the window so at most one large unescape is live at a time.
+    const RETAIN: usize = LineScratch::MAX_RETAINED / LOOKUP_WINDOW;
+    let mut scratch: [LineScratch; LOOKUP_WINDOW] = std::array::from_fn(|_| LineScratch::default());
+    let mut lines = memchr::memchr2_iter(b'\r', b'\n', bytes)
         .chain([bytes.len()])
-        .enumerate()
-    {
-        if i.is_multiple_of(1024) && cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Ok(bytes.len());
-        }
-        if start < end {
-            let line_str = match chunk_str {
-                Some(s) => &s[start..end],
-                None => match std::str::from_utf8(&bytes[start..end]) {
-                    Ok(s) => s,
-                    Err(_) => return Ok(start.saturating_sub(1)),
-                },
+        .enumerate();
+    let mut start = 0;
+    loop {
+        let mut window = [Record {
+            subject: Subject::Iri(""),
+            predicate: "",
+            object: Object::Iri(""),
+            graph: Graph::Default,
+        }; LOOKUP_WINDOW];
+        let mut used = 0;
+        for slot in &mut scratch {
+            let Some((i, end)) = lines.next() else {
+                sink.0.records(&window[..used])?;
+                return Ok(bytes.len());
             };
-            match parse_line_into(line_str, NQ, LENIENT, &mut scratch) {
-                LineResult::Skip => {}
-                LineResult::Record(row) => {
-                    sink.0.record(row)?;
-                    scratch.release_oversized();
+            if i.is_multiple_of(1024) && cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                sink.0.records(&window[..used])?;
+                return Ok(bytes.len());
+            }
+            let line = chunk_str
+                .map(|s| &s[start..end])
+                .or_else(|| std::str::from_utf8(&bytes[start..end]).ok());
+            match line.map(|s| parse_line_into(s, NQ, LENIENT, slot)) {
+                Some(LineResult::Skip) => {}
+                Some(LineResult::Record(row)) => {
+                    window[used] = row;
+                    used += 1;
                 }
-                LineResult::Fallback => {
+                None | Some(LineResult::Fallback) => {
+                    sink.0.records(&window[..used])?;
                     // Keep a preceding separator so a BOM inside a document
                     // cannot become an initial BOM in the suffix parser.
                     return Ok(start.saturating_sub(1));
                 }
             }
+            let len = end - start;
+            start = end + 1;
+            if len > RETAIN {
+                break;
+            }
         }
-        start = end + 1;
+        sink.0.records(&window[..used])?;
+        for slot in &mut scratch {
+            slot.trim(RETAIN);
+        }
     }
-    Ok(bytes.len())
 }
 
 pub(super) fn parse<S: LineSink>(
@@ -1174,6 +1204,65 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn fused_lenient_iri_matches_the_byte_rule_before_and_after_escapes() {
+        let mut scratch = String::new();
+        let mut check = |text: &str, expected: Option<&str>| {
+            let mut rest = text;
+            assert_eq!(
+                take_iri(&mut rest, true, &mut scratch),
+                expected,
+                "{text:?}"
+            );
+            if expected.is_some() {
+                assert_eq!(rest, " tail");
+            }
+        };
+        for code in (0..=255).chain([0x3000, 0x96ea, 0x1f4a7, 0x10ffff]) {
+            let ch = char::from_u32(code).unwrap();
+            let allowed = code > 0x20
+                && !matches!(ch, '"' | '<' | '>' | '{' | '}' | '|' | '^' | '\x60' | '\\');
+            let value = format!("a{ch}z");
+            check(
+                &format!("<a\\U{code:08X}z> tail"),
+                allowed.then_some(&value),
+            );
+            if code <= 0xffff {
+                check(
+                    &format!("<a\\u{code:04x}z> tail"),
+                    allowed.then_some(&value),
+                );
+            }
+            if ch != '>' {
+                for text in [
+                    format!("<a{ch}z> tail"),
+                    format!("<\\u0061{ch}z> tail"),
+                    format!("<a{ch}\\U0000007a> tail"),
+                ] {
+                    check(&text, allowed.then_some(&value));
+                }
+            }
+        }
+        for bad in [
+            r"<\",
+            r"<\x41>",
+            r"<\u123>",
+            r"<\u12xz>",
+            r"<\uD800>",
+            r"<\uDFFF>",
+            r"<\U00110000>",
+            r"<\UFFFFFFFF>",
+            r"<\u0061\>",
+            "<abc",
+            "abc>",
+        ] {
+            check(bad, None);
+        }
+        check("<> tail", Some(""));
+        check("<雪%zz> tail", Some("雪%zz"));
+        check(r"<\u96EA\U0001F4A7> tail", Some("雪💧"));
+    }
+
+    #[test]
     fn borrowed_iris_require_strict_unescaped_terms() {
         let mut scratch = LineScratch::default();
         assert_eq!(
@@ -1321,7 +1410,7 @@ mod tests {
             }
         }
         impl LineSink for Sink<'_> {
-            fn record(&mut self, _: Record<'_>) -> Result<()> {
+            fn records(&mut self, _: &[Record<'_>]) -> Result<()> {
                 unreachable!()
             }
         }
@@ -2269,7 +2358,11 @@ mod tests {
         assert_eq!(readers(&gzip, plan(2048 * MIB)), 2);
         assert_eq!(readers(&zstd, plan(2048 * MIB)), 1);
         assert_eq!(readers(&xz, plan(2048 * MIB)), 1);
-        assert_eq!(readers(&zstd, plan(7700 * MIB)), 4);
+        // An unavailable codec ends a run before its decoder is budgeted.
+        assert_eq!(
+            readers(&zstd, plan(7700 * MIB)),
+            if Codec::Zstd.supported() { 4 } else { 1 }
+        );
         assert_eq!(readers(&xz, plan(7700 * MIB)), 3);
         for mib in (512..16 << 10).step_by(256) {
             let plan = plan(mib * MIB);
@@ -2336,28 +2429,28 @@ mod tests {
                 .map(|l| (l.sources, l.order, l.readers))
                 .collect()
         };
-        let many = sources(&[
-            ("nt.zst", 10),
-            ("nt.zst", large),
-            ("nq.gz", 3 * large),
-            ("nt.zst", 2 * large),
-        ]);
+        let nt = if Codec::Zstd.supported() {
+            "nt.zst"
+        } else {
+            "nt.gz"
+        };
+        let many = sources(&[(nt, 10), (nt, large), ("nq.gz", 3 * large), (nt, 2 * large)]);
         assert_eq!(shape(&many, twelve), [(0..4, vec![2, 3, 1, 0], 3)]);
         // A single large file has the whole pool, and small files have a thread each.
         assert!(shape(&many[..2], twelve).is_empty());
-        assert!(shape(&sources(&[("nt.zst", large - 1); 5]), twelve).is_empty());
-        let mut small = sources(&[("nt.zst", large - 1); 5]);
-        small.extend(sources(&[("nt.zst", large); 2]));
+        assert!(shape(&sources(&[(nt, large - 1); 5]), twelve).is_empty());
+        let mut small = sources(&[(nt, large - 1); 5]);
+        small.extend(sources(&[(nt, large); 2]));
         assert!(shape(&small, twelve).is_empty());
         // Other formats, plain files and buffered parsing end a run.
-        for (extension, buffered) in [("ttl.zst", false), ("nt", false), ("nt.zst", true)] {
+        for (extension, buffered) in [("ttl.gz", false), ("nt", false), (nt, true)] {
             let mut split = sources(&[
-                ("nt.zst", large),
-                ("nt.zst", large),
+                (nt, large),
+                (nt, large),
                 (extension, large),
-                ("nt.zst", large),
-                ("nt.zst", large),
-                ("nt.zst", large),
+                (nt, large),
+                (nt, large),
+                (nt, large),
             ]);
             if buffered {
                 split[2].parse_mode = ParseMode::Buffered;

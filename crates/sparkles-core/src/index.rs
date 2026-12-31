@@ -2019,7 +2019,13 @@ impl PermIndex {
 
     /// The bytes of the frames of segments `[s0, s1)` of block `b` in column `c`:
     /// `(offset, length)`, checked to lie inside the column.
-    fn frames_span(&self, b: usize, c: usize, s0: usize, s1: usize) -> Result<(usize, usize)> {
+    pub(crate) fn frames_span(
+        &self,
+        b: usize,
+        c: usize,
+        s0: usize,
+        s1: usize,
+    ) -> Result<(usize, usize)> {
         let d = &self.segs;
         let physical = self.physical_column(c);
         let (off, len) = self.column_span(b, physical);
@@ -2142,8 +2148,14 @@ impl PermIndex {
             crate::ioacct::fault_in(bytes);
         }
         let _decode = crate::ioacct::timer(crate::ioacct::Phase::IndexDecode);
+        self.decode_segment_bytes(b, bytes, r1 - r0)
+    }
+
+    /// Positional builder reads and mapped segment reads share the codec
+    /// check and the conversion from stored ranks to grid labels.
+    pub(crate) fn decode_segment_bytes(&self, b: usize, bytes: &[u8], rows: usize) -> Result<Col> {
         self.segs.check_codec(b, bytes)?;
-        self.restore_column(decode_column(bytes, r1 - r0)?)
+        self.restore_column(decode_column(bytes, rows)?)
     }
 
     fn restore_column(&self, mut col: Col) -> Result<Col> {

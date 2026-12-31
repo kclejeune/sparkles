@@ -896,6 +896,45 @@ impl Columns {
         })
     }
 
+    fn positional_file<'a>(
+        &'a self,
+        b: usize,
+        range: &'a mut Option<(usize, Positioned)>,
+    ) -> Result<Option<&'a Positioned>> {
+        if !self.positional_ranges {
+            return Ok(self.file.as_ref());
+        }
+        let (start, path) = self.index.build_member(b);
+        if range.as_ref().is_none_or(|(at, _)| *at != start) {
+            *range = Some((start, Positioned::new(File::open(path)?)));
+        }
+        Ok(range.as_ref().map(|(_, file)| file))
+    }
+
+    fn segment(
+        &self,
+        b: usize,
+        c: usize,
+        s: usize,
+        buf: &mut ColumnBuffer,
+    ) -> Result<crate::index::Col> {
+        let Some(file) = self.positional_file(b, &mut buf.range)? else {
+            // Only small permutations within the mapping allowance reach here.
+            return self.decode_segment(b, c, s, false);
+        };
+        let (off, len) = self.frames_span(b, c, s, s + 1)?;
+        let (from, to) = self.segment_rows(b, s);
+        if len > (to - from) * 32 {
+            return Err(Error::Corrupt(format!(
+                "{} block {b} segment {s} column {c}",
+                self.perm.name()
+            )));
+        }
+        buf.bytes.resize(len, 0);
+        file.read_exact_at(&mut buf.bytes, off as u64)?;
+        self.index.decode_segment_bytes(b, &buf.bytes, to - from)
+    }
+
     fn column(&self, b: usize, c: usize, buf: &mut ColumnBuffer) -> Result<crate::index::Col> {
         if let Some((rows, shift)) = &self.resident {
             use super::sort::Row;
@@ -907,15 +946,7 @@ impl Columns {
                 .collect::<Vec<_>>();
             return Ok(values.into());
         }
-        let file = if self.positional_ranges {
-            let (start, path) = self.index.build_member(b);
-            if buf.range.as_ref().is_none_or(|(at, _)| *at != start) {
-                buf.range = Some((start, Positioned::new(File::open(path)?)));
-            }
-            &buf.range.as_ref().unwrap().1
-        } else if let Some(file) = &self.file {
-            file
-        } else {
+        let Some(file) = self.positional_file(b, &mut buf.range)? else {
             return self.decode_col(b, c);
         };
         let m = &self.blocks[b];
@@ -1469,6 +1500,16 @@ mod tests {
         w.finish(dir.path(), Perm::Spo).unwrap();
         let cols = Columns::open(dir.path(), Perm::Spo, 0, None).unwrap();
         assert!(cols.file.is_some());
+        for n in [0, 1, 3, 17, 33, links::LIMIT] {
+            let got = links::sample_edges(&cols, cols.rows, n, &|| Ok(())).unwrap();
+            let expected = (0..n)
+                .map(|i| {
+                    let row = links::position(i, cols.rows, n);
+                    [row, row % 5, u64::MAX - row]
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(got, expected);
+        }
         let mut buf = ColumnBuffer::default();
         for block in 0..cols.blocks.len() {
             for column in 0..4 {
@@ -1481,12 +1522,41 @@ mod tests {
     }
 
     #[test]
+    fn sparse_sample_skips_unselected_frames_and_checks_selected_codecs() {
+        use crate::index::{PermWriter, SEG_ROWS};
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = PermWriter::create(dir.path(), Perm::Spo).unwrap();
+        for i in 0..(4 * SEG_ROWS) as u64 {
+            w.push([i, 1, 2, 0]).unwrap();
+        }
+        w.finish(dir.path(), Perm::Spo).unwrap();
+        // Give segment 0 a BP01 tag in a legacy column. The sole midpoint
+        // lies in segment 2. A dense read would trip the codec check.
+        let file = Positioned::new(
+            File::options()
+                .write(true)
+                .open(dir.path().join("spo.dat"))
+                .unwrap(),
+        );
+        file.write_all_at(b"BP1\xff", 0).unwrap();
+        drop(file);
+        let cols = Columns::open(dir.path(), Perm::Spo, 0, None).unwrap();
+        let edges = links::sample_edges(&cols, cols.rows, 1, &|| Ok(())).unwrap();
+        assert_eq!(edges, [[2 * SEG_ROWS as u64, 1, 2]]);
+        let err = links::sample_edges(&cols, cols.rows, 3, &|| Ok(())).unwrap_err();
+        assert!(
+            err.to_string().contains("mismatched segment frame"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn positional_statistics_follow_range_offsets_and_restore_grid_labels() {
         let root = tempfile::tempdir().unwrap();
         let scratch = tempfile::tempdir_in(root.path()).unwrap();
         let mut meta = crate::builder::IndexMeta {
-            terms: 50,
-            quads: 50,
+            terms: 12_345,
+            quads: 12_345,
             created: crate::builder::now_rfc3339(),
             ..Default::default()
         };
@@ -1495,14 +1565,14 @@ mod tests {
             scratch: scratch.path(),
             dataset: uuid::Uuid::new_v4(),
             generation: 1,
-            shift: 48,
+            shift: 40,
             interrupt: &|| Ok(()),
         }
         .fixture(
             &mut meta,
-            |i| format!("<urn:s{i:02}").into_bytes(),
-            7,
-            14,
+            |i| format!("<urn:s{i:05}").into_bytes(),
+            4097,
+            8194,
             crate::builder::VocabCodec::Front,
         )
         .unwrap();
@@ -1519,6 +1589,12 @@ mod tests {
             positional_ranges: true,
             resident: None,
         };
+        let got = links::sample_edges(&cols, cols.rows, 5, &|| Ok(())).unwrap();
+        for (i, edge) in got.iter().enumerate() {
+            let row = links::position(i, cols.rows, 5);
+            let label = |r| Id::new(Tag::Vocab, (r + 1) << 40).0;
+            assert_eq!(*edge, [label(row), label(0), label(row)]);
+        }
         let mut buf = ColumnBuffer::default();
         for block in (0..cols.blocks.len()).rev() {
             for c in 0..4 {

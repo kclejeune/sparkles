@@ -29,6 +29,7 @@ use crate::error::{Error, Result};
 use crate::index::read_varint_checked;
 use crate::vocab::write_varint;
 use parking_lot::Mutex;
+use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -89,18 +90,61 @@ impl HotKeys {
         self.next.load(Ordering::Relaxed)
     }
 
-    /// The hot id of `key`, if it is hot or is made hot now. A key that stays in its
-    /// batch is recorded as seen.
-    pub(super) fn classify(&self, key: &[u8]) -> Option<u32> {
+    // The table uses the low and top bits, so the shard and Bloom filter
+    // take theirs from a remix of the key hash.
+    fn mix(hash: u64) -> u64 {
+        let m = (hash ^ (hash >> 29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        m ^ (m >> 32)
+    }
+
+    /// Within each chunk the rank slots first link the keys of one shard
+    /// in input order. Replace each link with the result while holding just
+    /// that shard's lock. Rehashing avoids a separate hash array per batch.
+    pub(super) fn classify_batch(&self, keys: &KeySet, rank: &mut [u32]) {
+        const CHUNK: usize = 1 << 14;
+        rank.par_chunks_mut(CHUNK)
+            .enumerate()
+            .for_each(|(chunk, slots)| {
+                let base = chunk * CHUNK;
+                let mut heads = [u32::MAX; SHARDS];
+                for (i, slot) in slots.iter_mut().enumerate().rev() {
+                    let key = keys.key((base + i) as u32);
+                    if key.len() <= MAX_HOT_KEY_BYTES {
+                        let shard = (Self::mix(KeySet::hash(key)) >> 56) as usize;
+                        *slot = std::mem::replace(&mut heads[shard], i as u32);
+                    }
+                }
+                // Start chunks at different locks to spread out contention.
+                for j in 0..SHARDS {
+                    let si = (j + chunk) % SHARDS;
+                    let mut i = heads[si];
+                    if i == u32::MAX {
+                        continue;
+                    }
+                    let mut shard = self.shards[si].lock();
+                    while i != u32::MAX {
+                        let key = keys.key((base + i as usize) as u32);
+                        let slot = &mut slots[i as usize];
+                        i = *slot;
+                        *slot = self
+                            .classify_locked(&mut shard, KeySet::hash(key), key)
+                            .unwrap_or(u32::MAX);
+                    }
+                }
+            });
+    }
+
+    #[cfg(test)]
+    fn classify(&self, key: &[u8]) -> Option<u32> {
         if key.len() > MAX_HOT_KEY_BYTES {
             return None;
         }
         let hash = KeySet::hash(key);
-        // the table of a shard uses the low and the top bits of `hash`, so the shard
-        // and the filter take theirs from a remix of it
-        let mut m = (hash ^ (hash >> 29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        m ^= m >> 32;
-        let mut shard = self.shards[(m >> 56) as usize].lock();
+        let mut shard = self.shards[(Self::mix(hash) >> 56) as usize].lock();
+        self.classify_locked(&mut shard, hash, key)
+    }
+
+    fn classify_locked(&self, shard: &mut Shard, hash: u64, key: &[u8]) -> Option<u32> {
         if let Some(i) = shard.keys.find(hash, key) {
             return Some(shard.ids[i as usize]);
         }
@@ -110,6 +154,7 @@ impl HotKeys {
         if shard.seen.is_empty() {
             shard.seen = vec![0; self.words.max(1)];
         }
+        let m = Self::mix(hash);
         let word = (m >> 12) as usize % shard.seen.len();
         let bits = (1 << (m & 63)) | (1 << ((m >> 6) & 63));
         if shard.seen[word] & bits != bits {
@@ -226,6 +271,37 @@ pub(super) fn read_list(path: &Path, n: u64) -> Result<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_ranks_track_keys_across_chunks_and_budget_exhaustion() {
+        let mut keys = KeySet::default();
+        for i in 0..35_000u32 {
+            keys.id(&i.to_le_bytes());
+        }
+        keys.id(&[b'x'; MAX_HOT_KEY_BYTES + 1]);
+        for budget in [0, 32 << 10, 8 << 20] {
+            let hot = HotKeys::new(budget);
+            let mut rank = vec![u32::MAX; keys.len()];
+            for _ in 0..3 {
+                rank.fill(u32::MAX);
+                hot.classify_batch(&keys, &mut rank);
+            }
+            let mut ids = Vec::new();
+            for (i, &id) in rank.iter().enumerate() {
+                assert_eq!(id, hot.classify(keys.key(i as u32)).unwrap_or(u32::MAX));
+                if id != u32::MAX {
+                    ids.push(id);
+                }
+            }
+            ids.sort_unstable();
+            assert!(ids.into_iter().eq(0..hot.len()));
+            assert_eq!(rank.last(), Some(&u32::MAX));
+            assert!(hot.used.load(Ordering::Relaxed) <= budget);
+            if budget == 8 << 20 {
+                assert_eq!(hot.len(), 35_000);
+            }
+        }
+    }
 
     #[test]
     fn a_key_seen_twice_is_made_hot() {
