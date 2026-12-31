@@ -33,7 +33,7 @@ FEATURE_TASKS = {"lint:features", "test:features"}
 
 
 class CiProfiles(unittest.TestCase):
-    def run_profile(self, *args, failing="", notify_completed=False):
+    def run_profile(self, *args, failing="", notify_completed=False, stop_before_failure=False):
         with tempfile.TemporaryDirectory(prefix="sparkles-ci-profile-") as directory:
             root = Path(directory)
             (root / "scripts").mkdir()
@@ -59,7 +59,14 @@ class CiProfiles(unittest.TestCase):
             frontend.write_text(
                 '#!/bin/bash\n'
                 'printf "%s\\n" "$*" >> "$CI_CALLS"\n'
-                'if [[ -n "$CI_FAIL_TASK" && " ${*: -1} " == " $CI_FAIL_TASK " ]]; then exit 29; fi\n'
+                'if [[ -n "$CI_FAIL_TASK" && " ${*: -1} " == " $CI_FAIL_TASK " ]]; then\n'
+                '  if [[ "$CI_STOP_BEFORE_FAILURE" == 1 ]]; then\n'
+                '    kill -STOP "$PPID" || exit 30\n'
+                '    sleep 0.2\n'
+                '    kill -CONT "$PPID" || exit 31\n'
+                '  fi\n'
+                '  exit 29\n'
+                'fi\n'
             )
             frontend.chmod(0o755)
             # The lease holder, as mbx runs it: the command after `sparkles-task --`.
@@ -68,7 +75,8 @@ class CiProfiles(unittest.TestCase):
             leaser.chmod(0o755)
             calls = root / "calls"
             env = dict(os.environ, PATH=str(root / "bin") + os.pathsep + os.environ["PATH"],
-                       CI_CALLS=str(calls), CI_FAIL_TASK=failing)
+                       CI_CALLS=str(calls), CI_FAIL_TASK=failing,
+                       CI_STOP_BEFORE_FAILURE=str(int(stop_before_failure)))
             env.pop("SPARKLES_CI_LEASED", None)
             result = subprocess.run(["bash", str(script), "--jobs", "2", *args],
                                     cwd=root, env=env, capture_output=True, text=True, timeout=20)
@@ -155,6 +163,16 @@ class CiProfiles(unittest.TestCase):
                     self.assertNotIn("unbound variable", result.stderr)
                     if failing:
                         self.assertIn("exit 29", result.stdout)
+
+    def test_final_drain_waits_for_resumed_task_failure(self):
+        # The mock mise stops its parent, the run_task subshell tracked by CI.
+        result, tasks, _ = self.run_profile(
+            "lint:doc-paths", failing="lint:doc-paths", stop_before_failure=True,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(tasks, ["lint:doc-paths"])
+        self.assertIn("exit 29", result.stdout)
+        self.assertIn("CI failed: lint:doc-paths", result.stdout)
 
     def test_mise_flag_reaches_local_gate(self):
         task = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]["ci"]

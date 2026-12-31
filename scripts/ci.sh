@@ -281,11 +281,12 @@ main() {
   }
   # Once Bash has reported a completed task, wait -n can block on the live lease
   # holder even with a list of task PIDs. Collect finished tasks by PID first.
+  # With job control enabled, wait -f keeps a stopped task until it exits.
   wait_recorded() {
     rc=0
     for done_pid in "${!pids[@]}"; do
       if [ ${#pids[@]} -eq 1 ] || ! kill -0 "$done_pid" 2> /dev/null; then
-        wait "$done_pid" || rc=$?
+        wait -f "$done_pid" || rc=$?
         return
       fi
     done
@@ -294,7 +295,7 @@ main() {
     # A notification retired during the wait still leaves a status by PID.
     for done_pid in "${!pids[@]}"; do break; done
     rc=0
-    wait "$done_pid" || rc=$?
+    wait -f "$done_pid" || rc=$?
   }
 
   # reap: wait for one running task and record its result.
