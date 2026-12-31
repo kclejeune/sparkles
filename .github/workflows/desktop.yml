@@ -192,13 +192,12 @@ jobs:
             desktop/src-tauri/target/release/bundle/msi/*.msi
             desktop/src-tauri/target/release/bundle/nsis/*.exe
 
-  # On published releases, upload the macOS desktop DMG and its SHA-256 to the
-  # release and update Casks/sparkles.rb in the Homebrew tap. Stage the cask
-  # before checking out the tap so HOMEBREW_TAP_TOKEN is only exposed during
-  # the final copy/commit/push step.
-  publish-cask:
+  # Release candidates also ship the DMG, but only stable releases update the tap.
+  publish-macos:
     needs: bundle-macos
     if: github.event_name == 'release'
+    outputs:
+      checksum: ${{ steps.upload.outputs.checksum }}
     runs-on: ubuntu-24.04
     environment: server-release
     timeout-minutes: 10
@@ -216,7 +215,8 @@ jobs:
         with:
           name: sparkles-desktop-macos-latest
           path: desktop-dist
-      - name: Upload macOS DMG to release and stage Homebrew cask
+      - name: Upload macOS DMG to release
+        id: upload
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]] || {
@@ -246,12 +246,36 @@ jobs:
               gh release upload "$TAG" -R "$GITHUB_REPOSITORY" "$file"
             fi
           done
+          echo "checksum=$(cat "$dmg_dir/$dmg_name.sha256")" >> "$GITHUB_OUTPUT"
+
+  publish-cask:
+    needs: publish-macos
+    if: >-
+      github.event_name == 'release' &&
+      !github.event.release.prerelease &&
+      !contains(github.event.release.tag_name, '-') &&
+      vars.SERVER_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    environment: server-release
+    timeout-minutes: 10
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+          persist-credentials: false
+      - name: Stage Homebrew cask
+        env:
+          CHECKSUM: ${{ needs.publish-macos.outputs.checksum }}
+        run: |
           mkdir -p tap-staging
+          printf '%s\n' "$CHECKSUM" > SHA256SUMS
           python3 scripts/homebrew_tap.py \
-            --version "$version" \
+            --version "${TAG#v}" \
             --tag "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --checksums "$dmg_dir/$dmg_name.sha256" \
+            --checksums SHA256SUMS \
             --cask-only \
             --out tap-staging
       - name: Check Homebrew tap token

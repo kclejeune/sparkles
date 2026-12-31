@@ -182,8 +182,13 @@ jobs:
           SKIP_BUILD=1 SPARKLES_CHART="$PWD/sparkles-$VERSION.tgz" scripts/helm-smoke.sh "ghcr.io/$GITHUB_REPOSITORY:$VERSION"
       - name: Leave the verified release for maintainer publication
         run: |
+          prerelease=false
+          if [[ $GITHUB_REF_NAME == *-* ]]; then
+            prerelease=true
+          fi
           if gh release view "$GITHUB_REF_NAME" --json isDraft,assets > release.json; then
             jq -e '.isDraft' release.json
+            gh release edit "$GITHUB_REF_NAME" --prerelease="$prerelease"
             for file in dist/*; do
               name=$(basename "$file")
               if jq -e --arg name "$name" '.assets | any(.name == $name)' release.json; then
@@ -202,7 +207,7 @@ jobs:
               fi
             done
           else
-            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Sparkles $VERSION" --notes-file notes.md dist/*
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --prerelease="$prerelease" --title "Sparkles $VERSION" --notes-file notes.md dist/*
           fi
 
   # A maintainer publishes the draft after the tag run. Verify the public
@@ -221,7 +226,9 @@ jobs:
   promote:
     needs: installed
     if: >-
+      github.event_name == 'release' &&
       !github.event.release.prerelease &&
+      !contains(github.event.release.tag_name, '-') &&
       needs.installed.outputs.version != '' &&
       vars.SERVER_PUBLISH == 'true'
     runs-on: ubuntu-24.04
@@ -269,19 +276,17 @@ jobs:
             python3 scripts/server_publish.py "$IMAGE" "$VERSION" --promote tested/tested-indexes-rocky8/indexes.txt ${suffix:+--ocr}
           done
 
-  # Update the Homebrew tap only after installed verification succeeds for the
-  # published release (including vX.Y.Z-rc.N release candidates). draft runs
-  # only on tag pushes and is skipped on release publication, so the condition
-  # explicitly requires installed to succeed with a non-empty verified version.
+  # Only stable releases update the tap after installed verification.
   # Formula generation and attestation verification run before the tap checkout
   # so HOMEBREW_TAP_TOKEN is only exposed during the final copy/commit/push.
   homebrew-tap:
-    needs: [draft, installed]
+    needs: installed
     if: >-
-      !cancelled() &&
       github.event_name == 'release' &&
-      needs.installed.result == 'success' &&
-      needs.installed.outputs.version != ''
+      !github.event.release.prerelease &&
+      !contains(github.event.release.tag_name, '-') &&
+      needs.installed.outputs.version != '' &&
+      vars.SERVER_PUBLISH == 'true'
     runs-on: ubuntu-24.04
     environment: server-release
     timeout-minutes: 10

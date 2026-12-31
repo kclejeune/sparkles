@@ -8,7 +8,7 @@ One `sparkles` binary ships the Fuseki-compatible HTTP server, the `/ui/` browse
 
 ## Homebrew (macOS and Linux)
 
-GitHub releases publish the `sparkles` server and CLI formula in `kclejeune/homebrew-tap` for Apple Silicon macOS and Linux (`x86_64` and `arm64`). Desktop releases publish the macOS cask for Apple Silicon macOS 11 and later. Packages appear as releases ship, starting with the `0.1.0` release candidates.
+Stable releases update the `sparkles` server and CLI formula in `kclejeune/homebrew-tap` for Apple Silicon macOS and Linux (`x86_64` and `arm64`). The desktop cask supports Apple Silicon macOS 11 and later. Release candidates ship installers on GitHub and leave both Homebrew packages unchanged.
 
 The formula installs the `sparkles` binary, man pages, and shell completions.
 

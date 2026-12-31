@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -443,6 +444,36 @@ class HomebrewTapTests(unittest.TestCase):
             1,
         )
 
+    def test_draft_create_and_retry_set_prerelease_from_tag(self) -> None:
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        step = release.split("Leave the verified release for maintainer publication\n        run: |\n")[1]
+        script = textwrap.dedent(step.split("\n\n", 1)[0])
+        stub = """
+            GITHUB_REF_NAME=$1
+            VERSION=${1#v}
+            existing=$2
+            gh() {
+              case "$2" in
+                view) [[ $existing == true ]] ;;
+                edit|create) echo "$@" ;;
+                *) exit 1 ;;
+              esac
+            }
+            jq() { [[ "$2" == .isDraft ]]; }
+            shopt -s nullglob
+        """
+        for tag, flag in (("v0.1.0-rc.4", "true"), ("v0.1.0", "false")):
+            for existing, command in (("true", "edit"), ("false", "create")):
+                with self.subTest(tag=tag, command=command):
+                    output = subprocess.check_output(
+                        ["bash", "-ec", textwrap.dedent(stub) + script, "draft", tag, existing],
+                        cwd=self.temp.name, text=True,
+                    ).split()
+                    self.assertEqual(output[:3], ["release", command, tag])
+                    self.assertIn(f"--prerelease={flag}", output)
+                    if command == "create":
+                        self.assertIn("--draft", output)
+
     def test_workflow_gating_and_credential_isolation(self) -> None:
         release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         smoke = (ROOT / ".github/workflows/release-smoke.yml").read_text(encoding="utf-8")
@@ -454,12 +485,11 @@ class HomebrewTapTests(unittest.TestCase):
 
         self.assertIn("if: github.event_name == 'release'", installed_block)
         self.assertNotIn("!github.event.release.prerelease", installed_block)
-        self.assertIn("!github.event.release.prerelease", promote_block)
         self.assertIn("(-rc\\.[1-9][0-9]*)?", smoke)
 
-        self.assertIn("needs: [draft, installed]", tap_block)
-        self.assertIn("needs.installed.result == 'success'", tap_block)
-        self.assertIn("needs.installed.outputs.version != ''", tap_block)
+        for job in (promote_block, tap_block):
+            self.assertIn("needs: installed\n", job)
+            self.assertIn("needs.installed.outputs.version != ''", job)
         self.assertIn("gh attestation verify dist/SHA256SUMS", tap_block)
         self.assertIn("--allow-missing-cask", tap_block)
         self.assertLess(
@@ -486,7 +516,8 @@ class HomebrewTapTests(unittest.TestCase):
 
         self.assertIn("release:\n    types: [published]", desktop)
         macos_block = desktop.split("\n  bundle-macos:\n", 1)[1].split("\n  bundle:\n", 1)[0]
-        other_bundle_block = desktop.split("\n  bundle:\n", 1)[1].split("\n  publish-cask:\n", 1)[0]
+        other_bundle_block, upload = desktop.split("\n  bundle:\n", 1)[1].split("\n  publish-macos:\n", 1)
+        upload = upload.split("\n  publish-cask:\n", 1)[0]
         cask_block = desktop.split("\n  publish-cask:\n", 1)[1].split("\n  publish-desktop-assets:\n", 1)[0]
         assets_block = desktop.split("\n  publish-desktop-assets:\n", 1)[1]
 
@@ -509,7 +540,18 @@ class HomebrewTapTests(unittest.TestCase):
         self.assertIn("runs-on: ubuntu-24.04\n", cask_block)
         self.assertIn("runs-on: ubuntu-24.04\n", assets_block)
 
-        self.assertIn("needs: bundle-macos", cask_block)
+        for job in (promote_block, tap_block, cask_block):
+            condition = job.split("runs-on:", 1)[0]
+            self.assertIn("github.event_name == 'release' &&", condition)
+            self.assertIn("!github.event.release.prerelease &&", condition)
+            self.assertIn("!contains(github.event.release.tag_name, '-') &&", condition)
+            self.assertIn("vars.SERVER_PUBLISH == 'true'", condition)
+        self.assertIn("needs: bundle-macos", upload)
+        self.assertIn("if: github.event_name == 'release'\n", upload)
+        self.assertIn("gh release upload", upload)
+        self.assertNotIn("HOMEBREW_TAP_TOKEN", upload)
+        self.assertIn("needs: publish-macos", cask_block)
+        self.assertIn("needs.publish-macos.outputs.checksum", cask_block)
         self.assertNotIn("needs: bundle\n", cask_block)
         self.assertIn("--cask-only", cask_block)
         self.assertLess(
