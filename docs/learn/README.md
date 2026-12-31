@@ -4,35 +4,37 @@ description: A practical, first-principles guide to RDF graphs, provenance, SPAR
 
 # The Semantic Web book
 
-A Semantic Web stack merges facts across independent sources under global identifiers, tracks provenance, derives classifications with auditable proofs, enforces structural contracts, and aligns vocabularies on one graph model. No prior background is required; each guide builds one layer from first principles.
+A Semantic Web stack merges facts across independent sources under global identifiers, tracks provenance, derives classifications with auditable proofs, enforces structural contracts, and aligns vocabularies on one graph model. No prior background is required. Each guide builds one layer from first principles.
 
 ## End-to-end example
 
-Software teams ship services built from shared libraries, while vulnerability reports arrive from external feeds. Some services reference a vulnerable library under an older package alias, hiding exposure from string lookups. Release gates require every affected service to carry a security review ticket and never hold a conflicting clean-bill-of-health mark.
+Teams ship services built from shared libraries, while vulnerability notices arrive from external feeds. Older package aliases hide exposure from string lookups. Release gates require every affected service to carry a review ticket and forbid conflicting verified-clean marks.
 
-A Software Bill of Materials (SBOM) lists each software service and the libraries it depends on. The foundational guides model this scenario in one shared dataset (`sbom-kb.trig`) and add one Semantic Web layer per chapter.
+A Software Bill of Materials (SBOM) lists each service and its library dependencies. The foundational guides model this scenario in `sbom-kb.trig`, adding one layer per chapter.
 
 ### Components in the example
 
 | Component | Kind | Role in the example |
 |---|---|---|
-| Gateway API | Service | Depends on TLS Core and Metrics SDK; carries review ticket `SEC-1042`. |
-| Billing Worker | Service | Depends directly on ASN.1 Parser; carries review ticket `SEC-1043`. |
-| Auth Proxy | Service | Depends on legacy alias `libasn1-legacy`; omits a security review ticket. |
-| TLS Core, ASN.1 Parser, `libasn1-legacy` | Shared libraries and alias | TLS Core depends on ASN.1 Parser; `libasn1-legacy` names ASN.1 Parser under an older package name. |
-| Advisory feed and `adv-example-1` | External security data | External feed equates `libasn1-legacy` with ASN.1 Parser and carries a revocation notice; synthetic report `adv-example-1` affects ASN.1 Parser. |
-| Affected status, clean status, review tickets | Release-gate outcomes | Affected services conflict with a verified-clean mark and require a security review ticket to ship. |
+| TLS Core, ASN.1 Parser, Metrics SDK, `libasn1-legacy` | Libraries and alias | TLS Core depends on ASN.1 Parser, Metrics SDK is a utility library, and `libasn1-legacy` aliases ASN.1 Parser. |
+| Gateway API | Service | Gateway API depends on TLS Core and Metrics SDK and carries review ticket `SEC-1042`. |
+| Billing Worker | Service | Billing Worker depends directly on ASN.1 Parser and carries review ticket `SEC-1043`. |
+| Auth Proxy | Service | Auth Proxy depends on `libasn1-legacy` and omits a security review ticket. |
+| `adv-example-1` | Default-graph report | Synthetic vulnerability report `adv-example-1` is recorded in the default graph and affects ASN.1 Parser. |
+| `sbom:advisory-feed` | External named graph | This separate named graph equates `libasn1-legacy` with ASN.1 Parser and carries a revocation notice for ASN.1 Parser. |
+| Affected status, clean status, review tickets | Gate outcomes | Affected services require a review ticket to ship. A later import marking an affected service verified clean triggers a contradiction. |
 
 ```mermaid
 flowchart TD
-    subgraph inv["Internal SBOM inventory (default graph)"]
+    subgraph inv["Internal SBOM inventory and report (default graph)"]
         gw["Gateway API<br/>(ticket SEC-1042)"] -->|"depends on"| tls["TLS Core"]
+        gw -->|"depends on"| metrics["Metrics SDK"]
         tls -->|"depends on"| asn1["ASN.1 Parser"]
         bw["Billing Worker<br/>(ticket SEC-1043)"] -->|"depends on"| asn1
         ap["Auth Proxy<br/>(no review ticket)"] -->|"depends on"| legacy["libasn1-legacy<br/>(legacy alias)"]
-        asn1 -->|"affected by"| adv["Vulnerability report<br/>adv-example-1"]
+        asn1 -->|"affected by"| adv["Synthetic report<br/>adv-example-1"]
     end
-    subgraph feed["External advisory feed (named graph)"]
+    subgraph feed["External advisory feed (sbom:advisory-feed named graph)"]
         eq["Same library<br/>(libasn1-legacy = ASN.1 Parser)"]
         notice["Revocation notice<br/>(for ASN.1 Parser)"]
     end
@@ -41,24 +43,24 @@ flowchart TD
     notice -->|"targets"| asn1
     subgraph gate["Release-gate outcomes"]
         aff["All 3 services inferred<br/>AffectedArtifact"]
-        clean["Conflicts with<br/>VerifiedClean mark"]
+        clean["Contradiction if a later import<br/>asserts VerifiedClean"]
         ticket["Auth Proxy blocked:<br/>missing reviewTicket"]
     end
     adv -->|"propagates exposure"| aff
     eq -->|"resolves alias"| aff
-    aff --> clean
-    aff --> ticket
+    aff -.->|"if marked clean later"| clean
+    aff -->|"validated now"| ticket
 ```
 
 ### Chapter progression
 
-- [Graphs, IRIs, and triples](rdf-graphs.md) records the services, shared libraries, and vulnerability report under global identifiers and separates the external advisory feed into a named graph.
-- [RDF 1.2, provenance, and time](statements-and-provenance.md) attaches external security-bulletin citations, confidence scores, revision history, and effective dates to vulnerability links while keeping retired claims inactive.
-- [Querying and updating with SPARQL](sparql.md) traces multi-hop dependency chains, reads the external feed and citations, finds services missing review tickets, and updates graph links atomically.
+- [Graphs, IRIs, and triples](rdf-graphs.md) records services, shared libraries, and `adv-example-1` in the default graph and isolates `sbom:advisory-feed` in a named graph.
+- [RDF 1.2, provenance, and time](statements-and-provenance.md) attaches bulletin citations, confidence scores, revision history, and effective dates to vulnerability links while keeping retired claims inactive.
+- [Querying and updating with SPARQL](sparql.md) traces multi-hop dependencies, reads the feed and citations, finds missing review tickets, and updates links atomically.
 - [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) and [Logic foundations](logic-foundations.md) define component hierarchies, transitive dependencies, and exposure rules under open-world logic and explain why reasoning stays decidable.
-- [Inference, profiles, and proofs](reasoning-and-proofs.md) closes both graphs with a rule-based reasoner, classifying Gateway API, Billing Worker, and Auth Proxy as affected, showing Auth Proxy's six-step proof, and flagging conflicting verified-clean marks.
-- [Validation with SHACL and ShEx](validation-and-shapes.md) runs closed-world structural rules over the inferred graph to block Auth Proxy for lacking a security review ticket.
-- [Ontology alignment](ontology-alignment.md) connects external inventory, advisory, and build vocabularies with a shared upper ontology and mapping metadata, catching category mistakes such as equating a disclosure process with a published document.
+- [Inference, profiles, and proofs](reasoning-and-proofs.md) closes both graphs, classifies all three services as affected, traces Auth Proxy's six-step proof, and flags a contradiction if a later import marks an affected service as verified clean.
+- [Validation with SHACL and ShEx](validation-and-shapes.md) enforces closed-world structural rules on the inferred graph, blocking Auth Proxy for lacking a review ticket.
+- [Ontology alignment](ontology-alignment.md) aligns inventory, advisory, and build vocabularies with an upper ontology and mapping metadata, catching category mistakes such as equating a process with a document.
 
 ## Applied architectures
 
@@ -113,4 +115,4 @@ flowchart TD
 
 ## Running the examples
 
-The first seven guides share `sbom-kb.trig`, which [Ontology alignment](ontology-alignment.md) extends with external advisory and build vocabularies. Examples use W3C syntax; RDF 1.2, SPARQL 1.2, reasoning, and ShEx require a store supporting those features. Each guide ends with an **In Sparkles** section linking to its feature guide. See [Install](../get-started/install.md) to run examples locally.
+The first seven guides share `sbom-kb.trig`, which [Ontology alignment](ontology-alignment.md) extends with external advisory and build vocabularies. Examples use W3C syntax. RDF 1.2, SPARQL 1.2, reasoning, and ShEx require a store supporting those features. Each guide ends with an **In Sparkles** section linking to its feature guide. See [Install](../get-started/install.md) to run examples locally.
