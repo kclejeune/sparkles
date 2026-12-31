@@ -309,16 +309,47 @@ pub fn open_browser(url: &str) -> Result<()> {
         }
         None => std::process::Command::new("xdg-open"),
     };
-    cmd.arg(url)
+    use std::{io::Read, process::Stdio, sync::mpsc, thread, time::Duration};
+
+    let mut child = cmd
+        .arg(url)
         .env_remove("SPARKLES_TOKEN")
         .env_remove("SPARKLES_TLS_IDENTITY")
         .env_remove("SPARKLES_TLS_PKCS11_PIN")
         .env_remove("SPARKLES_TLS_PKCS11_URI")
         .env_remove("SPARKLES_TLS_PKCS11_MODULE")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .context("launching a browser")?;
+    // Drain in parallel so a verbose opener cannot fill its pipe. A browser
+    // or descendant may keep stderr open long after the opener has exited.
+    let mut stderr = child.stderr.take().unwrap();
+    let (output, diagnostic) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.by_ref().take(4096).read_to_end(&mut bytes);
+        let _ = output.send(bytes);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+    });
+    let (done, result) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(child.wait());
+    });
+    match result.recv_timeout(Duration::from_millis(250)) {
+        Ok(status) => {
+            let status = status.context("waiting for browser opener")?;
+            if !status.success() {
+                let bytes = diagnostic
+                    .recv_timeout(Duration::from_millis(30))
+                    .unwrap_or_default();
+                let text = String::from_utf8_lossy(&bytes).replace(url, "[URL]");
+                anyhow::bail!("browser opener failed ({status}): {}", text.trim());
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => (), // foreground browser
+        Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("lost browser opener"),
+    }
     Ok(())
 }

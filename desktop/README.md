@@ -21,7 +21,10 @@ Native file imports require a local workspace.
 Use **File → Sign In to Remote Instance** for browser authorization, or
 `sparkles auth login --device --server @NAME` for device login. Desktop uses
 the [saved login](../docs/USAGE.md#saved-logins) for the full deployment URL.
-Only the native transport reads the token.
+Only the native transport reads the token. Each window keeps its original
+login. After replacement or logout, requests from that window stop. Choose
+**File → New Window** to refresh the account and permissions. Check the
+current revision before submitting a write again.
 
 ## Storage layout
 

@@ -21,6 +21,8 @@ function webview(href = origin + '/ui/', framed = false, response) {
     },
     XMLHttpRequest: class {
       open() { this.headers = new Headers(); }
+      addEventListener(name, handle) { this[name] = handle; }
+      getResponseHeader(name) { return response.headers.get(name); }
       setRequestHeader(name, value) { this.headers.set(name, value); }
     },
     MutationObserver: class { observe() {} },
@@ -63,6 +65,27 @@ test('XHR and live queries keep the token on the same port', () => {
   const ws = new window.WebSocket('ws://127.0.0.1:1234/api/v1/datasets/main/live/ws');
   assert.deepEqual([...ws.protocols], ['sparkles', 'sample']);
   assert.equal(new window.WebSocket('ws://127.0.0.1:4567/').protocols, undefined);
+});
+
+test('stale logins explain how to refresh once without replaying writes', async () => {
+  for (const xhrFirst of [true, false]) {
+    const response = new Response(null, { status: 409, headers: { 'X-Sparkles-Desktop-Error': 'login-changed' } });
+    const { window, calls } = webview(undefined, false, response);
+    const alerts = [];
+    window.alert = message => alerts.push(message);
+    const upload = () => {
+      const xhr = new window.XMLHttpRequest();
+      xhr.open('POST', '/main/upload');
+      xhr.status = 409;
+      xhr.load();
+    };
+    if (xhrFirst) upload();
+    assert.equal(await window.fetch('/main/update', { method: 'POST' }), response);
+    if (!xhrFirst) upload();
+    assert.equal(alerts.length, 1);
+    assert.match(alerts[0], /New Window/);
+    assert.equal(calls.length, 1);
+  }
 });
 
 test('foreign pages, API documents and subframes receive no credentials', () => {

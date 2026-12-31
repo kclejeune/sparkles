@@ -547,10 +547,12 @@ Never follow catalog references outside the managed tree.
 
 ## Delivery and acceptance
 
-Phase 1 can ship alone in v0.1.0. Phase 2 can follow in that release if its
-platform checks pass. Neither adds a release gate to the adopted queue. Phase 3
-can proceed alongside Desktop work. Phases 3 through 6 target v0.1.1 or later.
-Leave a phase disabled until its acceptance passes on supported platforms.
+All six phases land enabled on `main` for v0.1.0. Cargo features still select
+authentication and native credentials for minimal and headless builds. Only
+Desktop depends on Tauri. Before promoting v0.1.0-rc.4 to v0.1.0, verify CI
+and complete the macOS and Windows native account and packaged GUI checks
+tracked by [Item 1827](../../ROADMAP-DETAILS.md#graph-interaction-ui).
+These checks gate the release cut.
 Update the configuration reference, CLI and Desktop guides, feature matrix,
 roadmap and Outcome as each phase ships.
 
@@ -649,10 +651,15 @@ switcher.
 Extend `cli_auth.rs` and client credential tests with fake providers and
 isolated native accounts on macOS, Linux and Windows. Cover unavailable,
 locked and denied providers, insecure files, interrupted migration, path
-isolation, logout and redaction. Exercise both launch modes, existing-process
-handoff, failed pairing, store lock contention and shutdown. A hostile remote
-fixture must fail to invoke the bridge, set shell cookies or receive local
-credentials through redirects, streams or WebSockets.
+isolation, logout and redaction. On each platform, run
+`mbx test -p sparkles-client --features native-credentials --lib isolated_native_account -- --ignored`
+in an isolated account with an unlocked keychain. The ordinary suite skips
+this test because a headless session may lack a keychain or a D-Bus session.
+Exercise both launch modes, existing-process handoff, failed pairing, store
+lock contention and shutdown. Check that `sparkles ui --data-dir DIR` opens
+the selected catalog and that `sparkles ui` rejects `--catalog` as an alias.
+A hostile remote fixture must fail to invoke the bridge, set shell cookies
+or receive local credentials through redirects, streams or WebSockets.
 
 ### Phase 5. Running local owners
 
@@ -725,7 +732,15 @@ migration and logout markers. The launcher sends an expiring typed request
 through owner-only files and checks a per-request acknowledgement. A local
 browser pairs with a foreground listener. Desktop opens new windows through
 the private switcher and relays remote data through a fixed deployment base.
-Platform acceptance remains open for native account and packaged GUI checks.
+A private version 1 `login-journal.json` records the provider and generation
+on each side of a replacement. Reopening storage under the lock retries
+deletion of unpublished or superseded records until the provider confirms
+their absence. A remote window refuses further requests after a login change.
+Opening a new window refreshes identity, permissions and dataset revisions.
+
+The v0.1.0 plan enables Phases 1 through 6 on `main` as they land. Item 1827
+keeps native account and packaged GUI acceptance open for macOS and Windows.
+The v0.1.0 release cut requires those runs and passing v0.1.0-rc.4 CI.
 
 The client feature `native-credentials` selects `secret-service` 5.2 on Linux
 for typed provider errors and explicit collection lock checks. It uses

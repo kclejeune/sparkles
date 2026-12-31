@@ -5,11 +5,20 @@
       !location.pathname.startsWith('/ui/') || /%2f|%5c/i.test(location.pathname)) return;
   const local = url => new URL(url, document.baseURI || location.href).origin === origin;
   const send = window.fetch.bind(window);
-  window.fetch = (input, init) => {
+  let loginChanged = false;
+  function checkLogin(status, code) {
+    if (!loginChanged && status === 409 && code === 'login-changed') {
+      loginChanged = true;
+      alert('The saved login changed. Choose File → New Window to refresh your account and permissions. Review the current revision before trying the write again.');
+    }
+  }
+  window.fetch = async (input, init) => {
     if (!local(input instanceof Request ? input.url : input)) return send(input, init);
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : null) ?? {});
     headers.set('Authorization', 'Bearer ' + token);
-    return send(input, { ...init, headers, redirect: 'error' });
+    const response = await send(input, { ...init, headers, redirect: 'error' });
+    checkLogin(response?.status, response?.headers.get('X-Sparkles-Desktop-Error'));
+    return response;
   };
 
   // Only these native operations receive the window credential. Never
@@ -57,7 +66,12 @@
   const open = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function(method, url, ...rest) {
     open.call(this, method, url, ...rest);
-    if (local(url)) this.setRequestHeader('Authorization', 'Bearer ' + token);
+    if (local(url)) {
+      this.setRequestHeader('Authorization', 'Bearer ' + token);
+      this.addEventListener('load', () => {
+        checkLogin(this.status, this.getResponseHeader('X-Sparkles-Desktop-Error'));
+      }, { once: true });
+    }
   };
 
   const Socket = window.WebSocket;

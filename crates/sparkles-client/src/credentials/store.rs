@@ -42,6 +42,31 @@ struct Index {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Journal {
+    version: u32,
+    // Both sides of each replacement, including any unconfirmed deletions.
+    // Only the published index decides which generation must survive.
+    pending: BTreeMap<String, Vec<Generation>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Generation {
+    provider: Storage,
+    generation: uuid::Uuid,
+}
+
+impl From<&Record> for Generation {
+    fn from(record: &Record) -> Self {
+        Self {
+            provider: record.provider,
+            generation: record.generation,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Secrets {
     version: u32,
     tokens: BTreeMap<String, String>,
@@ -72,6 +97,7 @@ struct Store<'a> {
     dir: PathBuf,
     index: Index,
     secrets: Secrets,
+    journal: Journal,
     legacy: Credentials,
     provider: &'a dyn Provider,
 }
@@ -80,12 +106,17 @@ impl<'a> Store<'a> {
     fn open(dir: PathBuf, edit: bool, provider: &'a dyn Provider) -> Result<Self> {
         // Ordinary anonymous requests must not create a configuration directory.
         let present = edit
-            || ["credentials.toml", "logins.json", "login-secrets.json"]
-                .iter()
-                .any(|f| match dir.join(f).symlink_metadata() {
-                    Ok(_) => true,
-                    Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-                });
+            || [
+                "credentials.toml",
+                "logins.json",
+                "login-secrets.json",
+                "login-journal.json",
+            ]
+            .iter()
+            .any(|f| match dir.join(f).symlink_metadata() {
+                Ok(_) => true,
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            });
         let lock = if present {
             private::directory(&dir).map_err(io)?;
             Some(private::lock(&dir.join("logins.lock")).map_err(io)?)
@@ -116,27 +147,44 @@ impl<'a> Store<'a> {
             version: 1,
             tokens: BTreeMap::new(),
         });
-        if index.version != 1 || secrets.version != 1 {
+        let journal = if present {
+            load(&dir.join("login-journal.json"))?
+        } else {
+            None
+        }
+        .unwrap_or_else(|| Journal {
+            version: 1,
+            pending: BTreeMap::new(),
+        });
+        if index.version != 1 || secrets.version != 1 || journal.version != 1 {
             return Err(Error::config("unsupported login file version"));
         }
         for base in index
             .servers
             .keys()
             .chain(legacy.servers.keys())
+            .chain(journal.pending.keys())
             .chain(index.default_server.iter())
         {
             if super::normalize(base, true).as_deref().ok() != Some(base) {
                 return Err(Error::config("invalid saved server"));
             }
         }
-        Ok(Self {
+        let mut store = Self {
             _lock: lock,
             dir,
             index,
             secrets,
+            journal,
             legacy,
             provider,
-        })
+        };
+        // A locked provider must not hide a working login or block another base.
+        // Failed deletions remain journalled and are retried on every open.
+        for base in store.journal.pending.keys().cloned().collect::<Vec<_>>() {
+            let _ = store.cleanup(&base);
+        }
+        Ok(store)
     }
 
     fn get(&self, base: &str) -> Result<Option<ServerCreds>> {
@@ -175,33 +223,78 @@ impl<'a> Store<'a> {
             .collect()
     }
 
-    fn commit(&mut self, base: &str, record: Option<Record>) -> Result<()> {
-        let old = self.index.servers.insert(base.into(), record).flatten();
-        write(&self.dir.join("logins.json"), &self.index)?;
-        // Only after the authoritative index is durable may the prior secret go.
-        if self.legacy.servers.remove(base).is_some() {
-            if self.legacy.default_server.as_deref() == Some(base) {
-                self.legacy.default_server = None;
+    fn prepare(&mut self, base: &str, new: Option<&Record>) -> Result<()> {
+        let pending = self.journal.pending.entry(base.into()).or_default();
+        if let Some(Some(old)) = self.index.servers.get(base) {
+            let old = Generation::from(old);
+            if !pending.contains(&old) {
+                pending.push(old);
             }
-            let data = toml::to_string(&self.legacy)
+        }
+        if let Some(record) = new {
+            pending.push(record.into());
+        }
+        self.write_journal()
+    }
+
+    fn write_journal(&self) -> Result<()> {
+        write(&self.dir.join("login-journal.json"), &self.journal)
+    }
+
+    fn commit(&mut self, base: &str, record: Option<Record>) -> Result<()> {
+        if record.is_none() {
+            self.prepare(base, None)?;
+        }
+        self.index.servers.insert(base.into(), record);
+        write(&self.dir.join("logins.json"), &self.index)?;
+        self.cleanup(base)
+    }
+
+    fn cleanup(&mut self, base: &str) -> Result<()> {
+        let published = self.index.servers.get(base);
+        let current = published.and_then(Option::as_ref).map(Generation::from);
+        if published.is_some() && self.legacy.servers.contains_key(base) {
+            let mut legacy = self.legacy.clone();
+            legacy.servers.remove(base);
+            if legacy.default_server.as_deref() == Some(base) {
+                legacy.default_server = None;
+            }
+            let data = toml::to_string(&legacy)
                 .map_err(|_| Error::config("cannot encode legacy logins"))?;
             private::replace(&self.dir.join("credentials.toml"), data.as_bytes()).map_err(io)?;
+            self.legacy = legacy;
         }
-        if let Some(old) = old {
-            let account = old.account(base);
-            match old.provider {
+        let mut incomplete = Vec::new();
+        for &generation in &self.journal.pending[base] {
+            if Some(generation) == current {
+                continue;
+            }
+            let account = format!("{base}#{}", generation.generation);
+            match generation.provider {
                 Storage::File => {
                     self.secrets.tokens.remove(&account);
                     write(&self.dir.join("login-secrets.json"), &self.secrets)?;
                 }
                 Storage::Keychain => {
-                    self.provider
-                        .access(&account, Operation::Delete)?
-                        .ok_or_else(|| Error::config("keychain cleanup incomplete"))?;
+                    // Try every entry even if an earlier one is inaccessible.
+                    if !matches!(
+                        self.provider.access(&account, Operation::Delete),
+                        Ok(Some(_))
+                    ) {
+                        incomplete.push(generation);
+                    }
                 }
             }
         }
-        Ok(())
+        if !incomplete.is_empty() {
+            if incomplete != self.journal.pending[base] {
+                self.journal.pending.insert(base.into(), incomplete);
+                self.write_journal()?;
+            }
+            return Err(Error::config("keychain cleanup incomplete"));
+        }
+        self.journal.pending.remove(base);
+        self.write_journal()
     }
 
     fn save(&mut self, base: &str, c: &ServerCreds, default: bool) -> Result<&'static str> {
@@ -219,6 +312,7 @@ impl<'a> Store<'a> {
             principal: c.principal.clone(),
             expires: c.expires.clone(),
         };
+        self.prepare(base, Some(&record))?;
         let account = record.account(base);
         let verified = if self
             .provider
@@ -227,7 +321,11 @@ impl<'a> Store<'a> {
         {
             self.provider.access(&account, Operation::Get)?
         } else {
+            // None guarantees the provider was unavailable before the put.
             record.provider = Storage::File;
+            let pending = self.journal.pending.get_mut(base).unwrap();
+            *pending.last_mut().unwrap() = Generation::from(&record);
+            self.write_journal()?;
             self.secrets.tokens.insert(account.clone(), c.token.clone());
             let path = self.dir.join("login-secrets.json");
             write(&path, &self.secrets)?;
@@ -279,6 +377,38 @@ pub fn default_server() -> Result<Option<String>> {
 pub fn saved(base: &str) -> Result<Option<ServerCreds>> {
     open(false)?.get(base)
 }
+/// Opaque identity of a saved login. Legacy entries lack a generation, so
+/// keep their credential private and compare it directly until migration.
+#[derive(PartialEq, Eq)]
+pub struct LoginGeneration {
+    generation: Option<uuid::Uuid>,
+    legacy_token: Option<String>,
+}
+
+/// Read a login and its publication identity in one locked snapshot.
+pub fn saved_with_generation(base: &str) -> Result<(Option<ServerCreds>, LoginGeneration)> {
+    let store = open(false)?;
+    let generation = store
+        .index
+        .servers
+        .get(base)
+        .and_then(Option::as_ref)
+        .map(|r| r.generation);
+    let login = store.get(base)?;
+    let legacy_token = store
+        .legacy
+        .servers
+        .get(base)
+        .filter(|_| !store.index.servers.contains_key(base))
+        .map(|c| c.token.clone());
+    Ok((
+        login,
+        LoginGeneration {
+            generation,
+            legacy_token,
+        },
+    ))
+}
 pub fn servers() -> Result<Vec<String>> {
     Ok(open(false)?.names())
 }
@@ -318,12 +448,14 @@ mod tests {
     struct Fake {
         mode: Cell<&'static str>,
         tokens: RefCell<BTreeMap<String, String>>,
+        obstruct_index: RefCell<Option<PathBuf>>,
     }
     impl Provider for Fake {
         fn access(&self, key: &str, op: Operation<'_>) -> Result<Option<String>> {
             match self.mode.get() {
                 "locked" | "denied" | "cancelled" => return Err(Error::config("access refused")),
                 "unavailable" => return Ok(None),
+                "cleanup" if matches!(op, Operation::Delete) => return Err(Error::config("busy")),
                 "interrupt" if matches!(op, Operation::Get) => {
                     return Err(Error::config("interrupted"));
                 }
@@ -335,8 +467,16 @@ mod tests {
                     tokens.insert(key.to_owned(), t.to_owned());
                     Some(String::new())
                 }
-                Operation::Get => tokens.get(key).cloned(),
-                Operation::Delete => tokens.remove(key),
+                Operation::Get => {
+                    if let Some(path) = self.obstruct_index.take() {
+                        std::fs::create_dir(path).unwrap();
+                    }
+                    tokens.get(key).cloned()
+                }
+                Operation::Delete => {
+                    tokens.remove(key);
+                    Some(String::new())
+                }
             })
         }
     }
@@ -364,9 +504,20 @@ mod tests {
         for mode in ["locked", "denied", "cancelled", "interrupt"] {
             fake.mode.set(mode);
             assert!(open()?.save(A, &creds("replacement"), false).is_err());
+            fake.mode.set("");
             assert_eq!(open()?.get(A)?.unwrap().token, "old-secret");
+            assert!(fake.tokens.borrow().is_empty());
+            assert!(open()?.journal.pending.is_empty());
             assert!(!dir.join("login-secrets.json").exists());
         }
+        // Refuse publication *after* the new keychain entry was verified.
+        let index = dir.join("logins.json");
+        fake.obstruct_index.replace(Some(index.clone()));
+        assert!(open()?.save(A, &creds("unpublished"), false).is_err());
+        assert_eq!(fake.tokens.borrow().len(), 1);
+        std::fs::remove_dir(index).unwrap();
+        assert_eq!(open()?.get(A)?.unwrap().token, "old-secret");
+        assert!(fake.tokens.borrow().is_empty());
         fake.mode.set("unavailable");
         open()?.save(A, &creds("fallback-secret"), false)?;
         open()?.save(B, &creds("second-secret"), false)?;
@@ -377,6 +528,19 @@ mod tests {
         );
         fake.mode.set("");
         open()?.save(A, &creds("keychain-secret"), false)?;
+        let account = |store: &Store<'_>, base: &str| {
+            store.index.servers[base].as_ref().unwrap().account(base)
+        };
+        let first = account(&open()?, A);
+        let fallback = account(&open()?, B);
+        assert_eq!(
+            open()?.secrets.tokens,
+            BTreeMap::from([(fallback.clone(), "second-secret".into())])
+        );
+        assert_eq!(
+            *fake.tokens.borrow(),
+            BTreeMap::from([(first.clone(), "keychain-secret".into())])
+        );
         assert!(
             !std::fs::read_to_string(dir.join("login-secrets.json"))
                 .unwrap()
@@ -394,10 +558,62 @@ mod tests {
         fake.mode.set("");
         assert_eq!(open()?.get(A)?.unwrap().token, "keychain-secret");
         assert!(!format!("{:?}", open()?.get(A)?).contains("secret"));
-        open()?.commit(A, None)?;
+        fake.mode.set("cleanup");
+        assert!(open()?.save(A, &creds("rotated"), false).is_err());
+        let second = account(&open()?, A);
+        assert_eq!(
+            *fake.tokens.borrow(),
+            BTreeMap::from([
+                (first.clone(), "keychain-secret".into()),
+                (second.clone(), "rotated".into())
+            ])
+        );
+        assert_eq!(open()?.get(A)?.unwrap().token, "rotated");
+        fake.mode.set("");
+        assert!(open()?.journal.pending.is_empty());
+        assert_eq!(
+            *fake.tokens.borrow(),
+            BTreeMap::from([(second.clone(), "rotated".into())])
+        );
+        // A failed verification against an existing published generation
+        // must preserve only that generation, even across a locked reopen.
+        fake.mode.set("interrupt");
+        assert!(open()?.save(A, &creds("interrupted"), false).is_err());
+        fake.mode.set("cleanup");
+        let pending = open()?;
+        assert_eq!(pending.get(A)?.unwrap().token, "rotated");
+        let orphan = format!("{A}#{}", pending.journal.pending[A][0].generation);
+        assert_eq!(
+            *fake.tokens.borrow(),
+            BTreeMap::from([
+                (second.clone(), "rotated".into()),
+                (orphan.clone(), "interrupted".into())
+            ])
+        );
+        drop(pending);
+        // Simulate a crash between deletion and journal retirement.
+        fake.tokens.borrow_mut().remove(&orphan);
+        fake.mode.set("");
+        assert!(open()?.journal.pending.is_empty());
+        assert_eq!(
+            *fake.tokens.borrow(),
+            BTreeMap::from([(second, "rotated".into())])
+        );
+        fake.mode.set("cleanup");
+        assert!(open()?.commit(A, None).is_err());
+        assert!(open()?.get(A)?.is_none());
+        fake.mode.set("");
+        assert!(open()?.journal.pending.is_empty());
+        assert!(fake.tokens.borrow().is_empty());
+        assert_eq!(
+            open()?.secrets.tokens,
+            BTreeMap::from([(fallback, "second-secret".into())])
+        );
+        open()?.commit(B, None)?;
+        assert!(open()?.secrets.tokens.is_empty());
         private::replace(&legacy, bytes.as_bytes()).unwrap();
         assert!(open()?.get(A)?.is_none());
-        assert_eq!(open()?.names(), [B]);
+        assert!(open()?.names().is_empty());
         Ok(())
     }
 
@@ -407,11 +623,17 @@ mod tests {
         let dir = temp.path().join("private");
         let fake = Fake::default();
         private::directory(&dir).unwrap();
-        for file in ["logins.json", "login-secrets.json", "credentials.toml"] {
+        for file in [
+            "logins.json",
+            "login-secrets.json",
+            "credentials.toml",
+            "login-journal.json",
+        ] {
             let path = dir.join(file);
             for bytes in [
                 r#"{"version":2,"servers":{}}"#,
                 r#"{"version":2,"tokens":{}}"#,
+                r#"{"version":2,"pending":{}}"#,
                 "invalid-secret",
             ] {
                 private::replace(&path, bytes.as_bytes()).unwrap();
@@ -449,7 +671,7 @@ mod tests {
 
     #[cfg(feature = "native-credentials")]
     #[test]
-    #[ignore = "run with an isolated native keychain"]
+    #[ignore = "requires an isolated OS account with an unlocked keychain or session Secret Service"]
     fn isolated_native_account() -> Result<()> {
         let key = format!("https://example.invalid/{}", uuid::Uuid::new_v4());
         assert!(
@@ -461,6 +683,7 @@ mod tests {
         Native.access(&key, Operation::Delete)?;
         assert_eq!(value?.as_deref(), Some("example-secret"));
         assert!(Native.access(&key, Operation::Get).is_err());
+        assert!(Native.access(&key, Operation::Delete)?.is_some());
         Ok(())
     }
 }

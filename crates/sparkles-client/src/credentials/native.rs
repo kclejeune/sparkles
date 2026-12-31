@@ -8,7 +8,8 @@ pub(super) enum Operation<'a> {
 }
 
 pub(super) trait Provider {
-    /// None means unavailable. Missing records and prompt failures are errors.
+    /// None means unavailable. A missing record fails Get but confirms Delete,
+    /// since a crash may have interrupted journal retirement after deletion.
     fn access(&self, account: &str, op: Operation<'_>) -> Result<Option<String>>;
 }
 
@@ -61,6 +62,9 @@ impl Provider for Native {
             return Ok(Some(String::new()));
         }
         let items = collection.search_items(attrs).map_err(|_| denied())?;
+        if items.is_empty() && matches!(op, Operation::Delete) {
+            return Ok(Some(String::new()));
+        }
         let [item] = items.as_slice() else {
             return Err(denied());
         };
@@ -95,7 +99,10 @@ impl Provider for Native {
                 result => result,
             },
             Operation::Get => return entry.get_password().map(Some).map_err(|_| denied()),
-            Operation::Delete => entry.delete_credential(),
+            Operation::Delete => match entry.delete_credential() {
+                Err(keyring::Error::NoEntry) => Ok(()),
+                result => result,
+            },
         }
         .map_err(|_| denied())?;
         Ok(Some(String::new()))

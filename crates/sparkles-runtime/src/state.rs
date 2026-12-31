@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
 
+pub use sparkles::branch::valid_name as valid_branch_name;
 pub use sparkles::catalog::{DatasetKind as DbType, Reservation};
 
 /// A server namespace cannot also name a dataset or a direct graph store.

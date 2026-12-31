@@ -1395,7 +1395,10 @@ Login storage stays in `$XDG_CONFIG_HOME/sparkles`, normally
 `~/.config/sparkles`, regardless of workspace layout. On Unix the directory
 requires mode `0700` and each file requires `0600`. Windows requires a private
 access control list. The version 1 `logins.json` index holds metadata and the
-saved default. Only fallback records use version 1 `login-secrets.json`.
+saved default. The version 1 `login-journal.json` records which generations
+need cleanup after an interrupted replacement or logout. Sparkles retries
+cleanup when it next opens login storage. Only fallback records use version 1
+`login-secrets.json`.
 Keep these files outside deployment documents and backups.
 
 The CLI still reads private `credentials.toml` logins. Migration or the next

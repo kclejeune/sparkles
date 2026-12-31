@@ -39,6 +39,9 @@ fn wait_for(path: &Path, pattern: &str) -> String {
 
 #[test]
 fn ui_browser_targets_and_desktop_handoff() {
+    if std::env::var_os("SPARKLES_TEST_RECEIVER").is_some() {
+        return desktop_receiver();
+    }
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let browser = dir.join("browser");
@@ -68,6 +71,7 @@ echo "$1" > "$HOME/browser-url""#,
         &["ui", "--desktop"][..],
         &["ui", "--desktop", "--browser"],
         &["ui", "--store", "missing"],
+        &["ui", "--catalog", "catalog"],
         &["ui", "--profile", "unknown"],
         &["ui", "--server", "https://user:secret@example.org"],
     ] {
@@ -75,22 +79,66 @@ echo "$1" > "$HOME/browser-url""#,
         assert!(!out.status.success(), "{args:?}");
         assert!(!common::stderr(&out).contains("secret"));
     }
+    opener(&browser, "echo 'no display available' >&2; exit 17");
+    let r = run(&["ui", "--browser"]);
+    assert!(!r.status.success());
+    let error = common::stderr(&r);
+    assert!(
+        error.contains("no display available") && error.contains("17"),
+        "{error}"
+    );
+
+    // The executable launched by the CLI only wakes the existing process,
+    // just as the single-instance plugin does. It never reads or acks IPC.
     opener(
         &dir.join("sparkles-desktop"),
         r#"
 test "$#" = 0
 test -z "${SPARKLES_TOKEN:-}"
-cd "$XDG_CONFIG_HOME/io.github.kclejeune.sparkles/launch"
-IFS= read -r msg < request.json || test -n "$msg"
-id=${msg#*\"id\":\"}
-id=${id%%\"*}
-case "$msg" in *not-for-shell*) exit 1;; *https://example.org/graphs*) ;; *) exit 1;; esac
-umask 077
-printf ok > "$id"
+echo wake > "$HOME/wake"
 "#,
     );
+    let log = dir.join("receiver.log");
+    let mut receiver = Command::new(std::env::current_exe().unwrap());
+    receiver
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("SPARKLES_TEST_RECEIVER", "1")
+        .args([
+            "--exact",
+            "cli_ui::ui_browser_targets_and_desktop_handoff",
+            "--nocapture",
+        ]);
+    let child = ServerProcess::spawn(&mut receiver, fs::File::create(&log).unwrap());
+    wait_for(&dir.join("ready"), "ready");
     let r = run(&["ui", "--desktop", "--server", "@qa"]);
+    assert!(
+        child.wait_for_exit(Duration::from_secs(15), &log).success(),
+        "{}",
+        fs::read_to_string(log).unwrap()
+    );
     assert!(r.status.success(), "{}", common::stderr(&r));
+}
+
+fn desktop_receiver() {
+    use sparkles_runtime::config::launch::{Target, ipc};
+    assert!(ipc::receive().unwrap().is_none());
+    fs::write("ready", "ready").unwrap();
+    wait_for(Path::new("wake"), "wake");
+    let pending = ipc::receive().unwrap().unwrap();
+    assert_eq!(pending.request.selected.name, "qa");
+    assert_eq!(
+        pending.request.selected.target,
+        Target::Remote("https://example.org/graphs".into())
+    );
+    assert!(
+        !serde_json::to_string(&pending.request)
+            .unwrap()
+            .contains("not-for-shell")
+    );
+    assert!(ipc::receive().unwrap().is_none());
+    pending.finish(true).unwrap();
 }
 
 #[test]

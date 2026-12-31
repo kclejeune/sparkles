@@ -182,6 +182,7 @@ function createHarness({ origin = ORIGIN, token, label, href = origin + '/ui/', 
       }
     },
     XMLHttpRequest: class {
+      addEventListener() {}
       open() {
         this.headers = new Headers();
       }

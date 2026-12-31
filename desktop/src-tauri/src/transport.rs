@@ -11,16 +11,23 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
+use sparkles_client::credentials::{LoginGeneration, saved_with_generation};
 use sparkles_runtime::http::catalog;
+use std::sync::Arc;
 use tokio_tungstenite::{
     Connector,
     tungstenite::{Message as Frame, client::IntoClientRequest},
 };
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 struct Relay {
     base: String,
     http: reqwest::Client,
+    // Remote windows never share listeners. Reconnecting creates a fresh
+    // shell, which loads identity, permissions and revisions from scratch.
+    generation: Arc<LoginGeneration>,
+    stale: CancellationToken,
 }
 
 pub fn router(base: String) -> anyhow::Result<Router> {
@@ -35,9 +42,13 @@ pub fn router(base: String) -> anyhow::Result<Router> {
         .retry(reqwest::retry::never())
         .connect_timeout(std::time::Duration::from_secs(15))
         .build()?;
-    Ok(Router::new()
-        .fallback(relay)
-        .with_state(Relay { base, http }))
+    let (_, generation) = saved_with_generation(&base)?;
+    Ok(Router::new().fallback(relay).with_state(Relay {
+        base,
+        http,
+        generation: Arc::new(generation),
+        stale: CancellationToken::new(),
+    }))
 }
 
 fn allowed(method: &Method, path: &str) -> bool {
@@ -69,15 +80,30 @@ fn allowed(method: &Method, path: &str) -> bool {
                 return false;
             };
             match pattern {
-                "{ds}" => {
-                    sparkles_runtime::state::valid_name(value)
-                        && !matches!(value, "ui" | "api" | "$")
-                }
+                "{ds}" => match value.split_once('@') {
+                    Some((dataset, branch)) => {
+                        template.starts_with("/{ds}")
+                            && sparkles_runtime::state::valid_name(dataset)
+                            && sparkles_runtime::state::valid_branch_name(branch)
+                    }
+                    None => sparkles_runtime::state::valid_name(value),
+                },
                 _ if pattern.starts_with('{') => !value.is_empty(),
                 _ => value == pattern,
             }
         }) && parts.next().is_none()
     })
+}
+
+fn login_changed() -> Response {
+    (
+        StatusCode::CONFLICT,
+        [("cache-control", "no-store"), ("x-sparkles-desktop-error", "login-changed")],
+        axum::Json(serde_json::json!({
+            "code": "login-changed",
+            "error": "The saved login changed. Open a new window and review the target before writing."
+        })),
+    ).into_response()
 }
 
 async fn relay(State(relay): State<Relay>, req: Request) -> Response {
@@ -90,15 +116,25 @@ async fn relay(State(relay): State<Relay>, req: Request) -> Response {
     if ws && !uri.path().ends_with("/live/ws") {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if relay.stale.is_cancelled() {
+        return login_changed();
+    }
     let base = relay.base;
-    let Ok(Ok(login)) =
-        tokio::task::spawn_blocking(move || sparkles_client::credentials::saved(&base)).await
+    let Ok(Ok((login, generation))) =
+        tokio::task::spawn_blocking(move || saved_with_generation(&base)).await
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    send(&relay.http, req, url, login.map(|c| c.token), ws)
-        .await
-        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+    if generation != *relay.generation {
+        relay.stale.cancel();
+        return login_changed();
+    }
+    tokio::select! {
+        biased;
+        _ = relay.stale.cancelled() => login_changed(),
+        result = send(&relay.http, req, url, login.map(|c| c.token), ws, relay.stale.clone()) =>
+            result.unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response()),
+    }
 }
 
 async fn send(
@@ -107,6 +143,7 @@ async fn send(
     url: String,
     token: Option<String>,
     ws: bool,
+    stale: CancellationToken,
 ) -> anyhow::Result<Response> {
     if ws {
         let (mut parts, _) = req.into_parts();
@@ -137,6 +174,7 @@ async fn send(
         return Ok(upgrade.on_upgrade(move |mut shell| async move {
             loop {
                 tokio::select! {
+                    _ = stale.cancelled() => break,
                     data = shell.recv() => match data {
                         Some(Ok(Message::Text(s))) => {
                             if upstream.send(Frame::Text(s.to_string().into())).await.is_err() {
@@ -169,8 +207,19 @@ async fn send(
         "prefer",
         "idempotency-key",
         "x-sparkles-branch",
+        "if-ingest-confirmation",
+        "last-event-id",
+        "sparkles-commit-message",
+        "sparkles-write-source",
+        "sparkles-dry-run",
+        "sparkles-progress",
+        "sparkles-query-digest",
+        "sparkles-query-owner",
+        "sparkles-license-policy",
+        "sparkles-min-commit",
+        "sparkles-min-commit-wait",
     ] {
-        if let Some(value) = req.headers().get(name) {
+        for value in req.headers().get_all(name) {
             builder = builder.header(name, value);
         }
     }
@@ -225,12 +274,56 @@ async fn send(
         "retry-after",
         "x-request-id",
         "x-sparkles-revision",
+        "accept-post",
+        "memento-datetime",
+        "ratelimit",
+        "ratelimit-policy",
+        "sparkles-dataset-id",
+        "sparkles-branch",
+        "sparkles-branch-id",
+        "sparkles-commit",
+        "sparkles-dry-run",
+        "sparkles-dry-run-outcome",
+        "sparkles-validation",
+        "sparkles-at",
+        "sparkles-head",
+        "sparkles-changes-next",
+        "sparkles-diff-from",
+        "sparkles-diff-to",
+        "sparkles-diff-added",
+        "sparkles-diff-removed",
+        "sparkles-query-id",
+        "sparkles-query-version",
+        "sparkles-query-digest",
+        "sparkles-graph-scope",
+        "sparkles-describe-truncated",
+        "sparkles-inferences",
+        "sparkles-reasoning",
+        "sparkles-read-receipt",
+        "sparkles-format-changed",
+        "sparkles-ontology-etag",
+        "sparkles-ontology-generation",
+        "sparkles-schema-report",
+        "sparkles-license-warning",
+        "sparkles-replication",
+        "sparkles-replication-next",
+        "sparkles-settings-tag",
     ] {
-        if let Some(v) = remote.headers().get(name) {
+        for v in remote.headers().get_all(name) {
             response = response.header(name, v);
         }
     }
-    Ok(response.body(Body::from_stream(remote.bytes_stream()))?)
+    // A cancelled download must fail, never look like a successful short body.
+    let body =
+        futures_util::stream::try_unfold((remote, stale), |(mut remote, stale)| async move {
+            let chunk = tokio::select! {
+                biased;
+                _ = stale.cancelled() => anyhow::bail!("saved login changed"),
+                result = remote.chunk() => result?,
+            };
+            Ok(chunk.map(|bytes| (bytes, (remote, stale))))
+        });
+    Ok(response.body(Body::from_stream(body))?)
 }
 
 #[cfg(test)]
@@ -255,13 +348,250 @@ mod tests {
             "/api/v1/unknown",
             "/x/unrecognized",
             "/ui/",
+            "/@draft/data",
+            "/books@/data",
+            "/books@a@b/data",
+            "/api@draft/data",
+            "/books@head/data",
+            "/books@123/data",
+            "/api/v1/datasets/books@draft/branches",
         ] {
             assert!(!allowed(&Method::GET, path), "{path}");
             assert!(!allowed(&Method::POST, path), "{path}");
         }
         assert!(allowed(&Method::POST, "/main/data"));
+        assert!(allowed(&Method::GET, "/books@draft/query"));
+        assert!(allowed(&Method::POST, "/books@draft/update"));
+        assert!(allowed(&Method::PUT, "/books@draft/data"));
         assert!(allowed(&Method::GET, "/api/v1/datasets/main/live/ws"));
         assert!(!allowed(&Method::DELETE, "/api/v1/server"));
+    }
+
+    fn request(
+        client: &reqwest::Client,
+        server: &Server,
+        method: Method,
+        path: &str,
+    ) -> reqwest::RequestBuilder {
+        let session = &server.session;
+        client
+            .request(method, format!("{}{path}", session.origin))
+            .header(header::ORIGIN, &session.origin)
+            .bearer_auth(&session.token)
+    }
+
+    async fn json(response: reqwest::Response) -> anyhow::Result<serde_json::Value> {
+        let status = response.status();
+        let bytes = response.bytes().await?;
+        anyhow::ensure!(
+            status.is_success(),
+            "{status}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preview_and_commit_a_branch_upload_through_the_shell() -> anyhow::Result<()> {
+        use sparkles_runtime::state::{AppState, DbType};
+        let dir = tempfile::tempdir()?;
+        let state = Arc::new(AppState::new(
+            dir.path(),
+            Default::default(),
+            Duration::from_secs(30),
+        )?);
+        state.create("books", DbType::Persistent)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let peer = sparkles_http::router(state.clone());
+        let task = tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+        let mut server = Server::start(Target::Remote(base), Router::new(), Router::new())?;
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let post = |path| request(&client, &server, Method::POST, path);
+        let get = |path| request(&client, &server, Method::GET, path);
+        let created = json(
+            post("/api/v1/datasets/books/branches")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(r#"{"name":"review"}"#)
+                .send()
+                .await?,
+        )
+        .await?;
+        let branch = created["id"].as_str().unwrap();
+        let head = created["from"]["seq"].as_u64().unwrap();
+        let owner = state.get("books").unwrap().store.dataset_id().to_string();
+        let tag = format!("W/\"{branch}:{head}:ttl\"");
+        let upload = |path| {
+            post(path)
+            .header(header::IF_MATCH, &tag)
+            .header(header::ACCEPT, "application/json")
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=part")
+            .body(concat!(
+                "--part\r\nContent-Disposition: form-data; name=\"file\"; filename=\"review.nt\"\r\n",
+                "Content-Type: application/n-triples\r\n\r\n<urn:book> <urn:p> <urn:o> .\r\n--part--\r\n"
+            ))
+        };
+        let check = |r: &reqwest::Response, seq: u64| {
+            assert_eq!(r.status(), StatusCode::OK);
+            let h = r.headers();
+            assert_eq!(h["sparkles-dataset-id"], owner.as_str());
+            assert_eq!(h["sparkles-branch"], "review");
+            assert_eq!(h["sparkles-branch-id"], branch);
+            assert_eq!(h["sparkles-commit"], seq.to_string());
+        };
+        // Use the header alone so dropping it would turn the preview into a write.
+        let preview = upload("/books@review/upload?changes=10")
+            .header("sparkles-dry-run", "true")
+            .send()
+            .await?;
+        check(&preview, head);
+        assert_eq!(preview.headers()["sparkles-dry-run"], "true");
+        assert_eq!(preview.headers()["sparkles-dry-run-outcome"], "commit");
+        let report = json(preview).await?;
+        assert_eq!(report["wouldCommit"], true);
+        assert_eq!(report["committed"], false);
+        let ask =
+            "/books@review/query?query=ASK%20%7B%3Curn:book%3E%20%3Curn:p%3E%20%3Curn:o%3E%7D";
+        let query = || {
+            get(ask)
+                .header(header::ACCEPT, "application/sparql-results+json")
+                .send()
+        };
+        assert_eq!(json(query().await?).await?["boolean"], false);
+        let committed = upload("/books@review/upload?receipt=true")
+            .header("sparkles-commit-message", "reviewed upload")
+            .send()
+            .await?;
+        check(&committed, head + 1);
+        assert!(!committed.headers().contains_key("sparkles-dry-run"));
+        assert!(!committed.headers().contains_key("sparkles-dry-run-outcome"));
+        let receipt = json(committed).await?;
+        assert_eq!(receipt["datasetId"], owner);
+        assert_eq!(receipt["committed"], true);
+        assert_eq!(receipt["commit"]["seq"], head + 1);
+        assert_eq!(receipt["commit"]["parent"], head);
+        assert_eq!(json(query().await?).await?["boolean"], true);
+        let graph = get("/books@review/data?default")
+            .header(header::ACCEPT, "text/turtle")
+            .send()
+            .await?;
+        check(&graph, head + 1);
+        assert!(graph.text().await?.contains("urn:book"));
+        assert_eq!(state.get("books").unwrap().store.snapshot().len(), 0);
+        assert_eq!(
+            upload("/books@review/upload?receipt=true")
+                .send()
+                .await?
+                .status(),
+            StatusCode::PRECONDITION_FAILED
+        );
+        server.stop();
+        server.completion(Duration::from_secs(5)).unwrap()?;
+        task.abort();
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn windows_require_reconnect_after_cli_login_and_logout() -> anyhow::Result<()> {
+        use sparkles_client::credentials::{self, ServerCreds};
+        // Run the real CLI storage API with an isolated config and no session
+        // bus. Changing the parent process environment would race other tests.
+        if std::env::var_os("SPARKLES_TEST_LOGIN_CHILD").is_none() {
+            let home = tempfile::tempdir()?;
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .env("SPARKLES_TEST_LOGIN_CHILD", "1")
+                .env("XDG_CONFIG_HOME", home.path())
+                .env(
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    format!("unix:path={}/absent", home.path().display()),
+                )
+                .args([
+                    "--exact",
+                    "transport::tests::windows_require_reconnect_after_cli_login_and_logout",
+                ])
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let seen = writes.clone();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let ready = started.clone();
+        let peer = Router::new().fallback(move |req: Request| async move {
+            if req.uri().query() == Some("pending") {
+                ready.notify_one();
+                std::future::pending::<()>().await;
+            }
+            if req.method() == Method::POST {
+                seen.lock()
+                    .unwrap()
+                    .push(req.headers()[header::AUTHORIZATION].clone());
+            }
+            StatusCode::OK
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let task = tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+        let connect = || Server::start(Target::Remote(base.clone()), Router::new(), Router::new());
+        let login = |token: &str| {
+            credentials::save(
+                &base,
+                &ServerCreds {
+                    token: token.into(),
+                    ..Default::default()
+                },
+                false,
+            )
+        };
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let write = |view: &Server| request(&client, view, Method::POST, "/books/update").send();
+        login("first")?;
+        let mut first = connect()?;
+        let mut second = connect()?;
+        assert_eq!(write(&first).await?.status(), 200);
+        let pending =
+            tokio::spawn(request(&client, &first, Method::GET, "/api/v1/server?pending").send());
+        tokio::time::timeout(Duration::from_secs(5), started.notified()).await?;
+        login("second")?;
+        for view in [&first, &second] {
+            let refused = write(view).await?;
+            assert_eq!(refused.status(), 409);
+            assert_eq!(
+                refused.headers()["x-sparkles-desktop-error"],
+                "login-changed"
+            );
+        }
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), pending).await???;
+        assert_eq!(cancelled.status(), 409);
+        let mut refreshed = connect()?;
+        for path in [
+            "/api/v1/auth/me",
+            "/api/v1/datasets",
+            "/api/v1/datasets/books/branches",
+        ] {
+            assert_eq!(
+                request(&client, &refreshed, Method::GET, path)
+                    .send()
+                    .await?
+                    .status(),
+                200
+            );
+        }
+        assert_eq!(write(&refreshed).await?.status(), 200);
+        credentials::forget(&base, "second")?;
+        assert_eq!(write(&refreshed).await?.status(), 409);
+        login("second")?;
+        assert_eq!(write(&refreshed).await?.status(), 409);
+        assert_eq!(write(&first).await?.status(), 409);
+        assert_eq!(*writes.lock().unwrap(), ["Bearer first", "Bearer second"]);
+        credentials::forget(&base, "second")?;
+        for view in [&mut first, &mut second, &mut refreshed] {
+            view.stop();
+            view.completion(Duration::from_secs(5)).unwrap()?;
+        }
+        task.abort();
+        Ok(())
     }
 
     #[tokio::test]
@@ -287,7 +617,11 @@ mod tests {
                     .insert(header::SET_COOKIE, "stolen=yes".parse().unwrap());
                 return reply;
             }
-            let mut reply = Response::builder().header(header::SET_COOKIE, "stolen=yes");
+            let mut reply = Response::builder()
+                .header(header::SET_COOKIE, "stolen=yes")
+                .header("x-sparkles-desktop-error", "login-changed")
+                .header("x-sparkles-capability", "untrusted")
+                .header(header::WWW_AUTHENTICATE, "Basic");
             match req.uri().query() {
                 Some("redirect") => {
                     reply = reply
@@ -330,6 +664,9 @@ mod tests {
             assert_eq!(r.status(), status);
             assert!(!r.headers().contains_key(header::SET_COOKIE));
             assert!(!r.headers().contains_key(header::LOCATION));
+            assert!(!r.headers().contains_key("x-sparkles-desktop-error"));
+            assert!(!r.headers().contains_key("x-sparkles-capability"));
+            assert!(!r.headers().contains_key(header::WWW_AUTHENTICATE));
             if status == 200 {
                 assert_eq!(r.text().await?, "data: hello\n\n");
             }

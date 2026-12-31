@@ -2,7 +2,9 @@
 mod native;
 pub mod private;
 mod store;
-pub use store::{default_server, forget, migrate, save, saved, servers};
+pub use store::{
+    LoginGeneration, default_server, forget, migrate, save, saved, saved_with_generation, servers,
+};
 
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
