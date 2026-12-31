@@ -1,5 +1,5 @@
 //! Client paths only. Resolving a path never creates it or moves the config root.
-use super::{Documents, instances::Instances};
+use super::{Documents, deployment};
 use anyhow::{Context, Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -26,16 +26,24 @@ pub struct StorageLayout {
     pub layout: Layout,
 }
 
+fn xdg_override(key: &str) -> Result<Option<PathBuf>> {
+    let path = env::var_os(key)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    ensure!(
+        path.as_ref().is_none_or(|p| p.is_absolute()),
+        "{key} must be absolute"
+    );
+    Ok(path)
+}
+
 fn xdg(key: &str, fallback: &str) -> Result<PathBuf> {
-    if let Some(value) = env::var_os(key).filter(|s| !s.is_empty()) {
-        let path = PathBuf::from(value);
-        ensure!(path.is_absolute(), "{key} must be absolute");
-        Ok(path)
-    } else {
-        Ok(dirs::home_dir()
-            .context("missing home directory")?
-            .join(fallback))
+    if let Some(path) = xdg_override(key)? {
+        return Ok(path);
     }
+    Ok(dirs::home_dir()
+        .context("missing home directory")?
+        .join(fallback))
 }
 
 impl Layout {
@@ -121,6 +129,9 @@ pub struct Roots {
 
 impl Roots {
     pub fn discover(mut paths: Vec<PathBuf>) -> Result<Self> {
+        // Even an explicit root or a remote-only list can skip path resolution.
+        xdg_override("XDG_CONFIG_HOME")?;
+        xdg_override("XDG_DATA_HOME")?;
         if paths.is_empty()
             && let Some(path) = env::var_os("SPARKLES_CONFIG")
         {
@@ -138,7 +149,7 @@ impl Roots {
     /// Read the selected document once. Its declaration changes local state
     /// paths without changing which document owns them.
     pub fn desktop_layout(&self) -> Result<Layout> {
-        let instances = Instances::resolve(&Documents::read(&self.paths)?, false)?;
+        let instances = deployment::client(&mut Documents::read(&self.paths)?, false)?;
         Ok(instances.storage.map_or(self.layout, |s| s.layout))
     }
 
@@ -228,6 +239,29 @@ mod tests {
             Roots::discover(vec![second])?.desktop_layout()?,
             Layout::Native
         );
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_requires_a_closed_deployment_before_selecting_a_layout() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().join("sparkles.json");
+        let roots = Roots::discover(vec![root.clone()])?;
+        for (document, field) in [
+            (r#"{"version":1,"storag":{"layout":"xdg"}}"#, "storag"),
+            (r#"{"version":1,"server":{"prot":3030}}"#, "prot"),
+        ] {
+            fs::write(&root, document)?;
+            let error = roots.desktop_layout().unwrap_err();
+            assert!(format!("{error:#}").contains(field), "{error:#}");
+        }
+        // Checking the shape must not follow references or create state.
+        fs::write(
+            &root,
+            r#"{"version":1,"auth":"missing","storage":{"layout":"xdg"}}"#,
+        )?;
+        assert_eq!(roots.desktop_layout()?, Layout::Xdg);
+        assert_eq!(fs::read_dir(home.path())?.count(), 1);
         Ok(())
     }
 

@@ -1,11 +1,10 @@
 //! Offline management of named targets. Never open a workspace or a login.
-use super::serve::plan;
 use crate::cli::style::sanitize_inline;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use sparkles_runtime::config::{
-    Documents,
+    Documents, deployment,
     edit::{self, Change},
     instances::{Environment, Instance, base_url},
     layout::{Layout, Roots},
@@ -106,7 +105,7 @@ impl Add {
 
 fn list(roots: Roots, insecure: bool, format: &str) -> Result<()> {
     let mut docs = Documents::read(&roots.paths)?;
-    let instances = plan::client(&mut docs, insecure)?;
+    let instances = deployment::client(&mut docs, insecure)?;
     let fallback = instances.storage.map_or(roots.layout, |s| s.layout);
     let mut rows = serde_json::Map::new();
     for (name, entry) in instances.entries {
@@ -178,7 +177,7 @@ pub fn run(args: InstanceArgs) -> Result<()> {
         }
     };
     edit::commit(&roots.paths, root, create, change, |docs| {
-        plan::client(docs, args.insecure_http).map(drop)
+        deployment::client(docs, args.insecure_http).map(drop)
     })
     .with_context(|| format!("editing {}", root.display()))
 }

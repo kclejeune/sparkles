@@ -136,8 +136,8 @@ impl Session {
         let path = request.uri().path();
         let private = matches!(path, SAVE | VIEW);
         if !private
-            && (matches!(path, "/_desktop" | "/$/desktop")
-                || path.starts_with("/_desktop/")
+            && (matches!(path, "/_desktop/v1" | "/$/desktop")
+                || path.starts_with("/_desktop/v1/")
                 || path.starts_with("/$/desktop/"))
         {
             return StatusCode::NOT_FOUND.into_response();
@@ -496,14 +496,31 @@ mod tests {
                 .status(),
             StatusCode::FORBIDDEN
         );
-        for path in [
-            "/$/desktop/save",
-            "/$/desktop/view",
-            "/_desktop/v1/other",
-            "/_desktop/v2/save",
-        ] {
+        // The private bridge shares its first path segment with a valid dataset.
+        server
+            .state
+            .upgrade()
+            .unwrap()
+            .create("_desktop", DbType::Persistent)?;
+        let query = client
+            .get(url("/_desktop/sparql?query=ASK%20%7B%7D"))
+            .bearer_auth(&session.token)
+            .header(header::ACCEPT, "application/sparql-results+json")
+            .send()?
+            .error_for_status()?
+            .text()?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&query)?["boolean"],
+            true
+        );
+        for path in ["/$/desktop/save", "/$/desktop/view", "/_desktop/v1/unknown"] {
+            assert_eq!(post(path).send()?.status(), StatusCode::NOT_FOUND);
             assert_eq!(private(path).send()?.status(), StatusCode::NOT_FOUND);
         }
+        assert_eq!(
+            private("/_desktop/v2/save").send()?.status(),
+            StatusCode::NOT_FOUND
+        );
         for path in [SAVE, VIEW] {
             assert_eq!(
                 client.post(url(path)).send()?.status(),

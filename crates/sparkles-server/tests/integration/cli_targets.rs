@@ -256,6 +256,33 @@ fn xdg_bootstrap_and_layout_changes_preserve_existing_catalogs() {
 }
 
 #[test]
+fn discovery_rejects_relative_overrides_without_managed_workspaces() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("sparkles.json");
+    for config in [
+        r#"{"version":1}"#,
+        r#"{"version":1,"instances":{"qa":{"kind":"remote","environment":"staging","url":"https://example.org"}}}"#,
+    ] {
+        std::fs::write(&root, config).unwrap();
+        for key in ["XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+            let output = Command::new(BIN)
+                .current_dir(home.path())
+                .env("SPARKLES_CONFIG", &root)
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("XDG_DATA_HOME")
+                .env(key, "relative")
+                .args(["instance", "list"])
+                .output()
+                .unwrap();
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success());
+            assert!(error.contains(key), "{error}");
+        }
+    }
+    assert!(!home.path().join("relative").exists());
+}
+
+#[test]
 fn explicit_local_targets_and_bare_queries_ignore_broken_discovery() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();

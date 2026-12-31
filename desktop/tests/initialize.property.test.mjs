@@ -13,6 +13,17 @@ import { propTest } from '@anomaly/tear/pbt/node';
 const SOURCE = readFileSync(new URL('../src-tauri/src/initialize.js', import.meta.url), 'utf8');
 const ORIGIN = 'http://127.0.0.1:1234';
 const VIEW_PATH = '/_desktop/v1/view';
+const SAVE_PATH = '/_desktop/v1/save';
+
+function assertPrivate(call, token, label) {
+  assert.equal(call.method, 'POST');
+  assert.equal(call.init.redirect, 'error');
+  assert.equal(call.init.mode, 'same-origin');
+  assert.equal(call.headers.get('X-Sparkles-Capability'), 'private-' + label);
+  assert.equal(call.headers.get('X-Sparkles-Window'), label);
+  assert.equal(call.headers.get('X-Sparkles-Generation'), '7');
+  assert.equal(call.headers.get('Authorization'), 'Bearer ' + token);
+}
 
 registerProfile('desktop-vm', { slowCaseMs: null, totalGenerationTimeoutMs: null });
 const options = {
@@ -30,6 +41,9 @@ const flushMicrotasks = async (rounds = 8) => {
 function createHarness({ origin = ORIGIN, token, label, href = origin + '/ui/', framed = false }) {
   const observerCalls = [];
   const consoleErrors = [];
+  const alerts = [];
+  const saveCalls = [];
+  const pendingSaves = [];
   const viewCalls = [];
   const otherCalls = [];
   const pendingViews = [];
@@ -80,19 +94,18 @@ function createHarness({ origin = ORIGIN, token, label, href = origin + '/ui/', 
   function makeFetch(input, init) {
     const resolved = resolveUrl(input);
     const isLocal = resolved.origin === origin;
-    const isView = isLocal && resolved.pathname === VIEW_PATH;
+    const path = isLocal && resolved.pathname;
     const record = {
       url: resolved.href,
       rawInput: input,
       isLocal,
-      isView,
       init,
       headers: new Headers(init?.headers ?? (input instanceof Request ? input.headers : null) ?? {}),
       method: init?.method ?? (input instanceof Request ? input.method : 'GET'),
       body: typeof init?.body === 'string' ? init.body : undefined,
     };
 
-    if (isView) {
+    if (path === VIEW_PATH) {
       if (throwNextViewSync) {
         throwNextViewSync = false;
         record.syncThrew = true;
@@ -117,12 +130,23 @@ function createHarness({ origin = ORIGIN, token, label, href = origin + '/ui/', 
       });
     }
 
+    if (path === SAVE_PATH) {
+      saveCalls.push(record);
+      return new Promise((resolve, reject) => {
+        pendingSaves.push({
+          resolve: (status = 204) => resolve(new Response(null, { status })),
+          reject: () => reject(new Error('save cancelled')),
+        });
+      });
+    }
+
     otherCalls.push(record);
     return new Promise((resolve, reject) => {
       pendingOthers.push({
         record,
         resolve: (status = 200) =>
           resolve(new Response('ok', { status, headers: { 'Content-Type': 'text/plain' } })),
+        respond: resolve,
         reject: (message = 'synthetic other failure') => reject(new Error(message)),
       });
     });
@@ -149,7 +173,7 @@ function createHarness({ origin = ORIGIN, token, label, href = origin + '/ui/', 
       warn: () => {},
       log: () => {},
     },
-    alert: () => {},
+    alert: (message) => alerts.push(message),
     fetch: makeFetch,
     WebSocket: class {
       constructor(url, protocols) {
@@ -192,6 +216,10 @@ function createHarness({ origin = ORIGIN, token, label, href = origin + '/ui/', 
     state,
     observerCalls,
     consoleErrors,
+    alerts,
+    saveCalls,
+    pendingSaves,
+    click: (event) => listeners.get('click')(event),
     viewCalls,
     otherCalls,
     pendingViews,
@@ -302,18 +330,13 @@ propTest(
           );
           for (let i = 0; i < h.viewCalls.length; i++) {
             const call = h.viewCalls[i];
-            assert.equal(call.method, 'POST');
-            assert.equal(call.init.redirect, 'error');
-            assert.equal(call.init.mode, 'same-origin');
-            assert.equal(call.headers.get('X-Sparkles-Capability'), 'private-' + label);
-            assert.equal(call.headers.get('X-Sparkles-Window'), label);
-            assert.equal(call.headers.get('X-Sparkles-Generation'), '7');
-            assert.equal(call.headers.get('Authorization'), 'Bearer ' + token);
+            assertPrivate(call, token, label);
             assert.equal(call.headers.get('Content-Type'), 'application/json');
             assert.equal(call.body, expectedQueue[i], `view update ${i} out of order or wrong body`);
             const parsed = JSON.parse(call.body);
             assert.equal(parsed.label, label);
           }
+          assert.equal(h.saveCalls.length, 0, 'only downloads may start a save');
           for (const call of h.otherCalls) {
             assert.equal(call.headers.has('X-Sparkles-Capability'), false);
             if (call.isLocal) {
@@ -492,6 +515,77 @@ propTest(
 );
 
 propTest(
+  'downloads and view updates keep window credentials private across cancellation',
+  options,
+  property(
+    gen.constantFrom('workbench-1', 'workbench-2'),
+    gen.constantFrom('subject.ttl', 'graph.nt', 'entity.jsonld'),
+    gen.constantFrom('saved', 'prevented', 'cancel-fetch', 'cancel-save', 'stale'),
+    gen.bool(),
+    async (label, filename, outcome, cancelView, cx) => {
+      const token = 'synth-tok-' + label;
+      const h = createHarness({ token, label });
+      h.fireObserver();
+      await flushMicrotasks();
+      assertPrivate(h.viewCalls[0], token, label);
+      const view = h.pendingViews.shift();
+
+      const href = ORIGIN + '/api/v1/datasets/main/ontology/term?iri=urn%3As';
+      let prevented = false;
+      const done = h.click({
+        target: { closest: () => ({ href }) },
+        defaultPrevented: outcome === 'prevented',
+        preventDefault() { prevented = true; },
+      });
+      assert.equal(prevented, outcome !== 'prevented');
+      assert.equal(h.otherCalls.length, prevented ? 1 : 0);
+      if (prevented) {
+        const [download] = h.otherCalls;
+        assert.equal(download.url, href);
+        assert.equal(download.init.redirect, 'error');
+        assert.equal(download.headers.get('Authorization'), 'Bearer ' + token);
+        for (const header of ['Capability', 'Window', 'Generation']) {
+          assert.equal(download.headers.has('X-Sparkles-' + header), false);
+        }
+        const entity = h.pendingOthers.shift();
+        if (outcome === 'cancel-fetch') {
+          entity.reject('download cancelled');
+        } else {
+          const bytes = new TextEncoder().encode('<urn:s> <urn:p> "' + label + '" .');
+          entity.respond(new Response(bytes, {
+            headers: { 'Content-Disposition': 'attachment; filename="' + filename + '"' },
+          }));
+          await new Promise((resolve) => setImmediate(resolve));
+          assert.equal(h.saveCalls.length, 1);
+          const [save] = h.saveCalls;
+          assertPrivate(save, token, label);
+          assert.equal(save.headers.get('X-Sparkles-Filename'), filename);
+          assert.deepEqual(new Uint8Array(await save.init.body.arrayBuffer()), bytes);
+          const pending = h.pendingSaves.shift();
+          if (outcome === 'cancel-save') pending.reject();
+          else pending.resolve(outcome === 'stale' ? 409 : 204);
+        }
+      }
+      if (cancelView) view.reject('view cancelled');
+      else view.resolve();
+      await done;
+      await flushMicrotasks();
+      assert.equal(h.consoleErrors.length, cancelView ? 1 : 0);
+      assert.equal(h.alerts.length, ['saved', 'prevented'].includes(outcome) ? 0 : 1);
+      if (!prevented || outcome === 'cancel-fetch') assert.equal(h.saveCalls.length, 0);
+      cx.collect(outcome);
+      if (cancelView) cx.collect('cancel-view');
+    },
+  )
+    .cover('saved', 1)
+    .cover('prevented', 1)
+    .cover('cancel-fetch', 1)
+    .cover('cancel-save', 1)
+    .cover('cancel-view', 1)
+    .cover('stale', 1),
+);
+
+propTest(
   'initialize.js stays inert on foreign origins, non-/ui/ paths, and subframes',
   { ...options, maxRuns: 30 },
   property(
@@ -499,7 +593,8 @@ propTest(
       { href: 'https://example.com/ui/', framed: false },
       { href: ORIGIN + '/api/v1/auth/me', framed: false },
       { href: ORIGIN + '/main/data', framed: false },
-      { href: ORIGIN + '/_desktop/v1/view', framed: false },
+      { href: ORIGIN + VIEW_PATH, framed: false },
+      { href: ORIGIN + SAVE_PATH, framed: false },
       { href: ORIGIN + '/ui/%2Fmain', framed: false },
       { href: 'http://user@127.0.0.1:1234/ui/', framed: false },
       { href: ORIGIN + '/ui/', framed: true },

@@ -15,7 +15,7 @@ pub(super) fn expand(
     args: &mut super::dispatch::Args,
 ) -> Result<()> {
     use super::dispatch::{file_target, option, take};
-    use sparkles_runtime::config::{Documents, instances::Instance, layout::Roots};
+    use sparkles_runtime::config::{Documents, deployment, instances::Instance, layout::Roots};
 
     let supports = |name: &str| cmd.get_arguments().any(|a| a.get_long() == Some(name));
     let mut profile = take(root, "--profile")?;
@@ -133,7 +133,7 @@ pub(super) fn expand(
     let roots = Roots::discover(paths)?;
     let mut docs = Documents::read(&roots.paths)?;
     let insecure = has("--insecure-http") || (supports("insecure") && has("--insecure"));
-    let instances = super::commands::serve::plan::client(&mut docs, insecure)?;
+    let instances = deployment::client(&mut docs, insecure)?;
     let name = match profile.as_ref() {
         Some(name) => name.to_str().context("invalid instance name")?,
         None => match instances.default.as_deref() {

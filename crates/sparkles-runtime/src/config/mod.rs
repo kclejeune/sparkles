@@ -1,5 +1,6 @@
 //! Shared configuration ownership and mutation policy. Authorization and token
 //! policy checks still apply to operations admitted by this layer.
+pub mod deployment;
 mod document;
 pub mod edit;
 pub mod instances;

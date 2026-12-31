@@ -2,183 +2,14 @@
 use super::*;
 use anyhow::ensure;
 use clap::parser::ValueSource;
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sparkles_runtime::config::{Candidate, Documents, Domain, Provenance, Registry, Resolver};
 use sparkles_runtime::config::{
-    instances::{Instance, Instances},
-    layout::{Layout, StorageLayout},
+    deployment::{Deployment, Input, Readiness, Setting, Storage, decode},
+    layout::Layout,
 };
 use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Deployment {
-    #[schemars(range(min = 1, max = 1))]
-    version: u32,
-    #[serde(rename = "$schema")]
-    _schema: Option<String>,
-    #[serde(default, rename = "include")]
-    _include: Vec<PathBuf>,
-    #[serde(default)]
-    instances: BTreeMap<String, Instance>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "StorageLayout")]
-    storage: Option<StorageLayout>,
-    #[serde(default)]
-    #[schemars(with = "String")]
-    default_instance: Option<String>,
-    #[serde(default)]
-    #[schemars(with = "String")]
-    startup_instance: Option<String>,
-    settings: Option<Input>,
-    models: Option<Input>,
-    rate_limits: Option<Input>,
-    connections: Option<Input>,
-    sources: Option<Input>,
-    auth: Option<PathBuf>,
-    backup: Option<PathBuf>,
-    replication: Option<PathBuf>,
-    #[serde(default)]
-    server: Server,
-    #[serde(default)]
-    datasets: Vec<Dataset>,
-    #[serde(default, alias = "locked")]
-    pinned: BTreeSet<String>,
-}
-
-#[derive(JsonSchema, Default, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-struct Server {
-    data: Option<PathBuf>,
-    host: Option<String>,
-    port: Option<u16>,
-    timeout: Option<f64>,
-    shutdown_grace: Option<f64>,
-    watch_config: Option<bool>,
-    read_only: Option<bool>,
-    lock_config: Option<bool>,
-    readiness: Option<Readiness>,
-    query_memory_mb: Option<u64>,
-    total_query_memory_mb: Option<u64>,
-    max_timeout: Option<f64>,
-    update_timeout: Option<f64>,
-    query_admission_wait: Option<f64>,
-    classify_memory_mb: Option<u64>,
-    max_ontology_triples: Option<usize>,
-    max_rows: Option<usize>,
-    max_rows_produced: Option<u64>,
-    max_query_body_mb: Option<u64>,
-    max_update_body_mb: Option<u64>,
-    max_admin_body_mb: Option<u64>,
-    max_upload_mb: Option<u64>,
-    max_decompressed_mb: Option<u64>,
-    max_result_mb: Option<u64>,
-    max_export_mb: Option<u64>,
-    max_live_queries: Option<usize>,
-    max_live_queries_per_principal: Option<usize>,
-    view_threads: Option<std::num::NonZeroUsize>,
-    view_pass_timeout: Option<f64>,
-    reason_max_derived: Option<usize>,
-    geo_op_vertices: Option<u64>,
-    schema_max_entries: Option<usize>,
-    #[cfg(feature = "fmt")]
-    format_max_mb: Option<u64>,
-    #[cfg(feature = "fmt")]
-    format_memory_mb: Option<u64>,
-    #[cfg(feature = "fmt")]
-    format_timeout: Option<f64>,
-    spill_max_mb: Option<u64>,
-    query_spill_mb: Option<u64>,
-    views_memory_mb: Option<u64>,
-    reason_cache_triples: Option<usize>,
-    geo_mb: Option<u64>,
-    min_free_disk_mb: Option<u64>,
-    max_mem_dataset_mb: Option<u64>,
-    max_dataset_mb: Option<u64>,
-    max_tasks: Option<usize>,
-    max_clones: Option<usize>,
-    open_threads: Option<u32>,
-    idle_unload: Option<u32>,
-    #[cfg(feature = "backup")]
-    backup_max_tasks: Option<usize>,
-    #[cfg(feature = "reasoning")]
-    reason_threads: Option<usize>,
-    reason_max_inferred: Option<usize>,
-    metrics_max_datasets: Option<usize>,
-    memory_profile: Option<server_memory::Profile>,
-    cache_mb: Option<u64>,
-    result_cache_mb: Option<u64>,
-    service_cache_mb: Option<u64>,
-    history_cache_mb: Option<u64>,
-    #[cfg(feature = "reasoning")]
-    derived_table_cache_mb: Option<u64>,
-    service_cache_disk_mb: Option<u64>,
-    vector_memory_mb: Option<u64>,
-    algo_threads: Option<usize>,
-    algo_max_threads_per_call: Option<usize>,
-    algo_cache_mb: Option<u64>,
-    algo_exact_betweenness_max: Option<usize>,
-    history_max_generations: Option<usize>,
-    change_log_mb: Option<u64>,
-    max_snapshots: Option<usize>,
-    max_branches: Option<usize>,
-    max_branch_depth: Option<usize>,
-    max_prefixes: Option<usize>,
-    pattern_memory_mb: Option<usize>,
-    stream_idle_timeout: Option<f64>,
-    stream_transfer_timeout: Option<f64>,
-    settings: Option<PathBuf>,
-    auth_config: Option<PathBuf>,
-    backup_config: Option<PathBuf>,
-    segment_tier_config: Option<PathBuf>,
-    replication_config: Option<PathBuf>,
-    rate_limit_config: Option<PathBuf>,
-    model_config: Option<PathBuf>,
-    fuseki_config: Option<PathBuf>,
-}
-
-#[derive(JsonSchema, Deserialize, Serialize, Clone, Copy, PartialEq)]
-#[serde(rename_all = "camelCase")]
-enum Readiness {
-    Degraded,
-    IgnoreFailed,
-    RequireAll,
-}
-
-#[derive(JsonSchema, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Dataset {
-    name: String,
-    storage: Storage,
-    text: Option<Setting>,
-    geo: Option<Setting>,
-    guard: Option<Setting>,
-}
-
-#[derive(JsonSchema, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-enum Storage {
-    Memory,
-    Persistent(PathBuf),
-    #[schemars(skip)]
-    Registered,
-}
-
-#[derive(JsonSchema, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-enum Setting {
-    Default,
-    File(PathBuf),
-}
-
-#[derive(JsonSchema, Deserialize)]
-#[serde(untagged)]
-enum Input {
-    File(PathBuf),
-    Inline(serde_json::Map<String, Value>),
-}
 
 pub(crate) fn schema() -> Value {
     let mut schema = json!(schemars::schema_for!(Deployment));
@@ -257,15 +88,6 @@ pub(crate) fn schema() -> Value {
     schema["properties"]["$schema"] = json!({"type":"string"});
     schema["$defs"].as_object_mut().unwrap().remove("Input");
     schema
-}
-
-impl Setting {
-    fn add(self, name: &str, values: &mut Vec<String>) {
-        values.push(match self {
-            Self::Default => name.into(),
-            Self::File(path) => format!("{name}={}", path.display()),
-        });
-    }
 }
 
 #[derive(Serialize)]
@@ -515,53 +337,6 @@ fn validate_files(a: &ServeArgs, generated_auth: bool) -> Result<Vec<PathBuf>> {
         files.extend(a.auth_config.clone());
     }
     Ok(files)
-}
-
-/// Check the closed document shape without following any server references.
-fn decode(docs: &mut Documents, insecure: bool) -> Result<Deployment> {
-    if let (Some(old), Some(new)) = (docs.origins.get("locked"), docs.origins.get("pinned")) {
-        bail!(
-            "conflicting locked in {} and pinned in {}",
-            old.display(),
-            new.display()
-        );
-    }
-    for key in [
-        "settings",
-        "models",
-        "connections",
-        "sources",
-        "rateLimits",
-        "auth",
-        "backup",
-        "replication",
-    ] {
-        if let Some(v) = docs.fields.get(key) {
-            ensure!(
-                !v.is_null() && v.as_str() != Some(""),
-                "invalid {key} section"
-            );
-        }
-    }
-    let resolved = Instances::resolve(docs, insecure)?;
-    // The runtime already decoded each entry against its own source path.
-    docs.fields.remove("instances");
-    let fields = std::mem::take(&mut docs.fields);
-    let mut deployment: Deployment = serde_json::from_value(Value::Object(fields))
-        .context("invalid deployment configuration")?;
-    ensure!(deployment.version == 1, "unsupported deployment version");
-    deployment.instances = resolved.entries;
-    Ok(deployment)
-}
-
-pub(crate) fn client(docs: &mut Documents, insecure: bool) -> Result<Instances> {
-    let d = decode(docs, insecure)?;
-    Ok(Instances {
-        entries: d.instances,
-        default: d.default_instance,
-        startup: d.startup_instance,
-        storage: d.storage,
-    })
 }
 
 /// Resolve once before initializing telemetry, opening a store or generating files.
@@ -989,7 +764,10 @@ pub(crate) fn compile(
             (ds.guard, &mut a.validate),
         ] {
             if let Some(setting) = setting {
-                setting.add(&ds.name, specs);
+                specs.push(match setting {
+                    Setting::Default => ds.name.clone(),
+                    Setting::File(path) => format!("{}={}", ds.name, path.display()),
+                });
             }
         }
     }
