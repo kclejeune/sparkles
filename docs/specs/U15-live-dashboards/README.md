@@ -30,7 +30,7 @@ post-`v0.1.0` / `v0.2.0` delivery under Wave G.
 | 1 | Version 1 schema, saved and provisioned storage, ACL execution, global time picker, core BI panels, CodeMirror F13 view authoring with eligibility diagnostics, structured view explorer and promote or pin dialogs | Post-`v0.1.0` / `v0.2.0` (Wave G) | specified |
 | 2 | F13 WebSocket and SSE streaming, ACL-safe coalescing, admission degradation, synchronized crosshairs, annotations, alerts, repeating rows, live logs, cross-filtering, live-diff view explorer, witness inspection and live panel promotion | Post-`v0.1.0` / `v0.2.0` (Wave G) | specified |
 | 3 | Multi-layer GeoSPARQL maps (point, cluster, choropleth and origin-destination arcs), state-timeline and status-history strips, Tier-2 log drill-down and OTel/C37 observability templates | Post-`v0.1.0` / `v0.2.0` (Wave G) | specified |
-| 4 | GraphRAG Leiden community hierarchy, HNSW 2D vector-cluster scatter, interactive subgraph panels, provenance inspector drawer, SHACL/ontology governance cards, deep links, kiosk mode and JSON/YAML import/export | Post-`v0.1.0` / `v0.2.0` (Wave G) | specified |
+| 4 | GraphRAG community hierarchy, HNSW cluster scatter, interactive subgraphs, provenance drawer, SHACL and ontology governance cards, conditional C34 audit template, deep links, kiosk mode and JSON/YAML import/export | Post-`v0.1.0` / `v0.2.0` (Wave G) | specified |
 
 Read the [design specification](SPEC.md), the
 [view authoring and explorer workspace](SPEC.md#incremental-view-authoring-workspace),
