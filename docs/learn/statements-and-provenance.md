@@ -102,7 +102,7 @@ Under [W3C RDF 1.2 Semantics](https://www.w3.org/TR/rdf12-semantics/), an `rdf:r
 
 That separation lets a knowledge base store disputed, retracted, or scanner-flagged hypotheses without polluting live queries. When a vulnerability finding turns out to be a false positive or is superseded by a revocation notice, deleting the asserted triple excludes the claim from active release gates while preserving its triage reifier as audit history.
 
-> **Check your intuition:** A dataset contains `sbom:claim-42 rdf:reifies <<( sbom:asn1-parser sbom:affectedBy sbom:adv-example-1 )>>` and its PROV-O metadata, with no standalone triple asserting the vulnerability edge. Does a query for `sbom:asn1-parser sbom:affectedBy ?advisory` return `sbom:adv-example-1`?
+> **Check your intuition.** A dataset contains `sbom:claim-42 rdf:reifies <<( sbom:asn1-parser sbom:affectedBy sbom:adv-example-1 )>>` and its PROV-O metadata, with no standalone triple asserting the vulnerability edge. Does a query for `sbom:asn1-parser sbom:affectedBy ?advisory` return `sbom:adv-example-1`?
 
 <details>
 <summary>Reveal answer</summary>

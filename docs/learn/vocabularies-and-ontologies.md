@@ -109,7 +109,7 @@ RDFS keeps its rule set small so closure computation stays fast, leaving several
 
 1. RDFS cannot state that `sbom:dependsOn` chains transitively across multiple hops (connecting `sbom:gateway-api` to `sbom:asn1-parser`), nor declare `sbom:dependedOnBy` as its exact inverse.
 2. RDFS cannot compose two distinct predicates into one property chain, such as inferring that a release depending on a vulnerable component is `sbom:affectedBy` its advisory or `sbom:flaggedByNotice` its security notice.
-3. RDFS provides neither an equality primitive (`owl:sameAs`) nor an inequality primitive (`owl:differentFrom`), leaving `sbom:libasn1-legacy` and `sbom:asn1-parser` as disconnected nodes.
+3. RDFS leaves the `owl:sameAs` identity assertion uninterpreted, so it does not propagate facts between the aliases `sbom:libasn1-legacy` and `sbom:asn1-parser`. It also gives `owl:differentFrom` no special meaning.
 4. RDFS provides no class negation or disjointness to forbid overlap between `sbom:VerifiedClean` and `sbom:AffectedArtifact`. Outside datatype clashes under D-entailment (the semantics of recognized datatypes, including value equality and ill-typed literals, defined independently of RDFS), RDFS cannot express contradictions.
 5. Under [RDF 1.2 Semantics](https://www.w3.org/TR/rdf12-semantics/), RDFS supports subclass, subproperty, domain, and range inference, yet cannot express the conjunction and qualified existential restriction needed to define a class such as every release artifact affected by at least one advisory.
 

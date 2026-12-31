@@ -14,7 +14,7 @@ Local primary keys fail across database boundaries because two independent inven
 
 RDF replaces local keys with **IRIs** (Internationalized Resource Identifiers), a Unicode generalization of URIs defined by [RFC 3987](https://www.rfc-editor.org/rfc/rfc3987). DNS domains are delegated globally, and Uniform Resource Names (URNs) are standardized as persistent, location-independent identifiers in [RFC 8141](https://www.rfc-editor.org/rfc/rfc8141), so organizations minting identifiers within their own delegated domains or URN namespaces avoid accidental collisions without central coordination.
 
-- An RDF processor compares `<https://example.org/sbom#tls-core>` as an opaque identifier string without performing an HTTP request to dereference it. Network retrieval occurs only when an explicit operation loads a remote graph or queries a remote endpoint, such as SPARQL `LOAD` or federated `SERVICE`.
+- An RDF processor compares `<https://example.org/sbom#tls-core>` as an opaque identifier string without performing an HTTP request to dereference it. SPARQL `LOAD` can fetch a remote graph, and federated `SERVICE` can query a remote endpoint. JSON-LD processors can also retrieve remote contexts during parsing.
 - Relationships carry IRIs in the same way entities do. Because `<https://example.org/sbom#dependsOn>` is an IRI, another graph can attach human labels, documentation, or logical rules directly to the relationship itself.
 
 ## Triples and directed labeled graphs
