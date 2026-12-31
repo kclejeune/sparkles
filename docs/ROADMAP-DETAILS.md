@@ -1003,7 +1003,7 @@ shared contracts. Dependent implementation and scale work follow the named owner
 |---|---|---|---|---|
 | 513 | **I/O hint switch made test-only.** Make `SPARKLES_IO_HINTS` test-only or remove it after item 573 measures dense export reads. | [X14](specs/X14-unified-executor/SPEC.md#test-only-implementation-switches) | S | 453, 573 |
 | 1066 | **Parallel grouping over partitions.** Eligible eager groupings with at least `PAR_GROUP_THRESHOLD` and at most `u32::MAX` rows now dispatch to `par::whole_parallel`, which combines contiguous range-split folding with exact `Accumulator::merge` verification for ungrouped and low-cardinality mergeable queries and key-hash partitioning for higher-cardinality groupings and grouped non-mergeable running aggregates with more than one sampled distinct key. Ungrouped non-mergeable plans and grouped non-mergeable plans with at most one sampled distinct key bypass hash partitioning and run sequentially, alongside sequential re-fold and memory-pressure fallbacks. Time it at 1, 4 and 12 threads on a quiet Intel worker with the hardware of `forge`, for low-cardinality, high-cardinality and skewed keys, and keep parallel dispatch only where it measures faster than sequential grouping. The streaming cursor's grouping still folds on one thread. | [X14 Outcome](specs/X14-unified-executor/SPEC.md#one-grouping-operator) | M | 453 |
-| 1195 | **The per-row cost of whole-row output in the engine's encoders.** The explicit row mode keeps whole rows together before committing output to the response, which originally cost TSV 0.22 to 0.41% of the instructions per request on `export-500k` and `optional-chain` on wally (8 to 12 instructions per row, inside the encoder's 7 to 11% gain over the sparesults writers). Quiet `atlas` timing of `fd47b7ae..726563ad` confirmed three small costs that pass the gate: `workload-native-eager-1t` `order-by-full` at 1.0029× (95% CI 1.0008–1.0048, +2.43 ms, 13/16 slower), `literal-tsv-eager-1t` `escape-straddle` at 1.0017× (95% CI 1.0008–1.0031, +3.76 µs, 14/16 slower), and `short-native-streaming-1t` `predicate-counts` at 1.0010× (95% CI 1.0007–1.0050, +2.00 µs, 23/24 slower). Whole-row boundary movement is now encoded in the open output offset (`0bce4bc5d`); check `order-by-full` execution placement and rerun the same quiet `atlas` A/B (`fd47b7ae` against the current tip) until it shows no real cost, before v0.1.0 release (`D10` executor timing gate). | [X14 plan](specs/X14-unified-executor/PLAN.md#item-828-one-columnar-writer-per-format-over-batch-sources) | S | 453 |
+| 1195 | **The per-row cost of whole-row output in the engine's encoders.** The explicit row mode keeps whole rows together before committing output to the response, which originally cost TSV 0.22 to 0.41% of the instructions per request on `export-500k` and `optional-chain` on wally (8 to 12 instructions per row, inside the encoder's 7 to 11% gain over the sparesults writers). Quiet `atlas` timing of `fd47b7ae..726563ad` confirmed three small costs that pass the gate: `workload-native-eager-1t` `order-by-full` at 1.0029× (95% CI 1.0008–1.0048, +2.43 ms, 13/16 slower), `literal-tsv-eager-1t` `escape-straddle` at 1.0017× (95% CI 1.0008–1.0031, +3.76 µs, 14/16 slower), and `short-native-streaming-1t` `predicate-counts` at 1.0010× (95% CI 1.0007–1.0050, +2.00 µs, 23/24 slower). Whole-row boundary movement is now encoded in the open output offset (`0bce4bc5d`); check `order-by-full` execution placement and rerun the same quiet `atlas` A/B (`fd47b7ae` against the current tip) until it shows no real cost, during 0.1.x stabilization (`D10` executor timing gate). | [X14 plan](specs/X14-unified-executor/PLAN.md#item-828-one-columnar-writer-per-format-over-batch-sources) | S | 453 |
 | 1154 | **One pass over a cached SERVICE answer's triple terms.** On a cache miss the streamed SERVICE reader copies each row into the cache entry, and `Tee::push` looks up, weighs, sizes and copies each name's term separately. Fold these into one pass over the row's terms, and measure the change before keeping it. | [X14 Outcome](specs/X14-unified-executor/SPEC.md#streamed-service-text-and-history-readers) | S | 453 |
 | 1155 | **A text search whose limit is above `maxHits`.** A constant text search with a limit above the configured `max_hits` still builds a table of up to `max_hits` rows before its first answer, since the cursor fixes its route when it builds the operator and `max_hits` is known only once the index is ready. Route it through the streamed text reader when the resolved index shows that the limit exceeds `max_hits`. | [X14 Outcome](specs/X14-unified-executor/SPEC.md#streamed-service-text-and-history-readers) | S | 453 |
 | 1157 | **Exact batch caps near an exhausted budget.** The text reader sizes each batch from the memory the budget has left, and its sizing does not account exactly for the buffer's own overhead, the 192-byte hand-out header or the release of its hit list when the remaining hits are duplicates or skipped. A one-row batch about 200 bytes before the budget runs out can therefore keep the text reader charged where a precise rule would release it, though no answer changes. Size the batches of the text reader and of the other cursor operators from exact amounts, add a fixture whose text index holds physically deleted documents so that the alive filter is tested, and pin in the text heap test that the reader charges before it reserves. | [X14 Outcome](specs/X14-unified-executor/SPEC.md#streamed-service-text-and-history-readers) | S | 453 |
@@ -1173,8 +1173,8 @@ spec sections.
 | 1490 | **Recover serial WAL latency for writes without messages (Intel timing gate).** Unannotated fences that fit existing allocated WAL and delta-dictionary bytes skip extra preallocation promises and volume reservations (`E11`), and persistent HTTP SPARQL writes now dispatch to the blocking pool before parsing (`f6c5933e7`). A quiet `forge` Intel A/B comparison of `e6a888073` against `a6a7b8d2f` (5 ABBA blocks, 10 processes per arm, 10/10 fast) reduced mean overhead over sync by 34 µs on `literal` (485 to 449 µs p50, 95% CI $[-46, -17]$ µs), 21 µs on `iri` (472 to 454 µs p50, 95% CI $[-54, -2]$ µs) and 44 µs on `delete` (486 to 444 µs p50, 95% CI $[-48, -28]$ µs). Confirm indexed cases, ungrouped mode and annotation controls on quiet Intel hardware before a release with the `partitioned` default under item `1772`. | [Writes results](benchmarks/writes/RESULTS.md#persistent-http-write-dispatch) | S |
 | 1293 | **Anonymous individuals that other axioms name.** Item 1281 classifies the axioms with anonymous individuals that the classifier left out, and on four files whose anonymous individuals occur in several axioms, so that they stay individuals of the run, it takes longer. On `atlas` with four threads, 3c7d0eb0 against 0779d666 takes 1.21 to 1.27 times as long on `ore_ont_4510`, `ore_ont_12901`, `ore_ont_14375` and `ore_ont_9654`, 4 to 86 ms more, in the default and the rooted run, while taking their 479 to 3,981 axioms in place of leaving them out. The review fixes after 781da4c8 also cost 16 to 18 ms on `ore_ont_10073` and `ore_ont_5481`, which take 105 to 107 ms against the base's 761 to 775 ms, and 70 ms on `ore_ont_5857` by default. Find whether the individuals' contexts, the Horn rules with individuals or the bounded scan for shared individuals take the time, and whether individuals with the same assertions can share one beyond item 1281's class assertions. | [F24](specs/F24-owl-classification/SPEC.md#anonymous-individuals-and-top-property-inclusions) | S |
 | 1237 | **Small costs of DISTINCT on charged buffers.** On `forge`, 62f72e53 against 74f229b9 takes 1.008 times as long on streamed `distinct-two`, 51 µs more, and 1.033 times on streamed `distinct-two-wide`, 1.07 ms more, with every round above 1. The row set's growth, hashing and two-column insert are reworked. Count both queries and the flagged grouping queries again on the final build, and show in a valid streaming A/B on a quiet Intel host that neither recorded cost remains, before v0.2.0 (Wave G). | [X19](specs/X19-charged-buffers/SPEC.md#outcome), [first costs](benchmarks/memory/RESULTS.md#memory-and-disk), [recovery counts](benchmarks/memory/records/distinct-hotpath-2026-12-25/README.md) | S |
-| 1246 | **Quiet Intel timing of the persistent map (`PMap`).** `PMap` measures faster than `imbl` 7.0.2 on predicate updates, predicate inserts and unshared random inserts, and near parity on control lookups and removals, in the [collection harness](benchmarks/writes/RESULTS.md#persistent-collections-of-the-commit-path) on a busy laptop. Repeat the base and tip runs on a quiet Intel host before v0.1.0 release (`E1` write-path timing gate), and look again at control lookups and removals if either stays above `imbl` there. The query half of Phase 5 is tracked under item 1754. | [X16](specs/X16-storage-consolidation/SPEC.md#item-1246-outcome) | S |
-| 1754 | **Current-`main` Intel query-regression ledger (v1 >5% and Stage 5 kept-path core in `D10`, residual sub-5% re-baseline in Wave G)** (absorbs 306, 328, 499, 504, 524, 571, 585, 680, 682, 747, 748, 750, 752, 756, 759, 856, 873, 884, 1063, 1067, 1074, 1088, 1089, 1099, 1160–1162, 1201–1204, query half of 1246, 1252, 1253, 1255, 1267, 1318, 1680). Strict vocab shared-prefix scratch (`0b0e0a469` for `1088`), scaled integer aggregate fills (`a46d3fc75` for `1099`), MINUS anti-join counting (`f9c6607d9` for `1252`) and whole-input physical kernel sharing (`51550a8cb`) are in place. Confirm quiet Intel timing for those improvements, recover any remaining genuine >5% algorithmic regressions and unresolved Stage 5 kept-path costs (`expr-order-key` `1318`, `optional-chain` `1202`, `optional-count` `1203`, `optional-cond`/`distinct-join` `873`, `path-plus` `1201`, streamed `values-star` `1160`, Stage 5 kept-path `1074`/`1162`, `Vocab::decode_block_with` in `55cfccef0..b802e9941`) before v0.1.0 release (`D10` executor timing gate) and re-baseline once post-`453`. The remaining sub-5% and layout-only observations remain intact in the [item 1754 ledger](#query-costs-in-item-1754) for recovery before v0.2.0 (Wave G) without pooling across hosts. Include the [conditional merge costs](specs/X14-unified-executor/SPEC.md#one-join-kernel-library) of `knows-exists` and `knows-mixed` and isolate the contribution of key-set warm-up. | [Synthetic results](benchmarks/synthetic/RESULTS.md#pre-wave-d-quiet-intel-baseline), [X14](specs/X14-unified-executor/SPEC.md#outcome) | M |
+| 1246 | **Quiet Intel timing of the persistent map (`PMap`).** `PMap` measures faster than `imbl` 7.0.2 on predicate updates, predicate inserts and unshared random inserts, and near parity on control lookups and removals, in the [collection harness](benchmarks/writes/RESULTS.md#persistent-collections-of-the-commit-path) on a busy laptop. Repeat the base and tip runs on a quiet Intel host during 0.1.x stabilization (`E1` write-path timing gate), and look again at control lookups and removals if either stays above `imbl` there. The query half of Phase 5 is tracked under item 1754. | [X16](specs/X16-storage-consolidation/SPEC.md#item-1246-outcome) | S |
+| 1754 | **Current-`main` Intel query-regression ledger (v1 >5% and Stage 5 kept-path core in `D10`, residual sub-5% re-baseline in Wave G)** (absorbs 306, 328, 499, 504, 524, 571, 585, 680, 682, 747, 748, 750, 752, 756, 759, 856, 873, 884, 1063, 1067, 1074, 1088, 1089, 1099, 1160–1162, 1201–1204, query half of 1246, 1252, 1253, 1255, 1267, 1318, 1680). Strict vocab shared-prefix scratch (`0b0e0a469` for `1088`), scaled integer aggregate fills (`a46d3fc75` for `1099`), MINUS anti-join counting (`f9c6607d9` for `1252`) and whole-input physical kernel sharing (`51550a8cb`) are in place. Confirm quiet Intel timing for those improvements, recover any remaining genuine >5% algorithmic regressions and unresolved Stage 5 kept-path costs (`expr-order-key` `1318`, `optional-chain` `1202`, `optional-count` `1203`, `optional-cond`/`distinct-join` `873`, `path-plus` `1201`, streamed `values-star` `1160`, Stage 5 kept-path `1074`/`1162`, `Vocab::decode_block_with` in `55cfccef0..b802e9941`) during 0.1.x stabilization (`D10` executor timing gate) and re-baseline once post-`453`. The remaining sub-5% and layout-only observations remain intact in the [item 1754 ledger](#query-costs-in-item-1754) for recovery before v0.2.0 (Wave G) without pooling across hosts. Include the [conditional merge costs](specs/X14-unified-executor/SPEC.md#one-join-kernel-library) of `knows-exists` and `knows-mixed` and isolate the contribution of key-set warm-up. | [Synthetic results](benchmarks/synthetic/RESULTS.md#pre-wave-d-quiet-intel-baseline), [X14](specs/X14-unified-executor/SPEC.md#outcome) | M |
 | 693 | **The cost of the Horn rules on GO and Uberon.** GO's inverse properties take the Horn rules. On the benchmark host GO classifies in 304 ms on one thread with a peak resident set of 247.2 MiB, and on `atlas` in 300 ms against 255 ms for the EL rules alone, 17% slower, with 248 against 196 MiB. On `atlas` on one thread the Horn rules took 1.76 and 2.47 s on ore_ont_14817 and ore_ont_9663 of the ORE 2015 DL sample with the range universals left out and before the unfolded existentials left the table, measured without their disjunctive attempt, with peak resident sets of 638 and 910 MiB. They now derive 18.7 and 30.7 million conclusions on the two files against 12.5 and 8.7 million for the EL rules alone. The range of a property that chains reach is left out as a universal restriction on `owl:Thing` when the ranges of the links that end the property's paths give it, which removes 6 of 6 and 13 of 16 such universals and 5.8% and 4.5% of the time on one thread, as the [measurements](benchmarks/el-classification/RESULTS.md#classification-time-and-memory) record. The negative existential restrictions that the automata unfold leave the table of existentials, which removes 4.1% of GO's conclusions and 7.7% and 7.1% of the two files' and 0.4% to 1.1% of the instructions, as the [counts](benchmarks/el-classification/RESULTS.md#classification-time-and-memory) record. On the benchmark host on one thread the three runs take 0.5%, 1.0% and 0.8% less time than when the comparison kept unfolded existentials, below it in every round. On Horn runs that pass their memory budget, retrying with deferred automaton states cuts dynamic conjunctions by 11 to 20 times on symmetric transitive parthood (`ore_ont_9835`) and Uberon taxon disjointness (`ore_ont_11196`, `ore_ont_11553`) without touching eager Horn codegen. On `ore_ont_14817` and `ore_ont_9663`, which stay within budget, the 70,687 and 97,110 contexts of conjunctions still come from R3 extending successors by parthood automaton states and apply 66% and 69% of the conclusions. Reading the conclusions of a conjunction's largest member would save at most 1.2% and 1.0% of the conclusions, since it skips only the told subsumers and conjunctions of the subsumers the member holds, and at most 4.2% and 5.2% if the member left out the classes that no rule takes as a premise, before the cost of the messages between contexts. Such classes make 1.28 and 2.30 million of the conjunction contexts' subsumers, and the contexts apply 6.5 and 11.4 million conclusions that they do not store. The next measurement counts those repeats by the rule that sends them, on GO and the two files on one thread. | [F24](specs/F24-owl-classification/SPEC.md#the-horn-rules) | M |
 | 712 | **BioTop with the disjunctive rules at three times Konclude's speed.** ore_ont_12141 of the ORE 2015 DL sample, BioTop, classifies in 31.0 ms on one thread and 14.3 ms on four on `atlas` with the reduced automata. Konclude 0.7.0 took about 23 ms on the laptop, Measure the remaining ratio on one quiet Intel host with both builds and Konclude. The subsumption check runs before a clause is built, since item 1291. The subsumption buckets keep each clause's signature and a dead hint, and a product of single premises folds in place, which together remove 3.1% of BioTop's one-thread instructions. An Intel A/B of the bucket and fold changes against their base, and Konclude on the same host, decide the item. The serialized memory admission that remains in the profile is item 1650. Sharing `owl:Thing`'s clauses with every context waits for an ontology that keeps such clauses, which no development file does without counting. | [F24](specs/F24-owl-classification/SPEC.md#the-disjunctive-rules) | S |
 | 1650 | **Memory admission of the disjunctive rules without a lock.** A run of the disjunctive rules sets `bounds.dl`, which makes every reservation of its sink take the admission lock, update the ledger and estimate the run's memory. On BioTop on one thread, `Out::reserve`, `Run::credit` and the admission guard's drop take about a sixth of the run's cycles, and the lock itself about 3%. Admit Tier D's reservations with the atomic path that runs without `max_memory`, `charge` or `dl`, or batch them per inference, while keeping the exact peak and the refusals that the lock gives. | [F24](specs/F24-owl-classification/SPEC.md#the-disjunctive-rules) | M |
@@ -1213,7 +1213,7 @@ spec sections.
 | 523 | **Entailment analysis with the full OWL 2 RL rule set.** The rules added to `owl-rl` raise its rule count from 108 to 152, and each oracle run of a justification evaluates all of them, so the class-support justification test with about 3,000 checks went from 5.9 to 7.5 s in a development build. Evaluate only the rules relevant to the analysed target in each oracle run, or reuse one run's closure across the checks that share it. | [F23](specs/F23-reasoner-core/SPEC.md#owl-2-rl-rules) | S–M |
 | 1222 | **Demand closures for the values asked alone.** A query-time closure operator emits the pairs of every value its copy's magic facts hold, and the magic rules of a transitive copy ask for every value the chain reaches, so a chain of $n$ values asked from its first derives about $n^2 / 2$ pairs where $n$ would answer it, as the joins do. Give the operator its own edge key so that it emits only the pairs of the query's own seeds, and measure OWL2Bench q2, q7, q12 and q19 and the reasoning latency gate against the current operators. | [F23](specs/F23-reasoner-core/PLAN.md#phase-2-closure-operators-in-demand-programs-item-521s-first-half) | M |
 | 1226 | **Closed relations across the runs of a demand session.** Within one run, a closure operator skips a relation that a copy binding neither end closed, until an edge that is not a merged pair arrives. A later staged run of the session still scans the closed relation once, with a copy that binds neither end, which at OWL2Bench(1) q12 reads 1.3 million edges and merges nothing. Keep the closed rows and merged pairs across the session's runs, clear them on a restart without operators, and measure q2, q7, q12 and q19 and the reasoning latency gate. | [F23](specs/F23-reasoner-core/PLAN.md#phase-2-closure-operators-in-demand-programs-item-521s-first-half) | S |
-| 1244 | **Small costs of the closure operators in demand programs.** On `forge`, uncached `owl-rl` demand of `5ef06e3f` against `5f3f69c2` was 2.5 to 3.6% slower for `q6` (29 of 30 rounds, about 1.6 s) and 4 to 8% slower for `q5` (27 of 30 rounds, about 35 ms). `68ad4ef7` removed the sort of exported facts from these sessions. On `wally` at `2f590616`, restoring it increased instructions by about 0.2% for `q5` and 0.9% for `q6`, and turning the operators off changed either by about 0.1%. The cause of the time cost remains open. Time both queries with the operators on and off on a quiet Intel host before v0.1.0 (`D11`), and profile any cost that remains. | [F23](specs/F23-reasoner-core/PLAN.md#phase-2-closure-operators-in-demand-programs-item-521s-first-half), [forge rerun](benchmarks/reasoning/runs/2026-11-20-item-521-forge-rerun/analysis.txt) | S |
+| 1244 | **Small costs of the closure operators in demand programs.** On `forge`, uncached `owl-rl` demand of `5ef06e3f` against `5f3f69c2` was 2.5 to 3.6% slower for `q6` (29 of 30 rounds, about 1.6 s) and 4 to 8% slower for `q5` (27 of 30 rounds, about 35 ms). `68ad4ef7` removed the sort of exported facts from these sessions. On `wally` at `2f590616`, restoring it increased instructions by about 0.2% for `q5` and 0.9% for `q6`, and turning the operators off changed either by about 0.1%. The cause of the time cost remains open. Time both queries with the operators on and off on a quiet Intel host during 0.1.x stabilization (`D11`), and profile any cost that remains. | [F23](specs/F23-reasoner-core/PLAN.md#phase-2-closure-operators-in-demand-programs-item-521s-first-half), [forge rerun](benchmarks/reasoning/runs/2026-11-20-item-521-forge-rerun/analysis.txt) | S |
 | 445 | **First-call cost of a Python file-object load.** A one-triple load from a file object in a new process measured 6.4 ms on atlas, against 2.7 ms for the previous binding's transaction. Find where the 4 ms go, such as the start of the signal watcher and of the request's thread, and remove the fixed cost. | [Loading results](benchmarks/loading/RESULTS.md#python-file-objects) | S |
 | 1 | **Benchmark refresh.** Qualify Cells 1, 2, 4, 5, 6 and [12](benchmarks/recovery/README.md#quiet-intel-measurements) on the post-`453` executor and regenerate the v1 tables. Remaining X06 batches and comparator reruns follow in Wave G. | [X06](specs/X06-benchmark-coverage.md), [F16](specs/F16-materialization-at-scale.md), [X08](specs/X08-disk-spill-and-server-memory.md#33-the-default-and-small-profiles) §3.3 | M |
 | 452 | **Benchmark coverage.** Use X06 and X14 to qualify Cells 1, 2, 4, 5, 6 and 12, [Demo 2.1 and installed F7 recovery](#catalog-recovery-check) and [Demo 2.4](#demo-24-public-health-outbreak-surveillance-wave-f-f8). Other cells and demos follow in Wave G. | [X06](specs/X06-benchmark-coverage.md#benchmark-gates-and-competitive-coverage-workstream) | XL |
@@ -1355,8 +1355,8 @@ post-release performance pass under the Intel rules in the
 #### Query costs in item 1754
 
 In Wave D (`D10`), recovery targets the genuine >5% algorithmic regressions
-and unresolved Stage 5 kept-path costs below before v0.1.0 release (`D10`
-executor timing gate): `Vocab::decode_block_with` (`55cfccef0..b802e9941`),
+and unresolved Stage 5 kept-path costs below during 0.1.x stabilization
+(`D10` executor timing gate): `Vocab::decode_block_with` (`55cfccef0..b802e9941`),
 `expr-order-key` (`1318`), eager `SUM` (`1099`), eager `minus` (`1252`),
 streamed `optional-chain` (`1202`), streamed `optional-count` (`1203`,
 `1.056×`), streaming `str-pair-colleague` (`1088`),
@@ -1390,8 +1390,8 @@ Named recovery for the `atlas` `55cfccef0..b802e9941` lines: isolate `d9aa59fdc`
 skips in `Vocab::decode_block_with` (or the confirmed culprit in that range) with a
 separate non-closure monomorphized single-pass loop without extra branching
 inside the hot checked plain decoder, confirming every line with matched quiet
-Intel elapsed-time A/B comparisons and confidence intervals before v0.1.0
-release (`D10` executor timing gate).
+Intel elapsed-time A/B comparisons and confidence intervals during 0.1.x
+stabilization (`D10` executor timing gate).
 
 - `order-by-full` on `atlas` (`55cfccef0` vs `b802e9941`, 1t): auto
   instructions read `1.0223` (`+2.23%`, 95% interval `1.0222–1.0225`, CPU-time
@@ -1522,8 +1522,8 @@ performance pass.
 Additional confirmed per-query slowdowns and recovery gates carried from
 pre-Wave-D X14 and C31 commits (each kept with its host, commit pair, named
 recovery and deadline, never pooled across hosts; the `D10` >5% algorithmic
-entries and unresolved Stage 5 kept-path costs keep a deadline before v0.1.0
-release (taking precedence over the `<0.3 ms` cutoff for `distinct-join`
+entries and unresolved Stage 5 kept-path costs keep a deadline during 0.1.x
+stabilization (taking precedence over the `<0.3 ms` cutoff for `distinct-join`
 `873` and `values-star` `1160`), while sub-5% entries, microsecond-scale
 `<0.3 ms` queries such as items 856 and 1255, equal-instruction layout shifts
 such as item 1161, and within-noise instruction leads such as item 1246 carry a
@@ -1535,15 +1535,15 @@ deadline before v0.2.0 in Wave G):
   with `main` matching `59d29b40`; streamed `1.013×`, and streamed `group-avg`
   on `forge` 10.5M 12t `eda22fce..bccc5f7b` `1.022×` in 8/8 rounds). Named
   recovery: bisect items 826 and 678, profile the grouping accumulator and
-  recover before v0.1.0 release (`D10` executor timing gate).
+  recover during 0.1.x stabilization (`D10` executor timing gate).
 - Streaming `str-pair-colleague` on `forge` (`3a8b7adb` against `c0948014`,
   1.05M triples; formerly item 1088): `+4.2%` (`1.042×`) 1t and `+6.5%`
   (`1.065×`) 12t. Named recovery: bypass floor lookups when hit rates are low
   using the stored predecessor prefix and checked single-key walk, verified
   with the
   [forge commands](specs/X14-unified-executor/SPEC.md#forge-confirmation-for-item-1088)
-  before v0.1.0 release (`D10` executor timing gate) before changing this query
-  path further.
+  during 0.1.x stabilization (`D10` executor timing gate) before changing this
+  query path further.
 - Checked-admission small costs (item 1136; formerly item 1255), named recovery:
   profile both builds and move unneeded admission work off the unchecked path
   until reruns show no real cost in the Wave G post-release performance pass:
@@ -1604,7 +1604,7 @@ deadline before v0.2.0 in Wave G):
     `+0.91 µs` streaming FAIL), `q-ef-256` (`1.0056×`, `+3.19 µs` streaming)
     and `q-exact-true` (`1.0012×`, `+12.95 µs` eager). Named recovery: profile
     the cursor vector leaf wrapper and recover unresolved kept-path costs
-    before v0.1.0 release (`D10` Stage 5 gate), deferring only residual
+    during 0.1.x stabilization (`D10` Stage 5 gate), deferring only residual
     layout-only items before v0.2.0 (Wave G).
   - History timestamp-lookup lines on `forge` (`2233637a..01b46ba1`): `+0.46%`
     to `+1.13%` across `commit-warm`, `time-warm-first-one`,
@@ -1612,17 +1612,17 @@ deadline before v0.2.0 in Wave G):
     `time-uncached-one` and `time-uncached-two` (listed per query in the
     [X14 Outcome](specs/X14-unified-executor/SPEC.md#streamed-service-text-and-history-readers)).
     Named recovery: profile checked history cursor control polls and
-    timestamp-index lookups and recover unresolved kept-path costs before
-    v0.1.0 release (`D10` Stage 5 gate), deferring only residual layout-only
-    items before v0.2.0 (Wave G).
+    timestamp-index lookups and recover unresolved kept-path costs during
+    0.1.x stabilization (`D10` Stage 5 gate), deferring only residual
+    layout-only items before v0.2.0 (Wave G).
 - Streamed join and string-filter drift on `forge` (`71c277b0` vs `cc94ac7f`,
   1.05M triples, 1t, slower in 12/12 rounds; formerly items 1202–1204):
-  - Streamed `optional-chain` (`1.081×`, `D10` >5% gate, deadline before v0.1.0
-    release):
+  - Streamed `optional-chain` (`1.081×`, `D10` >5% gate, deadline
+    during 0.1.x stabilization):
     profile hash build and gather in the cursor join (item 825 range) and
     confirm 10.5M and 12t cells on `forge`.
   - Streamed `optional-count` (`1.056×`, `+4.4%` insns, `D10` >5% gate,
-    deadline before v0.1.0 release):
+    deadline during 0.1.x stabilization):
     profile merge count and bounds kernels (item 825 range).
   - Streamed `regex-iri` (`1.034×`) and `lang-filter` (`1.029×`, deadline
     before v0.2.0 in Wave G): count and profile both filters across
@@ -1633,21 +1633,21 @@ deadline before v0.2.0 in Wave G):
   `export-500k` (`1.067×` wall 1t and `1.076×` wall 12t, flat exec) and
   `expr-agg-arg` (`1.087×` wall 12t). Named recovery: profile `expr-order-key`
   and `expr-agg-arg` against item 1308 strict-decode accounting and recover
-  before v0.1.0 release (`D10` executor timing gate).
+  during 0.1.x stabilization (`D10` executor timing gate).
 - Eager `minus` and streamed `optional-chain` drift on `forge` (`23626cdc`
   against `cc94ac7f`; formerly item 1252): eager `minus` `1.17–1.20×` exec in
   all four cells (`0.31–3.9 ms`, flat against `bccc5f7b` so the change lies in
   `cc94ac7f..bccc5f7b`) and streamed `optional-chain` `1.10–1.35×`. Named
   recovery: count both queries merge by merge in `cc94ac7f..bccc5f7b` with
   `mise run bench:request-insn`, time the culprit on one Intel host if flat,
-  and recover before v0.1.0 release (`D10` executor timing gate).
+  and recover during 0.1.x stabilization (`D10` executor timing gate).
 - Hashed streamed conditional OPTIONAL and `distinct-join` on `atlas` (item
   825's join-kernel library against the build before it, recorded with merge
   `06ca04ef5`; formerly item 873): hashed streamed `optional-cond.rq`
   (with `merge_left_join` off) at 1M people (`47.3` vs `43.4 ms`, `+9.0%`) and
   `distinct-join` at 100k people (`0.24 ms`, `+7.0%`). Named recovery: profile
-  both against the shared join kernels and restore earlier times before v0.1.0
-  release (`D10` >5% gate).
+  both against the shared join kernels and restore earlier times during
+  0.1.x stabilization (`D10` >5% gate).
 - Fixed join-kernel cost on tiny queries on `forge` (formerly item 856): the
   initial Intel join-kernel screen put `count-all`, `distinct-obj`,
   `predicate-counts` and `predicate-subjects` `+7–17%` (`+0.3–0.7 µs` server
@@ -1679,8 +1679,8 @@ deadline before v0.2.0 in Wave G):
   (`9acd6d74..4e9185f1`; formerly item 1201): automatic `path-plus` `+14.5%` and
   `subquery-agg` `+0.6–1.3%` ([Atlas run](benchmarks/engine/runs/2026-11-19-shared-scan-atlas/README.md)).
   Named recovery: bisect merges across `9acd6d74..4e9185f1` (including items
-  1039 and 1063) and recover `path-plus` before v0.1.0 release (`D10` >5%
-  gate), with sub-5% `subquery-agg` before v0.2.0 (Wave G).
+  1039 and 1063) and recover `path-plus` during 0.1.x stabilization
+  (`D10` >5% gate), with sub-5% `subquery-agg` before v0.2.0 (Wave G).
 - Streamed per-request leaf-cursor costs of item 829 on `forge` (`9df856f3`
   against `bccc5f7b`, 1t; formerly item 1160;
   [small-streaming](benchmarks/synthetic/runs/2026-11-18-leaf-cursors-ab-forge-9df856f3/confirm/combined/small-streaming.md)):
@@ -1690,8 +1690,9 @@ deadline before v0.2.0 in Wave G):
   `distinct-join` `1.0351×` and `lang-filter` `1.0278×`, with five running
   `0.6–1.9%` more instructions on `stanley`. Named recovery: profile what the
   cursor adds to the streamed per-request path and recover `values-star` and
-  instruction-attributed kept-path overhead before v0.1.0 release (`D10` >5%
-  and item 534 gates), deferring sub-5% residual items before v0.2.0 (Wave G).
+  instruction-attributed kept-path overhead during 0.1.x stabilization
+  (`D10` >5% and item 534 gates), deferring sub-5% residual items before
+  v0.2.0 (Wave G).
 - Equal-instruction leaf-cursor costs on `forge` (`9df856f3` against
   `bccc5f7b`, 1t; formerly item 1161): `lang-filter`, `regex-iri`, `contains`
   and eager `distinct-join`, `star-join`, `minus` and `star-lookup` `+0.6–2.8%`,
@@ -1702,9 +1703,9 @@ deadline before v0.2.0 in Wave G):
   `bccc5f7b`; formerly item 1162): vector searches `+0.1–1.6%` server time in
   12 ABBA rounds, eager `q6-touching-counties` 1t `+1.2%` and eager `q-ef-64`
   1t `+8.0%` client wall time. Named recovery: profile leaf-cursor operator
-  overhead and recover unresolved kept-path vector server-time costs before
-  v0.1.0 release (`D10` Stage 5 gate), deferring residual layout-only and
-  client-side observations before v0.2.0 (Wave G).
+  overhead and recover unresolved kept-path vector server-time costs during
+  0.1.x stabilization (`D10` Stage 5 gate), deferring residual layout-only
+  and client-side observations before v0.2.0 (Wave G).
 - Unplaced filter and join costs from items 678, 1069 and 1140 (formerly item
   1089): on `forge`, item 678 (`7e272f4d..75a70587`) and item 1069
   (`c0948014..174de1f8` on the 37-query 1t screen and `c0948014..3a8b7adb` on
