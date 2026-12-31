@@ -1258,6 +1258,26 @@ class CoreContracts(unittest.TestCase):
         changes = api.compare_library_features('sparkles', before, after)
         self.assertIn('feature-removed', {d.rule for d in changes})
 
+    def test_required_dependency_preserves_direct_and_transitive_activation(self):
+        before = {'full': ['ontology'], 'ontology': ['dep:sha2']}
+        after = {'full': ['ontology'], 'ontology': []}
+        for spec in ({'workspace': True}, '0.10'):
+            with self.subTest(spec=spec):
+                self.assertFalse(api.compare_library_features('sparkles', before, after,
+                                                              dependencies={'sha2': spec}))
+
+        for dependencies in ({}, {'sha2': {'workspace': True, 'optional': True}}):
+            with self.subTest(dependencies=dependencies):
+                changes = api.compare_library_features('sparkles', before, after, dependencies=dependencies)
+                self.assertEqual({d.pointer for d in changes},
+                                 {'/features/full/dep:sha2', '/features/ontology/dep:sha2'})
+
+    def test_required_dependency_does_not_preserve_forwarded_features(self):
+        before = {'hash': ['dep:sha2', 'sha2/std']}
+        changes = api.compare_library_features('sparkles', before, {'hash': []},
+                                               dependencies={'sha2': {'workspace': True}})
+        self.assertEqual([d.pointer for d in changes], ['/features/hash/sha2~1std'])
+
     def test_jvm_interop_annotations_are_part_of_the_call_signature(self):
         source = '''
 public class SparklesCatalog {

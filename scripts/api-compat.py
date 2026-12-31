@@ -955,7 +955,7 @@ def rust_exports(source):
     return exports
 
 
-def compare_library_features(crate, old, new):
+def compare_library_features(crate, old, new, *, dependencies=None):
     """Protect each selectable Cargo feature, including the default profile."""
     def enabled(features, profile):
         # Expand local aliases, keeping dep:pkg and pkg/feature edges as leaves.
@@ -969,13 +969,17 @@ def compare_library_features(crate, old, new):
                 pending.extend(features.get(name, ()))
         return seen
 
+    # A required dependency is active in every profile. It satisfies dep:pkg
+    # but does not by itself enable a forwarded pkg/feature.
+    required = {f'dep:{name}' for name, spec in (dependencies or {}).items()
+                if isinstance(spec, str) or not spec.get('optional', False)}
     diagnostics = []
     for profile in old:
         at = pointer('/features', profile)
         if profile not in new:
             diagnostics.append(Diagnostic('rust', crate, at, 'feature-removed'))
             continue
-        for feature in enabled(old, profile) - enabled(new, profile):
+        for feature in enabled(old, profile) - enabled(new, profile) - required:
             diagnostics.append(Diagnostic('rust', crate, pointer(at, feature), 'feature-activation-removed'))
     return diagnostics
 
@@ -1167,7 +1171,8 @@ def compare_core(doc, root=ROOT):
         manifest = f'crates/{crate}/Cargo.toml'
         before = tomllib.loads(core_source(manifest, root))
         after = tomllib.loads((root / manifest).read_text())
-        diagnostics.extend(compare_library_features(crate, before['features'], after.get('features', {})))
+        diagnostics.extend(compare_library_features(crate, before['features'], after.get('features', {}),
+                                                    dependencies=after.get('dependencies')))
         path = f'crates/{crate}/src/lib.rs'
         diagnostics.extend(compare_exports(crate, rust_exports(core_source(path, root)),
                                            rust_exports((root / path).read_text())))
