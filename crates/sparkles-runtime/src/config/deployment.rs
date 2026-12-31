@@ -85,11 +85,8 @@ pub struct Server {
     pub reason_max_derived: Option<usize>,
     pub geo_op_vertices: Option<u64>,
     pub schema_max_entries: Option<usize>,
-    #[cfg(feature = "fmt")]
     pub format_max_mb: Option<u64>,
-    #[cfg(feature = "fmt")]
     pub format_memory_mb: Option<u64>,
-    #[cfg(feature = "fmt")]
     pub format_timeout: Option<f64>,
     pub spill_max_mb: Option<u64>,
     pub query_spill_mb: Option<u64>,
@@ -103,9 +100,7 @@ pub struct Server {
     pub max_clones: Option<usize>,
     pub open_threads: Option<u32>,
     pub idle_unload: Option<u32>,
-    #[cfg(feature = "backup")]
     pub backup_max_tasks: Option<usize>,
-    #[cfg(feature = "reasoning")]
     pub reason_threads: Option<usize>,
     pub reason_max_inferred: Option<usize>,
     pub metrics_max_datasets: Option<usize>,
@@ -114,7 +109,6 @@ pub struct Server {
     pub result_cache_mb: Option<u64>,
     pub service_cache_mb: Option<u64>,
     pub history_cache_mb: Option<u64>,
-    #[cfg(feature = "reasoning")]
     pub derived_table_cache_mb: Option<u64>,
     pub service_cache_disk_mb: Option<u64>,
     pub vector_memory_mb: Option<u64>,

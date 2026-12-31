@@ -11,8 +11,31 @@ use sparkles_runtime::config::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+// Clients decode the full v1 document. Only the serve plan and its schema
+// restrict server limits to the features compiled into this executable.
+const DISABLED_SERVER_LIMITS: &[&str] = &[
+    #[cfg(not(feature = "backup"))]
+    "backupMaxTasks",
+    #[cfg(not(feature = "fmt"))]
+    "formatMaxMb",
+    #[cfg(not(feature = "fmt"))]
+    "formatMemoryMb",
+    #[cfg(not(feature = "fmt"))]
+    "formatTimeout",
+    #[cfg(not(feature = "reasoning"))]
+    "reasonThreads",
+    #[cfg(not(feature = "reasoning"))]
+    "derivedTableCacheMb",
+];
+
 pub(crate) fn schema() -> Value {
     let mut schema = json!(schemars::schema_for!(Deployment));
+    let limits = schema["$defs"]["Server"]["properties"]
+        .as_object_mut()
+        .unwrap();
+    for &key in DISABLED_SERVER_LIMITS {
+        limits.remove(key);
+    }
     let name = json!({"type":"string","pattern":"^[a-z][a-z0-9_-]{0,62}$","not":{"enum":["self","desktop"]}});
     schema["properties"]["instances"]["propertyNames"] = name.clone();
     for field in ["defaultInstance", "startupInstance"] {
@@ -356,6 +379,15 @@ pub(crate) fn compile(
         a.config.push(path.into());
     }
     let mut docs = Documents::read(&a.config)?;
+    // Check presence before decoding, since an explicit null becomes None.
+    if let Some(server) = docs.fields.get("server") {
+        for &key in DISABLED_SERVER_LIMITS {
+            ensure!(
+                server.get(key).is_none(),
+                "invalid deployment configuration: server.{key} is unavailable in this build"
+            );
+        }
+    }
     let deployment = decode(&mut docs, false)?;
     a.config_files = docs.files;
     let mut provenance = BTreeMap::new();
@@ -1455,20 +1487,34 @@ mod tests {
     }
 
     #[test]
-    fn deployment_reason_threads_requires_reasoning() {
+    fn deployment_limits_and_schema_follow_server_features() {
         let root = tempfile::tempdir().unwrap();
         let input = root.path().join("deployment.json");
-        std::fs::write(&input, r#"{"version":1,"server":{"reasonThreads":3}}"#).unwrap();
-        let result = plan(&["--deployment", input.to_str().unwrap()]);
-        #[cfg(feature = "reasoning")]
-        assert_eq!(result.unwrap()["server"]["reasonThreads"], 3);
-        #[cfg(not(feature = "reasoning"))]
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("invalid deployment")
-        );
+        let schema = schema();
+        let properties = &schema["$defs"]["Server"]["properties"];
+        for (key, enabled) in [
+            ("backupMaxTasks", cfg!(feature = "backup")),
+            ("formatMaxMb", cfg!(feature = "fmt")),
+            ("formatMemoryMb", cfg!(feature = "fmt")),
+            ("formatTimeout", cfg!(feature = "fmt")),
+            ("reasonThreads", cfg!(feature = "reasoning")),
+            ("derivedTableCacheMb", cfg!(feature = "reasoning")),
+        ] {
+            assert_eq!(properties.get(key).is_some(), enabled, "{key}");
+            std::fs::write(&input, json!({"version":1,"server":{(key):3}}).to_string()).unwrap();
+            let mut docs = Documents::read(std::slice::from_ref(&input)).unwrap();
+            sparkles_runtime::config::deployment::client(&mut docs, false).unwrap();
+            let result = plan(&["--deployment", input.to_str().unwrap()]);
+            if enabled {
+                assert_eq!(result.unwrap()["server"][key].as_f64(), Some(3.0), "{key}");
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("invalid deployment") && error.contains(key),
+                    "{error}"
+                );
+            }
+        }
     }
 
     #[test]

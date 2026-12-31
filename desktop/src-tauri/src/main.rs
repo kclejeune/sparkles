@@ -493,6 +493,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_layout_accepts_shared_server_limits_but_rejects_unknown_fields() -> Result<()> {
+        use sparkles_runtime::config::layout::Layout;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sparkles.json");
+        let roots = Roots::discover(vec![path.clone()])?;
+        std::fs::write(
+            &path,
+            r#"{"version":1,"storage":{"layout":"xdg"},"server":{"backupMaxTasks":2}}"#,
+        )?;
+        assert_eq!(roots.desktop_layout()?, Layout::Xdg);
+
+        std::fs::write(&path, r#"{"version":1,"storag":{"layout":"xdg"}}"#)?;
+        let error = roots.desktop_layout().unwrap_err();
+        assert!(format!("{error:#}").contains("storag"), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
     fn explicit_roots_never_become_imports() -> Result<()> {
         let (config, files) = launch_args(
             [
