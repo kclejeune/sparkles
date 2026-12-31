@@ -246,6 +246,13 @@ test("homepage standards table matches the published conformance matrix", () => 
       );
     }
   }
+
+  const sparql10 = LANDING_CONFORMANCE
+    .flatMap((row) => row.metrics)
+    .find((metric) => metric.label === "SPARQL 1.0")!;
+  const groupedMatch = "Passes 1,482 SPARQL 1.0 W3C tests".match(sparql10.pattern);
+  assert.equal(groupedMatch?.[1], "1,482");
+  assert.notEqual(groupedMatch?.[1], sparql10.value);
 });
 
 test("sidebar pages use noun phrases, not questions or instructions", () => {

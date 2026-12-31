@@ -41,10 +41,10 @@ export const LANDING_CONFORMANCE: readonly ConformanceRow[] = [
     result: "482 SPARQL 1.0, 328 Query, 157 Update, and 269 SPARQL 1.2 tests pass",
     status: "Complete",
     metrics: [
-      { label: "SPARQL 1.0", value: "482", pattern: /\b(\d+)\s+SPARQL 1\.0\b/ },
-      { label: "Query", value: "328", pattern: /\b(\d+)\s+Query\b/ },
-      { label: "Update", value: "157", pattern: /\b(\d+)\s+Update\b/ },
-      { label: "SPARQL 1.2", value: "269", pattern: /\b(\d+)\s+SPARQL 1\.2\b/ },
+      { label: "SPARQL 1.0", value: "482", pattern: /(?<![\d,.])(\d[\d,]*)\s+SPARQL 1\.0\b/ },
+      { label: "Query", value: "328", pattern: /(?<![\d,.])(\d[\d,]*)\s+Query\b/ },
+      { label: "Update", value: "157", pattern: /(?<![\d,.])(\d[\d,]*)\s+Update\b/ },
+      { label: "SPARQL 1.2", value: "269", pattern: /(?<![\d,.])(\d[\d,]*)\s+SPARQL 1\.2\b/ },
     ],
   },
   {
@@ -54,12 +54,12 @@ export const LANDING_CONFORMANCE: readonly ConformanceRow[] = [
     result: "98 Core and 20 SHACL-SPARQL tests pass",
     status: "Complete",
     metrics: [
-      { label: "Core", value: "98", pattern: /\b(\d+)\s+Core\b/ },
+      { label: "Core", value: "98", pattern: /(?<![\d,.])(\d[\d,]*)\s+Core\b/ },
       {
         label: "SPARQL",
         value: "20",
-        pattern: /\b(\d+)\s+SPARQL\b/,
-        resultPattern: /\b(\d+)\s+SHACL-SPARQL\b/,
+        pattern: /(?<![\d,.])(\d[\d,]*)\s+SPARQL\b/,
+        resultPattern: /(?<![\d,.])(\d[\d,]*)\s+SHACL-SPARQL\b/,
       },
     ],
   },
@@ -73,7 +73,7 @@ export const LANDING_CONFORMANCE: readonly ConformanceRow[] = [
       {
         label: "validation pass rate",
         value: "99.9%",
-        pattern: /\b(\d+(?:\.\d+)?%)\s+of validation tests\b/,
+        pattern: /(?<![\d,.])(\d[\d,]*(?:\.\d+)?%)\s+of validation tests\b/,
       },
     ],
   },
@@ -87,7 +87,7 @@ export const LANDING_CONFORMANCE: readonly ConformanceRow[] = [
       {
         label: "RL verdicts",
         value: "97 of 102",
-        pattern: /\b(\d+\s+of\s+\d+)\s+RL verdicts\b/,
+        pattern: /(?<![\d,.])(\d[\d,]*\s+of\s+\d[\d,]*)\s+RL verdicts\b/,
       },
     ],
   },
@@ -101,8 +101,8 @@ export const LANDING_CONFORMANCE: readonly ConformanceRow[] = [
       {
         label: "Oxigraph tests",
         value: "37 of 44",
-        pattern: /\b(\d+\s+of\s+\d+)\s+Oxigraph tests\b/,
-        resultPattern: /\b(\d+\s+of\s+\d+)\s+tests from the Oxigraph suite\b/,
+        pattern: /(?<![\d,.])(\d[\d,]*\s+of\s+\d[\d,]*)\s+Oxigraph tests\b/,
+        resultPattern: /(?<![\d,.])(\d[\d,]*\s+of\s+\d[\d,]*)\s+tests from the Oxigraph suite\b/,
       },
     ],
   },
