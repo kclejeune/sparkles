@@ -339,7 +339,9 @@ class Packages(unittest.TestCase):
             patch.dict(os.environ, MAVEN_SIGNING_KEY="dummy", MAVEN_SIGNING_PASSWORD="passphrase"),
             patch.object(pub.subprocess, "run", side_effect=sign),
         ):
-            pub.central_bundle(self.dist, VERSION, bundle)
+            plan = pub.central_plan(self.dist, VERSION)
+            self.assertEqual(list(plan.values()), [list(pub.jvm_paths(VERSION))])
+            pub.central_bundle(self.dist, next(iter(plan.values())), bundle)
         with zipfile.ZipFile(bundle) as archive:
             for relative in pub.jvm_paths(VERSION):
                 data = (self.dist / Path(relative).name).read_bytes()
@@ -349,6 +351,160 @@ class Packages(unittest.TestCase):
                     self.assertEqual(
                         archive.read(relative + "." + algo).decode(), hashlib.new(algo, data).hexdigest()
                     )
+
+    def test_maven_collect_plans_split_without_credentials_or_uploads(self):
+        self.maven()
+        with (
+            contextlib.chdir(self.root),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(sys, "argv", ["package_publish.py", "maven", "collect"]),
+            patch.object(pub, "CENTRAL_LIMIT", 155_000),
+            patch.object(pub.subprocess, "check_output") as portal,
+            patch.object(pub.subprocess, "run") as gpg,
+        ):
+            pub.main()
+            portal.assert_not_called()
+            gpg.assert_not_called()
+        name = f"sparkles-{VERSION}-{pub.digest(self.dist / 'SHA256SUMS').hexdigest()}"
+        self.assertIn(name + "-1-of-2 for sparkles-jena, sparkles-jena-natives", output.getvalue())
+        self.assertIn(name + "-2-of-2 for sparkles-jena-all", output.getvalue())
+
+    def split_maven(self):
+        self.maven()
+        self.collect("maven")
+        self.enterContext(contextlib.chdir(self.root))
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.enterContext(patch.dict(
+            os.environ, MAVEN_USERNAME="user", MAVEN_PASSWORD="password",
+            MAVEN_SIGNING_KEY="dummy", MAVEN_SIGNING_PASSWORD="passphrase",
+            MAVEN_DEPLOYMENT_ID="", MAVEN_CONFIRMED_ABSENT="",
+            GITHUB_REF_NAME="v" + VERSION, GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
+        ))
+        self.enterContext(patch.object(pub, "CENTRAL_LIMIT", 155_000))
+        names = list(pub.central_plan(self.dist, VERSION))
+        self.assertEqual(len(names), 2)
+        ids = [f"deadbeef-1234-5678-90ab-123456789ab{i}" for i in range(2)]
+
+        def status(i, state="VALIDATED"):
+            return json.dumps({
+                "deploymentId": ids[i], "deploymentName": names[i], "deploymentState": state,
+            }).encode()
+
+        return names, ids, status
+
+    def test_split_maven_stages_complete_coordinates_and_polls_every_id(self):
+        names, ids, status = self.split_maven()
+        contents = []
+
+        def sign(cmd, **kwargs):
+            if "--output" in cmd:
+                Path(cmd[cmd.index("--output") + 1]).write_bytes(b"signature")
+
+        responses = iter([(0, "VALIDATING"), (1, "PENDING"), (0, "VALIDATED"), (1, "VALIDATED")])
+
+        def portal(cmd, **kwargs):
+            if "--form" in cmd:
+                i = len(contents)
+                self.assertEqual(cmd[-1], pub.PORTAL + "upload?publishingType=USER_MANAGED&name=" + names[i])
+                bundle = Path(cmd[cmd.index("--form") + 1].removeprefix("bundle=@"))
+                self.assertLess(bundle.stat().st_size, pub.CENTRAL_LIMIT)
+                with zipfile.ZipFile(bundle) as archive:
+                    self.assertIsNone(archive.testzip())
+                    contents.append(archive.namelist())
+                return ids[i].encode()
+            i, state = next(responses)
+            self.assertEqual(cmd[-1], pub.PORTAL + "status?id=" + ids[i])
+            return status(i, state)
+
+        with (
+            patch.object(pub.subprocess, "run", side_effect=sign),
+            patch.object(pub.subprocess, "check_output", side_effect=portal),
+            patch.object(pub.time, "sleep") as sleep,
+            patch.object(pub, "remote", return_value=None),
+            patch.object(pub, "check_tag"),
+            patch.object(sys, "argv", ["package_publish.py", "maven", "publish"]),
+        ):
+            pub.main()
+        sleep.assert_called_once_with(15)
+        self.assertIsNone(next(responses, None))
+        self.assertEqual(Path("deployment.txt").read_text().splitlines(), ids)
+        self.assertEqual(len(contents), 2)
+        self.assertTrue({Path(f).parent for f in contents[0]}.isdisjoint(Path(f).parent for f in contents[1]))
+        self.assertCountEqual(contents[0] + contents[1], [
+            f + suffix for f in pub.jvm_paths(VERSION)
+            for suffix in ("", ".asc", ".md5", ".sha1", ".sha256", ".sha512")
+        ])
+
+    def test_split_maven_checks_all_sizes_before_upload(self):
+        self.split_maven()
+        with patch.object(pub.subprocess, "check_output") as portal:
+            jar = self.dist / f"sparkles-jena-all-{VERSION}.jar"
+            data = jar.read_bytes()
+            jar.write_bytes(b"x" * pub.CENTRAL_LIMIT)
+            with self.assertRaisesRegex(ValueError, "sparkles-jena-all/.*limit 155000"):
+                pub.stage_maven(self.dist, VERSION)
+            jar.write_bytes(data)
+
+            def sign(cmd, **kwargs):
+                if "--output" in cmd:
+                    signature = Path(cmd[cmd.index("--output") + 1])
+                    signature.write_bytes(b"x" * (pub.CENTRAL_LIMIT if "jena-all" in signature.name else 1))
+
+            with patch.object(pub.subprocess, "run", side_effect=sign):
+                with self.assertRaisesRegex(ValueError, "central-2.zip exceeds"):
+                    pub.stage_maven(self.dist, VERSION)
+            portal.assert_not_called()
+
+    def test_split_maven_lost_second_response_preserves_first_id(self):
+        names, ids, status = self.split_maven()
+        with (
+            patch.object(pub, "central_bundle") as bundle,
+            patch.object(pub.subprocess, "check_output") as portal,
+        ):
+            portal.side_effect = [ids[0].encode(), TimeoutError]
+            with self.assertRaises(TimeoutError):
+                pub.stage_maven(self.dist, VERSION)
+            receipt = Path("receipts/central-deployment-1/deployment.txt")
+            receipt.parent.mkdir(parents=True)
+            Path("deployment.txt").rename(receipt)
+            self.assertEqual(receipt.read_text().splitlines(), [ids[0], "unconfirmed"])
+            bundle.reset_mock()
+            os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+            portal.side_effect = [status(0)]
+            with self.assertRaisesRegex(ValueError, "uncertain"):
+                pub.stage_maven(self.dist, VERSION)
+            bundle.assert_not_called()
+
+            with patch.dict(os.environ, MAVEN_DEPLOYMENT_ID=",".join(reversed(ids))):
+                portal.side_effect = [status(0, "PUBLISHED"), status(1, "PUBLISHING")]
+                pub.stage_maven(self.dist, VERSION)
+                bundle.assert_not_called()
+                self.assertCountEqual(Path("deployment.txt").read_text().splitlines(), ids)
+
+            os.environ["MAVEN_CONFIRMED_ABSENT"] = "123/2"
+            portal.side_effect = [status(0), ids[1].encode(), status(1)]
+            pub.stage_maven(self.dist, VERSION)
+            bundle.assert_called_once()
+            self.assertEqual(bundle.call_args.args[1], pub.central_plan(self.dist, VERSION)[names[1]])
+            self.assertEqual(Path("deployment.txt").read_text().splitlines(), ids)
+
+    def test_split_maven_rejects_conflicting_or_failed_deployments(self):
+        names, ids, status = self.split_maven()
+        os.environ["MAVEN_DEPLOYMENT_ID"] = ",".join(ids)
+        with (
+            patch.object(pub, "central_bundle") as bundle,
+            patch.object(pub.subprocess, "check_output") as portal,
+        ):
+            for response, error in (
+                (status(1).replace(names[1].encode(), names[0].encode()), "ambiguous"),
+                (status(0), "different"),
+                (status(1, "FAILED"), "rejected"),
+            ):
+                portal.side_effect = [status(0), response]
+                with self.assertRaisesRegex(ValueError, error):
+                    pub.stage_maven(self.dist, VERSION)
+            bundle.assert_not_called()
 
     def test_only_definite_absence_allows_upload(self):
         for code in (404, 403, 500):

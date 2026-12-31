@@ -1476,20 +1476,30 @@ For Maven Central, verify the `io.github.kclejeune` namespace and set
 part and set `MAVEN_SIGNING_KEY` to the armored private key and
 `MAVEN_SIGNING_PASSWORD` to its passphrase. Java 17 and 21 run the staged
 Fuseki bundle before the publisher signs the SDK, native libraries, classifiers,
-bundle and metadata. The Central Portal validates a single user-managed deployment.
-Check its contents before releasing it in the Portal.
+bundle and metadata.
 
-A retry within the same run reads the saved Central deployment ID. A separate
-`jvm-vX.Y.Z` run, a retry without a receipt or an uncertain upload requires a
-Portal check. If a deployment exists, set `MAVEN_DEPLOYMENT_ID` in the `maven`
-environment to resume it. The name must match the version and manifest digest.
-A partial public release blocks a new upload until Central finishes propagating.
+The staging step lists the planned Central deployments without signing or
+uploading. Each artifact version stays together with its classifiers and
+metadata. The publisher reserves 8 KiB per file for signatures, checksums and
+ZIP headers and checks that every completed ZIP is below 900,000,000 bytes
+before uploading any of them. This leaves room below the
+[Portal upload limit](https://central.sonatype.org/publish/publish-portal-upload/).
+Each ZIP creates a separate [user-managed deployment](https://central.sonatype.org/publish/publish-portal-api/).
+Wait for all deployments to validate, check their contents and release each
+one in the Portal. A partial public release blocks another upload.
 
-If the Portal confirms there is no deployment, clear `MAVEN_DEPLOYMENT_ID` and
+A retry within the same run reads the deployment IDs from `deployment.txt`,
+one per line. A separate `jvm-vX.Y.Z` run, a missing receipt or an uncertain
+upload requires a Portal check. To override the receipts, set
+`MAVEN_DEPLOYMENT_ID` in the `maven` environment to all known IDs separated
+by commas. Each deployment name must match the version, manifest digest and
+part number when the release spans several ZIPs.
+
+Only after confirming that the remaining deployments are absent in the Portal,
 set `MAVEN_CONFIRMED_ABSENT` to the run ID and attempt number separated by a
-slash, for example `123456/2` for the first rerun. Set it before approving the
-publisher job or rerunning the failed job. Clear the recovery variable after
-use. A later attempt needs its own Portal check.
+slash, for example `123456/2` for the first rerun. The publisher uploads only
+the missing parts. Set the variables before approving or rerunning the job
+and clear them after use. A later attempt needs its own confirmation.
 
 `package-smoke.yml` checks public packages weekly, on demand, and immediately after PyPI
 and npm publishes or GitHub releases (Maven Central requires Portal release first, then a

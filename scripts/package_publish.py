@@ -50,6 +50,8 @@ ARTIFACTS = ("sparkles-jena", "sparkles-jena-natives", "sparkles-jena-all")
 GROUP = "io/github/kclejeune"
 CENTRAL = "https://repo.maven.apache.org/maven2/"
 PORTAL = "https://central.sonatype.com/api/v1/publisher/"
+CENTRAL_LIMIT = 900_000_000
+DEPLOYMENT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 def require(condition, message):
@@ -308,12 +310,41 @@ def publish_npm(pending, version):
         )
 
 
-def central_bundle(dist, version, bundle):
+def central_plan(dist, version):
+    """Keep each Maven coordinate intact and make the split reproducible on retry."""
+    coordinates = {}
+    for relative in jvm_paths(version):
+        coordinates.setdefault(Path(relative).parent, []).append(relative)
+
+    # The JARs already deflate the native libraries. Budget 8 KiB per file
+    # for its signature, checksums and ZIP headers so the plan is independent
+    # of the signing key and timestamp. Check the finished ZIPs as well.
+    parts = []
+    used = 0
+    for coordinate, files in coordinates.items():
+        size = sum((dist / Path(f).name).stat().st_size + 8192 for f in files)
+        require(
+            size < CENTRAL_LIMIT,
+            f"{coordinate} needs {size} bytes including reserve, limit {CENTRAL_LIMIT}",
+        )
+        if not parts or used + size >= CENTRAL_LIMIT:
+            parts.append([])
+            used = 0
+        parts[-1].extend(files)
+        used += size
+
+    name = f"sparkles-{version}-{digest(dist / 'SHA256SUMS').hexdigest()}"
+    if len(parts) == 1:
+        return {name: parts[0]}
+    return {f"{name}-{i}-of-{len(parts)}": files for i, files in enumerate(parts, 1)}
+
+
+def central_bundle(dist, files, bundle):
     """Sign the exact artifacts used by the staged smoke, without rebuilding them."""
-    with tempfile.TemporaryDirectory() as home, zipfile.ZipFile(bundle, "x") as archive:
+    with tempfile.TemporaryDirectory() as home, zipfile.ZipFile(bundle, "x", zipfile.ZIP_STORED) as archive:
         gpg = ["gpg", "--homedir", home, "--batch"]
         subprocess.run([*gpg, "--import"], input=os.environ["MAVEN_SIGNING_KEY"].encode(), check=True)
-        for relative in jvm_paths(version):
+        for relative in files:
             path = dist / Path(relative).name
             signature = Path(home) / (path.name + ".asc")
             subprocess.run(
@@ -337,10 +368,25 @@ def central_bundle(dist, version, bundle):
             archive.write(signature, relative + ".asc")
             for algorithm in ("md5", "sha1", "sha256", "sha512"):
                 archive.writestr(relative + "." + algorithm, digest(path, algorithm).hexdigest())
+    size = bundle.stat().st_size
+    require(size < CENTRAL_LIMIT, f"{bundle} exceeds Central bundle budget ({size} bytes, limit {CENTRAL_LIMIT})")
+
+
+def central_receipts():
+    """Each run attempt saves one ID per line, including any earlier uploads."""
+    override = os.getenv("MAVEN_DEPLOYMENT_ID")
+    if override:
+        return {value.strip() for value in override.split(",")}, False
+    receipts = set()
+    for path in Path("receipts").glob("*/deployment.txt"):
+        lines = path.read_text().splitlines()
+        require(lines, "empty Central receipt")
+        receipts.update(lines)
+    return receipts - {"unconfirmed"}, "unconfirmed" in receipts
 
 
 def stage_maven(dist, version):
-    """Submit one user-managed deployment. A retry may identify an existing upload."""
+    """Stage independent user-managed deployments and wait for all to validate."""
     token = base64.b64encode(
         f"{os.environ['MAVEN_USERNAME']}:{os.environ['MAVEN_PASSWORD']}".encode()
     ).decode()
@@ -363,52 +409,81 @@ def stage_maven(dist, version):
             input=f"Authorization: Bearer {token}\n".encode(),
         )
 
-    name = f"sparkles-{version}-{digest(dist / 'SHA256SUMS').hexdigest()}"
-    deployment = os.getenv("MAVEN_DEPLOYMENT_ID")
-    if not deployment:
-        receipts = {p.read_text().strip() for p in Path("receipts").glob("*/deployment.txt")}
-        uncertain = "unconfirmed" in receipts
-        receipts.discard("unconfirmed")
-        require(len(receipts) <= 1 and "" not in receipts, "ambiguous Central deployments")
-        deployment = next(iter(receipts), None)
-        # An independent binding tag cannot see the canonical run's receipts.
-        # A cancelled runner can also lose its response before saving a receipt.
-        attempt = os.getenv("GITHUB_RUN_ATTEMPT", "1")
-        retry = os.getenv("GITHUB_REF_NAME", "").startswith("jvm-v") or attempt != "1"
-        if not deployment and (uncertain or retry):
-            run = os.getenv("GITHUB_RUN_ID")
-            require(
-                run and os.getenv("MAVEN_CONFIRMED_ABSENT") == f"{run}/{attempt}",
-                "check the Portal for an uncertain upload before retrying. "
-                "Set MAVEN_DEPLOYMENT_ID or confirm absence for this run and attempt.",
-            )
-    if not deployment:
-        bundle = Path("central.zip")
-        central_bundle(dist, version, bundle)
-        # A lost HTTP response is not evidence that Central rejected the upload.
-        Path("deployment.txt").write_text("unconfirmed\n")
-        deployment = (
-            portal(f"upload?publishingType=USER_MANAGED&name={name}", "--form", f"bundle=@{bundle}")
-            .decode()
-            .strip()
-        )
-    require(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", deployment), "invalid deployment ID")
-    print(f"Central deployment {deployment} ({name})", flush=True)
-    Path("deployment.txt").write_text(deployment + "\n")
-    for attempt in range(41):
+    plan = central_plan(dist, version)
+    deployments = {}
+    pending = set()
+
+    def check_status(deployment, expected=None):
         status = json.loads(portal("status?id=" + deployment, "--request", "POST"))
+        name = status["deploymentName"]
         require(
-            status["deploymentName"] == name and status["deploymentId"] == deployment,
+            status["deploymentId"] == deployment and name in plan and (expected is None or name == expected),
             "different staged deployment",
         )
         state = status["deploymentState"]
-        print(state, flush=True)
-        if state in ("VALIDATED", "PUBLISHING", "PUBLISHED"):
+        print(f"Central deployment {deployment} ({name}): {state}", flush=True)
+        if state in ("PENDING", "VALIDATING"):
+            pending.add(name)
+        else:
+            require(state in ("VALIDATED", "PUBLISHING", "PUBLISHED"), f"Central rejected deployment {deployment}")
+            pending.discard(name)
+        return name
+
+    def save_receipt(uncertain=False):
+        lines = list(deployments.values())
+        if uncertain:
+            lines.append("unconfirmed")
+        Path("deployment.txt").write_text("".join(line + "\n" for line in lines))
+
+    # Reconcile all known IDs before signing or uploading any missing part.
+    ids, uncertain = central_receipts()
+    for deployment in sorted(ids):
+        require(DEPLOYMENT_ID.fullmatch(deployment), "invalid deployment ID")
+        name = check_status(deployment)
+        require(name not in deployments, f"ambiguous Central deployments for {name}")
+        deployments[name] = deployment
+
+    missing = [name for name in plan if name not in deployments]
+    attempt = os.getenv("GITHUB_RUN_ATTEMPT", "1")
+    retry = os.getenv("GITHUB_REF_NAME", "").startswith("jvm-v") or attempt != "1"
+    if missing and (ids or uncertain or retry):
+        # A cancelled runner can lose the response before saving its receipt.
+        run = os.getenv("GITHUB_RUN_ID")
+        require(
+            run and os.getenv("MAVEN_CONFIRMED_ABSENT") == f"{run}/{attempt}",
+            f"check the Portal for uncertain uploads {missing} before retrying. "
+            "Set MAVEN_DEPLOYMENT_ID or confirm absence for this run and attempt.",
+        )
+
+    with tempfile.TemporaryDirectory() as directory:
+        # Finish every archive and check its size before the first upload.
+        bundles = {}
+        for i, name in enumerate(missing, 1):
+            bundle = Path(directory) / f"central-{i}.zip"
+            central_bundle(dist, plan[name], bundle)
+            bundles[name] = bundle
+        for name, bundle in bundles.items():
+            save_receipt(uncertain=True)
+            deployment = portal(
+                f"upload?publishingType=USER_MANAGED&name={name}", "--form", f"bundle=@{bundle}"
+            ).decode().strip()
+            require(DEPLOYMENT_ID.fullmatch(deployment), "invalid deployment ID")
+            require(deployment not in deployments.values(), "duplicate Central deployment ID")
+            print(f"Central deployment {deployment} ({name})", flush=True)
+            deployments[name] = deployment
+            save_receipt()
+            pending.add(name)
+
+    if not missing:
+        save_receipt()
+    for attempt in range(41):
+        for name in sorted(pending):
+            check_status(deployments[name], name)
+        if not pending:
             return
-        require(state in ("PENDING", "VALIDATING"), "Central rejected deployment")
         if attempt < 40:
             time.sleep(15)
-    raise TimeoutError("Central validation is still pending. Resume with the recorded deployment ID.")
+    raise TimeoutError(f"Central validation still pending for {sorted(pending)}. Resume with the recorded IDs.")
 
 
 def check_manifest(dist):
@@ -429,6 +504,10 @@ def main():
     if args.action == "collect":
         versions(ROOT, version)
         collect(args.registry, args.source, dist, version)
+        if args.registry == "maven":
+            for name, files in central_plan(dist, version).items():
+                artifacts = sorted({Path(f).parent.parent.name for f in files})
+                print(f"Planned Central deployment {name} for {', '.join(artifacts)}")
         return
     check_tag(args.registry, os.environ["GITHUB_REF_NAME"])
     if args.action == "check":
