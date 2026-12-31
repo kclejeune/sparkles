@@ -159,7 +159,7 @@ impl Whole {
             Kind::HybridSearch(spec) => {
                 let input = take(0);
                 let mut note = None;
-                let (t, c) = crate::sparql::hybrid::search_bound(ctx, spec, &input, &mut note)?;
+                let (t, c) = crate::sparql::hybrid::search_bound(ctx, spec, input, &mut note)?;
                 self.note = note;
                 (t.project(vars), c, None)
             }

@@ -2227,7 +2227,7 @@ pub(super) fn apply_kernel<'ctx>(
         }
         Kind::HybridSearch(spec) if !n.children.is_empty() => {
             let input = child(0, infos)?;
-            let (t, c) = super::hybrid::search_bound(ctx, spec, &input, &mut note)?;
+            let (t, c) = super::hybrid::search_bound(ctx, spec, input, &mut note)?;
             counters = Some(c);
             t
         }

@@ -1449,6 +1449,65 @@ mod tests {
     }
 
     #[test]
+    fn membership_admits_rounded_capacity_and_releases_it_on_every_exit() {
+        use sparkles_budget::sizes::table_bytes_for;
+        let store = Store::in_memory(StoreOptions::default());
+        store
+            .load(&[crate::io::Source::from_bytes(
+                b"<urn:s> <urn:p> <urn:o> .".to_vec(),
+                oxrdfio::RdfFormat::NTriples,
+                None,
+            )])
+            .unwrap();
+        let iri = store.snapshot().lookup_iri("urn:s").unwrap();
+        let equality = Expr::Eq(Box::new(Expr::Var(0)), Box::new(Expr::Var(1)));
+        let mut ctx = Ctx::new(store.snapshot());
+        ctx.mem_limit = 1 << 20;
+        ctx.enable_cursor_accounting().unwrap();
+        let ctx = ctx.into_shared();
+        let live = ctx.live_bytes();
+        // Even repeated keys reserve for the whole input. Check both sides
+        // of the small-table and 7/8 load-factor growth boundaries.
+        for len in [1, 3, 4, 7, 8, 14, 15, 112, 113] {
+            let mut build = Table::new(vec![1]);
+            for _ in 0..len {
+                build.push_row(&[iri]);
+            }
+            let index = EqualityIndex::new(&ctx, &build, 0, 0, Some(&equality)).unwrap();
+            let EqualityRows::Membership(rows) = &index.rows else {
+                panic!("expected membership for stored IRIs");
+            };
+            let bytes = table_bytes_for::<(Id, u32)>(rows.capacity()) as u64;
+            assert_eq!(index.charge().unwrap().bytes(), bytes);
+            assert_eq!(ctx.live_bytes(), live + bytes);
+            drop(index);
+            assert_eq!(ctx.live_bytes(), live);
+
+            let held = ctx.charge(ctx.mem_limit - live - bytes + 1).unwrap();
+            assert!(matches!(
+                EqualityIndex::new(&ctx, &build, 0, 0, Some(&equality)),
+                Err(ref error) if crate::sparql::ctx::is_memory_refusal(error)
+            ));
+            assert_eq!(ctx.live_bytes(), live + held.bytes());
+            drop(held);
+
+            // A loose final key discards the partially populated map before
+            // the value index starts building.
+            build.cols[0][len - 1] = Id::from_i64(1).unwrap();
+            assert!(
+                EqualityIndex::membership(&ctx, &build.cols[0])
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(ctx.live_bytes(), live);
+            let fallback = EqualityIndex::new(&ctx, &build, 0, 0, Some(&equality)).unwrap();
+            assert!(matches!(fallback.rows, EqualityRows::Value(..)));
+            drop(fallback);
+            assert_eq!(ctx.live_bytes(), live);
+        }
+    }
+
+    #[test]
     fn bound_index_groups_build_rows_in_order() {
         let store = Store::in_memory(StoreOptions::default());
         let ctx = Ctx::new(store.snapshot());

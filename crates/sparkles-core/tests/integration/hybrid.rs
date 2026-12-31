@@ -37,8 +37,11 @@ fn store(cfg: Option<TextConfig>) -> Store {
 
 /// Rows in result order as "name value …", numbers to 6 digits.
 fn rows(s: &Store, q: &str) -> Vec<String> {
-    let r = query(s.snapshot(), &format!("{P}{q}"), &QueryOptions::default())
-        .unwrap_or_else(|e| panic!("{q}: {e}"));
+    rows_with_options(s, q, &QueryOptions::default())
+}
+
+fn rows_with_options(s: &Store, q: &str, options: &QueryOptions) -> Vec<String> {
+    let r = query(s.snapshot(), &format!("{P}{q}"), options).unwrap_or_else(|e| panic!("{q}: {e}"));
     r.rows()
         .unwrap()
         .iter()
@@ -432,6 +435,111 @@ fn queries_bound_by_the_group() {
         p.description.contains(needle) || p.children.iter().any(|c| has(c, needle))
     }
     assert!(has(&plan, "[2 fusions]"), "{plan:#?}");
+}
+
+#[test]
+fn masked_rankings_and_outer_pages_match_the_visible_documents() {
+    use sparkles_core::access::{GraphAccess, Graphs, Protection, Rule, TripleRules};
+    use std::sync::Arc;
+
+    let s = store(Some(TextConfig::default()));
+    // Mask the best text hit (e) and the best vector hit (c) before either
+    // ranking takes its depth. The remaining labels of a and b tie.
+    let docs = Protection {
+        name: "documents".into(),
+        predicates: None,
+        classes: None,
+        subclasses: false,
+        graphs: None,
+        pattern: Some("?s a <http://example.org/Doc>".into()),
+        prefixes: Default::default(),
+        hide_inferences: false,
+    };
+    let access = GraphAccess::with_triples(
+        Graphs::All,
+        Graphs::none(),
+        TripleRules {
+            rules: vec![Rule {
+                protection: Arc::new(docs),
+                read: Graphs::none(),
+                write: Graphs::none(),
+            }],
+            caller: Default::default(),
+            limits: Default::default(),
+        },
+    );
+    let opts = QueryOptions {
+        graphs: Some(Arc::new(access)),
+        no_cache: true,
+        ..Default::default()
+    };
+    let q = hybrid(
+        "rdfs:label \"brown\" 2",
+        "ex:emb \"[0,1]\"^^spk:vector 3",
+        "3",
+    );
+    let expected = [
+        format!("b {} 1 2", r6(1.0 / 61.0 + 1.0 / 62.0)),
+        format!("a {} 1 3", r6(1.0 / 61.0 + 1.0 / 63.0)),
+        format!("d {} - 1", r6(1.0 / 61.0)),
+    ];
+    assert_eq!(rows_with_options(&s, &q, &opts), expected);
+    for (offset, limit) in [(0, 1), (1, 2), (2, 2), (3, 1)] {
+        let page = format!("{q} LIMIT {limit} OFFSET {offset}");
+        assert_eq!(
+            rows_with_options(&s, &page, &opts),
+            expected[offset..(offset + limit).min(expected.len())],
+            "{page}"
+        );
+    }
+}
+
+#[test]
+fn unbound_query_rows_never_inherit_another_fusion() {
+    let s = store(Some(TextConfig::default()));
+    assert_eq!(
+        rows(
+            &s,
+            r#"SELECT ?s { VALUES ?q { "[1,0]"^^spk:vector UNDEF }
+               (?s ?score) spk:hybridSearch (("brown") (ex:emb ?q 1) 1) }"#,
+        ),
+        ["a"]
+    );
+    let values = r#""[1,0]"^^spk:vector UNDEF "#.repeat(10);
+    let mut cursor = sparkles_core::sparql::select_cursor(
+        s.snapshot(),
+        &format!(
+            r#"{P}SELECT ?s {{ VALUES ?q {{ {values} }}
+               (?s ?score) spk:hybridSearch (("brown") (ex:emb ?q 1) 1) }}"#
+        ),
+        &QueryOptions::default(),
+        &sparkles_core::sparql::CursorOptions {
+            batch_rows: 3,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut count = 0;
+    while let Some(batch) = cursor.next_batch().unwrap() {
+        count += batch.len();
+    }
+    assert_eq!(count, 10);
+
+    // A missing subject still joins every hit for its pair. A missing query
+    // value excludes the row from both candidate selection and the rejoin.
+    let q = r#"SELECT ?n ?s ?vr {
+        VALUES (?n ?s ?t ?q) {
+            (1 ex:b "zzz" "[1,0]"^^spk:vector)
+            (2 UNDEF "zzz" "[1,0]"^^spk:vector)
+            (3 ex:a UNDEF "[1,0]"^^spk:vector)
+            (4 UNDEF "zzz" UNDEF)
+            (5 ex:c "zzz" "[0,1]"^^spk:vector)
+            (6 UNDEF UNDEF UNDEF)
+            (7 ex:b "zzz" "[1,0]"^^spk:vector)
+        }
+        (?s ?score ?tr ?vr) spk:hybridSearch ((?t) (ex:emb ?q 2 "candidates:join") 2)
+    } ORDER BY ?n"#;
+    assert_eq!(rows(&s, q), ["1 b 1", "2 b 1", "5 c 1", "7 b 1"]);
 }
 
 /// Rows of the group that repeat a pair of query values add no hits to its rankings. Each

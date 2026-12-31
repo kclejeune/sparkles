@@ -847,6 +847,8 @@ fn distinct_semi_join_accepts_each_equal_term_and_no_other() {
     let store = Store::in_memory(StoreOptions::default());
     let t = |o: &str| format!("<<( <urn:s> <urn:p> {o} )>>");
     for (left, right, expected) in [
+        ("-0.0e0", "0.0e0", 1),
+        ("-0.0", "0", 1),
         ("1", "\"1.0\"^^xsd:decimal", 1),
         ("1 \"01\"^^xsd:integer 1.0 1e0", "1", 4),
         ("1", "\"1\"^^xsd:string true \"1\"^^<urn:unknown>", 0),

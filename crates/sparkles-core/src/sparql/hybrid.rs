@@ -782,7 +782,7 @@ pub(super) fn query_key<'a>(
 pub(super) fn search_bound(
     ctx: &Ctx,
     spec: &HybridSpec,
-    input: &Table,
+    mut input: Table,
     note: &mut Option<String>,
 ) -> Result<(Table, Counters)> {
     let mut counters = serde_json::Map::new();
@@ -804,12 +804,14 @@ pub(super) fn search_bound(
     ])?)?;
     groups.reserve(max_groups);
     let mut order = Vec::with_capacity(max_groups);
-    let key = query_key(spec, input);
+    let key = query_key(spec, &input);
+    let mut skipped = false;
     for r in 0..input.len() {
         if r % 1024 == 0 {
             ctx.check()?;
         }
         let Some((t, v)) = key(r) else {
+            skipped = true;
             continue;
         };
         groups
@@ -909,7 +911,7 @@ pub(super) fn search_bound(
                 spec,
                 vs,
                 qv.map(|_| v),
-                cs.map(|c| (input, c, rows.as_slice())),
+                cs.map(|c| (&input, c, rows.as_slice())),
                 &mut counters,
             )?),
             (None, None) => unreachable!("a missing vector list is fixed"),
@@ -972,7 +974,18 @@ pub(super) fn search_bound(
         hits.append(fused);
     }
     let searches = groups.len();
-    let t = super::exec::join_noted(ctx, input, &hits, false, note)?;
+    // The join treats UNDEF as a wildcard. Only rows with a query key
+    // participate, even when their candidate subject is unbound. Compact
+    // after the last candidate lookup, which uses the original row indices.
+    if skipped {
+        let _mask = ctx.charge(bytes::<bool>(input.len())?)?;
+        let keep: Vec<_> = (0..input.len())
+            .map(key)
+            .map(|pair| pair.is_some())
+            .collect();
+        input.filter_rows(&keep);
+    }
+    let t = super::exec::join_noted(ctx, &input, &hits, false, note)?;
     *note = Some(format!("[{searches} fusions]"));
     counters.insert("fusions".into(), searches.into());
     Ok((t, counters))
@@ -1116,6 +1129,44 @@ fn fuse(
         }
     }
     Ok(t)
+}
+
+#[test]
+fn direct_and_materialized_ranks_agree_and_refuse_an_undersized_map() {
+    use crate::store::{Store, StoreOptions};
+    let store = Store::in_memory(StoreOptions::default());
+    let mut ctx = Ctx::new(store.snapshot());
+    ctx.mem_limit = 1 << 20;
+    ctx.enable_cursor_accounting().unwrap();
+    let ctx = ctx.into_shared();
+    let subject = PathEnd::Var(0);
+    let mut table = Table::new(vec![0, 1]);
+    let hits = [(1, 4.), (2, 4.), (1, 3.), (3, 2.)];
+    for (s, score) in hits {
+        table.push_row(&[Id::from_i64(s).unwrap(), Id::from_f64(score).unwrap()]);
+    }
+    let direct = || {
+        ordered_ranks(&ctx, hits.len(), &subject, None, |visit| {
+            for (s, score) in hits {
+                visit((Id::from_i64(s).unwrap(), Id::UNDEF), score);
+            }
+            Ok(())
+        })
+    };
+    let materialized = || ranks(&ctx, &table, 0, 1, None, false, &subject);
+    assert_eq!(direct().unwrap().entries, materialized().unwrap().entries);
+    let live = ctx.live_bytes();
+    let map = map_bytes::<(Key, usize)>(hits.len());
+    let held = ctx.charge(ctx.mem_limit - live - map).unwrap();
+    assert_eq!(direct().unwrap().entries.len(), 3);
+    held.resize(held.bytes() + 1).unwrap();
+    for result in [direct(), materialized()] {
+        assert!(matches!(
+            result,
+            Err(ref error) if super::ctx::is_memory_refusal(error)
+        ));
+        assert_eq!(ctx.live_bytes(), live + held.bytes());
+    }
 }
 
 #[test]
