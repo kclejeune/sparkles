@@ -19,7 +19,7 @@ abstract class PackNatives : DefaultTask() {
         root.deleteRecursively()
         for (lib in libraries.files.sortedBy { it.path }) {
             val p = if (multiPlatform.get()) lib.parentFile.name else platform.get()
-            require(p in setOf("linux-x86_64", "linux-aarch64", "macos-x86_64", "macos-aarch64", "windows-x86_64", "windows-aarch64")) { "unsupported native platform $p" }
+            require(p in setOf("linux-x86_64", "linux-aarch64", "macos-aarch64", "windows-x86_64", "windows-aarch64")) { "unsupported native platform $p" }
             val dir = root.resolve("io/github/kclejeune/sparkles/native/$p").also { it.mkdirs() }
             val target = dir.resolve(lib.name)
             require(!target.exists()) { "duplicate native $p/${lib.name}" }
@@ -51,7 +51,7 @@ tasks.jar {
     manifest { attributes("Automatic-Module-Name" to "io.github.kclejeune.sparkles.natives", "Implementation-Version" to project.version) }
 }
 // Each release native also ships in its own classifier.
-val platforms = listOf("linux-x86_64", "linux-aarch64", "macos-aarch64", "macos-x86_64", "windows-x86_64", "windows-aarch64")
+val platforms = listOf("linux-x86_64", "linux-aarch64", "macos-aarch64", "windows-x86_64", "windows-aarch64")
 val classifiers = platforms.map { p -> tasks.register<Jar>("${p.replace('-', '_')}Jar") {
     archiveClassifier = p
     from(packNative) { include("io/github/kclejeune/sparkles/native/$p/**") }

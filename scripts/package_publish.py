@@ -27,7 +27,6 @@ PLATFORMS = (
     "linux-arm64-gnu",
     "linux-x64-musl",
     "linux-arm64-musl",
-    "darwin-x64",
     "darwin-arm64",
     "win32-x64-msvc",
     "win32-arm64-msvc",
@@ -38,13 +37,20 @@ NPM = [f"@sparkles-db/engine-{platform}" for platform in PLATFORMS] + [
     "@sparkles-db/client",
 ]
 JVM = {
-    f"{os_name}-{arch}": lib
-    for os_name, lib in (
-        ("linux", "libsparkles_ffi.so"),
-        ("macos", "libsparkles_ffi.dylib"),
-        ("windows", "sparkles_ffi.dll"),
-    )
-    for arch in ("x86_64", "aarch64")
+    "linux-x86_64": "libsparkles_ffi.so",
+    "linux-aarch64": "libsparkles_ffi.so",
+    "macos-aarch64": "libsparkles_ffi.dylib",
+    "windows-x86_64": "sparkles_ffi.dll",
+    "windows-aarch64": "sparkles_ffi.dll",
+}
+WHEEL_PLATFORMS = {
+    "win_amd64",
+    "win_arm64",
+    "macosx_11_0_arm64",
+    "manylinux_2_28_x86_64",
+    "manylinux_2_28_aarch64",
+    "musllinux_1_2_x86_64",
+    "musllinux_1_2_aarch64",
 }
 ARTIFACTS = ("sparkles-jena", "sparkles-jena-natives", "sparkles-jena-all")
 GROUP = "io/github/kclejeune"
@@ -110,12 +116,7 @@ def wheel_platform(path, version):
     prefix = f"sparkles_db-{py_version}-cp310-abi3-"
     require(path.name.startswith(prefix) and path.suffix == ".whl", f"invalid wheel {path}")
     tags = path.name[len(prefix) : -4].split(".")
-    supported = {"win_amd64", "win_arm64"}
-    for arch in ("x86_64", "aarch64"):
-        supported.update([f"manylinux_2_28_{arch}", f"musllinux_1_2_{arch}"])
-    supported.update(["macosx_11_0_x86_64", "macosx_11_0_arm64"])
-    matches = supported.intersection(tags)
-    require(len(matches) == 1 and len(tags) == 1, f"unexpected wheel platform {tags}")
+    require(len(tags) == 1 and tags[0] in WHEEL_PLATFORMS, f"unexpected wheel platform {tags}")
     with zipfile.ZipFile(path) as wheel:
         python_metadata(wheel.read(f"sparkles_db-{py_version}.dist-info/METADATA"), py_version)
         for name in ("py.typed", "aio.pyi", "_sparkles.pyi"):
@@ -127,7 +128,7 @@ def wheel_platform(path, version):
             if member.filename.startswith("sparkles/_sparkles.") and member.filename.endswith(extension)
         ]
         require(len(native) == 1 and native[0].file_size, f"missing native extension in {path}")
-    return matches.pop()
+    return tags[0]
 
 
 def npm_name(path, version):
@@ -225,7 +226,7 @@ def collect(registry, source, out, version):
                     continue
             files[key] = path
         if registry == "pypi":
-            require(len(files) == 9 and "sdist" in files, "incomplete Python matrix")
+            require(files.keys() == WHEEL_PLATFORMS | {"sdist"}, "incomplete Python matrix")
         else:
             require(files.keys() == set(NPM), "incomplete npm matrix")
     out.mkdir()

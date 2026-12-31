@@ -24,7 +24,7 @@ import {
 import { previewMediaType, readUpdatePreview } from '../dist/preview.js';
 
 // The seed is fixed, so that a run of the suite always draws the same sequences.
-// Slower CI runners (such as Intel macOS) can exceed tear's default 30s health-check
+// Slower CI runners can exceed tear's default 30s health-check
 // budget during full GC trials; the node:test timeout still bounds total runtime.
 registerProfile('transport', { slowCaseMs: null, totalGenerationTimeoutMs: null });
 const options = {

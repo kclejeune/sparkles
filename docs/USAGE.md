@@ -8923,8 +8923,9 @@ runtime, which has its own statuses, and the reasoner's `reasoning-budget` and
 The `sparkles` Python package embeds the same engine. It is built from
 `crates/sparkles-py` with PyO3 and maturin into an abi3 wheel, which works on CPython
 3.10 and later. The release workflow builds wheels for manylinux 2.28, musllinux
-1.2, macOS and Windows on x64 and arm64, plus a source distribution. The package is
-not on PyPI. Build and install it from the repository:
+1.2 and Windows on x64 and arm64, and for Apple Silicon macOS. It also builds a
+source distribution. The package is not on PyPI. These commands build and
+install it from the repository.
 
 ```sh
 mise run py:build                                  # target/wheels/sparkles_db-*.whl
@@ -9653,10 +9654,11 @@ nix build .#sparkles-jena     # or the flake's package, in result/share/java
 
 The SDK jar depends on `sparkles-jena-natives`, which holds the verified native
 libraries for each platform. The release workflow collects x64 and arm64 builds
-for glibc Linux, macOS and Windows. The Nix package includes the host library. For Fuseki,
-`sparkles-jena-all` bundles the SDK, its supporting libraries and the native libraries
-that are available. Local checks run on Linux x86_64. The loader extracts the native
-library into the temporary directory on first use. The system property
+for glibc Linux and Windows, and arm64 builds for macOS. The Nix package includes
+the host library. For Fuseki, `sparkles-jena-all` bundles the SDK, its supporting
+libraries and the available native libraries. Local checks run on Linux x86_64.
+The loader extracts the native library into the temporary directory on first use.
+The system property
 `sparkles.native.dir` chooses another directory, and `sparkles.native.path` names a
 library file to load instead, such as one built for another platform with
 `cargo build --release --manifest-path crates/sparkles-ffi/Cargo.toml`.
@@ -10030,7 +10032,8 @@ their TypeScript declarations and the host addon. The packages are unpublished.
 pinned dependencies. See the [JavaScript build instructions](DEVELOPMENT.md#javascript-bindings).
 
 The release workflow packages x64 and arm64 addons for Linux with glibc or
-musl, macOS and Windows. The engine selects the installed addon for the host.
+musl and for Windows. On macOS it packages only the arm64 addon. The engine
+selects the installed addon for the host.
 `await ds.algorithms.stats(request, { at })` reads a retained commit, timestamp
 or named snapshot. In a transaction, `await tx.algorithmStats(request)` includes
 private edits. Both calls accept a signal, timeout and memory limit. Historical

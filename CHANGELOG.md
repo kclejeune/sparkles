@@ -10,6 +10,8 @@ Sparkles 0.1.0 is the first stable release of the RDF store, Fuseki-compatible s
 
 Homebrew installs the server and CLI on Apple Silicon macOS and Linux. The desktop cask installs Sparkles.app on Apple Silicon macOS. The GitHub release archives also support installation with mise on macOS, Linux and Windows.
 
+The Python, Node.js and JVM packages support Apple Silicon on macOS and both x64 and arm64 on Linux and Windows.
+
 ### Fixes since 0.1.0-rc.4
 
 - On Windows, the client assigns new private directories and temporary files to the current user, even when running with elevated privileges. Creating a lock preserves a competing process’s existing lock.

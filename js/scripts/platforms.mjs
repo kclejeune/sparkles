@@ -3,14 +3,13 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 const engine = fileURLToPath(new URL('../engine/', import.meta.url));
 const version = JSON.parse(await readFile(join(engine, 'package.json'), 'utf8')).version;
-// Release targets: Linux on x64 and arm64 (glibc and musl) and both macOS and Windows architectures.
+// Linux (glibc and musl) and Windows support x64 and arm64. macOS supports Apple Silicon.
 const targets = [
   'linux-x64-gnu',
   'linux-arm64-gnu',
   'linux-x64-musl',
   'linux-arm64-musl',
   'darwin-arm64',
-  'darwin-x64',
   'win32-x64-msvc',
   'win32-arm64-msvc',
 ];

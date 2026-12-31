@@ -324,7 +324,7 @@ external memory in bytes. Set `SPARKLES_NODE_STREAM_MS=10000` for a ten-second s
 collection. It does not measure the engine's full memory use.
 
 The package targets Node.js 22.12 or later on Linux with glibc or musl
-on x64 and arm64, macOS on x64 and arm64, and Windows on x64 and arm64. Bun and Deno
+on x64 and arm64, Apple Silicon macOS, and Windows on x64 and arm64. Bun and Deno
 use their Node-API compatibility layers. Deno needs local `node_modules`
 and permission to read the addon and call FFI.
 

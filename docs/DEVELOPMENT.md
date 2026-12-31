@@ -723,9 +723,10 @@ root lock with `mise run py:lock` when shared library dependencies change.
 
 `.github/workflows/python-wheels.yml` runs on `main` pushes and PRs touching the binding
 or its crates (building the x86_64 manylinux dev wheel), and on `v*` / `py-v*` tags or
-manual dispatches (building abi3 wheels for manylinux 2.28, musllinux 1.2, macOS, and
-Windows across x86_64 and aarch64 plus an sdist). Each job tests installed wheels on
-CPython 3.10 and 3.14 (Alpine for musl; wheel-from-sdist for sdist) before publishing
+manual dispatches. Release builds produce an sdist and abi3 wheels for manylinux 2.28,
+musllinux 1.2 and Windows on x64 and arm64, plus Apple Silicon macOS.
+Each job tests installed wheels on CPython 3.10 and 3.14 (Alpine for musl;
+wheel-from-sdist for sdist) before publishing
 ([Releases](#releases)). Reproduce x86_64 Linux wheels locally with Docker
 (`quay.io/pypa/manylinux_2_28_x86_64` or `musllinux_1_2_x86_64`) using
 `maturin build --compatibility manylinux_2_28` or `musllinux_1_2`.
@@ -1486,7 +1487,7 @@ trusted publishing and PEP 740 attestations.
 For npm, reserve the `sparkles-db` organization and set `NPM_PUBLISH=true`.
 Bootstrap new packages with a narrowly scoped `NPM_TOKEN` in the `npm`
 environment. Configure `node-packages.yml` and that environment as trusted
-publisher for all eleven packages, then remove the token. The eight native
+publisher for all ten packages, then remove the token. The seven native
 packages precede the engine. The publisher checks SHA-512 integrity and
 requests provenance for each upload. A backfill uses a version-specific tag
 when `latest` already points to a newer release.
@@ -1537,9 +1538,9 @@ manual smoke run; staged JVM checks need the local manifest).
 
 Public checks verify GitHub attestations against the release commit and workflow without
 a GitHub token, match npm tarball integrity hashes (including the native addon), and
-insert ten triples plus SELECT/ASK across Linux, macOS, Windows (both architectures), and
-Alpine musl (Python and Node.js). Hosted publication and installation evidence remains
-outstanding.
+run SELECT and ASK over ten inserted triples on Apple Silicon macOS and on x64 and
+arm64 builds of Linux and Windows. Python and Node.js also run on Alpine Linux with
+musl. Hosted publication and installation evidence remains outstanding.
 
 ### Server artifact candidates
 

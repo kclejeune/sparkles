@@ -650,7 +650,7 @@ items 58 and 59.
 Item 58 keeps each trusted publisher in its own workflow. All three respond
 directly to the canonical version tag. A binding-specific retry checks the
 canonical commit. Manual builds stop at tested candidates. The collector checks
-eight Python wheels and an sdist, eleven npm archives and twenty Maven files.
+seven Python wheels and an sdist, ten npm archives and nineteen Maven files.
 Publishers create and verify GitHub attestations tied to the source commit and
 workflow, then reconcile immutable files before upload. The installed-package
 workflow verifies those attestations on the public downloads. Central records
@@ -658,8 +658,8 @@ the manifest digest in the deployment name and waits for manual release after
 validation. A retry without a receipt requires the deployment ID or a check
 that the Portal has no deployment for this version.
 
-The installed-package workflow checks ten triples with SELECT and ASK on both
-architectures of Linux, macOS and Windows. It runs the JVM bundle before staging
+The installed-package workflow checks ten triples with SELECT and ASK on Linux
+and Windows on x64 and arm64, plus Apple Silicon macOS. It runs the JVM bundle before staging
 and after public release. CPython 3.10 coverage excludes Windows arm64. PyPy,
 free-threaded wheels and musl JVM builds follow in Wave G. The remaining v1
 acceptance is hosted publication and verification of public installs.
@@ -669,7 +669,7 @@ acceptance is hosted publication and verification of public installs.
 Item 59 adds the six server targets in section 3.1 to the candidate workflow.
 The matrix first included Intel macOS as a seventh target. It was removed because the
 server does not support that platform and its build held a scarce runner for over three
-hours. The language bindings still build for Intel macOS when a release is tagged.
+hours. The language bindings also dropped Intel macOS before v0.1.0.
 Each distribution includes the production UI, formatter Wasm, generated documentation,
 notices and an unsigned build record. The collector checks the source identity,
 platform, executable, debug symbols and checksums before signing. GNU binaries must

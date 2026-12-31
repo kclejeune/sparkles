@@ -66,7 +66,6 @@ class Packages(unittest.TestCase):
             "win_arm64",
             "win_amd64",
             "macosx_11_0_arm64",
-            "macosx_11_0_x86_64",
             "manylinux_2_28_x86_64",
             "manylinux_2_28_aarch64",
             "musllinux_1_2_x86_64",
@@ -115,6 +114,15 @@ class Packages(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "manifest"):
             pub.check_manifest(self.dist)
 
+    def test_macos_releases_require_apple_silicon(self):
+        self.python()
+        wheel = next(self.build.glob("*macosx*.whl"))
+        wheel.rename(wheel.with_name(wheel.name.replace("arm64", "x86_64")))
+        with self.assertRaisesRegex(ValueError, "unexpected wheel platform"):
+            self.collect("pypi")
+        self.assertEqual([p for p in pub.PLATFORMS if p.startswith("darwin-")], ["darwin-arm64"])
+        self.assertEqual([p for p in pub.JVM if p.startswith("macos-")], ["macos-aarch64"])
+
     def test_source_metadata_rejects_a_relabelled_version(self):
         path = self.build / f"sparkles_db-{PYPI_VERSION}.tar.gz"
         tar(path, {f"sparkles_db-{PYPI_VERSION}/PKG-INFO": b"Name: sparkles-db\nVersion: 99.0.1\n"})
@@ -130,7 +138,7 @@ class Packages(unittest.TestCase):
         pub.check_manifest(self.dist)
         with patch.object(pub, "remote", return_value=None) as remote:
             pending = pub.missing("pypi", self.dist, "0.1.0-rc.1")
-        self.assertEqual(len(pending), 9)
+        self.assertEqual(len(pending), 8)
         remote.assert_called_once_with("https://pypi.org/pypi/sparkles-db/0.1.0rc1/json")
 
     def test_python_resume_and_conflict(self):
@@ -144,7 +152,7 @@ class Packages(unittest.TestCase):
         }
         with patch.object(pub, "remote", return_value={"urls": [entry]}):
             pending = pub.missing("pypi", self.dist, VERSION)
-            self.assertEqual(len(pending), 8)
+            self.assertEqual(len(pending), 7)
             self.assertNotIn(wheel, pending)
             for change in (
                 {"yanked": True},
@@ -215,11 +223,11 @@ class Packages(unittest.TestCase):
         self.collect("npm")
         with patch.object(pub, "remote", return_value=None):
             pending = pub.missing("npm", self.dist, VERSION)
-        self.assertEqual(len(pending), 11)
-        self.assertTrue(all("engine-" in p.name for p in pending[:8]))
-        self.assertIn("common-", pending[8].name)
+        self.assertEqual(len(pending), 10)
+        self.assertTrue(all("engine-" in p.name for p in pending[:7]))
+        self.assertIn("common-", pending[7].name)
         value = "sha512-" + base64.b64encode(pub.digest(pending[0], "sha512").digest()).decode()
-        with patch.object(pub, "remote", side_effect=[{"dist": {"integrity": value}}] + [None] * 10):
+        with patch.object(pub, "remote", side_effect=[{"dist": {"integrity": value}}] + [None] * 9):
             self.assertEqual(pub.missing("npm", self.dist, VERSION), pending[1:])
         with patch.object(pub, "remote", return_value={"dist": {"integrity": "wrong"}}):
             with self.assertRaisesRegex(ValueError, "conflict"):
@@ -271,7 +279,7 @@ class Packages(unittest.TestCase):
         self.maven()
         self.collect("maven")
         hashes = [pub.digest(self.dist / Path(p).name).hexdigest() for p in pub.jvm_paths(VERSION)]
-        self.assertEqual(len(hashes), 20)
+        self.assertEqual(len(hashes), 19)
         with patch.object(pub, "remote", side_effect=hashes):
             self.assertEqual(pub.missing("maven", self.dist, VERSION), [])
         with patch.object(pub, "remote", side_effect=[None, *hashes[1:]]):
@@ -723,11 +731,12 @@ class Packages(unittest.TestCase):
             ("maven", "jvm-bindings"),
         ):
             text = (workflows / f"{workflow}.yml").read_text()
+            self.assertNotIn("macos-15-intel", text)
             publish = text.split("\n  publish:\n")[1]
             for required in (
                 "'v*'",
                 "windows-11-arm",
-                "macos-15-intel",
+                "macos-15",
                 "windows-2025",
                 "ubuntu-24.04-arm",
                 "package-smoke.yml",
@@ -749,13 +758,14 @@ class Packages(unittest.TestCase):
                 self.assertIn(required, publish)
             self.assertNotIn("skip-existing", publish)
         smoke = (workflows / "package-smoke.yml").read_text()
+        self.assertNotIn("macos-15-intel", smoke)
         for check in (
             "--only-binary",
             "gh attestation verify",
             "node:24-alpine",
             "python:3.13-alpine",
             "windows-11-arm",
-            "macos-15-intel",
+            "macos-15",
             "maven-candidates",
             "repo.maven.apache.org",
             "java-version: '17'",

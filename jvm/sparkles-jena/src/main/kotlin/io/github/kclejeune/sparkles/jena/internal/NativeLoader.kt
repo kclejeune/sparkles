@@ -88,7 +88,7 @@ internal object NativeLoader {
         }
         val name = when {
             os.startsWith("linux") -> "linux"
-            os.startsWith("mac") || os.startsWith("darwin") -> "macos"
+            (os.startsWith("mac") || os.startsWith("darwin")) && arch == "aarch64" -> "macos"
             os.startsWith("windows") -> "windows"
             else -> return null
         }

@@ -22,10 +22,10 @@ The recorded dates and measurements below describe their original delivery stage
 
 ## Outcome
 
-The release matrix includes x64 and arm64 on glibc Linux, macOS and Windows.
-Gradle stages six native classifiers, the aggregate natives jar, SDK and Fuseki
-bundle. The collector checks the native digests across jars. A standalone Gradle
-consumer exercises the staged bundle on Java 17 and 21 before a signed,
+The release matrix covers glibc Linux and Windows on x64 and arm64, plus
+Apple Silicon macOS. Gradle stages five native classifiers, the aggregate natives jar,
+SDK and Fuseki bundle. The collector checks the native digests across jars.
+A standalone Gradle consumer exercises the staged bundle on Java 17 and 21 before a signed,
 user-managed Central deployment. Item 58 retains public installation evidence.
 
 The JVM algorithm handle exposes projection list, get, put and delete, query text, query execution, statistics and write-back. Write-back uses batched commits and can retain earlier batches after a later failure. The [F14 outcome](../F14-graph-algorithms.md#outcome) records the completed v1 algorithm library, and roadmap item 463 covers further algorithms.
@@ -150,7 +150,7 @@ engine and Jena contract surface includes:
   cancellation, deadlines and progress. Nested administration documents use Jena JSON
   trees rather than requiring serialized JSON strings;
 * reproducible host Nix packaging and release workflow jobs for Linux x86_64/aarch64,
-  macOS x86_64/aarch64 and Windows x86_64, with aggregate natives, classifier and Fuseki
+  macOS aarch64 and Windows x86_64/aarch64, with aggregate natives, classifier and Fuseki
   bundle jars, source/docs artifacts, signed publishing behind a release gate, and
   Java17/Jena5.6 plus Java21/Jena6.2 compatibility jobs. The other operating systems
   are workflow targets; they have not been built locally on the Linux host.

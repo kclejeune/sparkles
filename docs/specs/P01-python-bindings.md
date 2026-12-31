@@ -1420,7 +1420,8 @@ The X16 Phase 1 tests load multiple files on a supported archived dataset, apply
 a patch, compact, branch, clone and reopen it. Two older archives fail before
 writes and retain their original manifests. A format 4 index, a headerless log
 and future format or reader requirements are also refused without repair. The
-release workflow collects eight abi3 wheels and the source distribution.
+release workflow collects seven abi3 wheels and the source distribution.
+The macOS wheel targets Apple Silicon.
 PyPy and free-threaded wheels remain outside v1.
 
 ### File objects through the loader (item 438)

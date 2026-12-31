@@ -86,9 +86,6 @@ importers:
       '@sparkles-db/engine-darwin-arm64':
         specifier: workspace:*
         version: link:npm/darwin-arm64
-      '@sparkles-db/engine-darwin-x64':
-        specifier: workspace:*
-        version: link:npm/darwin-x64
       '@sparkles-db/engine-linux-arm64-gnu':
         specifier: workspace:*
         version: link:npm/linux-arm64-gnu
@@ -109,8 +106,6 @@ importers:
         version: link:npm/win32-x64-msvc
 
   engine/npm/darwin-arm64: {}
-
-  engine/npm/darwin-x64: {}
 
   engine/npm/linux-arm64-gnu: {}
 
