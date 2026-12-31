@@ -26,6 +26,11 @@ import ontologyDlQueryLightImg from "../../../docs/images/light/ontology-dl-quer
 import thesaurusEditorImg from "../../../docs/images/thesaurus-editor.png";
 import thesaurusEditorLightImg from "../../../docs/images/light/thesaurus-editor.png";
 import browseTermImg from "../../../docs/images/browse-term.png";
+import browseTermLightImg from "../../../docs/images/light/browse-term.png";
+import graphImg from "../../../docs/images/graph.png";
+import graphLightImg from "../../../docs/images/light/graph.png";
+import memoryImg from "../../../docs/images/memory.png";
+import memoryLightImg from "../../../docs/images/light/memory.png";
 import ontologyPreviewImg from "../../../docs/images/ontology-preview.png";
 import ontologyPreviewLightImg from "../../../docs/images/light/ontology-preview.png";
 import shapeEditorImg from "../../../docs/images/shape-editor.png";
@@ -104,41 +109,35 @@ const personaPaths = [
   {
     icon: "ph:terminal-window",
     title: "Application and data engineers",
-    body: "Load graphs, run SPARQL over HTTP or embedded bindings, and deploy a Fuseki-compatible server.",
+    body: "Load a graph, query it over HTTP or from Rust, Python, Node.js, or Java, and point existing Fuseki clients at the same endpoints.",
     href: "/get-started/quick-start/",
-    linkLabel: "Quick start",
+    linkLabel: "Run the quick start",
+    more: [
+      { href: "/reference/libraries/", label: "Language libraries" },
+      { href: "/get-started/migration/fuseki-and-jena/", label: "Moving from Jena and Fuseki" },
+    ],
   },
   {
     icon: "ph:sparkle",
     title: "AI and agent builders",
-    body: "Store cited agent memory, answer questions with checked SPARQL, and serve scoped MCP tools.",
+    body: "Give agents scoped MCP tools, memory that records its sources, and plain-language questions answered with checked SPARQL.",
     href: "/features/mcp-and-ask/",
-    linkLabel: "AI and agents",
+    linkLabel: "Connect an agent over MCP",
+    more: [
+      { href: "/features/agent-memory-and-graphrag/", label: "Agent memory and GraphRAG" },
+      { href: "/learn/use-cases/document-qa-graphrag/", label: "Document QA use case" },
+    ],
   },
   {
     icon: "ph:tree-structure",
     title: "Ontologists and curators",
-    body: "Classify OWL 2 hierarchies, validate SHACL and ShEx shapes, and review changes on branches.",
+    body: "Edit OWL 2 ontologies, SKOS vocabularies, and SHACL shapes in the browser, then review inferred changes on a branch before merging.",
     href: "/features/ui-ontology-workbench/",
-    linkLabel: "Ontology workbench",
-  },
-];
-
-const reasoningHighlights = [
-  {
-    icon: "ph:graph",
-    title: "Modeling and inference",
-    body: "Encode taxonomies, equivalences, and rules as OWL 2 axioms so queries read derived facts alongside asserted data.",
-  },
-  {
-    icon: "ph:list-checks",
-    title: "Step-by-step proofs",
-    body: "Trace any inferred triple back to its source axioms and graphs, and catch disjointness contradictions before changes ship.",
-  },
-  {
-    icon: "ph:git-branch",
-    title: "Versioned branches and checks",
-    body: "Stage schema and data edits on zero-copy branches, inspect entailment diffs, and gate merges with SHACL and ShEx validation.",
+    linkLabel: "Open the ontology workbench guide",
+    more: [
+      { href: "/features/owl-classification/", label: "OWL 2 classification" },
+      { href: "/features/validation-and-guards/", label: "SHACL and ShEx validation" },
+    ],
   },
 ];
 
@@ -165,7 +164,98 @@ interface ShowcaseTab {
 
 const showcaseTabs: readonly ShowcaseTab[] = [
   {
-    label: "OWL 2 & DL Query",
+    label: "Query & Explore",
+    summary:
+      "Write SPARQL, see the results as a table or a graph, and edit the same query as a visual pattern.",
+    highlights: [
+      "Text and visual pattern stay in sync",
+      "Phase timings and query plans beside the results",
+      "Text, vector, and spatial search",
+    ],
+    links: [
+      { href: "/features/ui-query-and-explore/", label: "Query and Explore guide" },
+      { href: "/features/search-and-spatial/", label: "Search guide" },
+    ],
+    shots: [
+      {
+        image: graphImg,
+        lightImage: graphLightImg,
+        alt: "A CONSTRUCT query and its results drawn as a graph of people and employers, with one person's neighborhood highlighted",
+        caption:
+          "Query results drawn as a graph, with one person's neighborhood highlighted and the commit and timings above it.",
+      },
+      {
+        image: patternImg,
+        lightImage: patternLightImg,
+        alt: "The Sparkles query workspace pairing a SPARQL SELECT query with its live visual pattern graph, phase timing bar, and result table",
+        caption:
+          "Live visual pattern builder paired with SPARQL syntax, query phase timings, and tabular results.",
+      },
+    ],
+  },
+  {
+    label: "Branches & History",
+    summary:
+      "Stage edits on a branch, preview the exact triples, axioms, and inferred consequences before committing, and compare the graph between any two retained commits.",
+    highlights: [
+      "Dry-run previews of OWL axioms, triple diffs, and inferred consequences before commit",
+      "Immutable commit log with AS OF time travel and zero-copy branches",
+      "Merge gates backed by SHACL, ShEx, and SPARQL checks",
+    ],
+    links: [
+      { href: "/features/versions-and-branches/", label: "Versioning and branches guide" },
+      { href: "/features/reasoning-and-rules/#explanations-diagnostics-and-entailment-diffs", label: "Entailment diffs and proofs" },
+      { href: "/features/ui-query-and-explore/#time-travel-and-ai-inspection", label: "History and time travel" },
+    ],
+    shots: [
+      {
+        image: ontologyPreviewImg,
+        lightImage: ontologyPreviewLightImg,
+        alt: "Dry-run commit preview creating the teaching assistant class, listing added OWL axioms, triples, and commit message",
+        caption:
+          "Dry-run edit preview showing every added or removed OWL axiom and subject-grouped triple before writing a commit.",
+      },
+      {
+        image: timeSliderGraphImg,
+        lightImage: timeSliderGraphLightImg,
+        alt: "The Explore graph with the time slider comparing commit 2 to commit 4, highlighting added and removed team membership edges",
+        caption:
+          "Time-slider comparison replays graph state across retained commits and highlights edge changes inline.",
+      },
+    ],
+  },
+  {
+    label: "Ask & Memory",
+    summary:
+      "Ask a question in plain language, read the SPARQL that answered it, and follow each citation to a row or remembered fact at a pinned commit.",
+    highlights: [
+      "Checked SPARQL behind each answer",
+      "Scoped MCP profiles for agents",
+      "Cited agent memory and GraphRAG community reports",
+    ],
+    links: [
+      { href: "/features/mcp-and-ask/", label: "MCP and Ask guide" },
+      { href: "/features/agent-memory-and-graphrag/", label: "Agent memory guide" },
+    ],
+    shots: [
+      {
+        image: askAnswerImg,
+        lightImage: askAnswerLightImg,
+        alt: "The Ask workspace answering a question about the payments team with a checked SPARQL query, commit-pinned rows, inline citations, and quoted agent memory sources",
+        caption:
+          "Grounded Ask runs a checked SPARQL query, cites commit-pinned rows, and links supporting agent memory entries.",
+      },
+      {
+        image: memoryImg,
+        lightImage: memoryLightImg,
+        alt: "The Memory console listing cited fact cards with their agents, sources, confidence, review status, and a flagged start-date conflict",
+        caption:
+          "Agent memory keeps the source, agent, and review status of each fact and flags conflicting values.",
+      },
+    ],
+  },
+  {
+    label: "OWL 2 Ontologies",
     summary:
       "Edit Manchester-syntax class, property, and individual frames beside live inferred hierarchies and DL Query answers.",
     highlights: [
@@ -211,6 +301,7 @@ const showcaseTabs: readonly ShowcaseTab[] = [
       },
       {
         image: browseTermImg,
+        lightImage: browseTermLightImg,
         alt: "The Browse reference page for mitochondrion showing definitions, synonyms, Manchester axioms, metadata, and hierarchy navigation",
         caption:
           "Read-focused term page displaying definitions, synonyms, linked axioms, RDF downloads, and local hierarchy.",
@@ -218,7 +309,7 @@ const showcaseTabs: readonly ShowcaseTab[] = [
     ],
   },
   {
-    label: "SHACL Shapes & Forms",
+    label: "SHACL & Forms",
     summary:
       "Build SHACL node and property shapes visually with live sample checks, and generate validated data-entry forms.",
     highlights: [
@@ -242,66 +333,6 @@ const showcaseTabs: readonly ShowcaseTab[] = [
         alt: "A SHACL-generated editing form on a session branch highlighting an inline minimum-age validation error before saving",
         caption:
           "Shape-driven editing form checking constraints inline and saving commits to a session branch for review and merge.",
-      },
-    ],
-  },
-  {
-    label: "Grounded AI & Search",
-    summary:
-      "Answer questions with checked SPARQL, commit-pinned citations, and visual pattern queries over full-text, vector, and spatial indexes.",
-    highlights: [
-      "Scoped MCP profiles, cited agent memory, and Leiden GraphRAG reports",
-      "Visual pattern canvas synced live with SPARQL, plans, BM25, HNSW, and GeoSPARQL",
-    ],
-    links: [
-      { href: "/features/mcp-and-ask/", label: "AI and GraphRAG guide" },
-      { href: "/features/search-and-spatial/", label: "Search and graph guide" },
-    ],
-    shots: [
-      {
-        image: askAnswerImg,
-        lightImage: askAnswerLightImg,
-        alt: "The Ask workspace answering a question about the payments team with a checked SPARQL query, commit-pinned rows, inline citations, and quoted agent memory sources",
-        caption:
-          "Grounded Ask runs a checked SPARQL query, cites commit-pinned rows, and links supporting agent memory entries.",
-      },
-      {
-        image: patternImg,
-        lightImage: patternLightImg,
-        alt: "The Sparkles query workspace pairing a SPARQL SELECT query with its live visual pattern graph, phase timing bar, and result table",
-        caption:
-          "Live visual pattern builder paired with SPARQL syntax, query phase timings, and tabular results.",
-      },
-    ],
-  },
-  {
-    label: "Branches, Diffs & Time Travel",
-    summary:
-      "Editing an ontology axiom or shape can alter query answers even when facts stay the same. Stage changes on isolated branches, preview exact axiom and triple diffs plus inferred consequences before committing, and scrub graph history across retained commits.",
-    highlights: [
-      "Dry-run previews of OWL axioms, triple diffs, and inferred consequences before commit",
-      "Immutable commit log with AS OF time travel and zero-copy branches",
-      "Merge gates backed by SHACL, ShEx, and SPARQL checks",
-    ],
-    links: [
-      { href: "/features/versions-and-branches/", label: "Versioning and branches guide" },
-      { href: "/features/reasoning-and-rules/#explanations-diagnostics-and-entailment-diffs", label: "Entailment diffs and proofs" },
-      { href: "/features/ui-query-and-explore/#time-travel-and-ai-inspection", label: "History and time travel" },
-    ],
-    shots: [
-      {
-        image: ontologyPreviewImg,
-        lightImage: ontologyPreviewLightImg,
-        alt: "Dry-run commit preview creating the teaching assistant class, listing added OWL axioms, triples, and commit message",
-        caption:
-          "Dry-run edit preview showing every added or removed OWL axiom and subject-grouped triple before writing a commit.",
-      },
-      {
-        image: timeSliderGraphImg,
-        lightImage: timeSliderGraphLightImg,
-        alt: "The Explore graph with the time slider comparing commit 2 to commit 4, highlighting added and removed team membership edges",
-        caption:
-          "Time-slider comparison replays graph state across retained commits and highlights edge changes inline.",
       },
     ],
   },
@@ -383,41 +414,87 @@ const benchmarkTabs: readonly HomeBenchmarkTab[] = [
 const designPrinciples = [
   {
     icon: "ph:stack",
-    title: "Shared core across CLI, server, and bindings",
-    body: "Storage, querying, reasoning, validation, search, and versioning run in one Rust core, giving the CLI, Fuseki-compatible HTTP server, MCP server, and language bindings identical semantics.",
-    href: "/reference/libraries/",
-    linkLabel: "Libraries and bindings",
+    title: "One binary, one engine",
+    body: "The CLI, Fuseki-compatible HTTP server, MCP server, and workbench ship together. The Rust, Python, Node.js, and JVM libraries call the same Rust core, so local scripts and servers run the same query engine.",
+    href: "/reference/architecture/overview/",
+    linkLabel: "Architecture",
   },
   {
     icon: "ph:lightning",
-    title: "Interactive speed at graph scale",
-    body: "Compressed columnar storage, streaming execution with disk spill, and native Rust classification keep queries, reasoning, diffs, and search fast enough to run while authoring.",
-    href: "/benchmarks/",
-    linkLabel: "Benchmarks",
+    title: "Streaming execution",
+    body: "Compressed columnar indexes feed operators that stream rows as they are produced. On the server, large sorts, groups, and joins spill to disk to stay within the query's memory budget.",
+    href: "/features/sparql-and-execution/#streaming-spill-and-explain",
+    linkLabel: "Query execution",
   },
   {
     icon: "ph:git-branch",
-    title: "Versioned schemas and data",
-    body: "Named branches, pinned commits, and graph diffs treat class axioms, validation shapes, and RDF data as one unit so teams inspect inferred effects and test queries before merging.",
+    title: "Data and schema versioned together",
+    body: "Branches, commits, and diffs cover facts, ontology axioms, and validation shapes as one unit. Test a schema change on a branch, then gate the merge on SHACL, ShEx, or SPARQL checks.",
     href: "/features/versions-and-branches/",
     linkLabel: "Versions and branches",
   },
   {
-    icon: "ph:wrench",
-    title: "Unified developer and curator tools",
-    body: "The formatter, linter, language server, and browser workbench ship in the same binary as the database, keeping ontology authors and application engineers on the same live graph.",
-    href: "/features/ui-tour/",
-    linkLabel: "Workbench and UI tour",
+    icon: "ph:list-magnifying-glass",
+    title: "Derived facts explain themselves",
+    body: "OWL 2 rules add the facts that existing data implies and flag contradictions, such as one record in two disjoint classes. Step-by-step proofs lead from a derived fact back to the statements behind it.",
+    href: "/features/reasoning-and-rules/#explanations-diagnostics-and-entailment-diffs",
+    linkLabel: "Reasoning and proofs",
   },
 ];
 
-const conformance = [
-  "SPARQL 1.0 (482)",
-  "SPARQL 1.1 Query (328)",
-  "SPARQL 1.1 Update (157)",
-  "SPARQL 1.2 (269)",
-  "SHACL Core (98)",
-  "SHACL-SPARQL (20)",
+// Each row restates docs/CAPABILITIES.md#standards-conformance, including its
+// Complete or Partial status. Change that table first.
+interface ConformanceRow {
+  readonly standard: string;
+  readonly role: string;
+  readonly result: string;
+  readonly status: "Complete" | "Partial";
+}
+
+const conformance: readonly ConformanceRow[] = [
+  {
+    standard: "RDF 1.1 and 1.2",
+    role: "Data model",
+    result: "Turtle, TriG, N-Triples, and N-Quads syntax tests and RDF 1.2 tests pass",
+    status: "Complete",
+  },
+  {
+    standard: "SPARQL 1.0, 1.1, and 1.2",
+    role: "Query and update",
+    result: "482 SPARQL 1.0, 328 Query, 157 Update, and 269 SPARQL 1.2 tests pass",
+    status: "Complete",
+  },
+  {
+    standard: "SHACL",
+    role: "Validation",
+    result: "98 Core and 20 SHACL-SPARQL tests pass",
+    status: "Complete",
+  },
+  {
+    standard: "ShEx 2.2",
+    role: "Validation",
+    result: "Syntax suite and 99.9% of validation tests pass",
+    status: "Partial",
+  },
+  {
+    standard: "OWL 2 RL, QL, EL, and DL",
+    role: "Reasoning",
+    result: "97 of 102 RL verdicts match, with native EL and bounded DL",
+    status: "Partial",
+  },
+  {
+    standard: "GeoSPARQL 1.1",
+    role: "Spatial",
+    result: "37 of 44 tests from the Oxigraph suite pass",
+    status: "Partial",
+  },
+];
+
+const deployTargets = [
+  { icon: "ph:download-simple", label: "Homebrew, Nix, or source", href: "/get-started/install/" },
+  { icon: "ph:cube", label: "Docker Compose", href: "/deploy/choose-a-deployment/#docker-compose" },
+  { icon: "ph:cloud", label: "Kubernetes with Helm", href: "/deploy/choose-a-deployment/#kubernetes-helm" },
+  { icon: "ph:snowflake", label: "NixOS and Home Manager", href: "/deploy/choose-a-deployment/#declarative-nix-modules" },
 ];
 ---
 
@@ -446,9 +523,10 @@ const conformance = [
               Semantic Web, <span class="sp-gradient">made fabulous</span> ✨
             </h1>
             <p class="mt-6 max-w-xl text-[1.0625rem] leading-relaxed text-muted-foreground">
-              Sparkles is a high-performance Rust RDF database, OWL 2 reasoner, and ontology
-              workbench in a single binary that pairs semantic web standards with modern
-              database engineering.
+              Sparkles is a fast RDF 1.2 and SPARQL 1.2 database for knowledge graphs. It ships as
+              one Rust binary with a browser workbench,{" "}
+              <span class="whitespace-nowrap">Git-style</span> branches and time travel, and OWL 2
+              reasoning that catches contradictions and explains the facts it derives.
             </p>
             <div class="mt-8 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
               <LinkButton
@@ -504,86 +582,26 @@ const conformance = [
         </div>
       </section>
 
-      {/* ---- Fast-path entry cards (shared engine, non-silo entry) ---- */}
-      <section aria-labelledby="paths-heading" class="border-b border-border bg-muted">
-        <div class="mx-auto max-w-6xl px-4 py-8 sm:px-6">
-          <h2 id="paths-heading" class="sr-only">Starting paths</h2>
-          <ul class="grid gap-4 md:grid-cols-3">
-            {personaPaths.map((item) => (
-              <li class="flex">
-                <a
-                  href={href(item.href)}
-                  class="group flex w-full flex-col rounded-xl border border-border bg-card p-5 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
-                >
-                  <div class="flex items-center gap-3">
-                    <span class="flex size-8 shrink-0 items-center justify-center rounded-lg bg-brand/10 text-brand">
-                      <Icon name={item.icon} class="size-4" />
-                    </span>
-                    <h3 class="text-[0.9375rem] font-semibold leading-snug text-foreground">{item.title}</h3>
-                  </div>
-                  <p class="mt-2.5 text-[0.8125rem] leading-relaxed text-muted-foreground">{item.body}</p>
-                  <span class="mt-auto pt-3 text-xs font-medium text-foreground opacity-70 transition-opacity group-hover:opacity-100">
-                    {item.linkLabel} →
-                  </span>
-                </a>
-              </li>
-            ))}
-          </ul>
-        </div>
-      </section>
-
-      {/* ---- Provable reasoning over versioned graphs ---- */}
-      <section aria-labelledby="scenario-heading" class="border-b border-border">
-        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-14">
+      {/* ---- Workbench ---- */}
+      <section aria-labelledby="workbench-heading" class="border-b border-border bg-muted">
+        <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6 sm:py-20">
           <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
             <div class="max-w-2xl">
-              <h2 id="scenario-heading" class="sp-h2">Provable reasoning over versioned graphs</h2>
-              <p class="mt-2.5 text-[0.9375rem] leading-relaxed text-muted-foreground">
-                Link facts across sources with shared global identifiers so queries, OWL 2
-                inference, and shape validation run over one versioned graph.
+              <h2 id="workbench-heading" class="sp-h2">A workbench for the whole graph</h2>
+              <p class="sp-intro">
+                The server includes its own browser UI for querying data, editing ontologies and
+                shapes, and reviewing changes before they merge.
               </p>
             </div>
             <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-sm lg:shrink-0">
-              <a href={href("/learn/use-cases/")} class="sp-link">Use cases →</a>
-              <a href={href("/learn/")} class="sp-link">The Semantic Web book →</a>
-            </div>
-          </div>
-
-          <ul class="mt-6 grid gap-4 md:grid-cols-3">
-            {reasoningHighlights.map((item) => (
-              <li class="rounded-xl border border-border bg-card p-5">
-                <div class="flex items-center gap-2.5">
-                  <span class="flex size-7 shrink-0 items-center justify-center rounded-lg bg-brand/10 text-brand">
-                    <Icon name={item.icon} class="size-4" />
-                  </span>
-                  <h3 class="text-[0.9375rem] font-semibold leading-snug text-foreground">{item.title}</h3>
-                </div>
-                <p class="mt-2.5 text-[0.8125rem] leading-relaxed text-muted-foreground">{item.body}</p>
-              </li>
-            ))}
-          </ul>
-        </div>
-      </section>
-
-      {/* ---- Workbench and platform ---- */}
-      <section aria-labelledby="workbench-heading" class="border-b border-border bg-muted">
-        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-16">
-          <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-            <h2 id="workbench-heading" class="sp-h2">
-              Workbench and platform
-            </h2>
-            <div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-sm lg:shrink-0">
               <a href={href("/features/ui-tour/")} class="sp-link">
                 Browse the UI tour →
-              </a>
-              <a href={href("/features/ui-ontology-workbench/")} class="sp-link">
-                Ontology workbench →
               </a>
             </div>
           </div>
 
           <div
-            class="sp-showcase mt-6 min-w-0 rounded-2xl border border-border bg-card p-4 shadow-sm sm:p-6"
+            class="sp-showcase mt-8 min-w-0 rounded-2xl border border-border bg-card p-4 shadow-sm sm:p-6"
             data-sp-showcase
             data-nb-zoom="off"
           >
@@ -730,18 +748,141 @@ const conformance = [
         </dialog>
       </section>
 
+      {/* ---- Design principles ---- */}
+      <section aria-labelledby="principles-heading" class="border-b border-border">
+        <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6 sm:py-20">
+          <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+            <div class="max-w-2xl">
+              <h2 id="principles-heading" class="sp-h2">Design principles</h2>
+              <p class="sp-intro">
+                Storage, queries, reasoning, validation, and history live in one engine, so they
+                share the same data, commits, and access rules.
+              </p>
+            </div>
+            <div class="flex flex-wrap gap-x-5 gap-y-1.5 text-sm lg:shrink-0">
+              <a href={href("/get-started/why-sparkles/")} class="sp-link">Why Sparkles →</a>
+              <a href={href("/features/")} class="sp-link">All features →</a>
+            </div>
+          </div>
+          <ul class="mt-10 grid gap-x-12 gap-y-10 md:grid-cols-2">
+            {designPrinciples.map((item) => (
+              <li class="flex gap-4">
+                <Icon name={item.icon} class="mt-0.5 size-6 shrink-0 text-brand" />
+                <div class="min-w-0">
+                  <h3 class="sp-h3">{item.title}</h3>
+                  <p class="mt-2 text-pretty text-[0.9375rem] leading-relaxed text-muted-foreground">{item.body}</p>
+                  <a href={href(item.href)} class="sp-link mt-3 inline-block text-sm">{item.linkLabel} →</a>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </section>
+
+      {/* ---- Standards conformance ---- */}
+      <section aria-labelledby="conformance-heading" class="border-b border-border bg-muted">
+        <div class="mx-auto grid max-w-6xl gap-8 px-4 py-14 sm:px-6 sm:py-20 lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] lg:gap-14">
+          <div>
+            <h2 id="conformance-heading" class="sp-h2">Standards conformance</h2>
+            <p class="sp-intro">
+              Open W3C and OGC standards keep data and queries portable between engines. Sparkles
+              reports its results from public test suites, and each partial row has documented
+              exceptions.
+            </p>
+            <a href={href("/reference/standards/#standards-conformance")} class="sp-link mt-4 inline-block text-sm">
+              Full conformance matrix →
+            </a>
+          </div>
+          <table class="sp-conformance">
+            <caption class="sr-only">Standards test results and support status</caption>
+            <thead class="sr-only">
+              <tr>
+                <th scope="col">Standard</th>
+                <th scope="col">Test results</th>
+                <th scope="col">Support</th>
+              </tr>
+            </thead>
+            <tbody>
+              {conformance.map((row) => (
+                <tr>
+                  <th scope="row">
+                    {row.standard}
+                    <span class="sp-conformance-role">{row.role}</span>
+                  </th>
+                  <td class="sp-conformance-result">{row.result}</td>
+                  <td class="sp-conformance-status">
+                    <span class="inline-flex items-center gap-1.5">
+                      <Icon
+                        name={row.status === "Complete" ? "ph:check-circle-fill" : "ph:circle-half"}
+                        class:list={["size-4 shrink-0", row.status === "Complete" ? "text-brand" : "text-muted-foreground"]}
+                      />
+                      {row.status}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* ---- Role-based starting paths ---- */}
+      <section aria-labelledby="paths-heading" class="border-b border-border">
+        <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6 sm:py-20">
+          <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+            <div class="max-w-2xl">
+              <h2 id="paths-heading" class="sp-h2">Start with the work you do</h2>
+              <p class="sp-intro">
+                Each path starts with one task and works on the same database. Readers new to RDF
+                can begin with the Semantic Web book.
+              </p>
+            </div>
+            <div class="flex flex-wrap gap-x-5 gap-y-1.5 text-sm lg:shrink-0">
+              <a href={href("/learn/")} class="sp-link">The Semantic Web book →</a>
+              <a href={href("/learn/use-cases/")} class="sp-link">Use cases →</a>
+            </div>
+          </div>
+          <ul class="mt-8 grid gap-4 lg:grid-cols-3">
+            {personaPaths.map((item) => (
+              <li class="flex flex-col rounded-xl border border-border bg-card p-6 shadow-sm">
+                <Icon name={item.icon} class="size-6 text-brand" />
+                <h3 class="sp-h3 mt-4">{item.title}</h3>
+                <p class="mt-2 text-pretty text-[0.9375rem] leading-relaxed text-muted-foreground">{item.body}</p>
+                <div class="mt-auto pt-5">
+                  <a href={href(item.href)} class="sp-path-link">
+                    {item.linkLabel}
+                    <Icon name="ph:arrow-right" class="size-4 shrink-0 text-brand" />
+                  </a>
+                  <ul class="mt-3 space-y-1.5 text-sm">
+                    {item.more.map((link) => (
+                      <li><a href={href(link.href)} class="sp-quiet-link">{link.label}</a></li>
+                    ))}
+                  </ul>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      </section>
+
       {/* ---- Comparative benchmarks ---- */}
-      <section aria-labelledby="results-heading" class="border-b border-border">
-        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-16">
-          <div class="flex flex-wrap items-end justify-between gap-4">
-            <h2 id="results-heading" class="sp-h2">Comparative benchmarks</h2>
-            <div class="flex flex-wrap gap-x-5 gap-y-1.5 text-sm">
+      <section aria-labelledby="results-heading" class="border-b border-border bg-muted">
+        <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6 sm:py-20">
+          <div class="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+            <div class="max-w-2xl">
+              <h2 id="results-heading" class="sp-h2">Comparative benchmarks</h2>
+              <p class="sp-intro">
+                Each chart links to its method and full results. The known tradeoffs list the
+                workloads where another engine is faster.
+              </p>
+            </div>
+            <div class="flex flex-wrap gap-x-5 gap-y-1.5 text-sm lg:shrink-0">
               <a href={href("/benchmarks/")} class="sp-link">All benchmarks →</a>
               <a href={href("/benchmarks/#known-tradeoffs")} class="sp-link">Known tradeoffs →</a>
             </div>
           </div>
 
-          <div class="sp-bench-home mt-6 rounded-2xl border border-border bg-muted/55 p-4 sm:p-6">
+          <div class="sp-bench-home mt-6">
             <Tabs syncKey="sparkles-home-benchmarks">
               {benchmarkTabs.map((tab) => (
                 <TabItem label={tab.label}>
@@ -754,7 +895,7 @@ const conformance = [
               ))}
             </Tabs>
             <p class="mt-4 text-xs leading-5 text-muted-foreground">
-              Measured on Forge (Intel Core i5-13500, 16 GiB RAM). For reasoning, Sparkles starts
+              Measured on an Intel Core i5-13500 with 16 GiB RAM. For reasoning, Sparkles starts
               with loaded data; Nemo includes parsing.{" "}
               <a href={href("/benchmarks/reference/")} class="sp-link">Reference setup →</a>
             </p>
@@ -762,73 +903,34 @@ const conformance = [
         </div>
       </section>
 
-      {/* ---- Design principles ---- */}
-      <section aria-labelledby="principles-heading" class="border-b border-border bg-muted">
-        <div class="mx-auto max-w-6xl px-4 py-12 sm:px-6 sm:py-14">
-          <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-            <h2 id="principles-heading" class="sp-h2">
-              Design principles
-            </h2>
-            <div class="flex flex-wrap gap-x-5 gap-y-1.5 text-sm">
-              <a href={href("/features/")} class="sp-link">Features overview →</a>
-              <a href={href("/reference/architecture/overview/")} class="sp-link">Architecture guide →</a>
-            </div>
-          </div>
-          <div class="mt-6 grid gap-4 sm:grid-cols-2">
-            {designPrinciples.map((item) => (
-              <a
-                href={href(item.href)}
-                class="group flex flex-col rounded-xl border border-border bg-card p-5 text-inherit no-underline transition-[border-color,box-shadow] hover:border-border-strong hover:shadow-default"
-              >
-                <div class="flex items-center gap-3">
-                  <span class="flex size-8 shrink-0 items-center justify-center rounded-lg bg-brand/10 text-brand">
-                    <Icon name={item.icon} class="size-4" />
-                  </span>
-                  <h3 class="text-[0.9375rem] font-semibold leading-snug text-foreground">{item.title}</h3>
-                </div>
-                <p class="mt-3 text-[0.8125rem] leading-relaxed text-muted-foreground">{item.body}</p>
-                <span class="mt-auto pt-3.5 text-xs font-medium text-foreground opacity-70 transition-opacity group-hover:opacity-100">
-                  {item.linkLabel} →
-                </span>
-              </a>
-            ))}
-          </div>
-        </div>
-      </section>
-
-      {/* ---- Standards & Closing CTA ---- */}
-      <section aria-labelledby="conformance-heading">
-        <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6 sm:py-16">
-          <div class="flex flex-col gap-5 border-b border-border pb-10 lg:flex-row lg:items-end lg:justify-between">
-            <div class="max-w-2xl">
-              <h2 id="conformance-heading" class="sp-h2">SPARQL and SHACL test coverage</h2>
-              <p class="mt-2.5 text-[0.9375rem] leading-relaxed text-muted-foreground">
-                Sparkles passes the listed W3C test cases. ShEx 2.2 and OGC GeoSPARQL 1.1
-                have separate test suites and documented exceptions.{" "}
-                <a href={href("/reference/standards/#standards-conformance")} class="sp-link">Conformance details →</a>
-              </p>
-            </div>
-            <ul class="flex flex-wrap gap-2 lg:max-w-md lg:justify-end">
-              {conformance.map((c) => (
-                <li class="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1 text-xs font-medium text-foreground">
-                  <Icon name="ph:check-circle" class="size-3.5 text-brand" />
-                  {c}
+      {/* ---- Install, deploy and project status ---- */}
+      <section aria-labelledby="deploy-heading">
+        <div class="mx-auto grid max-w-6xl gap-10 px-4 py-14 sm:px-6 sm:py-20 lg:grid-cols-2 lg:gap-14">
+          <div>
+            <h2 id="deploy-heading" class="sp-h2">Run it on a laptop or a server</h2>
+            <p class="sp-intro">
+              The same binary serves a local workspace and a production deployment.
+            </p>
+            <ul class="mt-6 grid gap-x-6 gap-y-3 text-[0.9375rem] sm:grid-cols-2">
+              {deployTargets.map((target) => (
+                <li>
+                  <a href={href(target.href)} class="sp-link inline-flex items-center gap-2.5">
+                    <Icon name={target.icon} class="size-5 shrink-0 text-brand" />
+                    {target.label}
+                  </a>
                 </li>
               ))}
             </ul>
-          </div>
-
-          <div class="mt-10 flex flex-col gap-6 rounded-2xl border border-border bg-card p-8 sm:p-10 lg:flex-row lg:items-center lg:justify-between">
-            <div class="max-w-2xl">
-              <h2 class="sp-h2">Project status</h2>
-              {/* MDX partial (src/content/partials/status.mdx), so `nimbus-docs lint` checks its links into docs/. */}
-              <div class="mt-3 text-[0.9375rem] leading-relaxed text-muted-foreground sp-status">
-                <Render file="status" />
-              </div>
-            </div>
-            <div class="flex shrink-0 flex-wrap gap-3">
+            <div class="mt-8 flex flex-wrap gap-3">
               <LinkButton href={href("/get-started/quick-start/")} variant="primary" size="lg" icon>Get started</LinkButton>
-              <LinkButton href={href("/features/")} variant="secondary" size="lg">Browse features</LinkButton>
+              <LinkButton href={href("/deploy/")} variant="secondary" size="lg">Deployment guide</LinkButton>
+            </div>
+          </div>
+          <div class="lg:border-l lg:border-border lg:pl-14">
+            <h3 class="sp-h3">Project status</h3>
+            {/* MDX partial (src/content/partials/status.mdx), so `nimbus-docs lint` checks its links into docs/. */}
+            <div class="mt-2 text-[0.9375rem] leading-relaxed text-muted-foreground sp-status">
+              <Render file="status" />
             </div>
           </div>
         </div>
@@ -1011,12 +1113,26 @@ const conformance = [
     text-wrap: balance;
   }
   .sp-h2 {
-    font-size: 1.5rem;
-    line-height: 2rem;
+    font-size: clamp(1.5rem, 1.25rem + 1.1vw, 1.875rem);
+    line-height: 1.25;
     font-weight: 600;
-    letter-spacing: -0.02em;
+    letter-spacing: -0.022em;
     color: var(--nb-foreground);
     text-wrap: balance;
+  }
+  .sp-h3 {
+    font-size: 1.0625rem;
+    line-height: 1.5rem;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--nb-foreground);
+  }
+  .sp-intro {
+    margin-top: 0.75rem;
+    font-size: 1rem;
+    line-height: 1.625;
+    color: var(--nb-muted-foreground);
+    text-wrap: pretty;
   }
   .sp-gradient {
     background: linear-gradient(100deg, var(--nb-brand) 10%, oklch(0.68 0.17 45) 90%);
@@ -1047,6 +1163,86 @@ const conformance = [
   }
   .sp-link:hover {
     color: var(--nb-brand);
+  }
+  .sp-path-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.9375rem;
+    font-weight: 600;
+    color: var(--nb-foreground);
+    text-decoration: none;
+  }
+  .sp-quiet-link {
+    color: var(--nb-muted-foreground);
+    text-decoration: none;
+  }
+  .sp-path-link:hover,
+  .sp-quiet-link:hover {
+    color: var(--nb-brand);
+  }
+  /* ---- Standards table: rows on wide screens, stacked blocks on phones ---- */
+  .sp-conformance {
+    width: 100%;
+    align-self: start;
+    border-collapse: collapse;
+    font-size: 0.875rem;
+    line-height: 1.5;
+    text-align: left;
+  }
+  .sp-conformance tbody tr {
+    border-top: 1px solid var(--nb-border-strong);
+  }
+  .sp-conformance tbody tr:last-child {
+    border-bottom: 1px solid var(--nb-border-strong);
+  }
+  .sp-conformance tbody :is(th, td) {
+    padding-block: 0.875rem;
+    padding-right: 1.25rem;
+    vertical-align: top;
+  }
+  .sp-conformance tbody th {
+    width: 34%;
+    font-size: 0.9375rem;
+    font-weight: 600;
+    color: var(--nb-foreground);
+  }
+  .sp-conformance-role {
+    display: block;
+    font-size: 0.8125rem;
+    font-weight: 400;
+    color: var(--nb-muted-foreground);
+  }
+  .sp-conformance-result {
+    color: var(--nb-muted-foreground);
+    font-variant-numeric: tabular-nums;
+  }
+  .sp-conformance tbody .sp-conformance-status {
+    width: 6.5rem;
+    padding-right: 0;
+    font-weight: 500;
+    color: var(--nb-foreground);
+    white-space: nowrap;
+  }
+  @media (max-width: 40rem) {
+    .sp-conformance tbody tr {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      column-gap: 1rem;
+      padding-block: 0.875rem;
+    }
+    .sp-conformance tbody :is(th, td) {
+      width: auto;
+      padding: 0;
+    }
+    .sp-conformance tbody .sp-conformance-status {
+      width: 5.5rem;
+    }
+    .sp-conformance-result {
+      grid-column: 1 / -1;
+      grid-row: 2;
+      margin-top: 0.375rem;
+    }
   }
   /* The status partial renders as MDX, so its links are styled from here. */
   .sp-status :global(a) {

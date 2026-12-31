@@ -153,6 +153,18 @@ test("homepage keeps the hero, lists the fast-path entries and includes the work
   assert.ok(indexSource.includes("benchmarkTabs.map"));
   assert.ok(indexSource.includes("image: ontologyPreviewImg"));
 
+  // Product first, then why and proof, then the choice of path.
+  const headingIds = [...indexSource.matchAll(/<h2 id="([^"]+)"/g)].map((match) => match[1]);
+  assert.deepEqual(headingIds, [
+    "workbench-heading",
+    "principles-heading",
+    "conformance-heading",
+    "paths-heading",
+    "results-heading",
+    "deploy-heading",
+  ]);
+  assert.doesNotMatch(indexSource, /<h2[^>]*sr-only/, "every homepage section needs a visible heading");
+
   const llmsSource = fs.readFileSync(path.join(pagesDir, "llms.txt.ts"), "utf8");
   assert.match(llmsSource, /WebMCP searches this documentation/);
   assert.match(llmsSource, /Sparkles MCP.*\/features\/mcp-and-ask\/#mcp-server/);
@@ -162,6 +174,30 @@ test("homepage keeps the hero, lists the fast-path entries and includes the work
     assert.ok(chart.href, `${chart.id} should link to results`);
     assert.ok(chart.methodHref, `${chart.id} should link to methods`);
     assert.notEqual(chart.href, chart.methodHref, `${chart.id} methods and results links should be distinct`);
+  }
+});
+
+test("homepage standards table matches the published conformance matrix", () => {
+  const root = path.dirname(new URL(import.meta.url).pathname);
+  const indexSource = fs.readFileSync(path.join(root, "../src/pages/index.astro"), "utf8");
+  const matrix = fs.readFileSync(path.join(root, "../../docs/CAPABILITIES.md"), "utf8");
+  const published: Record<string, string> = {
+    "RDF 1.1 and 1.2": "RDF 1.1 and RDF 1.2",
+    SHACL: "SHACL and SHACLC",
+    "OWL 2 RL, QL, EL, and DL": "OWL 2 RL, QL, EL, and DL",
+  };
+  const rows = [
+    ...indexSource.matchAll(/standard: "([^"]+)",\n\s+role: "[^"]+",\n\s+result: "([^"]+)",\n\s+status: "([^"]+)"/g),
+  ];
+  assert.equal(rows.length, 6);
+  for (const [, standard, result, status] of rows) {
+    const line = matrix.split("\n").find((entry) => entry.startsWith(`| ${published[standard!] ?? standard} |`));
+    assert.ok(line, `CAPABILITIES.md should list ${standard}`);
+    assert.ok(line.includes(`| ${status} |`), `${standard} should be ${status}`);
+    // Compare the test counts, leaving out the standards' own version numbers.
+    for (const count of result!.match(/\b\d{2,}(?:\.\d+)?%?/g) ?? []) {
+      assert.ok(line.includes(count), `${standard}: ${count} should appear in CAPABILITIES.md`);
+    }
   }
 });
 
