@@ -328,9 +328,6 @@ export async function listRepositories(): Promise<(Repository | RepositoryBrief)
   return body?.repositories ?? [];
 }
 
-export const getRepository = (repo: string) =>
-  json<Repository>(`/api/v1/server/backups/repositories/${enc(repo)}`);
-
 /** Registers (initializing or attaching the location) and tests the connection. */
 export const addRepository = (config: RepositoryConfig, verify = true, beforeSend?: Guard) =>
   json<Repository>(
@@ -477,9 +474,6 @@ export async function listPolicies(signal?: AbortSignal): Promise<Policy[]> {
   const body = await json<{ policies: Policy[] }>('/api/v1/server/backups/policies', { signal });
   return body?.policies ?? [];
 }
-
-export const getPolicy = (name: string) =>
-  json<Policy>(`/api/v1/server/backups/policies/${enc(name)}`);
 
 export const createPolicy = (p: PolicyInput, beforeSend?: Guard) =>
   json<Policy>('/api/v1/server/backups/policies', send('POST', p, beforeSend));

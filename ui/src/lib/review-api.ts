@@ -253,16 +253,6 @@ export async function deleteProfile(ds: string, name: string): Promise<void> {
   });
 }
 
-export type IngestSettings = {
-  keepText?: boolean;
-  /** `null` restores the default */
-  confirmTokens?: number | null;
-  autoConfidence?: number | null;
-};
-
-export const putIngestSettings = (ds: string, s: IngestSettings) =>
-  json<unknown>(`/api/v1/datasets/${enc(ds)}/settings/ingest`, send('PATCH', s));
-
 // --- ingestion tasks (C18 Phase 4) ------------------------------------------------------
 
 export type IngestMode = 'branch' | 'preview' | 'auto';

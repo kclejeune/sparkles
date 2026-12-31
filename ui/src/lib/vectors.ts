@@ -176,8 +176,7 @@ export function vectorErrorHint(e: unknown): { title: string; hint?: string } {
 
 // --- the Similar page: free-form searches ------------------------------------------
 
-/** The largest `k` the page asks for, and the largest `ef` (docs/API.md). */
-export const MAX_PAGE_K = 100;
+/** The largest `ef` the page asks for (docs/API.md). */
 export const MAX_EF = 4096;
 
 /** The constant of the reciprocal rank fusion a hybrid search asks for (`rrf:60`). */

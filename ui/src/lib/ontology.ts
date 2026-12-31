@@ -592,29 +592,6 @@ export function labelsOfBindings(rows: SparqlBinding[]): Map<string, Lit[]> {
   return out;
 }
 
-/**
- * Every label of the graph that `sel` reads on `target`'s branch, in one SPARQL query. The
- * editor fills the labels its capped axiom listing left out with these, so a large
- * ontology's trees show labels rather than local names. Imported ontologies are not read.
- */
-export async function ontologyLabels(
-  target: string,
-  sel: Selection,
-  signal?: AbortSignal,
-): Promise<Map<string, Lit[]>> {
-  const res = await request(`/${enc(target)}/sparql`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/sparql-query',
-      Accept: 'application/sparql-results+json',
-    },
-    body: labelsQuery(sel),
-    signal,
-  });
-  const j = await readJson<{ results: { bindings: SparqlBinding[] } }>(res);
-  return labelsOfBindings(j.results.bindings);
-}
-
 /** The RDF type that declares an entity of each kind, which a read of a kind's labels follows. */
 export const KIND_TYPE: Record<EntityKind, string> = {
   Class: OWL + 'Class',
@@ -685,15 +662,6 @@ export function ontologyLabelsFor(
   return iris.length
     ? labelRows(target, labelsForQuery(sel, iris), signal, at)
     : Promise.resolve(new Map());
-}
-
-/** The labels of the individuals, declared or named only by their class assertions, in one query. */
-export function ontologyIndividualLabels(
-  target: string,
-  sel: Selection,
-  signal?: AbortSignal,
-): Promise<Map<string, Lit[]>> {
-  return labelRows(target, individualLabelsQuery(sel), signal);
 }
 
 /** The labels of every entity of `kinds` that the graph declares, in one query. */

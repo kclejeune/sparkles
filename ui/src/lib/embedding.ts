@@ -6,7 +6,6 @@ import type { Term } from './api';
 
 /** The binary points format's magic and version; any other is refused. */
 export const POINTS_MAGIC = [0x53, 0x50, 0x4b, 0x50, 0x54, 0x53, 0x00, 0x01];
-export const POINTS_TYPE = 'application/x-sparkles-points';
 /** No class or no colour value. */
 export const NONE = 0xffffffff;
 /** The most entities a VALUES block takes. */

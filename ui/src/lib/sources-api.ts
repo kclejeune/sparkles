@@ -25,7 +25,6 @@ export type CatalogSourcesParams = NonNullable<
 >;
 export type SourceAction = Resource['access']['actions'][number];
 export type SourceBinding = ResourceUsage['bindings'][number];
-export type SourceFile = ResourceUsage['versions'][number]['files'][number];
 export type SourceSchedule = Schemas['SourceSchedule'];
 export type SourceScheduleInput = Schemas['SourceScheduleInput'];
 export type SourceProposal = Schemas['SourceProposal'];

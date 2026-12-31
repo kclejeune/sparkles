@@ -1133,10 +1133,6 @@ export const setCompaction = (ds: string, own: Partial<CompactionPolicy>) =>
     method: 'PUT',
   });
 
-/** Remove the dataset's own compaction settings (`DELETE /api/v1/datasets/{ds}/settings/compaction`). */
-export const clearCompaction = (ds: string) =>
-  json<CompactionStatus>(`/api/v1/datasets/${enc(ds)}/settings/compaction`, { method: 'DELETE' });
-
 /** `GET /api/v1/datasets/{ds}/settings/describe`. */
 export const describeSetting = (ds: string) =>
   json<DescribeSetting>(`/api/v1/datasets/${enc(ds)}/settings/describe`, { cache: 'no-store' });
@@ -3769,22 +3765,6 @@ export const history = (ds: string, signal?: AbortSignal, retry?: PollRetry) =>
     cache: 'no-store',
   });
 
-/** `PUT /api/v1/datasets/{ds}/settings/retention`: the retention window, and the pin schedules when given. */
-export const setHistory = (
-  ds: string,
-  body: {
-    keepCommits?: number | null;
-    keepAge?: string | number | null;
-    maxBytes?: string | number | null;
-    schedules?: PinSchedule[] | null;
-  },
-) =>
-  json<HistoryStatus>(`/api/v1/datasets/${enc(ds)}/settings/retention`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-
 export type DiffQuad = {
   op: '+' | '-';
   subject: string;
@@ -3849,9 +3829,6 @@ export type GroupedDiff = Omit<Diff, 'quads'> & {
   /** The largest groups first. */
   groups: DiffGroup[];
 };
-
-/** The most groups a grouped diff lists. */
-export const MAX_DIFF_GROUPS = 5000;
 
 function diffParams(opts: DiffOptions): URLSearchParams {
   const p = new URLSearchParams();

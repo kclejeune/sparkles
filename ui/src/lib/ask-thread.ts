@@ -283,11 +283,6 @@ function checkWords(c: CheckResult): string {
     .join(', ');
 }
 
-/** The answer's text: the summary, the explanation of a preview, or nothing. */
-export function answerText(t: ThreadTurn): string | null {
-  return t.summary?.text ?? null;
-}
-
 /** The one-line summaries of a finished turn's folds. */
 export function foldLines(t: ThreadTurn): {
   query: string | null;

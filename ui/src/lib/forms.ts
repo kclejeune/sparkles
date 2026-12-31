@@ -5,7 +5,7 @@
 
 import type { Term } from './api';
 import { termKey, type PrefixMap } from './rdf';
-import { RDF_LANG_STRING, XSD, datatypeName, rangeValue, validLexical, xsdLocal } from './xsd';
+import { RDF_LANG_STRING, XSD, datatypeName, rangeValue, validLexical } from './xsd';
 
 export type Widget =
   | 'radio'
@@ -1007,6 +1007,3 @@ function hash(s: string): string {
   }
   return (h >>> 0).toString(36);
 }
-
-/** The XSD local name of a field's datatype, for inputs. */
-export const fieldType = (f: FormField) => xsdLocal(f.constraints.datatype);

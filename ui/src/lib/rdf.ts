@@ -361,12 +361,3 @@ export function applyMissingPrefixes(
   if (fixed !== text && target.query === text) target.query = fixed;
   return fixed;
 }
-
-/** Build a PREFIX header for generated queries. */
-export function prefixHeader(prefixes: PrefixMap, only?: string[]): string {
-  const names = only ?? Object.keys(prefixes);
-  return names
-    .filter((p) => prefixes[p] != null)
-    .map((p) => `PREFIX ${p}: <${prefixes[p]}>`)
-    .join('\n');
-}

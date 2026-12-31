@@ -55,7 +55,6 @@ toml = { workspace = true, optional = true }
 chrono.workspace = true
 croner.workspace = true
 zeroize = { workspace = true, optional = true }
-scoped-tls-hkt.workspace = true
 
 [[example]]
 name = "entity_search_bench"

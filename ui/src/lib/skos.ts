@@ -450,9 +450,6 @@ export const isCollection = (d: Details) =>
 
 // --- updates -------------------------------------------------------------------------
 
-/** An edit of the thesaurus: the SPARQL update the preview runs and a summary. */
-export type SkosEdit = { sparql: string; label: string };
-
 const t = (s0: string, p: string, o: string | Label): HeaderTriple => ({
   s: s0,
   p,
@@ -786,16 +783,6 @@ export class ConceptTree {
   loaded = (id: string) => this.children.has(id);
   /** How many narrower concepts a node has, read or not. */
   count = (id: string) => this.children.get(id)?.length ?? this.counts.get(id) ?? 0;
-}
-
-/** The ids every tree node is shown under, as the key of the open set. */
-export function iriSet(rows: Record<string, Term | undefined>[], v: string): string[] {
-  const out: string[] = [];
-  for (const r of rows) {
-    const t0 = r[v];
-    if (t0?.type === 'uri' && !out.includes(t0.value)) out.push(t0.value);
-  }
-  return out;
 }
 
 /** The labels of `rows` from `labelsQuery`, by resource. */

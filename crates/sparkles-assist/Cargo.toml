@@ -38,7 +38,6 @@ tracing.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
 url.workspace = true
-regex.workspace = true
 futures-util.workspace = true
 rayon.workspace = true
 arc-swap.workspace = true

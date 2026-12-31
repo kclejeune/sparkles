@@ -544,9 +544,6 @@ export function badges(byNode: Map<string, VResult[]>): Map<string, Badge> {
   return out;
 }
 
-/** The text of the list's Validation column: the counts, or nothing for a clean node. */
-export const validationCell = (b: Badge | undefined) => (b ? b.words : '');
-
 /** A node's results grouped by shape and constraint, in first-seen order. */
 export function groupResults(rs: VResult[]): { shape: string; kind: string; results: VResult[] }[] {
   const groups = new Map<string, { shape: string; kind: string; results: VResult[] }>();

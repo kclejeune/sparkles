@@ -163,10 +163,6 @@ export const putSecret = (name: string, value: string) =>
 export const deleteSecret = (name: string) =>
   json<void>(`/api/v1/server/secrets/${enc(name)}`, { method: 'DELETE' });
 
-/** Re-seal runtime secrets with the current sealing key. */
-export const rotateSecrets = () =>
-  json<unknown>('/api/v1/server/secrets/rotate', { method: 'POST' });
-
 /** The rule of the server for secret names. */
 export const SECRET_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
 

@@ -1892,8 +1892,6 @@ dependencies = [
  "bytemuck",
  "parking_lot",
  "rayon",
- "rustc-hash",
- "serde",
  "serde_json",
  "thiserror",
 ]

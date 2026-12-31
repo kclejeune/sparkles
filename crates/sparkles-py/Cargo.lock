@@ -3049,7 +3049,6 @@ dependencies = [
  "regex",
  "rustc-hash 2.1.3",
  "rustix",
- "scoped-tls-hkt",
  "serde",
  "serde_json",
  "sha1",
@@ -3235,8 +3234,6 @@ dependencies = [
  "bytemuck",
  "parking_lot",
  "rayon",
- "rustc-hash 2.1.3",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
 ]
@@ -3251,7 +3248,6 @@ dependencies = [
  "quick_cache",
  "serde",
  "serde_json",
- "serde_json_bytes",
  "sha2",
  "spargebra",
  "sparkles-core",
@@ -3315,7 +3311,6 @@ dependencies = [
 name = "sparkles-mapping"
 version = "0.1.0"
 dependencies = [
- "base64",
  "csv",
  "flate2",
  "json-event-parser",
@@ -3363,7 +3358,6 @@ dependencies = [
  "oxsdatatypes",
  "parking_lot",
  "rustc-hash 2.1.3",
- "scoped-tls-hkt",
  "serde_json",
  "sparkles-budget",
  "sparkles-ontology",
@@ -3424,12 +3418,10 @@ dependencies = [
 name = "sparkles-schema"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "oxrdf",
  "oxrdfio",
  "oxsdatatypes",
  "rayon",
- "regex",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
@@ -3446,7 +3438,6 @@ dependencies = [
  "oxiri",
  "oxrdf",
  "oxrdfio",
- "oxsdatatypes",
  "oxttl",
  "parking_lot",
  "rayon",
@@ -3454,7 +3445,6 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
- "sha2",
  "spargebra",
  "sparkles-budget",
  "sparkles-core",
@@ -3462,7 +3452,6 @@ dependencies = [
  "sparkles-shaclc",
  "stacker",
  "tempfile",
- "tracing",
 ]
 
 [[package]]
@@ -3479,16 +3468,13 @@ name = "sparkles-shex"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "oxilangtag",
  "oxiri",
  "oxrdf",
  "oxrdfio",
- "oxsdatatypes",
  "parking_lot",
  "rayon",
  "regex",
  "rustc-hash 2.1.3",
- "scoped-tls-hkt",
  "serde",
  "serde_json",
  "sha2",

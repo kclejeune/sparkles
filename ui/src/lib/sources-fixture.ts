@@ -8,7 +8,6 @@ import type {
   SourceTask,
 } from './sources-api';
 
-export const READER: SourceAction[] = [];
 export const WRITER: SourceAction[] = [
   'edit',
   'delete',

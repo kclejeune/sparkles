@@ -37,8 +37,6 @@ export function validImportLimit(limit: number | undefined): boolean {
 
 export const OWL_SAME_AS = 'http://www.w3.org/2002/07/owl#sameAs';
 export const RDFS_SUBCLASS_OF = 'http://www.w3.org/2000/01/rdf-schema#subClassOf';
-export const OWL_EQUIVALENT_CLASS = 'http://www.w3.org/2002/07/owl#equivalentClass';
-export const OWL_DISJOINT_WITH = 'http://www.w3.org/2002/07/owl#disjointWith';
 
 export type HierarchyViewMode = 'asserted' | 'inferred' | 'diff';
 export type HierarchyEdgeOrigin = 'asserted' | 'inferred' | 'redundant' | 'unknown';

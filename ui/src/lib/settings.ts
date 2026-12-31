@@ -37,9 +37,6 @@ export type SettingsKind = {
   etag: string;
 };
 
-/** `GET /api/v1/datasets/{ds}/settings`. */
-export type DatasetSettings = { dataset: string; kinds: Record<string, SettingsKind> };
-
 /** The kinds of a dataset, in the order the Settings tab shows them. */
 export const DATASET_KINDS = [
   'assistant',
@@ -82,10 +79,6 @@ export const putKind = (url: string, body: JsonObject, etag?: string | null) =>
 /** Clear the runtime layer, or the runtime value of one field. */
 export const resetKind = (url: string, field?: string | null, etag?: string | null) =>
   json<SettingsKind>(field ? `${url}?field=${enc(field)}` : url, writeInit('DELETE', etag));
-
-/** Every kind of a dataset. */
-export const datasetSettings = (ds: string, signal?: AbortSignal) =>
-  json<DatasetSettings>(`/api/v1/datasets/${enc(ds)}/settings`, { signal, cache: 'no-store' });
 
 // --- paths -------------------------------------------------------------------------
 
