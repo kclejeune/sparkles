@@ -20,7 +20,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use sparkles_runtime::config::layout::populated_alternative;
+use sparkles_runtime::config::layout::{Layout, populated_alternative};
 use std::{
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
@@ -253,18 +253,27 @@ fn trusted_navigation(shell: &Url, url: &Url) -> bool {
 }
 
 fn open_window(app: &AppHandle, path: &Path) -> Result<()> {
-    open_request(
-        app,
-        Launch::resolve(
-            vec![],
-            None,
-            None,
-            Some(Target::Catalog(path.canonicalize()?)),
-        )?,
+    open_request(app, folder_request(path)?)
+}
+
+fn folder_request(path: &Path) -> Result<Launch> {
+    Launch::resolve(
+        vec![],
+        None,
+        None,
+        Some(Target::Catalog(path.canonicalize()?)),
     )
 }
 
 fn open_request(app: &AppHandle, request: Launch) -> Result<()> {
+    open_request_with_history(app, request, None)
+}
+
+fn open_request_with_history(
+    app: &AppHandle,
+    request: Launch,
+    history: Option<Layout>,
+) -> Result<()> {
     let choice = &request.selected;
     choice.validate()?;
     let title = choice.display();
@@ -318,7 +327,7 @@ fn open_request(app: &AppHandle, request: Launch) -> Result<()> {
         }
     };
     let dataset = choice.dataset.clone();
-    work.views.get_mut(&opened.0).unwrap().request = Some(WindowRequest::Launch(request));
+    work.views.get_mut(&opened.0).unwrap().request = Some(WindowRequest::Launch(request, history));
     drop(work);
     show_window(app, opened, title, dataset)
 }

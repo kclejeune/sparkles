@@ -351,11 +351,30 @@ pub fn eligible(app: &AppHandle, window: &server::Window) -> bool {
 impl Plan {
     fn check(&self, id: &str, generation: u64) -> Result<()> {
         ensure!(
-            self.id == id && self.generation == generation && Instant::now() < self.expires,
+            self.id == id && self.generation == generation,
             "stale preview"
         );
+        self.check_expiry(Instant::now())
+    }
+
+    fn check_expiry(&self, now: Instant) -> Result<()> {
+        ensure!(now < self.expires, "stale preview");
         Ok(())
     }
+
+    fn ready(&self, req: &Launch, mut now: impl FnMut() -> Instant) -> Result<()> {
+        self.check_expiry(now())?;
+        let (expected, layout) = managed(req)?;
+        ensure!(
+            expected.canonicalize()? == self.snapshot.path && layout == self.snapshot.layout,
+            "workspace changed"
+        );
+        verify(&self.snapshot.path, layout, &req.selected.name)?;
+        // Deployment and ownership checks can outlast the preview. This is the
+        // last callback before wipe publishes its first manifest.
+        self.check_expiry(now())
+    }
+
     fn message(&self, req: &Launch) -> String {
         let s = &self.snapshot;
         let changes = if let Some(config) = &s.settings {
@@ -659,17 +678,7 @@ fn execute(
     let snapshot = &plan.snapshot;
     let path = &snapshot.path;
     let name = &req.selected.name;
-    let ready = || -> Result<()> {
-        plan.check(&plan.id, plan.generation)?;
-        ensure!(
-            {
-                let (expected, layout) = managed(&req)?;
-                expected.canonicalize()? == *path && layout == snapshot.layout
-            },
-            "workspace changed"
-        );
-        verify(path, snapshot.layout, name)
-    };
+    let ready = || plan.ready(&req, Instant::now);
     if let Some(settings) = &snapshot.settings {
         let config_dir = snapshot.layout.config()?;
         recovery::offline(path, &snapshot.inventory, || {
@@ -701,10 +710,9 @@ fn execute(
             .blocking_show();
         req.selected.dataset = None;
         if !choice && let Some(folder) = app.dialog().file().blocking_pick_folder() {
-            crate::open_window(app, &folder.into_path()?)?;
-        } else {
-            crate::open_request(app, req)?;
+            req = crate::folder_request(&folder.into_path()?)?;
         }
+        crate::open_request_with_history(app, req, Some(snapshot.layout))?;
     } else {
         crate::open_request(app, req)?;
     }
@@ -775,29 +783,115 @@ mod tests {
         Ok(())
     }
 
+    // Keep changes to the working directory and home out of parallel tests.
+    #[cfg(target_os = "linux")]
+    fn in_test_home(test: &str) -> Result<bool> {
+        if std::env::var("SPARKLES_RESET_HOME_TEST").as_deref() == Ok(test) {
+            return Ok(true);
+        }
+        let home = tempfile::tempdir()?;
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &format!("reset::tests::{test}"), "--nocapture"])
+            .current_dir(home.path())
+            .env("SPARKLES_RESET_HOME_TEST", test)
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .env_remove("SPARKLES_CONFIG")
+            .output()?;
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{result:?}"
+        );
+        Ok(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deployment_protects_working_directory_storage_and_policy() -> Result<()> {
+        if !in_test_home("deployment_protects_working_directory_storage_and_policy")? {
+            return Ok(());
+        }
+        let cwd = std::env::current_dir()?;
+        let file = cwd.join("deployment/site.json");
+        fs::create_dir(file.parent().unwrap())?;
+        let roots = std::slice::from_ref(&file);
+        let paths = Layout::Native.desktop()?;
+        let storage = paths.workspace.strip_prefix(&cwd)?;
+        let history = paths.history.strip_prefix(&cwd)?;
+        private::directory(paths.history.parent().unwrap())?;
+        let sentinel = br#"{"version":1,"paths":["keep"]}"#;
+        private::replace(&paths.history, sentinel)?;
+        for doc in [
+            serde_json::json!({"version":1,"server":{"data":storage}}),
+            serde_json::json!({"version":1,"datasets":[{"name":"other","storage":{"persistent":storage.join("databases/main")}}]}),
+        ] {
+            fs::write(&file, serde_json::to_vec(&doc)?)?;
+            let req = Launch::resolve(roots.to_vec(), None, None, None)?;
+            assert_eq!(
+                managed(&req).unwrap_err().to_string(),
+                "overlapping workspace"
+            );
+        }
+        for doc in [
+            serde_json::json!({"version":1,"server":{"settings":history}}),
+            serde_json::json!({"version":1,"auth":history}),
+            serde_json::json!({"version":1,"datasets":[{"name":"other","storage":"memory","guard":{"file":history}}]}),
+        ] {
+            fs::write(&file, serde_json::to_vec(&doc)?)?;
+            let err =
+                config::Config::inspect(Layout::Native.config()?, "desktop", roots).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Desktop state overlaps retained configuration"
+            );
+            assert_eq!(fs::read(&paths.history)?, sentinel);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wipe_expiring_during_final_validation_never_publishes() -> Result<()> {
+        if !in_test_home("wipe_expiring_during_final_validation_never_publishes")? {
+            return Ok(());
+        }
+        let req = Launch::resolve(vec![], None, None, None)?;
+        let (path, layout) = managed(&req)?;
+        prepare(&req)?;
+        let mut server = Server::open(path.clone(), Router::new(), Router::new())?;
+        server.stop();
+        server.join()?;
+        let plan = Plan {
+            id: "once".into(),
+            generation: 1,
+            action: Action::Wipe,
+            expires: Instant::now() + Duration::from_secs(60),
+            snapshot: Snapshot {
+                path: path.clone(),
+                layout,
+                inventory: recovery::inspect(&path)?,
+                windows: vec![],
+                settings: None,
+            },
+        };
+        let mut clock = [plan.expires - Duration::from_millis(1), plan.expires].into_iter();
+        let err = recovery::wipe(&path, &plan.snapshot.inventory, || {
+            plan.ready(&req, || clock.next().unwrap())
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "stale preview");
+        assert!(clock.next().is_none());
+        assert!(!path.join(recovery::JOURNAL).exists());
+        assert_eq!(recovery::inspect(&path)?, plan.snapshot.inventory);
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn history_follows_instance_overrides_in_both_directions() -> Result<()> {
         use crate::workspace::{View, WindowRequest, effective_layout};
-        if std::env::var_os("SPARKLES_HISTORY_TEST").is_none() {
-            let home = tempfile::tempdir()?;
-            let result = std::process::Command::new(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "reset::tests::history_follows_instance_overrides_in_both_directions",
-                    "--nocapture",
-                ])
-                .env("SPARKLES_HISTORY_TEST", "1")
-                .env("HOME", home.path())
-                .env("XDG_CONFIG_HOME", home.path().join("config"))
-                .env("XDG_DATA_HOME", home.path().join("data"))
-                .env_remove("SPARKLES_CONFIG")
-                .output()?;
-            assert!(
-                result.status.success()
-                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-                "{result:?}"
-            );
+        if !in_test_home("history_follows_instance_overrides_in_both_directions")? {
             return Ok(());
         }
         let file = std::env::home_dir().unwrap().join("site.json");
@@ -826,18 +920,16 @@ mod tests {
             assert_eq!(selected, layout);
             let mut work = Workspaces::new(retained.clone())?;
             let mut original = View::new(other.workspace("original")?);
-            original.request = Some(WindowRequest::Launch(Launch::resolve(
-                vec![file.clone()],
+            original.request = Some(WindowRequest::Launch(
+                Launch::resolve(vec![file.clone()], None, None, None)?,
                 None,
-                None,
-                None,
-            )?));
+            ));
             work.views.insert("other".into(), original);
             work.remember("other")?;
             let old = fs::read(&retained)?;
             assert_ne!(old, before);
             let mut view = View::new(path.clone());
-            view.request = Some(WindowRequest::Launch(req.clone()));
+            view.request = Some(WindowRequest::Launch(req.clone(), None));
             work.views.insert("active".into(), view);
             work.remember("active")?;
             assert_eq!(work.recent(), &[path, PathBuf::from("active")]);
@@ -852,6 +944,23 @@ mod tests {
             assert_eq!(work.recent().last(), Some(&PathBuf::from("keep")));
             assert!(work.focus("active".into()));
             assert!(work.recent().is_empty() && !active.exists());
+
+            // Make the default launch select the other layout in both directions.
+            let default = Layout::Native.config()?.join("sparkles.json");
+            fs::copy(&file, &default)?;
+            let folder = tempfile::tempdir()?;
+            let chosen = crate::folder_request(folder.path())?;
+            assert_eq!(effective_layout(&chosen)?, other);
+            let (label, _, _) =
+                work.open_target(chosen.selected.target.clone(), Router::new(), Router::new())?;
+            work.views.get_mut(&label).unwrap().request =
+                Some(WindowRequest::Launch(chosen, Some(selected)));
+            work.remember(&label)?;
+            assert_eq!(work.recent(), &[folder.path().canonicalize()?]);
+            assert_eq!(fs::read(&retained)?, old);
+            assert_eq!(Workspaces::new(active)?.recent(), work.recent());
+            work.begin_shutdown()
+                .wait(|| panic!("server failed to drain"))?;
         }
         Ok(())
     }
@@ -926,25 +1035,7 @@ mod tests {
     fn reset_preserves_triples_and_revokes_all_windows() -> Result<()> {
         use crate::workspace::WindowRequest;
         use sparkles_runtime::config::session::{Connection, select};
-        if std::env::var_os("SPARKLES_RESET_TEST").is_none() {
-            let home = tempfile::tempdir()?;
-            let result = std::process::Command::new(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "reset::tests::reset_preserves_triples_and_revokes_all_windows",
-                    "--nocapture",
-                ])
-                .env("SPARKLES_RESET_TEST", "1")
-                .env("HOME", home.path())
-                .env("XDG_CONFIG_HOME", home.path().join("config"))
-                .env("XDG_DATA_HOME", home.path().join("data"))
-                .env_remove("SPARKLES_CONFIG")
-                .output()?;
-            assert!(
-                result.status.success()
-                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-                "{result:?}"
-            );
+        if !in_test_home("reset_preserves_triples_and_revokes_all_windows")? {
             return Ok(());
         }
         let req = Launch::resolve(vec![], None, None, None)?;
@@ -957,7 +1048,7 @@ mod tests {
         let (two, _, _) = work.open(&path, Router::new(), Router::new())?;
         for label in [&one, &two] {
             let view = work.views.get_mut(label).unwrap();
-            view.request = Some(WindowRequest::Launch(req.clone()));
+            view.request = Some(WindowRequest::Launch(req.clone(), None));
             view.select(Some("main".into()));
         }
         work.remember(&one)?;
@@ -1028,7 +1119,7 @@ mod tests {
         );
         let (label, session, grant) = work.open(&path, Router::new(), bridge)?;
         let req = Launch::resolve(vec![], None, None, Some(Target::Catalog(path.clone())))?;
-        work.views.get_mut(&label).unwrap().request = Some(WindowRequest::Launch(req));
+        work.views.get_mut(&label).unwrap().request = Some(WindowRequest::Launch(req, None));
         reqwest::blocking::Client::builder()
             .no_proxy()
             .build()?

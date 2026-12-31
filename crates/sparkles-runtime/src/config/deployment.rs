@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 #[derive(JsonSchema, Deserialize)]
@@ -230,23 +230,31 @@ pub fn decode(docs: &mut Documents, insecure: bool) -> Result<(Deployment, Publi
 }
 
 impl Deployment {
-    /// Resolve storage and retained policy references relative to the file
-    /// declaring each section, without opening any server resources.
+    /// Protect both document-relative references and paths passed through
+    /// unchanged by the serve plan, which the server opens relative to cwd.
     #[doc(hidden)]
     pub fn recovery_paths(&self, docs: &Documents) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-        let resolve = |section: &str, path: &PathBuf| -> Result<PathBuf> {
+        let protect = |paths: &mut Vec<PathBuf>, section: &str, path: &Path| -> Result<()> {
             let dir = docs
                 .origins
                 .get(section)
                 .and_then(|p| p.parent())
                 .context("missing deployment origin")?;
-            Ok(dir.join(path))
+            let declared = dir.join(path);
+            if path.is_relative() {
+                let working = std::path::absolute(path)?;
+                if working != declared {
+                    paths.push(working);
+                }
+            }
+            paths.push(declared);
+            Ok(())
         };
         let mut storage = Vec::new();
         let mut policy = Vec::new();
         let server = &self.server;
         if let Some(path) = &server.data {
-            storage.push(resolve("server", path)?);
+            protect(&mut storage, "server", path)?;
         }
         for path in [
             &server.settings,
@@ -261,15 +269,15 @@ impl Deployment {
         .into_iter()
         .flatten()
         {
-            policy.push(resolve("server", path)?);
+            protect(&mut policy, "server", path)?;
         }
         for ds in &self.datasets {
             if let Storage::Persistent(path) = &ds.storage {
-                storage.push(resolve("datasets", path)?);
+                protect(&mut storage, "datasets", path)?;
             }
             for setting in [&ds.text, &ds.geo, &ds.guard].into_iter().flatten() {
                 if let Setting::File(path) = setting {
-                    policy.push(resolve("datasets", path)?);
+                    protect(&mut policy, "datasets", path)?;
                 }
             }
         }
@@ -281,7 +289,7 @@ impl Deployment {
             ("rateLimits", &self.rate_limits),
         ] {
             if let Some(Input::File(path)) = input {
-                policy.push(resolve(section, path)?);
+                protect(&mut policy, section, path)?;
             }
         }
         for (section, path) in [
@@ -290,7 +298,7 @@ impl Deployment {
             ("replication", &self.replication),
         ] {
             if let Some(path) = path {
-                policy.push(resolve(section, path)?);
+                protect(&mut policy, section, path)?;
             }
         }
         Ok((storage, policy))
@@ -315,7 +323,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn recovery_paths_use_each_sections_source() -> Result<()> {
+    fn recovery_paths_cover_each_sections_source_and_the_working_directory() -> Result<()> {
         let mut docs = Documents::read_using(&["root/app.json".into()], |path| {
             Ok(if path.ends_with("app.json") {
                 json!({"version":1,"include":["shared/site.json"],"server":{"data":"catalog"}})
@@ -328,14 +336,18 @@ mod tests {
         assert_eq!(
             storage,
             [
+                std::path::absolute("catalog")?,
                 PathBuf::from("root/catalog"),
+                std::path::absolute("store")?,
                 PathBuf::from("root/shared/store")
             ]
         );
         assert_eq!(
             policy,
             [
+                std::path::absolute("guard.json")?,
                 PathBuf::from("root/shared/guard.json"),
+                std::path::absolute("rules.json")?,
                 PathBuf::from("root/shared/rules.json")
             ]
         );

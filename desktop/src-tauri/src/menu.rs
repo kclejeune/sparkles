@@ -145,7 +145,9 @@ pub fn handle(app: &AppHandle, id: &str) -> Result<()> {
                         let handle = app.clone();
                         tauri::async_runtime::spawn_blocking(move || {
                             let result = match request {
-                                WindowRequest::Launch(req) => crate::open_request(&handle, req),
+                                WindowRequest::Launch(req, history) => {
+                                    crate::open_request_with_history(&handle, req, history)
+                                }
                                 WindowRequest::Shared { owner, dataset } => {
                                     crate::open_shared(&handle, owner, dataset)
                                 }

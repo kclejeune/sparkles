@@ -519,9 +519,14 @@ impl LockedDeleteDir {
         Ok(())
     }
 
+    pub(super) fn verified_lock(&self) -> Result<&std::fs::File> {
+        let lock = self.lock.as_ref().ok_or(Error::WriterBusy)?;
+        self.dir.verify_lock(lock)?;
+        Ok(lock)
+    }
+
     pub(super) fn verify_lease(&self, id: Uuid) -> Result<()> {
-        self.dir
-            .verify_lock(self.lock.as_ref().ok_or(Error::WriterBusy)?)?;
+        self.verified_lock()?;
         require_identity(&self.dir, id, false)
     }
 

@@ -59,7 +59,9 @@ impl Recent {
 // the original owner's generation, even if its directory is now unlocked.
 #[derive(Clone)]
 pub enum WindowRequest {
-    Launch(Launch),
+    // A folder chosen during reset keeps the confirmed history layout without
+    // changing how the deployment resolves its other instances.
+    Launch(Launch, Option<Layout>),
     Shared {
         owner: DesktopOwner,
         dataset: Option<String>,
@@ -109,7 +111,7 @@ impl View {
 
     pub fn launch(&self) -> Option<&Launch> {
         match self.request.as_ref()? {
-            WindowRequest::Launch(request) => Some(request),
+            WindowRequest::Launch(request, _) => Some(request),
             WindowRequest::Shared { .. } => None,
         }
     }
@@ -283,9 +285,10 @@ impl Workspaces {
             return Ok(());
         }
         ensure!(!self.frozen, "recovery in progress");
-        let history = match view.launch() {
-            Some(req) => effective_layout(req)?.desktop()?.history,
-            None => self.history.clone(),
+        let history = match &view.request {
+            Some(WindowRequest::Launch(_, Some(layout))) => layout.desktop()?.history,
+            Some(WindowRequest::Launch(req, None)) => effective_layout(req)?.desktop()?.history,
+            _ => self.history.clone(),
         };
         if !self.histories.contains_key(&history) {
             self.histories
@@ -533,7 +536,7 @@ mod tests {
         let (second, _, _) = work.open(&dir, Router::new(), Router::new())?;
         for label in [&first, &second] {
             work.views.get_mut(label).unwrap().request =
-                Some(WindowRequest::Launch(request.clone()));
+                Some(WindowRequest::Launch(request.clone(), None));
         }
         let selection = || select(Layout::Native, "desktop", &dir);
         assert!(selection().is_err());

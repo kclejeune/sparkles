@@ -97,6 +97,31 @@ fn file_identity(path: &Path, private: bool) -> Result<Identity> {
     }
 }
 
+fn lock_identity(lock: &fs::File) -> Result<Identity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = lock.metadata()?;
+        Ok(Identity(meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the caller owns this live lock and info is a complete record.
+        if unsafe { GetFileInformationByHandle(lock.as_raw_handle(), &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(Identity(
+            info.dwVolumeSerialNumber.into(),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        ))
+    }
+}
+
 pub(super) fn opened(root: &RecoveryDir, lock: &fs::File) -> Result<(Identity, Identity)> {
     let path = root.path().join("catalog.lock");
     let ids = (identity(root.path())?, identity(&path)?);
@@ -111,25 +136,7 @@ pub(super) fn opened(root: &RecoveryDir, lock: &fs::File) -> Result<(Identity, I
         root.verify_entry("catalog.lock".as_ref(), lock)?;
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-        };
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the catalog owns this live lock and info is a complete record.
-        if unsafe { GetFileInformationByHandle(lock.as_raw_handle(), &mut info) } == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        ensure!(
-            ids.1
-                == Identity(
-                    info.dwVolumeSerialNumber.into(),
-                    (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)
-                ),
-            "catalog lock changed"
-        );
-    }
+    ensure!(ids.1 == lock_identity(lock)?, "catalog lock changed");
     Ok(ids)
 }
 
@@ -514,16 +521,26 @@ struct Lease {
 }
 #[cfg(test)]
 thread_local! {
+    static BEFORE_RESUME: std::cell::Cell<Option<fn(&Path) -> Result<()>>> = const { std::cell::Cell::new(None) };
     static FAIL_RELOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 impl Lease {
+    fn verify_lock(&self) -> Result<()> {
+        ensure!(
+            lock_identity(self.dir.verified_lock()?)? == self.lock_id
+                && identity(&self.dir.path().join("sparkles.lock"))? == self.lock_id,
+            "lease identity changed"
+        );
+        Ok(())
+    }
+
     fn relock(&mut self) -> Result<()> {
         #[cfg(test)]
         ensure!(!FAIL_RELOCK.get(), "injected lease contention");
         let lock = self.dir.path().join("sparkles.lock");
         ensure!(identity(&lock)? == self.lock_id, "lease identity changed");
         self.dir.ensure_locked(self.id)?;
-        ensure!(identity(&lock)? == self.lock_id, "lease identity changed");
+        self.verify_lock()?;
         self.dir.verify_lease(self.id)?;
         Ok(())
     }
@@ -650,6 +667,10 @@ fn leases(
                 files.contains_key(Path::new("sparkles.lock")),
                 "missing lease"
             );
+            #[cfg(test)]
+            if let Some(inject) = BEFORE_RESUME.get() {
+                inject(dir.path())?;
+            }
             LockedDeleteDir::resume(
                 dir,
                 ds.id,
@@ -760,21 +781,33 @@ fn finish(
         if let Some(expected) = m.stage {
             ensure!(identity(stage.path())? == expected, "quarantine changed");
         }
+    }
+    // Check the entire set before advancing the journal or removing a file.
+    // A resumed lock may have been replaced between the scan and acquisition.
+    // Only an already emptied directory has no surviving lease.
+    for lease in &mut leases {
         if !m.committed {
-            // Windows releases each file handle for the rename. A failure
-            // anywhere must restore exclusion for the whole set before undo.
-            for lease in &mut leases {
-                lease
-                    .relock()
-                    .context("Desktop recovery pending until all leases are available")?;
-                let parent = if lease.staged { stage } else { db };
-                parent.verify_child(lease.name.as_ref(), lease.dir.dir())?;
-                ensure!(
-                    identity(lease.dir.path())? == m.inventory.datasets[&lease.name].dir,
-                    "dataset moved"
-                );
-            }
+            // Windows releases each file handle for the rename. Restore
+            // exclusion for the whole set before undo.
+            lease.relock()
+        } else if !lease.remaining.is_empty() {
+            lease.verify_lock()
+        } else {
+            Ok(())
         }
+        .context("Desktop recovery pending until all leases are available")?;
+        let parent = if lease.staged {
+            stage.context("missing quarantine")?
+        } else {
+            db
+        };
+        parent.verify_child(lease.name.as_ref(), lease.dir.dir())?;
+        ensure!(
+            identity(lease.dir.path())? == m.inventory.datasets[&lease.name].dir,
+            "dataset moved"
+        );
+    }
+    if let Some(stage) = stage {
         for mut lease in leases {
             if !lease.staged {
                 continue;
@@ -1241,6 +1274,44 @@ mod tests {
                 assert_eq!(inspect(p)?, before);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn committed_cleanup_rejects_lock_replaced_after_scan_before_any_removal() -> Result<()> {
+        let dir = fixture()?;
+        let path = dir.path();
+        let before = crash(path, 4)?;
+        let stage = path.join(DB).join(STAGE);
+        let journal = path.join(JOURNAL);
+        let original = (identity(&journal)?, fs::read(&journal)?);
+        BEFORE_RESUME.set(Some(|dir| {
+            if dir.ends_with("second") {
+                // Keep the original inode alive while resume creates a new lock.
+                fs::rename(
+                    dir.join("sparkles.lock"),
+                    dir.parent().unwrap().join("saved"),
+                )?;
+            }
+            Ok(())
+        }));
+        let result = recover(path);
+        BEFORE_RESUME.set(None);
+        let error = result.unwrap_err();
+        assert_eq!(identity(&journal)?, original.0);
+        assert_eq!(fs::read(&journal)?, original.1);
+        assert!(error.to_string().contains("recovery pending"), "{error:#}");
+        let lock = stage.join("second/sparkles.lock");
+        assert_ne!(identity(&lock)?, identity(&stage.join("saved"))?);
+        fs::remove_file(lock)?;
+        fs::rename(stage.join("saved"), stage.join("second/sparkles.lock"))?;
+        for (name, ds) in before.datasets {
+            let dir = RecoveryDir::open(&stage.join(name))?;
+            let mut files = Tree::new();
+            scan(&dir, Path::new(""), &mut files, true, &Ends::new())?;
+            assert_eq!(files, ds.files);
+        }
+        recover(path)?;
         Ok(())
     }
 
