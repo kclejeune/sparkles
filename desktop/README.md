@@ -79,8 +79,14 @@ a remote window cannot grant access.
 
 All windows on one catalog share the choice. **File → Revoke CLI Access**
 ends it immediately. Sharing also ends after 24 hours, on last close or on
-exit. The CLI receives no window credential, file dialog, recovery controls or
-access to server settings.
+exit. Expiry closes live queries and other active transfers. Sharing the
+workspace again requires fresh consent.
+
+If another Desktop process holds the catalog and has enabled sharing,
+**Connect to running local server** opens a data-only window. The window
+and the CLI use the same short-lived capabilities. Neither can save files
+through the native bridge, reset or wipe the workspace, or change server
+settings.
 
 ## Development
 

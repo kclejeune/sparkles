@@ -59,6 +59,8 @@ pub(super) fn verify(path: &Path, pid: u32, started: &str, origin: &str, ipc: u1
     );
     let addr = address(origin)?;
     ensure!(ipc != 0 && start(pid)? == started, "local process changed");
+    #[cfg(windows)]
+    require_owner((pid, started.parse()?), lock_owner(&lock)?)?;
     check_handles(pid, &lock, addr, ipc)
 }
 
@@ -224,4 +226,87 @@ fn check_handles(pid: u32, _: &Path, addr: SocketAddr, ipc: u16) -> Result<()> {
         );
     }
     Ok(())
+}
+
+// The listener PID and creation time were checked against the advertised
+// identity. A lock violation alone says nothing about who owns the file.
+#[cfg(any(windows, test))]
+fn require_owner(listener: (u32, u64), lock: (u32, u64)) -> Result<()> {
+    ensure!(listener == lock, "catalog lock owner changed");
+    Ok(())
+}
+
+#[cfg(windows)]
+fn lock_owner(lock: &Path) -> Result<(u32, u64)> {
+    use std::{os::windows::ffi::OsStrExt, ptr::null};
+    use windows_sys::Win32::System::RestartManager::{
+        CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRebootReasonDetectedSelf,
+        RmRegisterResources, RmStartSession,
+    };
+
+    struct Session(u32);
+    impl Drop for Session {
+        fn drop(&mut self) {
+            // SAFETY: Only a successfully opened session gets a guard.
+            unsafe { RmEndSession(self.0) };
+        }
+    }
+    let mut handle = 0;
+    let mut key = [0; CCH_RM_SESSION_KEY as usize + 1];
+    // SAFETY: The key has room for the terminating NUL and both outputs are writable.
+    let status = unsafe { RmStartSession(&mut handle, 0, key.as_mut_ptr()) };
+    ensure!(status == 0, "cannot start Restart Manager ({status})");
+    let session = Session(handle);
+    let path: Vec<u16> = lock
+        .canonicalize()?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    // SAFETY: One NUL-terminated filename remains live for the call. Both
+    // omitted resource arrays have zero length.
+    let status = unsafe { RmRegisterResources(session.0, 1, &path.as_ptr(), 0, null(), 0, null()) };
+    ensure!(status == 0, "cannot register catalog lock ({status})");
+
+    // Require a single, unambiguous file user. ERROR_MORE_DATA, no result
+    // and incomplete inspection all decline discovery.
+    let (mut needed, mut count, mut reasons) = (0, 1, 0);
+    let mut info = RM_PROCESS_INFO::default();
+    // SAFETY: count is the capacity of the one-element output buffer.
+    let status = unsafe { RmGetList(session.0, &mut needed, &mut count, &mut info, &mut reasons) };
+    ensure!(
+        status == 0 && count == 1 && reasons & !(RmRebootReasonDetectedSelf as u32) == 0,
+        "cannot identify catalog lock owner ({status})"
+    );
+    let time = info.Process.ProcessStartTime;
+    let filetime = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    // PowerShell's DateTime.Ticks uses year 1; FILETIME uses 1601.
+    let ticks = filetime
+        .checked_add(504_911_232_000_000_000)
+        .context("invalid process time")?;
+    Ok((info.Process.dwProcessId, ticks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_and_listener_must_belong_to_the_same_process() {
+        assert!(require_owner((7, 11), (8, 11)).is_err());
+        assert!(require_owner((7, 11), (7, 12)).is_err());
+        assert!(require_owner((7, 11), (7, 11)).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restart_manager_identifies_the_catalog_holder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let _guard = sparkles::catalog::lock_data_dir(dir.path())?;
+        let pid = std::process::id();
+        let owner = lock_owner(&dir.path().join("catalog.lock"))?;
+        require_owner((pid, start(pid)?.parse()?), owner)?;
+        assert!(require_owner((pid.wrapping_add(1), owner.1), owner).is_err());
+        Ok(())
+    }
 }

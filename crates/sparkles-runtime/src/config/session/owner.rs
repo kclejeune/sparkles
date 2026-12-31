@@ -7,7 +7,11 @@ use sparkles_client::credentials::private;
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -30,6 +34,14 @@ pub(super) struct Owner {
     pub(super) desktop: Option<(String, Layout)>,
 }
 
+// An inspection error is indeterminate. It denies admission, but is never
+// evidence that a generation can be removed or overwritten.
+#[derive(PartialEq, Eq)]
+enum Liveness {
+    Verified,
+    ConfirmedStale,
+}
+
 impl Owner {
     fn path(key: &str) -> Result<PathBuf> {
         ensure!(valid_key(key), "invalid local channel");
@@ -46,18 +58,22 @@ impl Owner {
         Ok(record)
     }
 
-    fn live(&self) -> bool {
-        self.session.generation.parse::<Uuid>().is_ok()
-            && now().is_ok_and(|t| t < self.session.expires_at)
-            && identity::start(self.pid).is_ok_and(|s| s == self.started)
-            && identity::directory()
-                .and_then(|dir| Ok(private::is_locked(&dir.join(&self.session.generation))?))
-                .unwrap_or(false)
+    fn live(&self) -> Result<Liveness> {
+        let generation = self.session.generation.parse::<Uuid>()?;
+        // Check the lease first. A crashed process releases it even when
+        // the OS can no longer return a creation time for its PID.
+        if now()? >= self.session.expires_at
+            || !private::is_locked(&identity::directory()?.join(generation.to_string()))?
+            || identity::start(self.pid)? != self.started
+        {
+            return Ok(Liveness::ConfirmedStale);
+        }
+        Ok(Liveness::Verified)
     }
 
     pub(super) fn verify(&self, path: &Path) -> Result<()> {
         ensure!(
-            self.live() && identity::key(path)? == self.session.channel,
+            self.live()? == Liveness::Verified && identity::key(path)? == self.session.channel,
             "local owner expired or changed"
         );
         identity::verify(
@@ -70,16 +86,35 @@ impl Owner {
     }
 }
 
+fn status(layout: Layout, name: &str, entry: &DesktopSession) -> Result<Liveness> {
+    if now()? >= entry.expires_at {
+        return Ok(Liveness::ConfirmedStale);
+    }
+    let owner = Owner::read(&entry.channel)?;
+    if owner.session.generation != entry.generation {
+        // A malformed or unreadable replacement is not evidence of a
+        // successful handover.
+        owner.live()?;
+        return Ok(Liveness::ConfirmedStale);
+    }
+    ensure!(
+        owner.session == *entry && owner.desktop.as_ref() == Some(&(name.to_owned(), layout)),
+        "Desktop session changed"
+    );
+    owner.live()
+}
+
 fn overlay<T>(
     layout: Layout,
     edit: impl FnOnce(&mut std::collections::BTreeMap<String, DesktopSession>) -> Result<T>,
 ) -> Result<T> {
-    edit_overlay(&layout.config()?, layout, edit)
+    edit_overlay(&layout.config()?, layout, None, edit)
 }
 
 fn edit_overlay<T>(
     dir: &Path,
     layout: Layout,
+    requested: Option<&str>,
     edit: impl FnOnce(&mut std::collections::BTreeMap<String, DesktopSession>) -> Result<T>,
 ) -> Result<T> {
     private::directory(dir)?;
@@ -107,12 +142,19 @@ fn edit_overlay<T>(
         identity::address(&entry.origin)?;
     }
     let before = doc.sessions.clone();
-    doc.sessions.retain(|name, s| {
-        Owner::read(&s.channel).is_ok_and(|o| {
-            o.session == *s && o.desktop.as_ref() == Some(&(name.clone(), layout)) && o.live()
-        })
-    });
-    let result = edit(&mut doc.sessions);
+    let mut inspection = Ok(());
+    doc.sessions
+        .retain(|name, entry| match status(layout, name, entry) {
+            Ok(Liveness::Verified) => true,
+            Ok(Liveness::ConfirmedStale) => false,
+            Err(error) => {
+                if requested == Some(name.as_str()) {
+                    inspection = Err(error);
+                }
+                true
+            }
+        });
+    let result = inspection.and_then(|()| edit(&mut doc.sessions));
     if before != doc.sessions {
         private::replace(&file, &serde_json::to_vec_pretty(&doc)?)?;
     }
@@ -122,24 +164,50 @@ fn edit_overlay<T>(
 /// The owner retains its catalog lease until after this guard is dropped.
 /// Abort admission before removing discovery metadata, even on an I/O error.
 pub struct Advertisement {
-    owner: Owner,
-    active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    registration: Arc<Registration>,
     task: tokio::task::JoinHandle<()>,
-    lease: Option<fs::File>,
+}
+
+struct Registration {
+    owner: Owner,
+    active: Arc<AtomicBool>,
+    lease: Mutex<Option<fs::File>>,
     lease_path: PathBuf,
 }
 
 impl Advertisement {
     pub fn serve(path: &Path, origin: String) -> Result<Self> {
-        Self::publish(path, Some(origin), None, None)
+        Self::publish(path, Some(origin), None, None, u64::MAX)
     }
 
     pub fn desktop(path: &Path, name: &str, layout: Layout, backend: Router) -> Result<Self> {
+        Self::desktop_for(path, name, layout, backend, Duration::from_secs(86400))
+    }
+
+    /// Shorter consent windows use the same deadline and cleanup path.
+    pub fn desktop_for(
+        path: &Path,
+        name: &str,
+        layout: Layout,
+        backend: Router,
+        lifetime: Duration,
+    ) -> Result<Self> {
         ensure!(
             name == "desktop" || valid_name(name),
             "invalid workspace name"
         );
-        Self::publish(path, None, Some((name.to_owned(), layout)), Some(backend))
+        Self::publish(
+            path,
+            None,
+            Some((name.to_owned(), layout)),
+            Some(backend),
+            now()? + lifetime.as_secs().min(86400),
+        )
+    }
+
+    pub fn expired(&self) -> bool {
+        !self.registration.active.load(Ordering::Acquire)
+            || now().is_ok_and(|t| t >= self.registration.owner.session.expires_at)
     }
 
     fn publish(
@@ -147,6 +215,7 @@ impl Advertisement {
         origin: Option<String>,
         desktop: Option<(String, Layout)>,
         backend: Option<Router>,
+        expires_at: u64,
     ) -> Result<Self> {
         let path = path.canonicalize()?;
         let key = identity::key(&path)?;
@@ -167,37 +236,27 @@ impl Advertisement {
                 origin: origin.unwrap_or_else(|| format!("http://127.0.0.1:{ipc}")),
                 generation: generation.clone(),
                 channel: key.clone(),
-                expires_at: if backend.is_some() {
-                    now()? + 86400
-                } else {
-                    u64::MAX
-                },
+                expires_at,
             },
         };
         let dir = identity::directory()?;
         let lease_path = dir.join(generation);
         let lease = private::lock(&lease_path)?;
-        let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let task = tokio::spawn(channel::listen(
-            listener,
-            owner.clone(),
-            path.clone(),
-            backend,
-            active.clone(),
-        ));
-        let guard = Self {
+        let guard = Arc::new(Registration {
             owner,
-            active,
-            task,
-            lease: Some(lease),
+            active: Arc::new(AtomicBool::new(true)),
+            lease: Mutex::new(Some(lease)),
             lease_path,
-        };
+        });
         {
             let _lock = private::lock(&dir.join("publish.lock"))?;
             guard.owner.verify(&path)?;
             if private::read(&file)?.is_some() {
                 let previous = Owner::read(&key)?;
-                ensure!(!previous.live(), "catalog is already advertised");
+                ensure!(
+                    previous.live()? == Liveness::ConfirmedStale,
+                    "catalog is already advertised"
+                );
                 if let Ok(old) = previous.session.generation.parse::<Uuid>() {
                     let stale = dir.join(old.to_string());
                     if private::is_locked(&stale).is_ok_and(|busy| !busy) {
@@ -214,9 +273,43 @@ impl Advertisement {
                 Ok(())
             })?;
         }
-        Ok(guard)
+        let registration = guard.clone();
+        let task = tokio::spawn(async move {
+            // Dropping listen drops its JoinSet, including connections blocked
+            // on socket writes. Do that before any blocking metadata cleanup.
+            tokio::select! {
+                biased;
+                _ = expiration(expires_at) => (),
+                _ = channel::listen(listener, guard.owner.clone(), path, backend, guard.active.clone()) => (),
+            }
+            guard.active.store(false, Ordering::Release);
+            let _ = tokio::task::spawn_blocking(move || guard.revoke()).await;
+        });
+        Ok(Self { registration, task })
     }
+}
 
+// Bound the lifetime by both elapsed and wall time. Recheck wall time on
+// resume from suspend, when the monotonic clock may not have advanced.
+async fn expiration(expires_at: u64) {
+    if expires_at == u64::MAX {
+        return std::future::pending().await;
+    }
+    let end = UNIX_EPOCH + Duration::from_secs(expires_at);
+    let deadline =
+        tokio::time::Instant::now() + end.duration_since(SystemTime::now()).unwrap_or_default();
+    while let Ok(remaining) = end.duration_since(SystemTime::now()) {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep_until(
+            deadline.min(tokio::time::Instant::now() + remaining.min(Duration::from_secs(1))),
+        )
+        .await;
+    }
+}
+
+impl Registration {
     fn remove(&self) -> Result<()> {
         let key = &self.owner.session.channel;
         let _lock = private::lock(&identity::directory()?.join("publish.lock"))?;
@@ -233,24 +326,66 @@ impl Advertisement {
         }
         Ok(())
     }
+
+    fn revoke(&self) {
+        if self.lease.lock().unwrap().take().is_none() {
+            return;
+        }
+        if let Err(e) = self.remove() {
+            tracing::warn!("Could not clean up local owner metadata: {e}");
+        } else {
+            let _ = fs::remove_file(&self.lease_path);
+        }
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        // Also unwind partially published metadata on a failed overlay edit.
+        self.revoke();
+    }
 }
 
 impl Drop for Advertisement {
     fn drop(&mut self) {
-        self.active
-            .store(false, std::sync::atomic::Ordering::Release);
+        self.registration.active.store(false, Ordering::Release);
         self.task.abort();
-        self.lease.take();
-        let _ = fs::remove_file(&self.lease_path);
-        if let Err(e) = self.remove() {
-            tracing::warn!("Could not clean up local owner metadata: {e}");
-        }
+        self.registration.revoke();
     }
 }
 
 pub enum Running {
     Server(String),
-    Desktop(String),
+    Desktop(DesktopOwner),
+}
+
+/// Retain the verified generation across a native confirmation dialog and
+/// capability renewals. Never resolve a replacement by workspace name.
+#[derive(Clone)]
+pub struct DesktopOwner {
+    owner: Owner,
+    path: PathBuf,
+}
+
+impl DesktopOwner {
+    pub fn target(&self) -> String {
+        format!("@desktop/{}", self.owner.desktop.as_ref().unwrap().0)
+    }
+
+    pub fn connect(&self) -> Result<Connection> {
+        let (name, layout) = self
+            .owner
+            .desktop
+            .as_ref()
+            .context("not a Desktop session")?;
+        self.owner.verify(&self.path)?;
+        ensure!(
+            self.owner == Owner::read(&self.owner.session.channel)?
+                && self.owner.session == lookup(*layout, name)?,
+            "Desktop session changed"
+        );
+        Connection::issue(self.owner.clone())
+    }
 }
 
 /// Discovery is only a hint after a real lock refusal. Never try to take the
@@ -270,7 +405,10 @@ pub fn discover(error: &anyhow::Error) -> Option<Running> {
             if entry != owner.session {
                 return None;
             }
-            Running::Desktop(format!("@desktop/{name}"))
+            Running::Desktop(DesktopOwner {
+                owner: owner.clone(),
+                path: path.clone(),
+            })
         }
         None => Running::Server(owner.session.origin.clone()),
     };
@@ -283,7 +421,7 @@ fn lookup(layout: Layout, name: &str) -> Result<DesktopSession> {
         layout.config()?.join("desktop-session.json").try_exists()?,
         "Desktop sharing is off or expired"
     );
-    overlay(layout, |sessions| {
+    edit_overlay(&layout.config()?, layout, Some(name), |sessions| {
         sessions
             .get(name)
             .cloned()
@@ -333,6 +471,10 @@ impl Connection {
                 && owner.session == lookup(*layout, name)?,
             "Desktop session changed"
         );
+        Self::issue(owner)
+    }
+
+    fn issue(owner: Owner) -> Result<Self> {
         let token =
             channel::exchange(&owner, channel::ISSUE).context("Desktop capability refused")?;
         Ok(Self {
@@ -354,7 +496,7 @@ mod tests {
         let dir = root.path().join("config");
         private::directory(&dir)?;
         let file = dir.join("desktop-session.json");
-        let read = || edit_overlay(&dir, Layout::Native, |_| Ok(()));
+        let read = || edit_overlay(&dir, Layout::Native, None, |_| Ok(()));
         for input in [
             r#"{"version":2,"sessions":{}}"#,
             r#"{"version":1,"sessions":{},"include":[]}"#,
@@ -407,7 +549,9 @@ mod tests {
                 &file,
                 &serde_json::to_vec(&json!({"version":1,"sessions":{"desk":entry}}))?,
             )?;
-            let result = edit_overlay(&dir, Layout::Native, |sessions| Ok(sessions.is_empty()));
+            let result = edit_overlay(&dir, Layout::Native, None, |sessions| {
+                Ok(sessions.is_empty())
+            });
             if origin == "http://127.0.0.1:123" {
                 assert!(result?);
                 assert_eq!(
@@ -489,7 +633,7 @@ mod tests {
             Advertisement::serve(dir.path(), format!("http://{}", listener.local_addr()?))?;
         let busy = sparkles::catalog::lock_data_dir(dir.path()).err().unwrap();
         assert!(matches!(discover(&busy.into()), Some(Running::Server(_))));
-        let mut reused = advert.owner.clone();
+        let mut reused = advert.registration.owner.clone();
         reused.started.push('0');
         assert!(reused.verify(dir.path()).is_err());
         let forged = tempfile::tempdir()?;
@@ -497,9 +641,9 @@ mod tests {
             dir.path().join("catalog.lock"),
             forged.path().join("catalog.lock"),
         )?;
-        assert!(advert.owner.verify(forged.path()).is_err());
+        assert!(advert.registration.owner.verify(forged.path()).is_err());
         drop(listener);
-        assert!(advert.owner.verify(dir.path()).is_err());
+        assert!(advert.registration.owner.verify(dir.path()).is_err());
         drop(advert);
         drop(lock);
         Ok(())

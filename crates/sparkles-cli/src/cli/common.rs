@@ -114,7 +114,8 @@ pub(crate) fn rejected_exit(e: anyhow::Error) -> anyhow::Error {
     let e = if let Some(owner) = sparkles_runtime::config::session::discover(&e) {
         use sparkles_runtime::config::session::Running;
         let target = match owner {
-            Running::Server(base) | Running::Desktop(base) => base,
+            Running::Server(base) => base,
+            Running::Desktop(owner) => owner.target(),
         };
         e.context(format!(
             "Connect to running local server with --server {target}"

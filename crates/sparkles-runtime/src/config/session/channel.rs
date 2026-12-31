@@ -170,7 +170,7 @@ struct Access {
 }
 
 fn allowed(method: &str, path: &str) -> bool {
-    if method == "GET" && path == "/api/v1/openapi.json" {
+    if method == "GET" && matches!(path, "/api/v1/openapi.json" | "/api/v1/datasets") {
         return true;
     }
     if method == "POST"
@@ -277,7 +277,8 @@ async fn accept(socket: &mut tokio::net::TcpStream, access: Access, path: PathBu
         "local client proof failed"
     );
     ensure!(
-        access.active.load(std::sync::atomic::Ordering::Acquire),
+        access.active.load(std::sync::atomic::Ordering::Acquire)
+            && now()? < access.owner.session.expires_at,
         "sharing withdrawn"
     );
     ensure!(

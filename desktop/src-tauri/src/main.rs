@@ -63,19 +63,18 @@ fn imports(window: &WebviewWindow, paths: Vec<PathBuf>) {
     let app = window.app_handle();
     let (session, dataset) = {
         let mut work = workspaces(app);
-        let Some(view) = work.views.get_mut(window.label()) else {
-            return;
-        };
-        if view
-            .request
-            .as_ref()
-            .is_some_and(|r| matches!(r.selected.target, Target::Remote(_)))
+        if work
+            .session(window.label())
+            .is_some_and(|session| session.remote)
         {
             return report(
                 app,
                 Err(anyhow::anyhow!("Native imports require a local workspace")),
             );
         }
+        let Some(view) = work.views.get_mut(window.label()) else {
+            return;
+        };
         let Some(dataset) = view.dataset.clone() else {
             view.pending.extend(paths);
             return;
@@ -262,23 +261,41 @@ fn open_request(app: &AppHandle, request: Launch) -> Result<()> {
     }
     let title = choice.display();
     let mut work = workspaces(app);
-    let (label, session, grant) =
-        match work.open_target(choice.target.clone(), assets(app), bridge(app.clone())) {
-            Ok(opened) => opened,
-            Err(error) => {
-                drop(work);
-                use sparkles_runtime::config::session::{Running, discover};
-                if matches!(choice.target, Target::Catalog(_))
-                    && let Some(Running::Server(base)) = discover(&error)
-                    && app
-                        .dialog()
-                        .message(format!(
-                            "{title} is busy. Connect to {base} with its normal login?"
-                        ))
-                        .title("Connect to running local server")
-                        .buttons(MessageDialogButtons::OkCancel)
-                        .blocking_show()
-                {
+    let (label, session, grant) = match work.open_target(
+        choice.target.clone(),
+        assets(app),
+        bridge(app.clone()),
+    ) {
+        Ok(opened) => opened,
+        Err(error) => {
+            drop(work);
+            use sparkles_runtime::config::session::{Running, discover};
+            let Some(owner) = matches!(choice.target, Target::Catalog(_))
+                .then(|| discover(&error))
+                .flatten()
+            else {
+                return Err(error.context(format!("Could not open {title}")));
+            };
+            let message = match &owner {
+                Running::Server(base) => {
+                    format!("{title} is busy. Connect to {base} with its normal login?")
+                }
+                Running::Desktop(shared) => format!(
+                    "{title} is busy. Connect to {} for data access only?",
+                    shared.target()
+                ),
+            };
+            if !app
+                .dialog()
+                .message(message)
+                .title("Connect to running local server")
+                .buttons(MessageDialogButtons::OkCancel)
+                .blocking_show()
+            {
+                return Err(error.context(format!("Could not open {title}")));
+            }
+            match owner {
+                Running::Server(base) => {
                     anyhow::ensure!(
                         matches!(discover(&error),Some(Running::Server(current)) if current==base),
                         "Local server changed"
@@ -288,9 +305,19 @@ fn open_request(app: &AppHandle, request: Launch) -> Result<()> {
                     attached.selected.alternative = None;
                     return open_request(app, attached);
                 }
-                return Err(error.context(format!("Could not open {title}")));
+                Running::Desktop(shared) => {
+                    // Only the view notification is local. This shell has
+                    // no save, exposure, switch or recovery handlers.
+                    let handle = app.clone();
+                    let view = with_view(Router::new(), move |view, update| {
+                        update_view(handle, view, update)
+                    });
+                    work = workspaces(app);
+                    work.open_shared(shared, assets(app), view)?
+                }
             }
-        };
+        }
+    };
     let url = Url::parse(&format!("{}/ui/", session.origin))?;
     let dataset = serde_json::to_string(&choice.dataset)?;
     work.views.get_mut(&label).unwrap().request = Some(request);

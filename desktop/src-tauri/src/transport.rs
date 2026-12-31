@@ -92,6 +92,121 @@ pub fn router(base: String) -> anyhow::Result<Router> {
     }))
 }
 
+// A shared catalog never enters the saved-login relay, including on renewal.
+// The WebView has only its own shell token. Every upstream connection uses
+// the Desktop proof, even if a different process reuses the port.
+#[derive(Clone)]
+struct Shared {
+    owner: sparkles_runtime::config::session::DesktopOwner,
+    base: String,
+    http: reqwest::Client,
+    capability: Arc<tokio::sync::Mutex<(std::time::Instant, String)>>,
+}
+
+pub fn shared(owner: sparkles_runtime::config::session::DesktopOwner) -> anyhow::Result<Router> {
+    let issued = std::time::Instant::now();
+    let connection = owner.connect()?;
+    Ok(Router::new().fallback(shared_request).with_state(Shared {
+        owner,
+        http: connection.http().build()?,
+        base: connection.base,
+        capability: Arc::new(tokio::sync::Mutex::new((issued, connection.token))),
+    }))
+}
+
+impl Shared {
+    async fn token(&self) -> anyhow::Result<String> {
+        let mut current = self.capability.lock().await;
+        // Renew before the two-minute lifetime. Never retry a dispatched write.
+        if current.0.elapsed() >= std::time::Duration::from_secs(90) {
+            let owner = self.owner.clone();
+            let issued = std::time::Instant::now();
+            let next = tokio::task::spawn_blocking(move || owner.connect()).await??;
+            *current = (issued, next.token);
+        }
+        Ok(current.1.clone())
+    }
+
+    async fn forward(&self, req: Request) -> anyhow::Result<Response> {
+        let uri = req.uri();
+        if uri.authority().is_some()
+            || uri.scheme().is_some()
+            || req.headers().contains_key(header::UPGRADE)
+            || !allowed(req.method(), uri.path())
+        {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
+        let token = self.token().await?;
+        // The shell needs its effective grants at startup. Never forward
+        // identity requests to the embedded server's local administrator.
+        if req.method() == Method::GET {
+            match uri.path() {
+                "/api/v1/auth/config" => {
+                    return Ok(axum::Json(serde_json::json!({"enabled":true})).into_response());
+                }
+                "/api/v1/auth/me" => {
+                    let list = self
+                        .http
+                        .get(format!("{}/api/v1/datasets", self.base))
+                        .bearer_auth(token)
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .bytes()
+                        .await?;
+                    let list: serde_json::Value = serde_json::from_slice(&list)?;
+                    let mut grants = serde_json::Map::new();
+                    for dataset in list["datasets"]
+                        .as_array()
+                        .ok_or_else(|| anyhow::anyhow!("missing datasets"))?
+                    {
+                        if let Some(name) = dataset["name"].as_str() {
+                            grants.insert(name.into(), "write".into());
+                        }
+                    }
+                    return Ok(axum::Json(serde_json::json!({
+                        "authEnabled":true, "principal":{"kind":"token","name":"Shared workspace"},
+                        "method":"bearer", "server":[], "datasets":grants,
+                        "canMintTokens":false, "logout":false
+                    }))
+                    .into_response());
+                }
+                _ => (),
+            }
+        }
+        // The workbench uses the short Fuseki spellings for these two
+        // operations. Keep the owner's data-only allowlist authoritative.
+        let mut url = format!("{}{}", self.base, uri.path_and_query().unwrap());
+        if req.method() == Method::POST
+            && let Some((dataset, operation @ ("sparql" | "update"))) =
+                uri.path()[1..].split_once('/')
+            && sparkles_runtime::state::valid_name(dataset)
+        {
+            url = format!("{}/api/v1/datasets/{dataset}/{operation}", self.base);
+            if let Some(query) = uri.query() {
+                url.push('?');
+                url.push_str(query);
+            }
+        }
+        send(
+            &self.http,
+            req,
+            url,
+            Some(token),
+            false,
+            Arc::new(CancellationToken::new()),
+        )
+        .await
+    }
+}
+
+async fn shared_request(State(shared): State<Shared>, req: Request) -> Response {
+    shared
+        .forward(req)
+        .await
+        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+}
+
 fn allowed(method: &Method, path: &str) -> bool {
     if !path.starts_with('/')
         || path.contains(['%', '\\', ';'])

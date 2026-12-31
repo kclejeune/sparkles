@@ -67,6 +67,7 @@ impl Window {
 pub struct Session {
     pub origin: String,
     pub token: String,
+    pub remote: bool,
     windows: Windows,
     stopped: watch::Receiver<()>,
 }
@@ -82,6 +83,7 @@ impl Session {
         Ok(Self {
             origin: format!("http://{}", listener.local_addr()?),
             token: secret()?,
+            remote: false,
             windows: Windows::default(),
             stopped,
         })
@@ -219,10 +221,6 @@ impl Server {
     }
 
     pub fn start(target: Target, assets: Router, bridge: Router) -> Result<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        listener.set_nonblocking(true)?;
-        let (stop, mut stopped) = watch::channel(());
-        let session = Session::new(&listener, stopped.clone())?;
         let mut temporary = None;
         let (state, backend) = match target {
             Target::Remote(base) => (None, crate::transport::router(base)?),
@@ -251,6 +249,29 @@ impl Server {
                 (Some(state), backend)
             }
         };
+        Self::serve(assets, bridge, state, backend, temporary)
+    }
+
+    pub fn shared(
+        owner: sparkles_runtime::config::session::DesktopOwner,
+        assets: Router,
+        view: Router,
+    ) -> Result<Self> {
+        Self::serve(assets, view, None, crate::transport::shared(owner)?, None)
+    }
+
+    fn serve(
+        assets: Router,
+        bridge: Router,
+        state: Option<Arc<AppState>>,
+        backend: Router,
+        temporary: Option<tempfile::TempDir>,
+    ) -> Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let (stop, mut stopped) = watch::channel(());
+        let mut session = Session::new(&listener, stopped.clone())?;
+        session.remote = state.is_none();
         let api = bridge
             .fallback_service(backend)
             .layer(middleware::from_fn_with_state(
@@ -350,6 +371,7 @@ impl Server {
             .state
             .upgrade()
             .context("Remote views cannot share a catalog")?;
+        self.sharing.take_if(|sharing| sharing.expired());
         ensure!(
             self.sharing.is_none(),
             "CLI sharing is already on. Revoke it before sharing again."

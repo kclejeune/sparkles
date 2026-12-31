@@ -28,4 +28,4 @@ mod identity;
 #[cfg(feature = "auth")]
 mod owner;
 #[cfg(feature = "auth")]
-pub use owner::{Advertisement, Connection, Running, discover, select};
+pub use owner::{Advertisement, Connection, DesktopOwner, Running, discover, select};

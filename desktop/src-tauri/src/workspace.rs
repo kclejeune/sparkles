@@ -142,6 +142,23 @@ impl Workspaces {
             };
             self.servers.insert(path.clone(), server);
         }
+        self.add_window(path)
+    }
+
+    pub fn open_shared(
+        &mut self,
+        owner: sparkles_runtime::config::session::DesktopOwner,
+        assets: Router,
+        view: Router,
+    ) -> Result<(String, Session, Grant)> {
+        ensure!(self.shutdown.is_none(), "Sparkles is shutting down");
+        let path = PathBuf::from(format!("private-{}", self.next));
+        let server = Server::shared(owner, assets, view)?;
+        self.servers.insert(path.clone(), server);
+        self.add_window(path)
+    }
+
+    fn add_window(&mut self, path: PathBuf) -> Result<(String, Session, Grant)> {
         let session = self.servers[&path].session.clone();
         self.next += 1;
         let label = format!("workbench-{}", self.next);
@@ -415,6 +432,113 @@ mod tests {
         assert_ne!(next, initial);
         work.close(&second);
         assert!(Connection::open(&next).is_err());
+        work.begin_shutdown().wait(|| panic!("shutdown timed out"))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn other_desktop_attaches_only_with_consent() -> Result<()> {
+        use sparkles_runtime::config::{
+            layout::Layout,
+            session::{Running, discover},
+        };
+        use std::process::Command;
+        let run = |role: &str, home: &Path| -> Result<()> {
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "workspace::tests::other_desktop_attaches_only_with_consent",
+                    "--nocapture",
+                ])
+                .current_dir(home)
+                .env("SPARKLES_ATTACHMENT_TEST", role)
+                .env("XDG_CONFIG_HOME", home.join("config"))
+                .env("XDG_DATA_HOME", home.join("data"))
+                .env("SPARKLES_TOKEN", "ambient-sentinel")
+                .env_remove("SPARKLES_CONFIG")
+                .output()?;
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            Ok(())
+        };
+        let Ok(role) = std::env::var("SPARKLES_ATTACHMENT_TEST") else {
+            return run("owner", tempfile::tempdir()?.path());
+        };
+        let paths = Layout::Native.desktop()?;
+        let home = std::env::current_dir()?;
+        if role == "owner" {
+            fs::create_dir_all(&paths.workspace)?;
+            let mut server = Server::open(paths.workspace, Router::new(), Router::new())?;
+            run("private", &home)?;
+            server.exposure(true, "desktop", Layout::Native)?;
+            run("shared", &home)?;
+            server.exposure(false, "desktop", Layout::Native)?;
+            run("revoked", &home)?;
+            server.stop();
+            return server.join();
+        }
+        let mut work = Workspaces::new(paths.history)?;
+        let busy = work
+            .open(&paths.workspace, Router::new(), Router::new())
+            .err()
+            .context("second writer opened")?;
+        if role != "shared" {
+            assert!(discover(&busy).is_none());
+            return Ok(());
+        }
+        let Some(Running::Desktop(owner)) = discover(&busy) else {
+            anyhow::bail!("shared Desktop was not discovered: {busy:#}");
+        };
+        let (label, session, grant) = work.open_shared(owner, Router::new(), Router::new())?;
+        assert!(session.remote);
+        assert!(!work.path(&label).unwrap().is_absolute());
+        let http = reqwest::blocking::Client::builder().no_proxy().build()?;
+        let request = |method, path: &str| {
+            http.request(method, format!("{}{path}", session.origin))
+                .bearer_auth(&session.token)
+                .header("origin", &session.origin)
+                .header("x-sparkles-window", &label)
+                .header("x-sparkles-capability", &grant.capability)
+                .header("x-sparkles-generation", grant.generation)
+        };
+        use axum::http::Method;
+        let me = request(Method::GET, "/api/v1/auth/me")
+            .send()?
+            .error_for_status()?;
+        let who: serde_json::Value = serde_json::from_slice(&me.bytes()?)?;
+        assert_eq!(who["datasets"]["main"], "write");
+        assert_eq!(who["server"], serde_json::json!([]));
+        let answer = request(Method::POST, "/main/sparql")
+            .header("content-type", "application/sparql-query")
+            .header("accept", "application/sparql-results+json")
+            .body("ASK {}")
+            .send()?
+            .error_for_status()?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&answer.bytes()?)?["boolean"],
+            true
+        );
+        for path in [
+            crate::server::SAVE,
+            crate::server::EXPOSURE,
+            "/_desktop/v1/reset/commit",
+            "/_desktop/v1/wipe",
+            "/api/v1/server/settings",
+            "/api/v1/datasets/main/settings",
+        ] {
+            let status = request(Method::POST, path).send()?.status();
+            assert!(
+                matches!(status.as_u16(), 403 | 404),
+                "{path} returned {status}"
+            );
+        }
+        assert!(
+            work.open(&paths.workspace, Router::new(), Router::new())
+                .is_err()
+        );
         work.begin_shutdown().wait(|| panic!("shutdown timed out"))
     }
 
