@@ -3,9 +3,10 @@
 > **Status:** specified (post-`v0.1.0` / `v0.2.0`, Wave G)
 >
 > **Phases:** None shipped. Four phases deliver the versioned schema, directory
-> provisioning, ACL-scoped execution, live subscription coalescing, observability
-> panels, GeoSPARQL maps, GraphRAG and HNSW cluster views, provenance inspection and
-> kiosk/export polish under
+> provisioning, ACL-scoped execution, CodeMirror F13 view authoring and result
+> explorer, query-to-view-to-dashboard promotion, live subscription coalescing,
+> observability panels, GeoSPARQL maps, GraphRAG and HNSW cluster views, provenance
+> inspection and kiosk/export polish under
 > [Item 1831](../../ROADMAP-DETAILS.md#graph-interaction-ui).
 >
 > This is the design as written before implementation. The [Outcome](#10-outcome)
@@ -27,15 +28,21 @@ ingestion ([C37](../C37-otel-threat-correlation-graph/README.md)) adds high-rate
 operational and security telemetry to the same store.
 
 Today those views live on separate pages: Query, Explore, History, Validation, Similar
-and Workbench. Operators and analysts cannot compose them into one live screen, scrub a
-shared time window across metrics and graph panels, overlay deployment or incident
+and Workbench. In addition, the dataset activity panel (`ViewsPanel.svelte`) exposes
+incremental views only through a plain text area, raw JSON status text and a main-only
+preview, without eligibility diagnostics, structured result exploration or direct
+promotion into dashboard panels. Operators and analysts cannot compose these signals
+into one live screen, author and inspect incremental views beside their queries, scrub
+a shared time window across metrics and graph panels, overlay deployment or incident
 annotations, or provision version-controlled operational boards alongside ad-hoc user
 dashboards. Exporting RDF into external BI or time-series databases breaks single-store
 provenance, drops graph and triple access controls ([C12](../C12-graph-access-control.md),
 [C12b](../C12b-triple-access-control.md)) and duplicates storage.
 
-This specification adds **user-defined live dashboards** to the Sparkles workbench and
-server runtime. Dashboards unify three capabilities in one declarative model:
+This specification adds **user-defined live dashboards**, an upgraded **incremental
+view authoring and result explorer workspace**, and a **one-click promotion loop**
+between Query, Views and Dashboards to the Sparkles workbench and server runtime.
+Dashboards unify three capabilities in one declarative model:
 interactive BI charts and cross-filtering in the style of Metabase and Apache Superset,
 operational observability panels, time-range controls, thresholds, annotations,
 repeating rows and directory provisioning in the style of Grafana, and graph-native
@@ -89,6 +96,10 @@ modifying C37 Phase 4's route or acceptance gates.
    single-binary embedded servers and multi-backend or Kubernetes deployments
    ([U14](../U14-unified-connections/README.md)), including shareable deep links and
    read-only kiosk displays.
+8. Provide a CodeMirror-backed F13 incremental view authoring workspace with dry-run
+   eligibility diagnostics, an interactive view result and witness explorer, and a
+   one-click promotion loop linking `/query`, Views and `/dashboards` under strict
+   caller permissions.
 
 ### Non-goals
 
@@ -112,8 +123,8 @@ modifying C37 Phase 4's route or acceptance gates.
 The workbench gains a **Dashboards** top-level route (`/dashboards` and
 `/dashboards/{id}`), scoped to the active instance and optionally filtered by folder,
 tag or dataset. Authorized users create dashboards from a blank canvas, duplicate a
-provisioned template or add the current query directly from the Query page with **Add
-to dashboard**.
+provisioned template, pin an incremental view from the Views explorer or add the
+current query directly from the Query page with **Add to dashboard**.
 
 Dashboards use a 24-column responsive CSS grid on desktop viewports, collapsing to 12
 columns on medium screens and a single vertical stack on 390 px mobile viewports. In
@@ -123,6 +134,141 @@ Clicking **Edit** on a panel opens a split panel editor drawer containing the li
 rendered preview above tabbed controls for Queries, Visualization, Thresholds,
 Overrides, Transforms, Links and Limits. Changes stay in local browser draft state
 until **Save** writes a new version with an optional commit-style change message.
+
+### Incremental view authoring workspace
+
+U15 replaces the plain text area, raw JSON detail view and main-only preview in
+`ui/src/lib/components/ViewsPanel.svelte` with a full incremental view authoring
+workspace inside Dataset Activity (`/datasets/{name}`) and reachable directly from
+`/query` and `/dashboards`. The workspace calls Sparkles' canonical
+`/api/v1/datasets/{ds}/views` routes in place of the legacy `/$/views/{ds}` alias.
+
+Authoring reuses the workbench's existing CodeMirror 6 SPARQL editor
+(`ui/src/lib/components/SparqlEditor.svelte`) with dataset prefix and schema
+completion, inline lint diagnostics (`lintAny` and `POST /api/v1/tools/lint`), SPARQL
+formatting (`formatAny`) and operator plan-range highlights (`planMarks`).
+
+While an author edits a view query, the workspace runs debounced dry-run checks against
+`POST /api/v1/datasets/{ds}/view-explain`, which wraps `ViewsRuntime::explain` under
+the caller's own `GraphAccess` without creating or mutating view state. The diagnostics
+pane shows whether the query qualifies for full F13 incremental maintenance, highlights
+any recompute operators and `evaluationReason` fallbacks (such as materialized
+inferences, RDFS on read or correlated subqueries), and surfaces not-incremental
+diagnostics naming disallowed features (non-deterministic functions NOW, RAND, UUID,
+STRUUID and BNODE, remote SERVICE calls, search property functions or per-query
+extensions).
+
+The authoring form exposes F13's `ViewDef` controls together with state-budget
+guidance:
+
+* Mode and output graph controls select between table views (SELECT or CONSTRUCT) and
+  graph views (CONSTRUCT), letting authors configure `outputGraph` (defaulting to
+  `urn:x-sparkles:view:{name}` and validated as an absolute IRI without wildcards
+  outside built-in managed or inferred graphs). On datasets with read restrictions, the
+  form displays F13's `declassify` opt-in requirement and explains the
+  declassify-required refusal when omitted.
+* Dataset and branch targeting matches F13's stored view model, where each definition
+  lives in dataset settings on the main branch and maintains per-branch state for every
+  branch matched by `branches` (defaulting to main, supporting explicit branch names or
+  globs such as `release/*`). The selector lists only datasets and branches visible to
+  the caller, and hidden datasets or unauthorized non-main branches return HTTP 404
+  without leaking existence.
+* Maintenance, provenance and memory controls configure `maintenance` (asynchronous or
+  commit-time, restricting graph views to asynchronous maintenance per F13),
+  `onFailure` (suspend or commit-time reject), `provenance` (none, count, why or
+  lineage), keepCommits and `memoryBytes` (default 256 MiB). Budget feedback reports
+  operator state shapes and, for unrestricted dataset administrators, dataset view-pool
+  headroom. Restricted callers receive only non-disclosing budget limits without
+  dataset-wide sizes or hidden graph statistics.
+
+View management enforces F13's exact HTTP authorization rules in
+`crates/sparkles-http/src/views.rs`. Listing and reading view definitions require
+dataset read access on the Info endpoint, with `rows`, `stateBytes` and detailed
+suspension reasons redacted server-side for views the caller may not read. Creating,
+updating, rebuilding and deleting views require dataset admin access on every branch
+selected by `branches` (and dataset-wide branch admin for wildcard selectors,
+drop-graph deletion and `/view-graphs/declassify`), and mutations are refused on
+read-only servers, locked configurations and read replicas. The UI enables authoring,
+rebuild and deletion controls only when `canEdit` holds (dataset admin on a writable
+server), keeps the workspace read-only for other viewers and relies on server-side HTTP
+403 and 404 enforcement.
+
+### Interactive view result explorer
+
+Selecting a view opens a structured inspector and live result explorer in place of the
+raw JSON status dump previously rendered by `ViewsPanel.svelte`.
+
+The overview header displays the view's F13 lifecycle state (current when ready at
+head, building or behind with exact commit lag while catching up, suspended with its
+reason code, or failed with its caller-safe error message), evaluation mode and
+fallback reason, row or triple count, commit lag against the inspected branch head,
+state memory (`stateBytes` against `memoryBytes`), active branch selector for
+multi-branch views and `outputGraph` (with undeclassified mark indicators for dataset
+admins). For viewers without read permission on a view, the header honors server
+redaction and omits `rows`, state byte counts and detailed suspension text.
+
+Result browsing adapts to the view's mode while executing strictly under the viewer's
+own C09, C12, C12b and named-view grants:
+
+* Table (SELECT) views render a paginated, sortable and filterable table backed by
+  `SERVICE view:read` with typed `initial_bindings` and algebra `VALUES` filters,
+  optional stale-read mode with commit badges when a view is behind, and clickable
+  CURIE and IRI links.
+* Graph (CONSTRUCT) views render both a paginated, sortable and filterable triple table
+  over the view's `outputGraph` and an interactive subgraph canvas reusing Sparkles'
+  [U06](../U06-large-graph-rendering.md) WebGL sigma.js and Cytoscape renderers with
+  clickable IRI links, honoring C12 graph grants and F13 undeclassified graph-view
+  restrictions.
+* Live-diff highlighting attaches the explorer to `/api/v1/datasets/{ds}/live/ws` (or
+  the `POST /api/v1/datasets/{ds}/live` SSE fallback) for the selected view and branch,
+  highlighting added rows or triples and fading removed entries with a pause toggle and
+  reduced-motion fallback. Export controls download the bounded view result as CSV or
+  JSON for table views and as Turtle, JSON or CSV for graph views.
+* Witness inspection integrates directly into the explorer for views retaining why or
+  lineage provenance. Selecting a table row queries retained witnesses through
+  `SERVICE view:read` with witness and support-quad bindings, and selecting a derived
+  ground triple in a CONSTRUCT view queries support through `SERVICE view:why`.
+  Consistent with the Provenance inspector drawer, witness inspection requires separate
+  read permission on the underlying input triples and graphs and is never implied by a
+  `view:{name}` grant or a declassified `outputGraph`. Restricted viewers without
+  input-triple access receive a scoped HTTP 403 refusal without disclosing hidden
+  triples, graph IRIs or witness counts.
+
+### One-click promotion loop across Query, Views and Dashboards
+
+U15 links `/query`, the Views workspace and `/dashboards` in a two-way promotion flow
+that keeps every mutation under the caller's own permissions.
+
+From `/query` or the Queries tab of a dashboard panel editor, callers holding dataset
+admin rights on the active dataset and branch on a writable server can trigger
+**Promote to incremental view** (disabled with an explanation for non-admin or
+read-only callers). The promotion flow runs `POST /api/v1/datasets/{ds}/view-explain`
+first to display F13 eligibility, recompute fallbacks or not-incremental errors. When a
+panel query references dashboard parameters such as time bounds or filter variables,
+the dialog warns that F13 view definitions are parameter-free and offers to project the
+filtered columns into the materialized view while retaining typed VALUES and FILTER
+clauses in the panel's `SERVICE view:read` query.
+
+After collecting the view name (preventing silent overwrites of an existing view),
+mode, optional `outputGraph` and declassify flag for CONSTRUCT views, target branches,
+provenance and memory budget, the UI calls `PUT /api/v1/datasets/{ds}/views/{name}`
+under the caller's credentials. When started from a dashboard panel editor, the caller
+can optionally rebind the panel target to that new view (view target kind with live
+streaming mode) so the panel switches immediately to F13 live streaming. Promotion
+never modifies server authorization policy or creates `view:{name}` grants
+automatically.
+
+From the Views explorer, any readable view exposes **Pin to dashboard** whenever the
+caller can write to at least one dashboard (a caller-owned private dashboard, a shared
+dataset dashboard with dataset write or admin access, or a shared server dashboard with
+`dashboard:write` or `server-admin`). The quick picker lists writable dashboards plus a
+New dashboard action, pre-populates a live view-bound panel on the view's active branch
+and infers a default visualization from the view's query kind and projected columns. A
+scalar numeric result selects stat, a timestamp column paired with numeric measures
+selects timeseries, GeoSPARQL WKT or coordinate columns select map, a CONSTRUCT or
+graph view selects graph (with table fallback), and general multi-column SELECT views
+select table. The destination dashboard opens in edit draft state and saves with
+`If-Match` optimistic concurrency.
 
 ### Declarative provisioning and GitOps
 
@@ -950,15 +1096,24 @@ to delegate authoring of shared server-scoped dashboards without granting full
 | `GET/PUT/DELETE` | `/api/v1/datasets/{ds}/dashboards[/{id}]` | Dataset `read` (list/get/private) / `write` or `admin` (shared) | Dataset-scoped dashboard CRUD, `/versions` history and `/alerts` status, enforcing the same `server-admin` `notificationRoute` redaction and mutation rules. |
 | `GET` | `/api/v1/dashboards/live/ws` | Authenticated reader | Cross-dataset multiplexed live WebSocket with ACL-safe subscription coalescing and per-subscription error frames. |
 | `POST` | `/api/v1/dashboards/live/sse` | Authenticated reader | Cross-dataset SSE fallback accepting typed JSON subscription frames (`POST /api/v1/datasets/{ds}/live` for single-dataset fallback). |
+| `POST` | `/api/v1/datasets/{ds}/view-explain` | Dataset `read` (`query` endpoint) | Dry-run F13 view plan check returning incremental eligibility, operator modes, recompute reasons, disallowed-feature diagnostics and non-leaking state budget metadata. |
+
+View authoring, inspection, rebuild, deletion and graph declassification continue to
+use F13's canonical `/api/v1/datasets/{ds}/views`, `/api/v1/datasets/{ds}/views/{name}`,
+`/api/v1/datasets/{ds}/views/{name}/rebuild` and
+`/api/v1/datasets/{ds}/view-graphs/declassify` routes under F13's branch-level dataset
+`admin` rules. Using the sibling `view-explain` path avoids colliding with any existing
+view named `explain`.
 
 The CLI adds a `sparkles dashboard` subcommand family covering listing, fetching,
-offline schema validation, importing, exporting and deleting dashboards. Offline
-validation runs without starting a server so GitOps pipelines catch invalid files
-before merge.
+offline schema validation, importing, exporting and deleting dashboards, and connects
+remote view-explain CLI invocations to `POST /api/v1/datasets/{ds}/view-explain`.
+Offline validation runs without starting a server so GitOps pipelines catch invalid
+files before merge.
 
 ## 7. Example dashboard use-cases
 
-The six reference dashboards below combine BI charts, operational observability
+The seven reference dashboards below combine BI charts, operational observability
 controls and semantic graph panels. Each can be authored interactively in the UI or
 provisioned as a version 1 YAML bundle.
 
@@ -1066,6 +1221,35 @@ Filtering by agent principal or claim polarity updates every chart and the live 
 stream. Clicking a conflicted claim opens the Provenance drawer displaying supporting
 and contradicting `ev:EvidenceLink` records alongside review decisions.
 
+### 7.7 Audit trail and access compliance explorer
+
+This built-in compliance template tracks authentication, authorization, data access and
+agent activity across the server. Access to the template and its backing audit queries
+is scoped strictly to `server-admin` callers or the designated audit-reader permission
+introduced by [C34](../C34-audit-and-erasure/SPEC.md), refusing unauthorized viewers
+without disclosing event counts or principal activity.
+
+Sparkles distinguishes what is observable today from what depends on
+[C34](../C34-audit-and-erasure/SPEC.md) ([Roadmap item 466](../../ROADMAP-DETAILS.md#workstreams)).
+Current servers emit structured JSON and OpenTelemetry `sparkles::audit` log records
+for administrative, authentication and view events, alongside F06 commit history and
+W3C PROV-O agent activity records in dataset graphs. The built-in template is gated on
+C34 delivering its durable, queryable, tamper-evident hash-chained audit stream
+recording queries, writes, ACL denials, token events and MCP or agent tool calls with
+principal, query hash, argument digest, touched graphs and outcome.
+
+Its layout pairs U15's global time-range picker with a live event and log stream panel
+tailing authentication, dataset mutation, ACL denial, token and agent activity events,
+a write and denial rate time-series panel with warning and critical anomaly thresholds,
+a hash-chain verification status KPI stat card reporting chain continuity and latest
+verified sequence, and an actor-to-resource access subgraph panel connecting
+principals, datasets, graphs and outcomes.
+
+Clicking a principal node, dataset edge or outcome pill in the access subgraph or log
+tail cross-filters the live event stream, write and denial rate series and verification
+cards by principal, dataset or outcome. Scrubbing the global time picker aligns
+anomaly spikes, access graphs and audit stream entries to the same interval.
+
 ## 8. Phased delivery and acceptance
 
 Delivery targets post-`v0.1.0` / `v0.2.0` under Wave G
@@ -1081,9 +1265,9 @@ Module paths below are relative to each named crate's `src` directory or `ui/src
 |---|---|---|
 | Schema, storage and provisioning | `sparkles-runtime`: `dashboards/schema.rs`, `store.rs`, `provision.rs`, `coalesce.rs` | Version 1 closed schema, `dashboards.json` versioned storage, directory watcher, ACL-fingerprinted subscription hub |
 | Backup and clone registry | `sparkles-backup`: `layout.rs` (`ROOT_FILES`, whole-server layout) | Closed backup allowlist registration for dataset and catalog `dashboards.json` files |
-| HTTP and WebSocket routes | `sparkles-http`: `dashboards.rs`, `live.rs`, `live/ws.rs` | CRUD, visibility, `If-Match` ETags, parameterized `VALUES` injection, viewer-authorized alerts, multiplexed WS and typed SSE fallback |
-| OpenAPI and CLI | `sparkles-openapi`: `paths/dashboards.rs`; `sparkles-cli`: `cli/commands/dashboard.rs` | OpenAPI 3.1 parity, offline validation, import/export and dashboard management commands |
-| Web UI and Desktop | `ui/src`: `routes/dashboards/`, `lib/components/dashboards/` | 24-column grid, panel editor, time picker, charts, maps, graph/community/embedding cards, provenance drawer, kiosk mode |
+| HTTP and WebSocket routes | `sparkles-http`: `dashboards.rs`, `views.rs`, `live.rs`, `live/ws.rs` | Dashboard CRUD, `view-explain` dry-run check, visibility, `If-Match` ETags, `VALUES` injection, viewer alerts, multiplexed WS and typed SSE |
+| OpenAPI and CLI | `sparkles-openapi`: `paths/dashboards.rs`, `paths/admin.rs`; `sparkles-cli`: `cli/commands/dashboard.rs`, `views.rs` | OpenAPI 3.1 parity, offline validation, dashboard import/export and remote view-explain support |
+| Web UI and Desktop | `ui/src`: `routes/dashboards/`, `lib/components/dashboards/`, `ViewsPanel.svelte`, `lib/components/views/` | 24-column grid, panel editor, CodeMirror view authoring, live view explorer, promotion dialogs, charts, maps, semantic cards, provenance drawer |
 
 ### Phase 1. Schema, storage, provisioning, ACL execution and core panels
 
@@ -1092,8 +1276,8 @@ versions, private visibility and owner semantics, versioned `dashboards.json` st
 for dataset and server scopes with `If-Match` ETags, and registration of
 `dashboards.json` in F05's closed `ROOT_FILES` allowlist and C06 clones. It adds the
 dedicated `dashboards/provision.rs` directory loader with strict root containment and
-atomic reload rollback, OpenAPI routes, `dashboard:write` permission support and CLI
-commands.
+atomic reload rollback, OpenAPI routes, `dashboard:write` permission support,
+`POST /api/v1/datasets/{ds}/view-explain` dry-run eligibility checks and CLI commands.
 
 On the query and UI layers, Phase 1 delivers typed `initial_bindings` and algebra
 `VALUES` parameterization, the global time-range picker, F06 historical pin handling,
@@ -1101,10 +1285,18 @@ the 24-column drag-and-resize grid, multi-query panel execution up to 8 targets,
 bounded client-side transforms, thresholds and display overrides, and the stat, gauge,
 bar-gauge, time-series, bar, scatter, histogram, heatmap, table and text panels.
 
+Phase 1 also upgrades `ViewsPanel.svelte` to the CodeMirror `SparqlEditor.svelte`
+authoring workspace with live view-explain eligibility diagnostics, `outputGraph` and
+branch targeting controls, state-budget feedback, the structured view overview header,
+paginated, sortable and filterable SELECT and CONSTRUCT result tables with clickable
+IRI links and CSV, JSON and Turtle export, and the **Promote to incremental view** and
+**Pin to dashboard** dialogs.
+
 Phase 1 depends on [C09](../C09-dataset-access-control.md),
 [C12](../C12-graph-access-control.md), [C12b](../C12b-triple-access-control.md),
 [C16](../C16-stored-queries.md), [C19](../C19-layered-settings.md),
-[F05](../F05-snapshot-repositories/README.md) and
+[F05](../F05-snapshot-repositories/README.md),
+[F13](../F13-incremental-views-and-provenance.md) and
 [U14](../U14-unified-connections/README.md).
 
 Phase 1 passes when the following four acceptance gates succeed:
@@ -1147,15 +1339,20 @@ backoff, polling fallback, HTTP 429 or 507 before upgrade and per-subscription
 WebSocket error frames after upgrade), synchronized crosshairs, click-drag time zoom,
 event annotations, the viewer-authorized alert-state interface, collapsible and
 repeating rows and panels, the live log tailing panel and cross-filtering across
-sibling panels.
+sibling panels. For the incremental view workspace, Phase 2 adds live-diff highlighting
+over F13 WebSocket and SSE streams, the interactive CONSTRUCT subgraph view reusing U06
+renderers, live panel rebinding on **Promote to incremental view** to F13 live view
+targets, and integrated `SERVICE view:read` and `SERVICE view:why` witness inspection
+with strict underlying input-triple authorization.
 
 Phase 2 depends on Phase 1, [F13](../F13-incremental-views-and-provenance.md),
 [C21](../C21-outbound-notifications.md),
 [C29](../C29-bounded-view-preparation/README.md),
+[U06](../U06-large-graph-rendering.md),
 [X08](../X08-disk-spill-and-server-memory.md) and
 [X19](../X19-charged-buffers/README.md).
 
-Phase 2 passes when the following four acceptance gates succeed:
+Phase 2 passes when the following five acceptance gates succeed:
 
 * `A5` checks ACL-safe coalescing, pre-attachment authorization and delivery-state
   isolation. Twenty concurrent viewers with identical C09, C12, named-view, C12b grants
@@ -1193,6 +1390,20 @@ Phase 2 passes when the following four acceptance gates succeed:
   modify or remove the notification route, including supplying null or deleting a panel
   or dashboard carrying one, return HTTP 403, whereas ordinary non-admin edits omitting
   the field preserve existing server-side route bindings.
+* `A14` checks incremental view authoring, result exploration, witness isolation and
+  the one-click promotion loop across Phases 1 and 2. A dataset admin authors SELECT
+  and CONSTRUCT views in the CodeMirror workspace with live
+  `/api/v1/datasets/{ds}/view-explain` diagnostics verifying incremental operator
+  modes, recompute fallback reasons and not-incremental refusals, configures output
+  graphs and target branches, browses paginated, sortable and filterable table and
+  subgraph results with live-diff highlighting and CSV, JSON and Turtle export,
+  promotes queries from `/query` and a dashboard panel editor into live F13 views with
+  panel rebinding, and pins a view to a writable dashboard with inferred visualization
+  defaults. Non-admin and read-only callers receive HTTP 403 on view creation, update,
+  rebuild and deletion while hidden datasets and unauthorized branches return HTTP 404
+  without metadata leaks, and a restricted viewer holding a declassified `view:{name}`
+  grant or readable output graph without underlying input-triple read access receives
+  HTTP 403 when inspecting `SERVICE view:read` or `SERVICE view:why` witnesses.
 
 ### Phase 3. Geospatial maps, state timelines and OTel/C37 observability templates
 
@@ -1228,7 +1439,10 @@ panel with box and lasso `VALUES` cross-filtering, the slide-over Provenance ins
 drawer (F18 justifications, F13 `SERVICE view:read` and `SERVICE view:why` witnesses
 and C25 `ev:Passage` citations), the SHACL, OWL and C31 governance summary panel,
 canonical deep links, television and kiosk display modes, JSON and YAML import and
-export, and Desktop and U14 multi-backend verification.
+export, and Desktop and U14 multi-backend verification. The provisioned Audit Trail and
+Access Compliance Explorer template (section 7.7) activates once
+[C34](../C34-audit-and-erasure/SPEC.md) ([item 466](../../ROADMAP-DETAILS.md#workstreams))
+delivers the queryable tamper-evident audit stream.
 
 Phase 4 depends on Phase 2, [U01](../U01-time-slider.md),
 [U06](../U06-large-graph-rendering.md),
@@ -1237,7 +1451,9 @@ Phase 4 depends on Phase 2, [U01](../U01-time-slider.md),
 [U14](../U14-unified-connections/README.md),
 [C22](../C22-graph-rag-community-summaries.md),
 [C25](../C25-evidence-and-assessments.md),
-[C31](../C31-checks-and-protected-merges/README.md), [F04](../F04-vector-search.md),
+[C31](../C31-checks-and-protected-merges/README.md),
+[C34](../C34-audit-and-erasure/SPEC.md) (for the Audit Trail and Access Compliance
+Explorer template), [F04](../F04-vector-search.md),
 [F14](../F14-graph-algorithms.md),
 [F18](../F18-explanations-and-entailment-diffs.md) and
 [F24](../F24-owl-classification/README.md).
