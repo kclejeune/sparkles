@@ -17,19 +17,22 @@ fn removal_checks_cancellation_while_skipping_nonmatching_quads() {
         graph: GraphMatch::Default,
         ..QuadPattern::any()
     };
+    // The union ignores all 10,000 stored default-graph quads. The delta scan
+    // polls once per key, so check 5,000 falls inside the second batch, after
+    // the first 4,096 keys have been rejected. Batch checks alone cannot reach it.
+    const CANCEL_AT: usize = 5_000;
     let mut checks = 0;
     let result = ds.transaction(|tx| {
         remove_matching(tx, &pattern, || {
             checks += 1;
-            // Pass the initial check and enter the scan before cancelling.
-            if checks == 3 {
+            if checks == CANCEL_AT {
                 return Err(EngineError::Cancelled);
             }
             Ok(())
         })
     });
+    assert_eq!(checks, CANCEL_AT);
     assert!(matches!(result, Err(EngineError::Cancelled)));
-    assert_eq!(checks, 3);
 }
 
 #[cfg(test)]

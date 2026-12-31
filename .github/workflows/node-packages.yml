@@ -215,6 +215,8 @@ jobs:
         if: ${{ always() }}
         run: df -h "$GITHUB_WORKSPACE"
       - run: pnpm --dir js build
+      - name: Test the native addon's Rust library
+        run: mbx test --locked --manifest-path crates/sparkles-node/Cargo.toml --target-dir target --lib
       - name: Collect the mbx store to its size limit
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |

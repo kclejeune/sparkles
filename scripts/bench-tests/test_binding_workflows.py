@@ -210,6 +210,14 @@ class BindingWorkflows(unittest.TestCase):
         self.assertIn("name: central-deployment-${{ github.run_attempt }}", receipt)
         self.assertIn("path: deployment.txt", receipt)
 
+    def test_node_engine_and_native_ci_run_rust_unit_tests(self):
+        tasks = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]
+        self.assertIn("node:test:engine", tasks["node:test"]["depends"])
+        native = NODE.split("\n  native:\n")[1].split("\n  client-server:\n")[0]
+        command = "mbx test --locked --manifest-path crates/sparkles-node/Cargo.toml --target-dir target --lib"
+        self.assertIn(command, tasks["node:test:engine"]["run"])
+        self.assertIn(command, native)
+
     def test_node_cache_is_exact_and_only_main_saves_a_tested_server(self):
         job = NODE.split("\n  client-server:\n")[1].split("\n  musl:\n")[0]
         self.assertNotIn("server-debug", job)

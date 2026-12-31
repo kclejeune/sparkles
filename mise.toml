@@ -1126,7 +1126,7 @@ mbx sparkles-task -- bash -ec 'mbx build --locked -p sparkles-server --bin spark
 '''
 
 [tasks."node:test:engine"]
-description = "Test the engine against a freshly staged native addon"
+description = "Run the Rust addon tests and test the engine against a freshly staged native addon"
 depends = ["node:build:engine", "node:native"]
 sources = [
   "@group:binding-deps", "@group:node-addon", "@group:js",
@@ -1136,7 +1136,11 @@ outputs = []
 # node:native stages outside target. Keep a lease while running the suite
 # since SPARKLES_NODE_NATIVE can also name an artifact inside target.
 run = '''
-mbx sparkles-task -- bash -ec 'cd js && exec node --test engine/test/*.test.mjs "$@"' node-engine-test
+mbx sparkles-task -- bash -ec '
+  mbx test --locked --manifest-path crates/sparkles-node/Cargo.toml --target-dir target --lib
+  cd js
+  exec node --test engine/test/*.test.mjs "$@"
+' node-engine-test
 '''
 
 [tasks."node:lint"]
