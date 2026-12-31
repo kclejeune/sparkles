@@ -8,21 +8,29 @@ permissions, query semantics and editing safeguards as both interfaces evolve.
 
 ## Architecture decision
 
-The initial application reuses the existing Svelte UI through Tauri or Electron.
-Choose between them from a representative prototype, supported operating systems,
-packaging requirements and the local engine lifecycle. Keep the evolving UI shared
-with the browser application so its features and interactions advance together.
+Tauri v2 remains the shipped desktop shell and reuses the existing Svelte UI.
+Keeping the evolving interface shared with the browser application ensures that
+features and interactions advance together across both surfaces. Ongoing Tauri v2
+work covers code signing, notarization, shared web and desktop parity checks and
+WebView performance tuning.
 
-Migrate to GPUI after the UI and its interactions have stabilized. Before starting the
-native interface, record the stable workflows and how future web changes will reach
-both applications. Cover the query editor, graph rendering, ontology trees,
-accessibility and keyboard navigation in the migration plan.
+Phase 3 keeps a native Rust desktop UI migration on the roadmap after the UI and
+its interactions have stabilized. GPUI and Rune are the two candidate native UI
+frameworks to evaluate before selecting one. Before starting full migration, build
+a matched-dataset prototype for both GPUI and Rune, record the stable workflows
+and document how future web changes will reach both applications. Cover the query
+editor, graph rendering, ontology trees,
+[U15 live dashboards](../U15-live-dashboards/README.md), accessibility and
+keyboard navigation in the evaluation and migration plan.
 
-Record startup time, idle and workload memory, frame times and large tree and graph
-interaction for the initial application and the GPUI prototype. Use matched datasets
-and hardware and report the supported operating systems. Set measurable acceptance
-thresholds from the existing application before timing the native candidate. Cut over
-only after it meets the agreed performance and parity requirements.
+Record startup time, primary interaction latency, idle and workload memory
+footprint, frame times, large tree and graph interaction, cross-platform behavior
+and widget, editor and diagram parity for the shipped Tauri v2 baseline and both
+the GPUI and Rune prototypes. Use matched datasets and hardware and report the
+supported operating systems. Set measurable acceptance thresholds from the shipped
+Tauri v2 application before timing the native candidates. Select one framework and
+cut over only after the chosen candidate meets the agreed performance and parity
+requirements.
 
 ## Application contract
 
@@ -46,15 +54,21 @@ query editing and results, a large ontology tree, an entity edit with a stale-co
 conflict, and Explore's graph interaction. Document what can be shared with the web UI,
 what must be implemented separately and how a web change reaches the desktop release.
 
-Phase 2 delivers the agreed desktop scope and installers for the operating systems
-selected in Phase 1. Cover local dataset creation and reopening, clean shutdown,
-recovery after a forced exit and authenticated remote connections. Document packaging,
-updates and the compatibility policy before shipping.
+Phase 2 delivers the Tauri v2 desktop shell and installers for the supported
+operating systems. Cover local dataset creation and reopening, clean shutdown,
+recovery after a forced exit, authenticated remote connections, code signing,
+notarization, shared web and desktop parity checks and WebView performance tuning.
+Document packaging, updates and the compatibility policy before shipping.
 
-Phase 3 migrates the stabilized interface to GPUI. Use the shipped desktop application
-as the workflow and measurement baseline, keep it available during migration and
-switch releases only after parity and performance acceptance. Record remaining web
-maintenance responsibilities before retiring the initial desktop implementation.
+Phase 3 evaluates GPUI and Rune through a matched-dataset prototype comparing
+primary interaction latency, memory footprint, cross-platform behavior and widget,
+editor and diagram parity including
+[U15 live dashboards](../U15-live-dashboards/README.md), then migrates the
+stabilized interface to the selected native Rust framework. Use the shipped
+Tauri v2 desktop application as the workflow and measurement baseline, keep it
+available during evaluation and migration and switch releases only after the
+chosen candidate passes parity and performance acceptance. Record remaining web
+maintenance responsibilities before retiring the Tauri v2 desktop shell.
 
 Use shared fixtures and workflow expectations for the desktop and web interfaces.
 Verify the main pages, rendering preferences, keyboard actions, accessibility, graph
@@ -67,30 +81,36 @@ performance gain.
 
 Build on the shared application shell and rendering policy, then the initial
 workbench hierarchy, metrics and inferred views in the roadmap's UI sequence.
-The evaluation can proceed while later web features are developed, but delivery
-must include a plan for keeping those features aligned. Correctness and performance
-regression repairs retain priority over this application.
+The Phase 3 native UI evaluation also tracks post-`v0.1.0` workbench surfaces
+such as [U15 live dashboards](../U15-live-dashboards/README.md) so widget,
+editor and diagram parity reflects the full interface. Evaluation can proceed
+while later web features are developed, but delivery must include a plan for
+keeping those features aligned. Correctness and performance regression repairs
+retain priority over this application.
 
 ## Provenance
 
-This design records the maintainer's request to start with Tauri or Electron sharing
-the web UI, then migrate to GPUI once the UI and its interactions stabilize.
-It draws its behavioral contract from the existing Sparkles UI and engine. No external
-framework implementation or third-party source code was used to choose an architecture.
-Framework support, licensing and platform constraints remain evaluation work.
+This design records the maintainer's request to ship a Tauri v2 desktop shell
+sharing the web UI, then evaluate GPUI and Rune and migrate to the selected
+native Rust UI framework once the UI and its interactions stabilize. It draws
+its behavioral contract from the existing Sparkles UI and engine. No external
+framework implementation or third-party source code was used to choose an
+architecture. Framework support, licensing and platform constraints remain
+evaluation work.
 
 ## Outcome
 
-The Tauri v2 local-dataset shell has shipped with an in-process Sparkles runtime on
+The Tauri v2 desktop shell has shipped with an in-process Sparkles runtime on
 an ephemeral loopback port, alongside the Linux Nix package `sparkles-desktop` and
 platform bundles for macOS app archive and DMG, Linux AppImage and Debian package,
-and Windows MSI and NSIS installers. The
-[desktop guide](../../../desktop/README.md) documents local packaging and runtime
-behavior.
+and Windows MSI and NSIS installers. Authenticated remote-server connections and
+shared keychain logins under [U14](../U14-unified-connections/README.md) have
+shipped on `main`, while packaged macOS and Windows platform verification remains
+open under item 1827. The [desktop guide](../../../desktop/README.md) documents
+local packaging, remote instances and runtime behavior.
 
-Authenticated remote-server connections remain open under
-[U14](../U14-unified-connections/README.md) and item 1827. Code signing,
-notarization, shared web and desktop parity checks and the Phase 3 GPUI
-migration remain open under
-[item 746](../../ROADMAP-DETAILS.md#graph-interaction-ui). Auto-update checking and
-installation remain open under item 1829.
+Tauri v2 remains the shipped desktop shell. Code signing, notarization, shared
+web and desktop parity checks, WebView performance tuning and the Phase 3 GPUI
+and Rune native Rust UI evaluation and migration remain open under
+[item 746](../../ROADMAP-DETAILS.md#graph-interaction-ui). Auto-update checking
+and installation remain open under item 1829.
