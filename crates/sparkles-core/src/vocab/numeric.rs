@@ -700,9 +700,12 @@ impl NumColumn {
     /// [`crate::index::io_hints`]). Nearby chunks are asked for in one request. A warm
     /// pass makes no system call, and a cold one finds its pages read by a few large
     /// requests rather than one fault per page.
-    fn advise(&self, ranges: impl Iterator<Item = (usize, usize)>) -> bool {
+    fn advise(&self, ranges: impl Iterator<Item = (usize, usize)>) {
         let len = self.bytes.as_slice().len();
-        let mut fresh = Vec::new();
+        // Keep hint scratch independent of both the request and the number of
+        // partitions. Split at a backwards step for unsorted bulk lookups.
+        let mut fresh = [0usize; 128];
+        let mut n = 0;
         for (s, e) in ranges {
             let (c0, c1) = (s / HINT_CHUNK, e.min(len).div_ceil(HINT_CHUNK));
             for c in c0..c1 {
@@ -710,12 +713,22 @@ impl NumColumn {
                 if word.load(Relaxed) & bit != 0 || word.fetch_or(bit, Relaxed) & bit != 0 {
                     continue;
                 }
-                fresh.push(c);
+                if n == fresh.len() || (n > 0 && c < fresh[n - 1]) {
+                    self.advise_chunks(&fresh[..n]);
+                    n = 0;
+                }
+                fresh[n] = c;
+                n += 1;
             }
         }
-        let (Some(&first), Some(&last)) = (fresh.first(), fresh.last()) else {
-            return false;
-        };
+        if n > 0 {
+            self.advise_chunks(&fresh[..n]);
+        }
+    }
+
+    fn advise_chunks(&self, fresh: &[usize]) {
+        let len = self.bytes.as_slice().len();
+        let (first, last) = (fresh[0], fresh[fresh.len() - 1]);
         crate::ioacct::numeric_pages(fresh.len() as u64);
         // When the chunks cover a good part of their span, one request for the whole
         // span reads faster than many small ones, at the cost of the gaps between them.
@@ -742,7 +755,100 @@ impl NumColumn {
             cur.0 * HINT_CHUNK,
             (cur.1 * HINT_CHUNK).min(len),
         );
-        true
+    }
+
+    /// The runs of `ids` that one column answers, in the order of `ids`. Sorted ids make
+    /// one run per partition. The runs only read the ids, so they cost no allocation.
+    fn runs<'a>(&'a self, ids: &'a [u64]) -> impl Iterator<Item = Run<'a>> + 'a {
+        let mut at = 0;
+        std::iter::from_fn(move || {
+            let &id = ids.get(at)?;
+            let from = at;
+            let (col, base, last) = if self.parts.is_empty() {
+                (Some(self), 0, u64::MAX)
+            } else if id >= self.covered {
+                (None, self.covered, u64::MAX)
+            } else {
+                let i = self.parts.partition_point(|(start, _)| *start <= id);
+                let (start, col) = &self.parts[i - 1];
+                let next = self.parts.get(i).map_or(self.covered, |p| p.0);
+                (col.as_ref(), *start, next.min(self.covered) - 1)
+            };
+            if self.parts.is_empty() {
+                at = ids.len();
+            } else {
+                at += ids[from..]
+                    .iter()
+                    .take_while(|&&id| base <= id && id <= last)
+                    .count();
+            }
+            Some(Run {
+                col,
+                base,
+                at: from..at,
+            })
+        })
+    }
+
+    /// The bytes of the kinds and of the rank entry that locating `position` reads.
+    #[inline]
+    fn head_ranges(&self, position: u64) -> [(usize, usize); 2] {
+        let group = position / RANK_IDS;
+        let rank = self.rank + group as usize * 4;
+        [
+            (
+                HEADER + (group * RANK_IDS / 16) as usize * 8,
+                HEADER + (position / 16 + 1) as usize * 8,
+            ),
+            (rank, rank + 4),
+        ]
+    }
+
+    /// The bytes of the value that a located id points to, if it has one.
+    #[inline]
+    fn value_range(&self, (kind, r): (u8, u64)) -> Option<(usize, usize)> {
+        (kind & 8 != 0 && r < self.count).then(|| {
+            let at = self.values + r as usize * 8;
+            (at, at + 8)
+        })
+    }
+
+    /// Start all mapped head reads before locating the first value.
+    fn advise_heads(&self, ids: &[u64]) {
+        for Run { col, base, at } in self.runs(ids) {
+            let Some(col) = col.filter(|c| c.head.is_none()) else {
+                continue;
+            };
+            let ids = &ids[at];
+            for part in 0..2 {
+                col.advise(
+                    ids.iter()
+                        .filter_map(|&id| col.position(id - base))
+                        .map(|p| col.head_ranges(p)[part]),
+                );
+            }
+        }
+    }
+
+    /// Whether reading base id `id` needs a mapped page that nothing has asked for. A warm
+    /// caller checks this first and then skips collecting and sorting its ids.
+    pub(crate) fn unhinted(&self, id: u64) -> bool {
+        if !self.parts.is_empty() {
+            return id < self.covered && {
+                let (r, col) = self.local(id);
+                col.is_some_and(|v| v.unhinted(r))
+            };
+        }
+        let Some(position) = self.position(id).filter(|_| self.is_mapped()) else {
+            return false;
+        };
+        let fresh = |(s, e): (usize, usize)| {
+            (s / HINT_CHUNK..e.div_ceil(HINT_CHUNK))
+                .any(|c| self.hinted[c / 64].load(Relaxed) & (1 << (c % 64)) == 0)
+        };
+        // the head is read below only once its pages were asked for
+        (self.head.is_none() && self.head_ranges(position).into_iter().any(fresh))
+            || self.value_range(self.locate(id)).is_some_and(fresh)
     }
 
     /// Ask for the pages that [`NumColumn::get_many`] would read for `ids` (best sorted
@@ -752,87 +858,83 @@ impl NumColumn {
     /// warm request makes no system call. It locates each id, which costs a memory read
     /// when the head is resident.
     pub fn advise_ids(&self, ids: &[u64]) {
-        if !self.parts.is_empty() {
-            return;
-        }
         if !crate::index::io_hints() || ids.len() < 2 {
             return;
         }
-        if self.head.is_none() {
-            let inside = || ids.iter().filter_map(|&id| self.position(id));
-            self.advise(inside().map(|id| {
-                let first = (id / RANK_IDS) * RANK_IDS / 16;
-                (
-                    HEADER + first as usize * 8,
-                    HEADER + (id / 16 + 1) as usize * 8,
-                )
-            }));
-            self.advise(inside().map(|id| {
-                let at = self.rank + (id / RANK_IDS) as usize * 4;
-                (at, at + 4)
-            }));
+        self.advise_heads(ids);
+        for Run { col, base, at } in self.runs(ids) {
+            if let Some(col) = col {
+                col.advise(
+                    ids[at]
+                        .iter()
+                        .filter_map(|&id| col.value_range(col.locate(id - base))),
+                );
+            }
         }
-        self.advise(
-            ids.iter()
-                .map(|&id| self.locate(id))
-                .filter(|&(k, r)| k & 8 != 0 && r < self.count)
-                .map(|(_, r)| {
-                    let at = self.values + r as usize * 8;
-                    (at, at + 8)
-                }),
-        );
     }
 
     /// What the column says about each of `ids` (best sorted ascending), reading a cold
     /// column in large requests: first the kinds and rank entries of the ids, unless
-    /// they are in memory, then the values they point to.
+    /// they are in memory, then the values they point to. Every partition is asked for
+    /// its pages before the first one is read, so that their reads overlap.
     pub fn get_many(&self, ids: &[u64]) -> Vec<Numeric> {
-        if !self.parts.is_empty() {
-            return ids.iter().map(|&id| self.get(id)).collect();
-        }
         #[cfg(test)]
         GET_MANY_CALLS.with(|n| n.set(n.get() + 1));
         let hints = crate::index::io_hints() && ids.len() > 1;
-        if hints && self.head.is_none() {
-            let inside = || ids.iter().filter_map(|&id| self.position(id));
-            self.advise(inside().map(|id| {
-                let first = (id / RANK_IDS) * RANK_IDS / 16;
-                (
-                    HEADER + first as usize * 8,
-                    HEADER + (id / 16 + 1) as usize * 8,
-                )
-            }));
-            self.advise(inside().map(|id| {
-                let at = self.rank + (id / RANK_IDS) as usize * 4;
-                (at, at + 4)
-            }));
-        }
-        let mut cached = None;
-        let located: Vec<(u8, u64)> = ids
-            .iter()
-            .map(|&id| self.locate_cached(id, &mut cached))
-            .collect();
         if hints {
-            self.advise(
-                located
-                    .iter()
-                    .filter(|&&(k, r)| k & 8 != 0 && r < self.count)
-                    .map(|&(_, r)| {
-                        let at = self.values + r as usize * 8;
-                        (at, at + 8)
-                    }),
-            );
+            self.advise_heads(ids);
+        } else if !self.parts.is_empty() {
+            return ids.iter().map(|&id| self.get(id)).collect();
         }
-        let b = self.bytes.as_slice();
-        located
-            .into_iter()
-            .map(|(k, r)| match k {
-                NOT_NUMERIC => Numeric::NotNumeric,
-                k if k & 8 != 0 && r < self.count => Numeric::of(k, self.value_word(b, r)),
-                _ => Numeric::Unknown,
-            })
-            .collect()
+        // Use the same admitted (kind, rank) scratch as a flat column. Ranks
+        // and the last kind word are local to one mapping.
+        let mut located = Vec::with_capacity(ids.len());
+        for Run { col, base, at } in self.runs(ids) {
+            if let Some(col) = col {
+                let mut cached = None;
+                located.extend(
+                    ids[at.clone()]
+                        .iter()
+                        .map(|&id| col.locate_cached(id - base, &mut cached)),
+                );
+                if hints {
+                    col.advise(located[at].iter().filter_map(|&l| col.value_range(l)));
+                }
+            } else {
+                // The output pass handles missing columns and the nonliteral tail.
+                located.resize(at.end, (UNKNOWN, 0));
+            }
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for Run { col, base, at } in self.runs(ids) {
+            if let Some(col) = col {
+                let b = col.bytes.as_slice();
+                out.extend(located[at].iter().map(|&(k, r)| match k {
+                    NOT_NUMERIC => Numeric::NotNumeric,
+                    k if k & 8 != 0 && r < col.count => Numeric::of(k, col.value_word(b, r)),
+                    _ => Numeric::Unknown,
+                }));
+            } else {
+                let fallback = if base >= self.covered {
+                    Numeric::NotNumeric
+                } else {
+                    Numeric::Unknown
+                };
+                out.resize(at.end, fallback);
+            }
+        }
+        out
     }
+}
+
+/// Consecutive ids of a request that one column answers.
+struct Run<'a> {
+    /// None for a missing column or the nonliteral tail
+    col: Option<&'a NumColumn>,
+    /// the first id of the column's partition
+    base: u64,
+    /// where the run lies in the request
+    at: std::ops::Range<usize>,
 }
 
 #[cfg(test)]
@@ -1114,6 +1216,8 @@ pub(crate) mod tests {
             "profile_observes_single_numeric_reads" | "profile_observes_bulk_numeric_reads"
         ) {
             &["off", "on", "pre-hint"]
+        } else if name == "partitioned_reads_ask_for_the_pages_of_their_ids" {
+            &["off", "on"]
         } else {
             &["off"]
         };
@@ -1309,6 +1413,140 @@ pub(crate) mod tests {
             num.advise_ids(&ids);
             assert_eq!(bits(&num), first, "a repeat marks nothing");
         }
+    }
+
+    /// Four partitions of [`PROFILE_NUMBERS`] numbers, the second without a column and the
+    /// last with its head mapped.
+    #[cfg(unix)]
+    fn numeric_partitions() -> (Vec<tempfile::TempDir>, NumColumn) {
+        let (mut dirs, mut parts) = (Vec::new(), Vec::new());
+        for i in 0..4 {
+            let (dir, mut num) = numeric_profile_fixture();
+            if i == 3 {
+                num.head = None;
+            }
+            dirs.push(dir);
+            parts.push((i * PROFILE_NUMBERS, (i != 1).then_some(num)));
+        }
+        (
+            dirs,
+            NumColumn::combine(parts, 4 * PROFILE_NUMBERS).unwrap(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn hinted_chunks(num: &NumColumn) -> Vec<std::collections::BTreeSet<usize>> {
+        let chunks = |v: &NumColumn| {
+            (0..v.hinted.len() * 64)
+                .filter(|c| v.hinted[c / 64].load(Relaxed) & (1 << (c % 64)) != 0)
+                .collect()
+        };
+        num.parts
+            .iter()
+            .map(|(_, v)| v.as_ref().map_or_else(Default::default, chunks))
+            .collect()
+    }
+
+    /// A read of many ids, and a request for their pages, ask each partition for the pages
+    /// of its own ids and for no others, once.
+    #[cfg(unix)]
+    #[test]
+    fn partitioned_reads_ask_for_the_pages_of_their_ids() {
+        use crate::ioacct::{IoFile, IoSnapshot};
+        if numeric_profile_child("partitioned_reads_ask_for_the_pages_of_their_ids") {
+            return;
+        }
+        let n = PROFILE_NUMBERS;
+        // two ids close together, one far away, one in each other partition, one past the end
+        let ids = [
+            100,
+            101,
+            30_000,
+            n + 5,
+            2 * n + 9_000,
+            3 * n + 16_001,
+            4 * n,
+        ];
+        let chunk = |id: u64| numeric_value_offset(id) / HINT_CHUNK;
+        for read in [true, false] {
+            let (_dirs, num) = numeric_partitions();
+            let mut vocab = crate::vocab::Vocab::empty();
+            vocab.len = num.covered();
+            vocab.num = Some(num);
+            let num = vocab.numeric().unwrap();
+            assert!(vocab.has_unhinted_value_pages(ids.into_iter()));
+            let ask = || {
+                if read {
+                    num.get_many(&ids);
+                } else {
+                    vocab.prefetch_value_pages(&ids);
+                }
+            };
+            let budget = if read {
+                ids.len() * (size_of::<(u8, u64)>() + size_of::<Numeric>())
+            } else {
+                0
+            };
+            let before = IoSnapshot::now();
+            let (_, heap) = crate::test_alloc::record_alloc_stats(ask);
+            assert!(heap.total_alloc <= budget, "{heap:?}");
+            let cold = IoSnapshot::now().since(&before);
+            let first = hinted_chunks(num);
+            if !crate::index::io_hints() {
+                assert_eq!(cold.readahead_bytes(), 0);
+                assert!(first.iter().all(|chunks| chunks.is_empty()));
+                continue;
+            }
+            assert_eq!(
+                cold.willneed_bytes[IoFile::VocabNum as usize],
+                6 * HINT_CHUNK as u64
+            );
+            assert_eq!(first[0], [chunk(100), chunk(30_000)].into());
+            assert!(first[1].is_empty());
+            assert_eq!(first[2], [chunk(9_000)].into());
+            // the mapped head: the kinds, the rank and the value
+            let head = [
+                HEADER + 16_001 / 16 * 8,
+                HEADER + PROFILE_NUMBERS.div_ceil(16) as usize * 8 + 16_001 / 128 * 4,
+            ];
+            assert_eq!(
+                first[3],
+                [head[0] / HINT_CHUNK, head[1] / HINT_CHUNK, chunk(16_001)].into()
+            );
+            // a warm request asks for nothing, and the callers can tell beforehand
+            assert!(!vocab.has_unhinted_value_pages(ids.into_iter()));
+            assert!(num.unhinted(16_000), "a page that nothing asked for");
+            let before = IoSnapshot::now();
+            ask();
+            assert_eq!(IoSnapshot::now().since(&before).readahead_bytes(), 0);
+            assert_eq!(hinted_chunks(num), first);
+        }
+    }
+
+    /// Whatever the order of the ids and the partitions they fall in, a read of many gives
+    /// what single reads give.
+    #[cfg(unix)]
+    #[test]
+    fn partitioned_bulk_reads_match_single_reads() {
+        let (_dirs, num) = numeric_partitions();
+        let n = PROFILE_NUMBERS;
+        let sorted: Vec<u64> = (0..4 * n + 50).step_by(37).collect();
+        let mut mixed: Vec<u64> = sorted.iter().map(|id| id * 7919 % (4 * n + 50)).collect();
+        mixed.extend([u64::MAX, 0, u64::MAX, u64::MAX - 1, n - 1, n, n]);
+        for ids in [&sorted[..], &mixed, &[2 * n], &[4 * n], &[]] {
+            let want: Vec<_> = ids.iter().map(|&id| num.get(id)).collect();
+            assert_eq!(num.get_many(ids), want);
+        }
+        assert_eq!(
+            num.get_many(&[0, n, 2 * n + 7, 3 * n + 8, 4 * n]),
+            [
+                Numeric::Integer(0),
+                Numeric::Unknown,
+                Numeric::Integer(7),
+                Numeric::Integer(8),
+                Numeric::NotNumeric,
+            ]
+        );
     }
 
     #[cfg(unix)]

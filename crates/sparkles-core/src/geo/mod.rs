@@ -42,6 +42,8 @@ pub mod persist;
 #[cfg(feature = "geo")]
 pub mod probe;
 #[cfg(feature = "geo")]
+mod rect;
+#[cfg(feature = "geo")]
 pub mod rewrite;
 #[cfg(feature = "geo")]
 pub mod search;

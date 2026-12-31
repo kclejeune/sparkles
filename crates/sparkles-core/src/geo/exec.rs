@@ -316,12 +316,17 @@ fn holds(
         return false;
     }
     match t {
-        SpatialTest::Relation(r, q) => match r.converse() {
-            Some(c) if same_frame(w, q) => prep
-                .get_or_insert_with(|| Prepared::new(q.clone()))
-                .relation(w, c),
-            _ => relate::relation(w, q, *r),
-        },
+        SpatialTest::Relation(r, q) => {
+            if let Some(answer) = super::rect::relation(w, q, *r) {
+                return answer;
+            }
+            match r.converse() {
+                Some(c) if same_frame(w, q) => prep
+                    .get_or_insert_with(|| Prepared::new(q.clone()))
+                    .relation(w, c),
+                _ => relate::relation(w, q, *r),
+            }
+        }
         SpatialTest::Relate(p, q) => match transposed {
             Some(tp) if same_frame(w, q) => prep
                 .get_or_insert_with(|| Prepared::new(q.clone()))

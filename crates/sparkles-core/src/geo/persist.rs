@@ -839,6 +839,25 @@ impl Reader<'_> {
     }
 }
 
+/// Read a plain XY polygon with one ring straight from the mapped record.
+/// Other layouts, optional sections and malformed records use the full decoder.
+pub(super) fn rectangle(b: &[u8], vertices: u32) -> Option<super::georust::Rect> {
+    let mut r = Reader { b, at: 0 };
+    if type_of(r.u8()?)? != GeomType::Polygon
+        || layout_of(r.u8()?)? != Layout::Xy
+        || r.u8()? != 0
+        || r.u8()? != 0
+        || r.u32()? != vertices
+        || r.u8()? != 3
+        || r.u32()? != 1
+        || r.count(16)? != vertices as usize
+        || b.len() - r.at != vertices as usize * 16
+    {
+        return None;
+    }
+    super::rect::shell((0..vertices).map(|_| r.coord().expect("checked coordinate count")))
+}
+
 /// The geometry of record `b` in CRS `crs` (`None`: not a whole, valid record).
 pub(crate) fn decode(b: &[u8], crs: CrsRef) -> Option<Geom> {
     let mut r = Reader { b, at: 0 };

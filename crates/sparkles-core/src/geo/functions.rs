@@ -306,6 +306,9 @@ impl Call<'_, '_> {
         self.arity(2)?;
         let (a, b) = (self.geom(0)?, self.geom(1)?);
         self.sized(&[&a, &b])?;
+        if let Some(answer) = super::rect::relation(&a, &b, r) {
+            return boolean(answer);
+        }
         boolean(relate::relation(&a, &b, r).map_err(op)?)
     }
 

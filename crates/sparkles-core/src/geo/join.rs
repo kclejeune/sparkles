@@ -14,12 +14,13 @@
 //! be in a relation with geometries of the same CRS, and are tested against those.
 
 use super::GeomRef;
-use super::column::round_out;
+use super::column::{ColumnEntry, round_out};
 use super::config::DistanceModel;
 use super::exec::{Counters, config, radius_windows, state, transpose};
 use super::geom::Geom;
 use super::ops::distance;
 use super::ops::relate::{self, Prepared};
+use super::rect::{self, contains_point as rectangular_contains};
 use super::search::{self, Hit, SearchStats};
 use super::tree::{PackedTree, SubtreeEvent};
 use crate::error::{Budget, BudgetKind, Error, Result};
@@ -687,72 +688,6 @@ pub(super) fn same_frame(a: &Geom, b: &Geom) -> bool {
             (Some(x), Some(y)) if x.is_wgs84() && y.is_wgs84())
 }
 
-/// A point is strictly inside a rectangular shell exactly when both
-/// coordinates lie in the open intervals. Prove that the shell follows
-/// four monotone, alternating axis runs before using that test. Closure
-/// then forces opposite runs to cover the same interval. A ring starting
-/// mid-side, with holes, or with any reversal takes the ordinary path.
-///
-/// Bound the work per pair on arbitrary polygons. The spatial benchmark's
-/// administrative states have 52 edges, including collinear subdivisions.
-fn rectangular_contains(region: &Geom, point: &Geom) -> Option<bool> {
-    use super::georust::Geometry;
-    let (Geometry::Polygon(poly), Geometry::Point(q)) = (&region.g, &point.g) else {
-        return None;
-    };
-    // A nonzero difference of two accepted ordinates is at least
-    // 1e-117. Products of differences in the scalar orientation test
-    // then stay normal and finite even for adjacent floats. Outside this
-    // range let the geometry engine decide, including underflow cases.
-    let safe = |x: f64| x == 0.0 || (1e-100..=1e100).contains(&x.abs());
-    let ring = &poly.exterior().0;
-    if !(5..=129).contains(&ring.len())
-        || !poly.interiors().is_empty()
-        || region.empty
-        || point.empty
-        || !same_frame(region, point)
-        || !safe(q.x())
-        || !safe(q.y())
-        || ring.first() != ring.last()
-    {
-        return None;
-    }
-    let start = ring[0];
-    let mut opposite = start;
-    let mut runs = 0;
-    let mut previous = None;
-    for edge in ring.windows(2) {
-        let (a, b) = (edge[0], edge[1]);
-        if !safe(a.x) || !safe(a.y) {
-            return None;
-        }
-        let direction = match (a.x == b.x, a.y == b.y) {
-            (true, false) => (true, b.y > a.y),
-            (false, true) => (false, b.x > a.x),
-            _ => return None,
-        };
-        if previous == Some(direction) {
-            continue;
-        }
-        if previous.is_some_and(|(vertical, _)| vertical == direction.0) {
-            return None;
-        }
-        previous = Some(direction);
-        runs += 1;
-        if runs == 3 {
-            opposite = a;
-        } else if runs > 4 {
-            return None;
-        }
-    }
-    (runs == 4).then(|| {
-        start.x.min(opposite.x) < q.x()
-            && q.x() < start.x.max(opposite.x)
-            && start.y.min(opposite.y) < q.y()
-            && q.y() < start.y.max(opposite.y)
-    })
-}
-
 impl<T: std::borrow::Borrow<JoinTest>> Exact<T> {
     pub(super) fn new(ctx: &Ctx, test: T) -> Result<Self> {
         test.borrow().check_config(ctx)?;
@@ -772,13 +707,36 @@ impl<T: std::borrow::Borrow<JoinTest>> Exact<T> {
         u64::from(a.vertices) + u64::from(b.vertices) <= self.op_vertices
     }
 
+    /// Refine two indexed rows before allocating either polygon. Only WGS 84
+    /// entries share the tree's frame without needing a coordinate transform.
+    pub(super) fn indexed_rectangles(
+        &self,
+        ctx: &Ctx,
+        a: &ColumnEntry,
+        b: &ColumnEntry,
+    ) -> Option<bool> {
+        let JoinTest::Relation(r) = self.test.borrow() else {
+            return None;
+        };
+        let (ra, rb) = (a.rectangle()?, b.rectangle()?);
+        super::memo::note_entry_crs(ctx, a);
+        super::memo::note_entry_crs(ctx, b);
+        Some(
+            u64::from(a.vertices()) + u64::from(b.vertices()) <= self.op_vertices
+                && rect::holds(ra, rb, *r),
+        )
+    }
+
     /// Returns `(holds, skipped_exact)`.
     pub(super) fn holds(&self, a: &Geom, b: &Geom) -> (bool, bool) {
         if !self.sized(a, b) {
             return (false, true);
         }
         match self.test.borrow() {
-            JoinTest::Relation(r) => relate::relation_tracked(a, b, *r).unwrap_or((false, false)),
+            JoinTest::Relation(r) => rect::relation(a, b, *r).map_or_else(
+                || relate::relation_tracked(a, b, *r).unwrap_or((false, false)),
+                |answer| (answer, true),
+            ),
             JoinTest::Relate(p) => (relate::relate(a, b, p).unwrap_or(false), false),
             JoinTest::Within { metres, inclusive } => (
                 distance::distance_m(a, b, self.model)
@@ -891,6 +849,11 @@ impl<T: std::borrow::Borrow<JoinTest>> Exact<T> {
             || (a.vertices < PREPARE_MIN_VERTICES && b.vertices < PREPARE_MIN_VERTICES)
         {
             return self.holds(a, b);
+        }
+        if let JoinTest::Relation(r) = self.test.borrow()
+            && let Some(answer) = rect::relation(a, b, *r)
+        {
+            return (answer, true);
         }
         match cache.get_pair_scoped_opt(
             charge,
@@ -2389,19 +2352,26 @@ fn try_dual_tree_index_index_inner(
                     }
                     let ok = if let (Some(ea), Some(eb)) =
                         (base.column.base_entry(ra.o), base.column.base_entry(rb.o))
-                        && let (Ok(ga), Ok(gb)) = (
+                    {
+                        if let Some(ok) = exact.indexed_rectangles(ctx, &ea, &eb) {
+                            wst.approx_skipped += 1;
+                            ok
+                        } else if let (Ok(ga), Ok(gb)) = (
                             super::memo::noted(ctx, ea.geom(&ctx.snap)),
                             super::memo::noted(ctx, eb.geom(&ctx.snap)),
                         ) {
-                        let (ok, skipped) = exact.holds_cached(
-                            cache,
-                            prep_charge,
-                            prep_charged,
-                            (Id(ra.o), &ga),
-                            (Id(rb.o), &gb),
-                        );
-                        wst.approx_skipped += u64::from(skipped);
-                        ok
+                            let (ok, skipped) = exact.holds_cached(
+                                cache,
+                                prep_charge,
+                                prep_charged,
+                                (Id(ra.o), &ga),
+                                (Id(rb.o), &gb),
+                            );
+                            wst.approx_skipped += u64::from(skipped);
+                            ok
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     };
@@ -3073,6 +3043,65 @@ mod tests {
             assert_eq!(run(&indexed, q, true, true), oracle, "cursor indexed");
             assert_eq!(run(&plain, q, true, true), oracle, "cursor unindexed");
         }
+    }
+
+    #[test]
+    fn mapped_county_join_skips_polygon_decoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ttl = String::from("@prefix geo: <http://www.opengis.net/ont/geosparql#> .\n");
+        for x in 0..5 {
+            for y in 0..5 {
+                let wkt = grid_cell_wkt(x.into(), y.into(), (x + 1).into(), (y + 1).into(), 2);
+                ttl.push_str(&format!(
+                    "<urn:{x}:{y}> geo:asWKT \"{wkt}\"^^geo:wktLiteral .\n"
+                ));
+            }
+        }
+        {
+            let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+            store
+                .load_base(&[RdfSource::from_bytes(
+                    ttl.into_bytes(),
+                    RdfFormat::Turtle,
+                    None,
+                )])
+                .unwrap();
+            store.enable_geo(GeoConfig::default()).unwrap();
+            store.wait_geo();
+        }
+        let store = Store::open(dir.path(), StoreOptions::default()).unwrap();
+        assert!(store.wait_geo().unwrap().files.unwrap().opened);
+        let snap = store.snapshot();
+        let base = snap.geo.as_deref().unwrap().usable().unwrap();
+        let q = "PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+                 PREFIX geof: <http://www.opengis.net/def/function/geosparql/> \
+                 SELECT ?a ?b { ?a geo:asWKT ?wa . ?b geo:asWKT ?wb . \
+                 FILTER(geof:sfTouches(?wa, ?wb)) }";
+        let opts = QueryOptions {
+            optimizations: Some(crate::sparql::Optimizations::ALL),
+            no_cache: true,
+            ..Default::default()
+        };
+        // 40 adjacent pairs and 32 diagonal pairs, each in both orders.
+        assert_eq!(query(snap.clone(), q, &opts).unwrap().len(), 144);
+        assert_eq!(base.column.decoded_bytes(), 0);
+        let mut cursor = crate::sparql::select_cursor(
+            snap.clone(),
+            q,
+            &opts,
+            &crate::sparql::CursorOptions {
+                batch_rows: 16,
+                fallback: crate::sparql::FallbackPolicy::RejectMaterialization,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut rows = 0;
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            rows += batch.len();
+        }
+        assert_eq!(rows, 144);
+        assert_eq!(base.column.decoded_bytes(), 0);
     }
 
     #[test]

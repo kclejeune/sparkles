@@ -2996,19 +2996,19 @@ impl Vocab {
     }
 
     /// Whether [`Vocab::prefetch_value_pages_checked`] has any memory-mapped vocabulary
-    /// block not yet hinted or any memory-mapped numeric-column segment covering `ids`.
+    /// block or any memory-mapped numeric-column page of `ids` not yet hinted.
     /// Callers that already checked [`crate::index::io_hints`] use this to skip scratch
     /// admission, allocation and sorting for in-memory vocabularies and warm blocks.
     pub(crate) fn has_unhinted_value_pages(&self, ids: impl Iterator<Item = u64>) -> bool {
         let vocab_mapped = !self.parts.is_empty() || self.is_mapped();
-        let num = self.num.as_ref().filter(|n| n.is_mapped());
+        let num = self.num.as_ref();
         if !vocab_mapped && num.is_none() {
             return false;
         }
         let mut last = (usize::MAX, usize::MAX);
         ids.filter(|&id| id < self.len).any(|id| {
-            num.is_some_and(|n| n.may_hold(id))
-                || (vocab_mapped && self.block_unhinted(id, &mut last))
+            (vocab_mapped && self.block_unhinted(id, &mut last))
+                || num.is_some_and(|n| n.unhinted(id))
         })
     }
 

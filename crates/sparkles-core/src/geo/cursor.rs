@@ -5495,7 +5495,10 @@ impl SpatialJoinEngine {
                             let ok = if let (Some(ea), Some(eb)) =
                                 (base.column.base_entry(ra.o), base.column.base_entry(rb.o))
                             {
-                                if let (Ok(ga), Ok(gb)) = (
+                                if let Some(ok) = self.exact.indexed_rectangles(ctx, &ea, &eb) {
+                                    self.st.approx_skipped += 1;
+                                    ok
+                                } else if let (Ok(ga), Ok(gb)) = (
                                     noted(ctx, ea.geom(&ctx.snap)),
                                     noted(ctx, eb.geom(&ctx.snap)),
                                 ) {

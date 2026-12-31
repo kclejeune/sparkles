@@ -561,6 +561,20 @@ impl ColumnEntry {
         self.bbox
     }
 
+    /// Exact WGS 84 bounds for rectangular regions only. The directory
+    /// bounds are rounded outward and cannot distinguish contact from a gap.
+    pub(super) fn rectangle(&self) -> Option<super::georust::Rect> {
+        if !self.crs().known()?.is_wgs84() {
+            return None;
+        }
+        match &self.geom {
+            Source::Parsed { geom, .. } => super::rect::of(geom),
+            Source::Mapped { file, i, .. } => {
+                persist::rectangle(file.record(*i as usize)?, self.vertices())
+            }
+        }
+    }
+
     /// The parsed geometry.
     pub fn geom(&self, snap: &Snapshot) -> Result<GeomRef, GeomError> {
         match &self.geom {
