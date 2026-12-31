@@ -33,9 +33,9 @@ brew install --cask kclejeune/tap/sparkles
 
 ## mise
 
-The GitHub release archives bundle `bin/sparkles` for Apple Silicon macOS, Linux
-(`x86_64` and `arm64`), and Windows (`x86_64`). Install the latest release globally
-with mise.
+The GitHub release archives for Apple Silicon macOS and Linux (`x86_64` and
+`arm64`) contain `bin/sparkles`. The Windows `x86_64` archive contains
+`bin/sparkles.exe`. Install the latest release globally with mise.
 
 ```sh
 mise use -g github:kclejeune/sparkles

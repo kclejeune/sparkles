@@ -24,9 +24,9 @@ in place of `ROADMAP.md`, while archived delivery-step sections live in the
 
 ## Delivery checks
 
-Remaining v1 checks cover quiet Intel measurement gates across Waves D and E,
-the expanded pre-0.1.0 release queue, and release verification on hosted
-runners. Archived delivery history lives in the [changelog](../CHANGELOG.md)
+After the 0.1.0 release, verification continues on quiet Intel hardware
+and hosted runners as part of stabilization for 0.1.x.
+Archived delivery history lives in the [changelog](../CHANGELOG.md)
 and in the affected [specification outcomes](specs/README.md), while extension
 evaluations live in the [extension decision records](specs/EXTENSION-DECISIONS.md).
 Verified improvements ship as they are ready.
@@ -39,12 +39,10 @@ completed scale measurements recorded in the [benchmark reports](BENCHMARKS.md).
 
 ## Delivery priorities
 
-Remaining pre-0.1.0 release work covers quiet Intel timing confirmations across
-Waves D, E and F, hosted package and server publication (58, 59),
-post-publication API compatibility checks (60), installed-artifact recovery and
-full Demo 2.4 (452), narrow F1 and F2 follow-ups, and the expanded pre-0.1.0
-queue below. Earlier checks carry their evidence forward so release
-verification tests only open gaps.
+The 0.1.x priorities include quiet Intel timing checks across Waves D, E and F,
+verification of published packages and server builds (58, 59), and API
+compatibility checks (60). Other work covers recovery with installed releases,
+the full Demo 2.4 (452), and the remaining F1 and F2 tasks.
 
 ### Wave D. Core database and standards completeness
 
@@ -87,14 +85,13 @@ single-branch ontology review alongside ranked entity search, branch write
 grants and paged thesaurus trees.
 [Wave F workstreams and release checks](ROADMAP-DETAILS.md#wave-f-bindings-parity-web-ui-and-operational-completion)
 
-### Pre-0.1.0 expanded release queue
+### Stabilization for 0.1.x
 
-Before tagging 0.1.0, Sparkles completes five additional release streams
-combining newly scoped operational work with items promoted from later tiers.
+Five areas still need verification or follow-up work after the 0.1.0 release.
 
 - **Named storage formats and default switch:** confirm the `partitioned` default
   of new datasets against `flat` on quiet Intel hardware under item 1772, together
-  with items 14, 1490, 847 and 1097, before the release. Items 1780 and 1781 track
+  with items 14, 1490, 847 and 1097. Items 1780 and 1781 track
   the `lsm` promotion blockers and the remaining `partitioned` build paths.
 - **Benchmark gap closures:** close the OWL 2 RL reasoning RAM gap against Nemo
   0.10.1 (845, 862, 864) and reduce 16-reader resident memory below QLever (40,
@@ -120,7 +117,7 @@ combining newly scoped operational work with items promoted from later tiers.
   repository key workflows (API, UI, NixOS, recovery export, Vault/cloud KMS and
   scheme-2 measurements) with CNSA 2.0-aligned defaults (65 Phases 1–2).
 
-[Pre-0.1.0 expanded release queue](ROADMAP-DETAILS.md#pre-010-expanded-release-queue)
+[Stabilization for 0.1.x](ROADMAP-DETAILS.md#stabilization-for-01x)
 
 ### Release 0.2.0
 
@@ -153,9 +150,8 @@ of narrowed v1 umbrellas.
 [Named instances](specs/U14-unified-connections/README.md) connect the CLI,
 web workbench and Desktop under item 1827. The
 [web switcher](deploy/configure.md#published-workbenches) uses distinct
-hostnames. Private Desktop
-routes can ship in v0.1.0. Desktop switching, keychain logins and local recovery
-follow in v0.1.1 or later.
+hostnames. Desktop keeps its routes private. Desktop switching, keychain
+logins and local recovery follow in v0.1.1 or later.
 
 [Opt-in prefix packs and dataset-scoped prefix resolution](ROADMAP-DETAILS.md#graph-interaction-ui)
 follow in item 1828 on top of [C20](specs/C20-declared-prefixes.md) and
