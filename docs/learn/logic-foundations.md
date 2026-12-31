@@ -8,6 +8,8 @@ Formal ontologies behave differently from relational schemas and object-oriented
 
 Model-theoretic logic explains those behaviors from first principles. Separating **syntax** (the axioms and triples written in a knowledge base) from **semantics** (the mathematical interpretations in which those axioms hold true) defines what a **reasoner** (software that computes implied facts, class hierarchies, and contradictions from data and ontology rules) may validly conclude, why open-world entailment stays monotonic under incomplete data, and where decidability and complexity boundaries sit.
 
+The examples below reuse the shared Software Bill of Materials (SBOM) dataset (`sbom-kb.trig` from [Graphs, IRIs, and triples](rdf-graphs.md)) and its supply-chain ontology ([Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md)). In that scenario, shipped services (such as Gateway API, Billing Worker, and Auth Proxy) depend on shared libraries (such as vulnerable library ASN.1 Parser and its older package alias `sbom:libasn1-legacy`), an external advisory feed (`sbom:advisory-feed`) equates the alias, and release gates check security review tickets and mutually exclusive affected versus verified-clean classifications.
+
 ## Syntax, interpretations, and models
 
 An ontology or RDF graph begins as **syntax**: finite strings of axioms and triples stored in a knowledge base $\mathcal{K}$. As raw text, symbols such as `sbom:CriticalVulnComponent`, `sbom:dependsOn`, and `sbom:asn1-parser` carry no built-in meaning.

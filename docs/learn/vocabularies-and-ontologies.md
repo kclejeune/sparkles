@@ -6,7 +6,9 @@ description: Learn how RDFS, SKOS, and OWL 2 encode shared domain rules directly
 
 An RDF graph stores assertions about individual entities, while the meaning of its classes and relationships stays implicit unless a shared vocabulary defines them formally. Without a machine-readable terminology layer, every downstream query duplicates domain classifications, subclass chains, and equivalence rules in application code, drifting out of sync as the taxonomy grows.
 
-A Semantic Web **ontology** separates shared domain terminology (its schema layer, called a **TBox**) from instance data (**ABox**) while storing both inside the RDF graph ([Graphs, IRIs, and triples](rdf-graphs.md#graph-databases-ontologies-and-knowledge-graphs)). In [Querying and updating with SPARQL](sparql.md), checking whether Auth Proxy reaches any security advisory across the unmodified `sbom-kb.trig` dataset and `sbom:advisory-feed` required a hand-written path alternating `sbom:dependsOn` and `owl:sameAs` edges before crossing `sbom:affectedBy`. Encoding those class hierarchies, transitive properties, and classification rules once in RDFS and OWL 2 lets a reasoner supporting the required OWL 2 rules, such as OWL 2 RL, derive the same memberships directly from the graph. Lighter profiles such as RDFS and OWL 2 QL do not cover all OWL 2 constructs, including transitive property closure.
+A Semantic Web **ontology** separates shared domain terminology (its schema layer, called a **TBox**) from instance data (**ABox**) while storing both inside the RDF graph ([Graphs, IRIs, and triples](rdf-graphs.md#graph-databases-ontologies-and-knowledge-graphs)).
+
+In the shared Software Bill of Materials (SBOM) dataset (`sbom-kb.trig`), three shipped services (Gateway API, Billing Worker, and Auth Proxy) depend on shared libraries, where Gateway API reaches vulnerable library ASN.1 Parser through TLS Core, Billing Worker depends on ASN.1 Parser directly, and Auth Proxy depends on an older package alias (`sbom:libasn1-legacy`) that external named graph `sbom:advisory-feed` equates with ASN.1 Parser. In [Querying and updating with SPARQL](sparql.md), checking whether Auth Proxy reaches a security advisory required a hand-written path alternating dependency and alias edges before crossing `sbom:affectedBy`. Encoding those class hierarchies, transitive properties, and release-gate classification rules once in RDFS and OWL 2 lets a reasoner supporting the required OWL 2 rules, such as OWL 2 RL, derive the same memberships directly from the graph. Lighter profiles such as RDFS and OWL 2 QL do not cover all OWL 2 constructs, including transitive property closure.
 
 ## Schemas vs. ontologies
 
@@ -32,7 +34,7 @@ RDF and OWL omit two assumptions built into relational databases and object-orie
 
 Relational databases follow the **Closed-World Assumption (CWA)**: if a row is absent from a security-review table, the database concludes that the release artifact has no review ticket and rejects a constraint requiring one.
 
-RDFS and OWL 2 use the **Open-World Assumption (OWA)**: the absence of a triple means the fact is **unknown**, never that it is false. In the software supply-chain knowledge base (`sbom-kb.trig`), `sbom:auth-proxy` has no `sbom:reviewTicket` triple. Under OWA, an OWL axiom stating that every affected artifact has at least one review ticket raises no error, because another security graph might supply that ticket tomorrow.
+RDFS and OWL 2 use the **Open-World Assumption (OWA)**: the absence of a triple means the fact is **unknown**, never that it is false. In the software supply-chain knowledge base (`sbom-kb.trig`), release gates expect affected services to carry a security review ticket, while `sbom:auth-proxy` omits any `sbom:reviewTicket` triple. Under OWA, an OWL axiom stating that every affected artifact has at least one review ticket raises no error, because another security graph might supply that ticket tomorrow.
 
 OWA guarantees **monotonicity**: adding new triples to a graph can produce additional entailments, and can reveal contradictions, while never invalidating a previously proven logical consequence. Monotonicity is what makes merging graphs from separate organizations safe.
 
@@ -254,7 +256,28 @@ sbom:VerifiedClean a owl:Class ;
 
 Writing the exposure rule as a one-way subclass inclusion ($\text{ReleaseArtifact} \sqcap \exists \text{affectedBy}.\text{Advisory} \sqsubseteq \text{AffectedArtifact}$) keeps the TBox inside the tractable OWL 2 RL profile (a restricted subset with polynomial-time data complexity for fixed rules and queries, covered in [Inference, profiles, and proofs](reasoning-and-proofs.md)). OWL 2 RL allows existential restrictions on the left-hand side of subclass axioms and forbids them on the right-hand side or inside `owl:equivalentClass`.
 
-Nothing in these triples mentions `sbom:auth-proxy` or `sbom:gateway-api` by name, yet together with `sbom-kb.trig` and `sbom:advisory-feed` they entail every indirect advisory exposure and flag conflicting `sbom:VerifiedClean` tags. Combining this TBox with the dataset from [Graphs, IRIs, and triples](rdf-graphs.md) illustrates how formal ontologies feed model-theoretic entailment in [Logic foundations](logic-foundations.md) and automated derivation in [Inference, profiles, and proofs](reasoning-and-proofs.md).
+Nothing in these triples mentions `sbom:auth-proxy` or `sbom:gateway-api` by name, yet together with `sbom-kb.trig` and `sbom:advisory-feed` they entail every indirect advisory exposure and flag conflicting `sbom:VerifiedClean` tags.
+
+```mermaid
+flowchart TD
+    subgraph abox["ABox facts (sbom-kb.trig + sbom:advisory-feed)"]
+        deps["Service dependency edges<br/>+ libasn1-legacy owl:sameAs asn1-parser"]
+        adv["asn1-parser affectedBy adv-example-1"]
+    end
+    subgraph tbox["TBox and RBox rules (supply-chain ontology)"]
+        chain["Transitive dependsOn<br/>+ dependsOn ∘ affectedBy ⊑ affectedBy"]
+        rule["ReleaseArtifact ⊓ ∃affectedBy.Advisory<br/>⊑ AffectedArtifact"]
+        disj["VerifiedClean ⊓ AffectedArtifact ⊑ ⊥"]
+    end
+    deps --> chain
+    adv --> chain
+    chain -->|"propagates advisory"| rule
+    rule -->|"infers all 3 services"| out["Gateway API, Billing Worker,<br/>Auth Proxy a AffectedArtifact"]
+    out --> disj
+    disj -->|"flags stale tag"| clash["Contradiction if marked<br/>VerifiedClean"]
+```
+
+Combining this TBox with the dataset from [Graphs, IRIs, and triples](rdf-graphs.md) illustrates how formal ontologies feed model-theoretic entailment in [Logic foundations](logic-foundations.md) and automated derivation in [Inference, profiles, and proofs](reasoning-and-proofs.md).
 
 ## In Sparkles
 

@@ -6,7 +6,9 @@ description: Learn how RDF merges facts across independent sources using global 
 
 Merging facts from independently authored datasets fails when each source relies on local keys (`id = 42` means one entity in one store and a different entity in another) and fixed table schemas that require migrations whenever a new attribute or relationship appears. Without shared global identifiers and a uniform statement model, integrating two vocabularies turns into brittle key-translation tables and ad-hoc merge scripts.
 
-The **Resource Description Framework (RDF)** ([W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/)) solves cross-source graph integration by representing every fact as a directed, labeled edge built from globally scoped identifiers, typed literals, existential blank nodes, and named graphs. Merging two RDF graphs renames their blank nodes apart before taking the set union, as defined in [W3C RDF 1.2 Semantics](https://www.w3.org/TR/rdf12-semantics/), while named graphs keep distinct sources isolated inside one dataset. Throughout these guides, those primitives model a software supply-chain and Software Bill of Materials (SBOM) knowledge graph linking release artifacts, libraries, vulnerability advisories, and an isolated external advisory feed.
+The **Resource Description Framework (RDF)** ([W3C RDF 1.2 Concepts](https://www.w3.org/TR/rdf12-concepts/)) solves cross-source graph integration by representing every fact as a directed, labeled edge built from globally scoped identifiers, typed literals, existential blank nodes, and named graphs. Merging two RDF graphs renames their blank nodes apart before taking the set union, as defined in [W3C RDF 1.2 Semantics](https://www.w3.org/TR/rdf12-semantics/), while named graphs keep distinct sources isolated inside one dataset.
+
+Throughout these guides, those primitives model a Software Bill of Materials (SBOM), an inventory listing which shipped software services depend on which shared libraries. The running example (`sbom-kb.trig`) tracks three services (Gateway API, Billing Worker, and Auth Proxy), shared libraries (TLS Core, ASN.1 Parser, Metrics SDK, and an older library alias `libasn1-legacy`), a synthetic vulnerability advisory affecting ASN.1 Parser, and a separate external advisory feed that links the alias and publishes a revocation notice.
 
 ## Global identity and IRIs
 
@@ -28,7 +30,7 @@ flowchart LR
 
 An **RDF graph** is a mathematical **set** of triples. Being a set carries two immediate consequences: triples have no intrinsic row order, and asserting the same triple twice produces the same graph with no duplicate edges.
 
-Written without any syntactic shorthand (a line-oriented format called **[N-Triples](https://www.w3.org/TR/rdf12-n-triples/)**), three facts about a software supply-chain knowledge base take three period-terminated lines:
+Written without any syntactic shorthand (a line-oriented format called **[N-Triples](https://www.w3.org/TR/rdf12-n-triples/)**), three facts stating that shipped service Gateway API (`ReleaseArtifact`) depends on shared library TLS Core, which depends on ASN.1 Parser, take three period-terminated lines:
 
 ```turtle
 <https://example.org/sbom#gateway-api> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.org/sbom#ReleaseArtifact> .
@@ -178,7 +180,7 @@ Omitting the two labels, the package size triple, and the three triples of the i
 
 ## Named graphs, quads, and datasets
 
-A single flat set of triples breaks down as soon as a store ingests multiple sources with different trust levels or refresh cadences. If an internal SBOM inventory and an automated external OSV or NVD advisory feed land in the same set, dropping or replacing the external feed requires tracking which individual triples came from it, and queries cannot easily distinguish internal build records from upstream vulnerability intelligence.
+A single flat set of triples breaks down as soon as a store ingests multiple sources with different trust levels or refresh cadences. If an internal SBOM inventory and an automated external Open Source Vulnerabilities (OSV) or National Vulnerability Database (NVD) advisory feed land in the same set, dropping or replacing the external feed requires tracking which individual triples came from it, and queries cannot easily distinguish internal build records from upstream vulnerability intelligence.
 
 RDF solves source isolation by grouping graphs into an **RDF dataset**:
 
@@ -199,8 +201,24 @@ Recording which graph holds a triple extends `(subject, predicate, object)` into
 
 The software supply-chain dataset (`sbom-kb.trig`) below is the shared running example across these foundational guides. Its example advisory identifiers (`EX-ADV-0001`), OSV/NVD feed URLs and notices, dates, and CVSS scores are synthetic teaching data.
 
-- The default graph records three release artifacts (Gateway API, Billing Worker, and Auth Proxy) with licenses, review tickets, and package sizes, plus TLS Core, ASN.1 Parser (affected by `sbom:adv-example-1`), Metrics SDK, and the security advisory itself. Auth Proxy (`sbom:auth-proxy`) depends on `sbom:libasn1-legacy` and intentionally omits a security review ticket and package size.
+- The default graph records three shipped services (release artifacts Gateway API, Billing Worker, and Auth Proxy) with licenses, security review tickets, and package sizes, plus TLS Core, ASN.1 Parser (affected by `sbom:adv-example-1`), Metrics SDK, and the security advisory itself. Auth Proxy (`sbom:auth-proxy`) depends on `sbom:libasn1-legacy` and intentionally omits a security review ticket and package size.
 - The named graph `sbom:advisory-feed` equates `sbom:libasn1-legacy` with `sbom:asn1-parser` as two identifiers for the same library using OWL's `owl:sameAs` ([Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md)) and records a security revocation notice reported for the parser.
+
+```mermaid
+flowchart TD
+    subgraph dg["Default graph (internal SBOM inventory)"]
+        gw["sbom:gateway-api"] -->|"dependsOn"| tls["sbom:tls-core"]
+        gw -->|"dependsOn"| m["sbom:metrics-sdk"]
+        tls -->|"dependsOn"| asn1["sbom:asn1-parser"]
+        bw["sbom:billing-worker"] -->|"dependsOn"| asn1
+        ap["sbom:auth-proxy"] -->|"dependsOn"| leg["sbom:libasn1-legacy"]
+        asn1 -->|"affectedBy"| adv["sbom:adv-example-1"]
+    end
+    subgraph ng["Named graph: sbom:advisory-feed"]
+        leg2["sbom:libasn1-legacy"] -->|"owl:sameAs"| asn2["sbom:asn1-parser"]
+        n408["sbom:notice-408<br/>(revocation notice)"] -->|"reportedFor"| asn2
+    end
+```
 
 ```trig
 PREFIX sbom: <https://example.org/sbom#>
