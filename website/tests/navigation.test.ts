@@ -7,6 +7,7 @@ import {
 } from "../src/lib/docs-manifest.ts";
 import { docsSite } from "../src/lib/docs-source.ts";
 import { chartMarkdown, featuredMeasurement, getBenchmarkCharts } from "../src/lib/benchmark-charts.ts";
+import { LANDING_CONFORMANCE } from "../src/lib/landing-conformance.ts";
 
 test("primary destinations match the sidebar and identify nested pages without prefix matches", () => {
   const links = primaryNavigation("/");
@@ -180,23 +181,69 @@ test("homepage keeps the hero, lists the fast-path entries and includes the work
 test("homepage standards table matches the published conformance matrix", () => {
   const root = path.dirname(new URL(import.meta.url).pathname);
   const indexSource = fs.readFileSync(path.join(root, "../src/pages/index.astro"), "utf8");
+  assert.match(indexSource, /from "\.\.\/lib\/landing-conformance"/);
+  assert.match(indexSource, /LANDING_CONFORMANCE\.map/);
+
   const matrix = fs.readFileSync(path.join(root, "../../docs/CAPABILITIES.md"), "utf8");
-  const published: Record<string, string> = {
-    "RDF 1.1 and 1.2": "RDF 1.1 and RDF 1.2",
-    SHACL: "SHACL and SHACLC",
-    "OWL 2 RL, QL, EL, and DL": "OWL 2 RL, QL, EL, and DL",
-  };
-  const rows = [
-    ...indexSource.matchAll(/standard: "([^"]+)",\n\s+role: "[^"]+",\n\s+result: "([^"]+)",\n\s+status: "([^"]+)"/g),
-  ];
-  assert.equal(rows.length, 6);
-  for (const [, standard, result, status] of rows) {
-    const line = matrix.split("\n").find((entry) => entry.startsWith(`| ${published[standard!] ?? standard} |`));
-    assert.ok(line, `CAPABILITIES.md should list ${standard}`);
-    assert.ok(line.includes(`| ${status} |`), `${standard} should be ${status}`);
-    // Compare the test counts, leaving out the standards' own version numbers.
-    for (const count of result!.match(/\b\d{2,}(?:\.\d+)?%?/g) ?? []) {
-      assert.ok(line.includes(count), `${standard}: ${count} should appear in CAPABILITIES.md`);
+  const section = matrix.split("## Standards conformance")[1]?.split("\n## ")[0];
+  assert.ok(section, "CAPABILITIES.md should have a Standards conformance section");
+
+  const publishedRows = new Map<string, { status: string; scope: string }>();
+  for (const line of section.split("\n")) {
+    if (!line.startsWith("|")) continue;
+    const cells = line.split("|").slice(1, -1).map((cell) => cell.trim());
+    if (cells.length !== 3 || cells[0] === "Standard" || /^-+$/.test(cells[0]!)) continue;
+    assert.ok(!publishedRows.has(cells[0]!), `duplicate CAPABILITIES.md row for ${cells[0]}`);
+    publishedRows.set(cells[0]!, { status: cells[1]!, scope: cells[2]! });
+  }
+
+  assert.equal(LANDING_CONFORMANCE.length, 6);
+  const standards = new Set(LANDING_CONFORMANCE.map((row) => row.standard));
+  const publishedNames = new Set(LANDING_CONFORMANCE.map((row) => row.publishedStandard));
+  assert.equal(standards.size, 6, "all six landing-page standards must be distinct");
+  assert.equal(publishedNames.size, 6, "all six CAPABILITIES.md mappings must be distinct");
+
+  const numericTokens = (text: string): string[] =>
+    (text.match(/\b\d{2,}(?:\.\d+)?%?/g) ?? []).sort();
+
+  for (const row of LANDING_CONFORMANCE) {
+    const published = publishedRows.get(row.publishedStandard);
+    if (!published) {
+      assert.fail(`CAPABILITIES.md should list "${row.publishedStandard}" for "${row.standard}"`);
+    }
+    assert.equal(
+      row.status,
+      published.status,
+      `${row.standard} status should match CAPABILITIES.md (${published.status})`,
+    );
+
+    // Every quantitative claim in `result` must be backed by a named metric check.
+    assert.deepEqual(
+      numericTokens(row.result),
+      numericTokens(row.metrics.map((metric) => metric.value).join(" ")),
+      `${row.standard}: result numbers and metric definitions must match`,
+    );
+
+    for (const metric of row.metrics) {
+      const resultMatch: RegExpMatchArray | null = row.result.match(metric.resultPattern ?? metric.pattern);
+      if (!resultMatch) {
+        assert.fail(`${row.standard}: missing "${metric.label}" in landing result "${row.result}"`);
+      }
+      assert.equal(
+        resultMatch[1],
+        metric.value,
+        `${row.standard}: landing result "${metric.label}" should be ${metric.value}`,
+      );
+
+      const publishedMatch: RegExpMatchArray | null = published.scope.match(metric.pattern);
+      if (!publishedMatch) {
+        assert.fail(`${row.standard}: missing "${metric.label}" in CAPABILITIES.md scope "${published.scope}"`);
+      }
+      assert.equal(
+        publishedMatch[1],
+        metric.value,
+        `${row.standard}: CAPABILITIES.md "${metric.label}" should be ${metric.value}`,
+      );
     }
   }
 });

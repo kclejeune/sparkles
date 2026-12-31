@@ -1420,7 +1420,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
           {
             id: "overview-dl-ore591",
             title: "OWL 2 DL · ORE 2015 corpus (580 common ok · 4T)",
-            subtitle: "Lower is better · total wall time · quiet forge",
+            subtitle: "Lower is better · total wall time · quiet Intel Core i5-13500 host",
             direction: "lower",
             headline: fmtSec(forgeDlSummary.dl.vs_konclude_t4.a_total_s),
             badge: peerBadge(ore591Kon4Bars, "lower"),
@@ -1433,7 +1433,7 @@ function buildOverviewCharts(docsDir: string): BenchmarkChartSection {
           {
             id: "overview-nemo-lubm100",
             title: "OWL 2 RL closure · LUBM(100)",
-            subtitle: "Lower is better · 10.9M derived triples · quiet forge",
+            subtitle: "Lower is better · 10.9M derived triples · quiet Intel Core i5-13500 host",
             direction: "lower",
             headline: fmtSec(sp20Val),
             badge: peerBadge(nemoBars, "lower", { featuredValue: sp20Val }),

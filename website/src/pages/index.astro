@@ -19,6 +19,7 @@ import { config } from "virtual:nimbus/config";
 import { withBase } from "@cloudflare/nimbus-docs/runtime";
 import BenchmarkChart from "../components/BenchmarkChart.astro";
 import { getBenchmarkCharts, type BenchmarkChart as ChartData } from "../lib/benchmark-charts";
+import { LANDING_CONFORMANCE } from "../lib/landing-conformance";
 import ontologyEditorImg from "../../../docs/images/ontology-editor.png";
 import ontologyEditorLightImg from "../../../docs/images/light/ontology-editor.png";
 import ontologyDlQueryImg from "../../../docs/images/ontology-dl-query.png";
@@ -442,54 +443,6 @@ const designPrinciples = [
   },
 ];
 
-// Each row restates docs/CAPABILITIES.md#standards-conformance, including its
-// Complete or Partial status. Change that table first.
-interface ConformanceRow {
-  readonly standard: string;
-  readonly role: string;
-  readonly result: string;
-  readonly status: "Complete" | "Partial";
-}
-
-const conformance: readonly ConformanceRow[] = [
-  {
-    standard: "RDF 1.1 and 1.2",
-    role: "Data model",
-    result: "Turtle, TriG, N-Triples, and N-Quads syntax tests and RDF 1.2 tests pass",
-    status: "Complete",
-  },
-  {
-    standard: "SPARQL 1.0, 1.1, and 1.2",
-    role: "Query and update",
-    result: "482 SPARQL 1.0, 328 Query, 157 Update, and 269 SPARQL 1.2 tests pass",
-    status: "Complete",
-  },
-  {
-    standard: "SHACL",
-    role: "Validation",
-    result: "98 Core and 20 SHACL-SPARQL tests pass",
-    status: "Complete",
-  },
-  {
-    standard: "ShEx 2.2",
-    role: "Validation",
-    result: "Syntax suite and 99.9% of validation tests pass",
-    status: "Partial",
-  },
-  {
-    standard: "OWL 2 RL, QL, EL, and DL",
-    role: "Reasoning",
-    result: "97 of 102 RL verdicts match, with native EL and bounded DL",
-    status: "Partial",
-  },
-  {
-    standard: "GeoSPARQL 1.1",
-    role: "Spatial",
-    result: "37 of 44 tests from the Oxigraph suite pass",
-    status: "Partial",
-  },
-];
-
 const deployTargets = [
   { icon: "ph:download-simple", label: "Homebrew, Nix, or source", href: "/get-started/install/" },
   { icon: "ph:cube", label: "Docker Compose", href: "/deploy/choose-a-deployment/#docker-compose" },
@@ -803,7 +756,7 @@ const deployTargets = [
               </tr>
             </thead>
             <tbody>
-              {conformance.map((row) => (
+              {LANDING_CONFORMANCE.map((row) => (
                 <tr>
                   <th scope="row">
                     {row.standard}
