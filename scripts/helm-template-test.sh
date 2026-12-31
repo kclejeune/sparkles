@@ -146,6 +146,24 @@ args=$(render --set server.allowOpenNetwork=true | server_args)
 lacks_arg "$args" --watch-config nothing-to-watch
 lacks_arg "$args" --watch-config=false nothing-to-watch
 
+# Inline instance URLs are public even before the server validates web.publish.
+instance_args=(--set server.allowOpenNetwork=true --set config.version=1
+  --set config.instances.qa.kind=remote --set config.instances.qa.environment=staging)
+render "${instance_args[@]}" --set-string config.instances.qa.url=https://qa.test/team/sparkles > /dev/null
+for prefix in 'graphs;jsessionid=SECRET' 'graphs%3Bjsessionid%3DSECRET' \
+  'graphs;id_token=SECRET' 'graphs%3bid_token%3dSECRET' \
+  'graphs;x-api-key=SECRET' 'graphs%3Bx-api-key%3DSECRET' \
+  'graphs;token=SECRET' 'graphs%3btoken%3dSECRET' \
+  'team;flag/graphs' 'team%3bflag/graphs' 'team/custom=SECRET' 'team/custom%3DSECRET'; do
+  if out=$(render "${instance_args[@]}" --set-string "config.instances.qa.url=https://qa.test/$prefix" 2>&1); then
+    fail "rendered an instance URL with path parameters"
+  elif [[ $out == *SECRET* ]]; then
+    fail "instance URL rejection disclosed a credential"
+  elif [[ $out != *"must omit path parameters"* ]]; then
+    fail "unexpected error checking instance URL"
+  fi
+done
+
 # refused combinations
 refuse() {
   if render "$@" > /dev/null 2>&1; then fail "rendered: $*"; fi

@@ -110,12 +110,6 @@ fn hostname(url: &url::Url) -> Result<&str> {
 /// The bootstrap identifies the workbench by its first /ui path segment.
 /// Inspect decoded segments so escapes cannot disguise a mount or a credential.
 pub(crate) fn check_web_path(base: &url::Url) -> Result<()> {
-    // Keep the parameter names in sync with sparkles.public in the Helm chart.
-    static CREDENTIAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?i)(?:^|[?&#;])(((access|session|refresh)[_-]?)?token|api[_-]?key|key|secret|password|sig(nature)?|client[_-]?secret|auth(orization)?|x-amz-signature|x-goog-signature)=",
-        ).unwrap()
-    });
     for segment in base.path().split('/') {
         let decoded = percent_encoding::percent_decode_str(segment).decode_utf8()?;
         ensure!(
@@ -123,8 +117,8 @@ pub(crate) fn check_web_path(base: &url::Url) -> Result<()> {
             "the deployment prefix must omit /ui segments"
         );
         ensure!(
-            !CREDENTIAL.is_match(&decoded),
-            "public URLs must omit credentials"
+            !decoded.contains([';', '=']),
+            "public URLs must omit path parameters"
         );
     }
     Ok(())
@@ -499,7 +493,18 @@ mod tests {
             assert!(check(url, &["qa", "other"]).is_err(), "{url}");
         }
         for path in [
+            "graphs;jsessionid=SECRET",
+            "graphs%3Bjsessionid%3DSECRET",
+            "graphs;id_token=SECRET",
+            "graphs%3bid_token%3dSECRET",
+            "graphs;x-api-key=SECRET",
+            "graphs%3Bx-api-key%3DSECRET",
             "graphs;token=SECRET",
+            "graphs%3btoken%3dSECRET",
+            "team;flag/graphs",
+            "team%3Bflag/graphs",
+            "team/custom=SECRET/graphs",
+            "team/custom%3dSECRET/graphs",
             "graphs%3baccess%5ftoken%3DSECRET",
             "a/%61pi-key=SECRET/b",
             "a&X-Amz-Signature=SECRET",
@@ -510,6 +515,11 @@ mod tests {
             let url = format!("https://other.test/{path}");
             let error = check(&url, &["other"]).err().expect("invalid public path");
             assert!(!format!("{error:#}").contains("SECRET"));
+            #[cfg(feature = "auth")]
+            {
+                let error = crate::auth::config::check_public_url(&url).unwrap_err();
+                assert!(!format!("{error:#}").contains("SECRET"));
+            }
         }
         for names in [
             vec!["unknown"],
@@ -519,12 +529,15 @@ mod tests {
         ] {
             assert!(check("https://b.test", &names).is_err());
         }
-        let list = check("https://b.test", &["other", "qa"]).unwrap();
+        let list = check("https://b.test/team/sparkles", &["other", "qa"]).unwrap();
         for public in ["https://QA.TEST", "https://qa.test.:444"] {
             assert!(list.check_public_url(Some(public)).is_err());
         }
         assert!(list.check_public_url(Some("https://east.test")).is_ok());
-        assert_eq!(list.response(Some("east.test"))["peers"][0]["id"], "other");
+        let peers = &list.response(Some("east.test"))["peers"];
+        assert_eq!(peers[0]["id"], "other");
+        assert_eq!(peers[0]["uiBase"], "https://b.test/team/sparkles/ui/");
+        assert_eq!(peers[1]["uiBase"], "https://qa.test/graphs/ui/");
         for host in ["qa.test", "QA.test.:443", "qa.test:8443"] {
             let response = list.response(Some(host));
             assert_eq!(response["peers"].as_array().unwrap().len(), 1);

@@ -177,6 +177,9 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- if and $plainUrl (regexMatch "[?#]" $v) }}
 {{- fail "Inline endpoints, notification URLs and source URLs must omit queries and fragments" }}
 {{- end }}
+{{- if and (eq $section "instances.*.url") (regexMatch "(?i)[;=]|%3[bd]" $v) }}
+{{- fail "Public instance URLs must omit path parameters" }}
+{{- end }}
 {{- if regexMatch "^[a-zA-Z][a-zA-Z0-9+.-]*://" $v }}
 {{- $param := "(?i)[?&#;](((access|session|refresh)[_-]?)?token|api[_-]?key|key|secret|password|sig(nature)?|client[_-]?secret|auth(orization)?|x-amz-signature|x-goog-signature)=" }}
 {{- if or (regexMatch "^[^:]+://[^/?#]*@" $v) (regexMatch $param $v) }}

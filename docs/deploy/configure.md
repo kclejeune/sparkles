@@ -55,8 +55,8 @@ setting it omits matches against the request host and logs a warning.
 Invalid reloads retain the previous list.
 
 All [server information](../API.md#server) callers see published names and URLs.
-Published prefixes must omit `/ui` segments and credential parameters, even
-when percent-encoded.
+Published prefixes and `server.public_url` must omit `/ui` segments and the
+characters `;` and `=`, even when percent-encoded.
 
 The ingress preserves the host, strips the request prefix and restores it
 on redirects to `/ui/`. For OIDC on `qa`, set `server.public_url` to
