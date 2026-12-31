@@ -5,7 +5,7 @@
 This specification defines composable, live-updating dashboards in Sparkles across
 web workbenches, Desktop ([U13](../U13-desktop-application/README.md)) and multi-backend
 server or Kubernetes deployments ([U14](../U14-unified-connections/README.md)).
-Dashboards combine interactive BI panels, Grafana-class operational observability
+Dashboards combine interactive BI panels, operational observability
 controls and graph-native semantic views directly over stored SPARQL queries
 ([C16](../C16-stored-queries.md)), incremental views and WebSocket live queries
 ([F13](../F13-incremental-views-and-provenance.md)), GeoSPARQL geometries

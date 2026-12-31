@@ -44,21 +44,25 @@ inspection.
 
 ### Relationship to existing UI specifications
 
-Notebooks ([U05](../U05-notebooks.md)) store linear, commit-pinned narrative analyses
-in reserved RDF named graphs. Dashboards are responsive grid layouts focused on live
-push updates, synchronized time-range navigation, repeating operational rows,
-cross-filtering and kiosk displays. A dashboard panel can open its resolved query in
-the Query editor or export a snapshot into a U05 notebook.
+Notebooks ([U05](../U05-notebooks.md)) are a specified, unshipped design for linear,
+commit-pinned narrative analyses stored in reserved RDF named graphs. Dashboards are
+responsive grid layouts focused on live push updates, synchronized time-range
+navigation, repeating operational rows, cross-filtering and kiosk displays. A dashboard
+panel opens its resolved query directly in the existing Query editor, and optional
+snapshot export into a U05 notebook is deferred until U05 Phase 1 lands.
 
-Linked views ([U11](../U11-linked-views.md)) couple Explore's canvas to map arcs,
-server facets and an embedding map. U15 reuses those MapLibre, facet and HNSW
-projection backends as composable dashboard panels with multi-query overlays,
-thresholds and persistent layouts.
+Linked views ([U11](../U11-linked-views.md)) couple Explore's canvas to MapLibre map
+arcs, server facets and Phase 3 HNSW embedding projections. U15 reuses those MapLibre,
+facet and projection backends as composable dashboard panels with multi-query overlays,
+thresholds and persistent layouts, while preserving U11's restricted-caller projection
+rules.
 
-The Threat Dashboard planned in [C37](../C37-otel-threat-correlation-graph/SPEC.md)
-Phase 4 ships as a provisioned U15 dashboard bundle instead of a bespoke single-purpose
-UI route, sharing U15's live streaming, multi-layer maps, alert badges and Tier-2 raw
-log drill-down hooks.
+[C37](../C37-otel-threat-correlation-graph/SPEC.md) Phase 4 retains its own Threat
+Dashboard UI route, standing-view joins, Tier-2 drill-down and temporal forensic replay
+acceptance commitments independently of U15. Once C37 Phases 1 through 3 provide OTLP,
+inventory and standing-view feeds and U15 Phase 3 ships, U15 supplies provisioned OTel
+and threat-correlation dashboard templates that complement C37 without replacing or
+modifying C37 Phase 4's route or acceptance gates.
 
 ### Goals
 
@@ -74,10 +78,10 @@ log drill-down hooks.
 4. Stream live updates over F13 WebSocket and SSE endpoints with ACL-safe server-side
    subscription coalescing, bounded memory admission and graceful degradation under
    load.
-5. Provide Grafana-class observability controls, including a global time-range picker,
+5. Provide operational observability controls, including a global time-range picker,
    synchronized crosshairs, click-drag time zoom, thresholds, vertical event
-   annotations, alert-state badges, gauges, state timelines, live log tailing,
-   multi-query panels, repeating rows and display overrides.
+   annotations, viewer-authorized alert-state badges, gauges, state timelines, live log
+   tailing, multi-query panels, repeating rows and display overrides.
 6. Provide graph-native panels for GeoSPARQL multi-layer maps, interactive subgraphs,
    GraphRAG Leiden community hierarchies, HNSW 2D vector-cluster projections,
    provenance drawers and SHACL or ontology governance summaries.
@@ -90,8 +94,11 @@ log drill-down hooks.
 
 * Arbitrary client-side scripting, custom HTML widgets or user-supplied JavaScript
   plugins inside panels. All visualizations, overrides and transforms are declarative.
-* A separate alert evaluation engine. Alert state indicators read existing F13 standing
-  views and C21 notification or watch rules ([C21](../C21-outbound-notifications.md)).
+* A separate alert query scheduler or outbound notification dispatcher. Alert-state
+  indicators derive status from panel thresholds and F13 standing views through a
+  viewer-authorized alert-status interface introduced by U15, while
+  [C21](../C21-outbound-notifications.md) continues to own outbound delivery channels
+  and `server-admin` notification history.
 * Direct SQL or external BI database connectors inside dashboards. External relational
   data enters through F19 mappings and virtual graphs
   ([F19](../F19-mappings-and-virtual-graphs/README.md)).
@@ -143,13 +150,19 @@ configuration ([U14](../U14-unified-connections/SPEC.md#configuration-and-select
 ```
 
 Each directory holds JSON, JSONC or YAML dashboard definitions and an optional
-`_folder.yaml` metadata file naming the folder title and display order. The server
-parses provisioning files through the existing closed-schema `Documents::read` loader,
-rejecting unknown fields, duplicate keys, symlinks outside the configured root, and any
-schema version other than 1. When watching is enabled, `config_watch.rs` reloads
-changed files atomically into a new config generation; an invalid edit keeps the
-previous valid dashboard generation active and emits a structured error diagnostic
-naming the file and field path.
+`_folder.yaml` metadata file naming the folder title and display order. A dedicated
+dashboard provisioning loader (`dashboards/provision.rs`) decodes files with the shared
+duplicate-key-rejecting JSONC and YAML 1.2 parser (`config::document::parse` and
+`config::document::read_value`), separate from `Documents::read`, which composes root
+`sparkles.json` configuration sections and include directives. Before reading any file,
+`dashboards/provision.rs` canonicalizes each configured root directory and enforces
+strict directory containment, refusing symlinks or relative paths that resolve outside
+that root. Schema validation enforces the closed version 1 dashboard schema and
+optional `_folder.yaml` schema, rejecting unknown fields, duplicate keys, YAML anchors
+or aliases, private visibility in provisioned files, and any schema version other than
+1. When watching is enabled, `config_watch.rs` reloads changed files atomically into a
+new config generation. An invalid edit keeps the previous valid dashboard generation
+active and emits a structured error diagnostic naming the file and field path.
 
 Provisioned dashboards are read-only in the UI and HTTP API by default. An analyst can
 adjust time ranges, refresh cadence and parameters interactively without mutating the
@@ -192,8 +205,8 @@ reference), time window, refresh mode, repeating `var-<name>` parameter values a
 display mode (view, tv or kiosk). Television mode hides the top navigation bar while
 retaining the time picker and parameter bar. Kiosk mode hides all navigation, edit
 buttons and chrome for wallboard screens, showing only the dashboard title, live status
-indicator and panels. Neither mode bypasses authentication or dataset ACLs;
-unauthenticated viewers see a sign-in prompt unless the operator explicitly configured
+indicator and panels. Neither mode bypasses authentication or dataset ACLs.
+Unauthenticated viewers see a sign-in prompt unless the operator explicitly configured
 anonymous read access on the target dataset.
 
 ## 3. Versioned dashboard schema
@@ -213,6 +226,8 @@ network fetches.
 | `title` | string | Non-empty display title up to 160 characters. |
 | `description` | string | Optional plain text or raw-HTML-free CommonMark description. |
 | `scope` | string | `dataset` (bound to one dataset) or `server` (cross-dataset). |
+| `visibility` | string | Optional visibility: `dataset`, `server` or `private`. Defaults to `scope`. `dataset` requires `scope: dataset`, `server` requires `scope: server`, and provisioned files refuse `private`. |
+| `owner` | string | Optional server-assigned owner identity for `private` saved dashboards (`user:<name>`, `oidc:<subject>`, `token:tok_<id>` or `token:cfg-<name>`). Provisioned files reject `owner`. |
 | `folder` | string | Optional folder slug for grouping in the dashboard index. |
 | `tags` | string[] | Optional lowercase tags for search and filtering (at most 16). |
 | `defaultDataset` | string | Default dataset name for targets that omit `dataset`. |
@@ -249,7 +264,7 @@ network fetches.
 | `transforms` | object[] | Optional pipeline of bounded client-side series transformations. |
 | `thresholds` | object[] | Ordered `{ value, state, color, label }` rules (`ok`, `warning`, `critical`). |
 | `overrides` | object[] | Field-name or regex display overrides (`unit`, `decimals`, `displayName`, `color`, `mappings`). |
-| `alerts` | object | Optional link to an F13 standing view or C21 notification rule for header status badges. |
+| `alerts` | object | Optional alert-state binding referencing an F13 standing view or panel threshold breach (`pendingForSec`, `thresholdState`, optional `silenceId` and `server-admin` C21 `notificationRoute`). |
 | `interactions` | object[] | Cross-filter parameter bindings and drill-down link templates. |
 | `limits` | object | Optional per-panel `maxRows`, `timeoutMs` and `coalesceMs`, strictly capped by server ceilings. |
 | `options` | object | Kind-specific visualization settings validated against a closed per-kind schema. |
@@ -351,7 +366,9 @@ panels:
       - { value: 100, state: critical, color: "#dc2626", label: Critical }
     alerts:
       view: high_severity_alert_rule
-      notificationRule: secops-pager
+      pendingForSec: 60
+      thresholdState: critical
+      notificationRoute: secops-pager
     overrides:
       - match: { field: rate }
         unit: ops/min
@@ -465,7 +482,7 @@ and pushes the previous window onto a Zoom out history stack.
 
 Hovering over a timestamp in any time-indexed panel broadcasts a synchronized crosshair
 to sibling time-indexed panels on the same dashboard. When `syncCrosshair` is set to
-`cursor`, sibling panels draw a vertical hairline at that timestamp; when set to
+`cursor`, sibling panels draw a vertical hairline at that timestamp. When set to
 `tooltip`, sibling panels also display their nearest point values in a synchronized
 readout.
 
@@ -473,10 +490,21 @@ readout.
 
 Panels with live refresh enabled share one multiplexed WebSocket connection per dataset
 (`/api/v1/datasets/{ds}/live/ws`), or one server-level multiplexed WebSocket
-(`/api/v1/dashboards/live/ws`) for cross-dataset dashboards, falling back to SSE
-(`/api/v1/datasets/{ds}/live`) when WebSockets are blocked by a proxy. The existing
-F13 WebSocket command frame extends with optional stored-query, parameter, values,
-branch and row-limit fields:
+(`/api/v1/dashboards/live/ws`) for cross-dataset dashboards. When a proxy blocks
+WebSockets, clients fall back to SSE. Because F13's existing
+`GET /api/v1/datasets/{ds}/live` query string carries only plain query, cursor and
+coalescing parameters, U15 adds `POST /api/v1/datasets/{ds}/live` and
+`POST /api/v1/dashboards/live/sse` accepting the same JSON subscription body as the
+WebSocket command frame below over fetch streaming.
+
+Those SSE endpoints respond with `text/event-stream`, `Cache-Control: no-store` and
+`Last-Event-ID` resume support, carrying stored-query names, view names, typed RDF term
+parameters, multi-value `VALUES` lists, branch names, cursors, coalescing intervals and
+row limits. Typed literals, IRIs and multi-value filters therefore survive SSE fallback
+without URL length limits or lossy query-string coercion.
+
+The existing F13 WebSocket command frame extends with optional stored-query, view,
+typed parameter, values, branch and row-limit fields:
 
 ```json
 {
@@ -501,6 +529,13 @@ branch and row-limit fields:
 }
 ```
 
+When a dashboard or panel sets an F06 point-in-time pin (`time.at`, a target pin
+override, or a deep-link `at=commit:<N>` or `at=snapshot:<name>`), live streaming is
+suspended for every pinned target. The client unsubscribes pinned targets from open
+WebSocket or SSE streams, evaluates one-shot historical reads with `?at=`, and shows a
+Pinned freshness indicator until the pin is cleared and live subscriptions resume from
+the current head commit.
+
 Targets whose queries fall outside F13's incremental-view fragment (such as algorithm
 runs, path searches, federated `SERVICE` calls or full HNSW projections) run on the
 dashboard's polling schedule or manual refresh, displaying a polled badge beside live
@@ -510,16 +545,37 @@ when visibility returns.
 
 #### Server-side subscription coalescing
 
-When many analysts or wallboard displays watch the same dashboard, running one F13
-circuit per browser tab wastes CPU and memory. Sparkles introduces a dataset-scoped
-live subscription hub in `sparkles-runtime` (`dashboards/coalesce.rs`) that fans out
-one F13 `LiveQuery` or maintained view feed to multiple subscribers sharing an
-identical execution key:
+F13's incremental runtime already shares one underlying circuit across live queries and
+views that ask the same question under identical access. The dashboard subscription hub
+in `sparkles-runtime` (`dashboards/coalesce.rs`) sits above F13's circuit layer to
+deduplicate dashboard-level work across concurrent tabs and wallboards: resolving
+parameterized stored-query targets and algebra `VALUES` bindings once per unique key,
+sharing `coalesceMs` diff-merging windows and serialized frame fan-out across
+subscribers in the same coalescing bucket, multiplexing cross-dataset subscriptions on
+`/api/v1/dashboards/live/ws`, and enforcing per-dashboard admission and degradation
+policies.
+
+Before attaching to any hub entry or computing `acl_fingerprint`, every incoming
+subscriber must independently pass full authorization. That check covers C09 dataset
+and endpoint access, branch binding via `LiveAccess::bind` (pinning the authorized
+branch name, immutable branch UUID and rename epoch), endpoint-specific `GraphAccess`
+resolution (`Principal::view(dataset, endpoint)`), and C12b triple-protection caller
+binding resolution.
+
+For named-view targets, attachment also enforces view read authorization through
+grant-set dominance or an explicit `view:{name}` grant in `GraphAccess.views` and emits
+the caller's own `view_access` audit record for declassified reads.
+
+Authorized subscribers fan out from one hub entry only when every field of their
+`CoalesceKey` matches byte for byte:
 
 ```text
 CoalesceKey = (
   dataset_id,
-  branch,
+  dataset_opening_gen,
+  branch_uuid,
+  branch_rename_epoch,
+  endpoint_kind,
   canonical_query_or_view_hash,
   canonical_bindings_and_values_hash,
   reasoning_mode,
@@ -528,25 +584,35 @@ CoalesceKey = (
 )
 ```
 
-The `acl_fingerprint` is a SHA-256 digest of the caller's effective authorization state
-on that dataset:
+The `acl_fingerprint` is a SHA-256 digest over the subscriber's effective authorization
+and disclosure state on that dataset:
 
-1. Effective dataset access level ([C09](../C09-dataset-access-control.md)).
-2. Canonical sorted representation of the caller's resolved C12 `GraphAccess` grant set
-   (exact graph IRIs, default-graph access, union visibility and deny rules).
-3. Canonical identifier and policy generation of any active C12b triple-protection
-   masking rules, including caller-bound attributes (`$caller` or OIDC group claims
-   referenced by C12b patterns). If a C12b rule binds caller-specific attributes, those
-   resolved attribute values are hashed into `acl_fingerprint` so two principals with
-   different attribute bindings never share a hub entry.
-4. Server security policy epoch.
+1. Effective C09 dataset access level and endpoint-specific authorization (such as the
+   `query` endpoint grant versus an explicit named-view grant).
+2. Canonical sorted representation of the caller's endpoint-resolved C12 `GraphAccess`
+   read and write grant sets (default-graph access, named graph IRIs, IRI patterns and
+   exclusions) plus explicit `ViewGrants` (`view:{name}` grants authorizing the target
+   view).
+3. Canonical identifiers, lifts, policy generation and resolved caller bindings for any
+   active C12b triple-protection rules, including C12b's caller variables (`?user`,
+   `?role` and `?group` from `Principal::caller`). Two principals whose resolved caller
+   variable values differ never share a hub entry.
+4. For restricted callers (`!GraphAccess::reads_everything()`), the pinned dataset
+   disclosure and evidence visibility stamp (`managed_generation` and
+   `evidence_visibility_stamp()`, refusing attachment when evidence visibility is
+   `unavailable`).
+5. Server security policy epoch (`access_epoch`).
 
-Two viewers coalesce onto one underlying circuit if and only if every field of
-`CoalesceKey` matches byte for byte. Any change to dataset roles, C12 grants, C12b
-protections or principal session revocation increments the policy epoch, causing the
-hub to detach affected subscribers immediately and emit an F13 error frame
-(`access-policy-changed`) so clients re-authenticate and resubscribe under the new
-policy.
+Sharing a hub entry never weakens per-subscriber invalidation. Each attached subscriber
+retains its own `LiveAccess` and runs F13's full `access_current()` check throughout
+delivery, checking before every emitted frame, between snapshot pages and during diff
+coalescing. Any change to the server security policy epoch, revocation or expiry
+(including session idle timeout) of the subscriber's own credential, dataset opening
+generation or offline state, branch UUID or rename epoch, or managed-registry and
+evidence visibility state for restricted callers immediately drops queued or in-flight
+events for that subscriber, detaches it from the hub and emits F13's existing
+`access-changed` error event (`{"code": "access-changed", ...}`) so the client
+reconnects under its new rules.
 
 #### Resource admission and graceful degradation
 
@@ -565,8 +631,27 @@ memory pools ([C29](../C29-bounded-view-preparation/README.md),
 * Under memory headroom or F13 circuit pressure, the hub degrades in order: first
   widening coalescing intervals up to 60 s with a coalesced status notice, then
   demoting non-pinned live panels to interval polling with a degraded badge, and
-  finally rejecting new subscriptions with HTTP 429 or 507 and `Retry-After` scoped to
-  that panel while healthy sibling panels continue rendering.
+  finally rejecting new subscriptions while healthy sibling panels continue rendering.
+* Admission rejection transport follows the active protocol. HTTP query requests, SSE
+  stream starts and WebSocket upgrade handshakes return HTTP 429 or 507 with
+  `Retry-After`. Once a WebSocket connection has upgraded (HTTP 101 Switching
+  Protocols), individual subscription rejections cannot return an HTTP status. Instead,
+  mirroring `crates/sparkles-http/src/live/ws.rs`, the server sends a per-subscription
+  JSON error frame (`too-many-live-queries`, `rate-limited` or `over-budget` with
+  retry-after metadata) so only the rejected panel enters its degraded retry state while
+  sibling subscriptions on the same socket keep streaming:
+
+```json
+{
+  "id": "panel:alert-rate:A",
+  "event": "error",
+  "data": {
+    "code": "too-many-live-queries",
+    "error": "per-principal live subscription limit reached",
+    "retryAfterMs": 5000
+  }
+}
+```
 
 ## 5. Composable panel and visualization library
 
@@ -597,8 +682,9 @@ Query editor) and keyboard-accessible data-table fallback.
 
 The `map` panel builds on Sparkles' existing MapLibre GL JS integration (`MapView.svelte`
 and `ArcMap.svelte`) and [G01](../G01-geosparql/README.md) GeoSPARQL bindings (WKT
-literals, latitude/longitude columns and `/$/geo/convert` for non-WGS84 CRSs). A single
-map panel supports multiple ordered overlay layers bound to different targets:
+literals, latitude/longitude columns and `POST /api/v1/tools/geo/convert` for non-WGS84
+CRSs). A single map panel supports multiple ordered overlay layers bound to different
+targets:
 
 * Point layers plot geometries or polygon centroids sized and colored by numeric
   metric, category or threshold state.
@@ -621,7 +707,7 @@ box as a `geo:wktLiteral` polygon parameter so sibling SPARQL panels can evaluat
 |---|---|---|
 | `graph` | [U06](../U06-large-graph-rendering.md) WebGL sigma.js and Cytoscape renderers with [U10](../U10-canvas-lenses.md) lenses | Renders `CONSTRUCT` or `(s, p, o)` results up to 2,000 nodes per card (expandable to Explore), styles nodes and edges by severity, F14 centrality or inferred status, and cross-filters on node or edge click. |
 | `communities` | [C22](../C22-graph-rag-community-summaries.md) Leiden hierarchy in `urn:x-sparkles:graphrag:reports` | Renders multi-level community hierarchies as an interactive treemap, sunburst or collapsible tree with summary previews, freshness badges and click-to-filter constituent entities and cited passages. |
-| `embedding` | [F04](../F04-vector-search.md) HNSW index projections via [U11](../U11-linked-views.md) Phase 3 routes | Renders 2D PCA or neighbor-layout scatter plots (density-shaded above 50,000 points), colored by class, Leiden community or property bucket, with click-to-inspect neighbors and box/lasso selection feeding `VALUES` cross-filters. |
+| `embedding` | [F04](../F04-vector-search.md) HNSW index projections via [U11](../U11-linked-views.md) Phase 3 routes | Renders 2D PCA projections (filtered to readable vectors for restricted callers) or neighbor layouts (unrestricted callers only), density-shaded above 50,000 points, with click-to-inspect neighbors and box/lasso `VALUES` cross-filters. |
 | `governance` | [U07](../U07-data-quality-and-schema-diagram.md), [F24](../F24-owl-classification/README.md) and [C31](../C31-checks-and-protected-merges/README.md) | Summarizes SHACL/ShEx conformance trends, violation counts by shape and severity, OWL classification status, unsatisfiable class counts and protected-branch merge-gate verdicts. |
 
 ### Provenance and proof inspector drawer
@@ -633,8 +719,17 @@ drawer queries:
 * Derivation trees and minimal justifications for inferred triples via
   `POST /api/v1/datasets/{ds}/reasoning/explain` and `/reasoning/justify`
   ([F18](../F18-explanations-and-entailment-diffs.md)).
-* Incremental view witnesses (`view:why`) explaining why a live view row appeared
-  ([F13](../F13-incremental-views-and-provenance.md)).
+* Incremental view witnesses ([F13](../F13-incremental-views-and-provenance.md)):
+  `SERVICE view:read` queries retained table view witnesses (binding witness and
+  support triple or graph columns), `SERVICE view:why` queries ground-triple support
+  from a CONSTRUCT or graph view via `view:triple`, and `?provenance=why` on
+  `/api/v1/datasets/{ds}/sparql` explains ad-hoc unordered incremental SELECT queries.
+* Witness inspection requires separate read permission on the underlying input triples
+  and graphs and is not implied by a readable view grant, such as an explicit
+  `view:{name}` declassification grant or a declassified graph view. Restricted viewers
+  who can read view results without access to the underlying input triples receive a
+  scoped HTTP 403 refusal in the Provenance drawer without disclosing hidden supporting
+  triples, graph IRIs or witness counts.
 * Source revisions, quoted `ev:Passage` spans, `prov:wasAttributedTo` authors,
   supporting or contradicting `ev:EvidenceLink` records and `ev:ReviewDecision` history
   ([C25](../C25-evidence-and-assessments.md)).
@@ -642,16 +737,26 @@ drawer queries:
 ### Thresholds, annotations, alerts, overrides and cross-filtering
 
 * Every numeric panel supports ordered thresholds with ok, warning and critical states.
-  Time-series and bar panels draw dashed threshold lines or shaded bands; stat, gauge,
+  Time-series and bar panels draw dashed threshold lines or shaded bands. Stat, gauge,
   bar-gauge and table panels apply semantic badges, icons and color states so state
   never depends on color alone.
 * Global and per-panel event annotation queries overlay vertical lines for instant
   events or shaded intervals across all time-indexed panels. Hovering an annotation
   opens a popover with label, tags and a link to inspect the annotated entity or
   commit.
-* Binding a panel's `alerts` block to an F13 standing view or a C21 notification rule
-  displays a live header pill (Normal, Pending, Firing or Silenced), firing timestamp
-  and link to rule details or notification history.
+* Because [C21](../C21-outbound-notifications.md) currently exposes only `server-admin`
+  notification status and delivery history (at `/api/v1/server/notifications`) and not
+  named viewer-readable alert rules, U15 defines an explicit alert-state mapping and a
+  viewer-authorized alert-status interface at `/api/v1/dashboards/{id}/alerts` and
+  `/api/v1/datasets/{ds}/dashboards/{id}/alerts`.
+* Each panel's `alerts` binding is evaluated strictly under the caller's own dataset
+  and F13 view grants, mapping view non-emptiness or panel threshold breaches to Normal
+  (no active breach), Pending (breach active for less than `pendingForSec`), Firing
+  (breach sustained for at least that duration, or immediately when zero) and Silenced
+  (covered by an active operator silence record). Viewers see only the derived header
+  pill, transition timestamp and panel rule identifier for views they may read, never
+  C21 channel targets, routes or delivery logs. Links to C21 notification delivery
+  history render only for callers holding `server-admin`.
 * Display and unit overrides match columns by exact name or regex to set unit
   formatting (milliseconds, seconds, bytes, binary sizes, percentages and rates),
   decimal precision, display labels, series colors and value mappings that translate
@@ -689,9 +794,15 @@ Dashboards strictly separate definition visibility from data execution rights.
 3. On a multi-dataset or multi-graph dashboard, a viewer who can read one dataset but
    not another sees authorized panels render normally while unauthorized panels display
    a scoped access-denied state without exposing row counts, state sizes or error
-   internals. Consistent with [U11](../U11-linked-views.md) §5, an `embedding` panel
-   refuses to render HNSW projections when the caller lacks read access to every graph
-   covered by that vector index.
+   internals. Consistent with [U11](../U11-linked-views.md), an `embedding` panel
+   computes a filtered PCA projection for restricted callers using only the vectors
+   readable under the caller's C12 and C12b view (returning `404` when no readable
+   vectors exist or once the head commit advances, without disclosing hidden indexes),
+   while neighbor-graph and force layouts remain forbidden (`403`) because HNSW links
+   depend on every vector. Witness inspection in the Provenance drawer likewise
+   enforces underlying input-triple read access separately from view-result grants,
+   refusing restricted viewers (`403`) who can read a declassified view without reading
+   its supporting input triples.
 4. Markdown text panels disallow raw HTML and strip unsafe URI schemes. Panel
    drill-down links and Tier-2 raw log URLs permit only same-origin relative paths or
    origins listed in `dashboards.allowedLinkOrigins`, preventing phishing or
@@ -705,15 +816,19 @@ architectural boundary as [C16 §2](../C16-stored-queries.md#2-storage-a-setting
 | Storage tier | Location | Mutability | Backups and clones |
 |---|---|---|---|
 | Provisioned files | Directories in `dashboards.provisioning.dirs` | Read-only via UI and HTTP; updated via GitOps/ConfigMap reload | Managed with server deployment config |
-| Dataset-saved dashboards | `<db>/dashboards.json` (version 1 envelope) | Mutable via API/UI (`write` or `admin` on dataset; private drafts by owner) | Included automatically in F05 backups and C06 clones |
-| Server-saved dashboards | `<catalog>/dashboards.json` (version 1 envelope) | Mutable via API/UI (server `admin` or `dashboard:write` grant) | Included in whole-server F05 backups |
+| Dataset-saved dashboards | `<db>/dashboards.json` (version 1 envelope) | Mutable via API/UI (shared `dataset` by `write` or `admin`; `private` by authenticated reader owner) | Registered in F05's closed `ROOT_FILES` allowlist and C06 clones |
+| Server-saved dashboards | `<catalog>/dashboards.json` (version 1 envelope) | Mutable via API/UI (shared `server` by `server-admin` or `dashboard:write`; `private` by authenticated owner) | Registered in whole-server F05 backup layout |
 
 Storing UI-authored dashboards in versioned JSON files instead of reserved RDF named
 graphs keeps layout edits out of RDF data commits, avoids triggering SHACL write guards
 or marking OWL inferences stale, allows cross-dataset server dashboards and gives
-exact round-trip parity with GitOps provisioning files.
+exact round-trip parity with GitOps provisioning files. Because F05 enforces a closed
+dataset file allowlist (`ROOT_FILES` in `crates/sparkles-backup/src/layout.rs` and
+`valid_backup_path`), Phase 1 explicitly registers `dashboards.json` in `ROOT_FILES`,
+adds `<catalog>/dashboards.json` to the whole-server backup layout, and includes
+`dashboards.json` in C06 dataset clones while continuing to reject unregistered paths.
 
-#### Versioning, concurrency and auditability
+#### Versioning, visibility, concurrency and auditability
 
 Every mutation to a saved dashboard appends a version record (retaining the last 100
 versions per dashboard, matching C16 §3.4):
@@ -722,6 +837,7 @@ versions per dashboard, matching C16 §3.4):
 {
   "version": 4,
   "parent": 3,
+  "visibility": "dataset",
   "created": "2026-12-31T15:10:00Z",
   "author": "alice",
   "message": "Add deployment annotations and error rate thresholds",
@@ -729,35 +845,78 @@ versions per dashboard, matching C16 §3.4):
 }
 ```
 
-* Optimistic concurrency attaches an `ETag` derived from the dashboard's version digest
-  to GET responses. PUT and DELETE honor `If-Match` and `If-None-Match` headers and
-  return HTTP 412 Precondition Failed when another writer modified the dashboard
-  concurrently, prompting the UI to offer reload, JSON diff or save as a new dashboard.
-* Mirroring C16's private stored-query visibility, a saved dashboard may set
-  `visibility` to `private` so only its owner and admins can list or open it, returning
-  HTTP 404 without existence leaks to other principals.
-* If a provisioned file and a saved dashboard share an identifier, the server rejects
-  the collision at load time with an explicit diagnostic and keeps the provisioned
-  definition authoritative.
-* Every create, update, delete, rollback and provisioning-reload event logs principal
-  identity, dashboard ID, version number and digest, emitting structured records to
-  [C34](../C34-audit-and-erasure/README.md) audit streams when enabled.
+Optimistic concurrency attaches an `ETag` derived from the dashboard's version digest
+to GET responses. PUT and DELETE honor `If-Match` and `If-None-Match` headers and
+return HTTP 412 Precondition Failed when another writer modified the dashboard
+concurrently, prompting the UI to offer reload, JSON diff or saving a copy under a new
+identifier.
+
+Private dashboard visibility aligns with [C16](../C16-stored-queries.md)'s private
+stored-query model. The server derives the owner identity from the authenticated
+principal's kind and log name, using forms such as `user:<name>`, `oidc:<subject>`,
+`token:tok_<id>` for minted tokens or `token:cfg-<name>` for static tokens. Basic-auth
+logins and UI sessions for the same user share one owner, each token is its own owner,
+and anonymous or unauthenticated local callers have no owner identity and cannot create
+private dashboards.
+
+Saved `dashboards.json` files store shared dashboards in a `dashboards` map keyed by
+identifier and private dashboards in a separate `private` map keyed by owner then
+identifier. Lookup resolves the caller's own private entry first and then shared saved
+or provisioned dashboards. Another owner's private dashboard is invisible and returns
+HTTP 404 without existence leaks. Creating a private dashboard whose identifier matches
+a shared or provisioned dashboard, or creating a shared dashboard whose identifier
+matches another owner's private dashboard, returns HTTP 409 so every caller resolves at
+most one definition per identifier. Per-owner private dashboards are capped at 200 per
+owner.
+
+Any authenticated dataset reader with an owner identity may create, update and delete
+their own private dataset dashboards, while shared dataset dashboards require dataset
+write or admin permissions. On server scope, shared server dashboards require
+`server-admin` or U15's new `dashboard:write` permission, while authenticated
+principals with an owner identity may manage their own private server dashboards.
+
+Dataset admins (on dataset scope) and `server-admin` callers (on server scope) may
+inspect, edit, publish or delete another owner's private dashboard by supplying
+`?owner=<id>` or the `Sparkles-Dashboard-Owner` header. Admin edits keep the existing
+owner and return HTTP 404 without changes if that owner holds no private dashboard with
+that identifier.
+
+Each retained version record stores its own `visibility` (and `owner` when private).
+Publishing a private dashboard changes its current visibility from private to dataset
+or server (requiring shared write permission or admin) and moves the entry from the
+owner's private map into `dashboards`, leaving prior revisions marked private. Version
+history listings (`/versions`), rollbacks and exports filter retained revisions by each
+revision's own visibility, so readers of a published dashboard never observe prior
+private revisions, private payloads or private authors. Export commands refuse another
+principal's private dashboard with HTTP 404 and omit internal owner metadata on shared
+exports unless requested by an admin.
+
+If a provisioned file and a saved dashboard share an identifier, the server rejects the
+collision at load time with an explicit diagnostic and keeps the provisioned definition
+authoritative. Every create, update, delete, publish, rollback and provisioning-reload
+event logs principal identity, dashboard ID, visibility, version number and digest,
+emitting structured records to [C34](../C34-audit-and-erasure/README.md) audit streams
+when enabled.
 
 ### HTTP API and CLI surfaces
 
-All endpoints register in `sparkles-openapi` and `docs/API.md` and return
-`Cache-Control: no-store` on authenticated responses:
+U15 introduces one new server-level permission, `dashboard:write`, allowing operators
+to delegate authoring of shared server-scoped dashboards without granting full
+`server-admin` privileges. All endpoints register in `sparkles-openapi` and
+`docs/API.md` and return `Cache-Control: no-store` on authenticated responses:
 
 | Method | Path | Access | Behaviour |
 |---|---|---|---|
-| `GET` | `/api/v1/dashboards` | Authenticated reader | Lists server-wide, provisioned and readable dataset dashboards with source class (`provisioned` or `saved`), folder, tags and version metadata. |
+| `GET` | `/api/v1/dashboards` | Authenticated reader | Lists readable provisioned, shared and caller-owned private dashboards with source class, visibility, folder, tags and version metadata. |
 | `GET` | `/api/v1/dashboards/{id}` | Reader | Returns the version 1 dashboard as JSON (`application/json`) or YAML (`application/yaml`) with `ETag`. |
-| `PUT` | `/api/v1/dashboards/{id}` | `admin` or `dashboard:write` | Validates and saves a server-scoped dashboard with `If-Match` / `If-None-Match`. Returns `403` on provisioned IDs. |
-| `DELETE` | `/api/v1/dashboards/{id}` | `admin` or `dashboard:write` | Deletes a server-scoped saved dashboard with `If-Match`. |
-| `GET` | `/api/v1/dashboards/{id}/versions` | Reader | Lists retained revision metadata (authors redacted per C16 rules). |
+| `PUT` | `/api/v1/dashboards/{id}` | `server-admin` or `dashboard:write` (shared); owner (private) | Validates and saves a server-scoped dashboard with `If-Match` / `If-None-Match`. Returns `403` on provisioned IDs and `409` on namespace collisions. |
+| `DELETE` | `/api/v1/dashboards/{id}` | `server-admin` or `dashboard:write` (shared); owner (private) | Deletes a server-scoped saved dashboard with `If-Match`. |
+| `GET` | `/api/v1/dashboards/{id}/versions` | Reader | Lists retained revision metadata filtered by per-revision `visibility` (authors redacted per C16 rules). |
+| `GET` | `/api/v1/dashboards/{id}/alerts` | Reader | Evaluates panel `alerts` bindings under the caller's own dataset and F13 view grants, returning `Normal`, `Pending`, `Firing` or `Silenced` states. |
 | `POST` | `/api/v1/dashboards/validate` | Authenticated reader | Validates a version 1 JSON or YAML dashboard document without persisting it. |
-| `GET/PUT/DELETE` | `/api/v1/datasets/{ds}/dashboards[/{id}]` | Dataset `read` / `write` | Dataset-scoped dashboard CRUD and `/versions` history. |
-| `GET` | `/api/v1/dashboards/live/ws` | Authenticated reader | Cross-dataset multiplexed live WebSocket with ACL-safe subscription coalescing. |
+| `GET/PUT/DELETE` | `/api/v1/datasets/{ds}/dashboards[/{id}]` | Dataset `read` (list/get/private) / `write` or `admin` (shared) | Dataset-scoped dashboard CRUD, `/versions` history and `/alerts` viewer-authorized status. |
+| `GET` | `/api/v1/dashboards/live/ws` | Authenticated reader | Cross-dataset multiplexed live WebSocket with ACL-safe subscription coalescing and per-subscription error frames. |
+| `POST` | `/api/v1/dashboards/live/sse` | Authenticated reader | Cross-dataset SSE fallback accepting typed JSON subscription frames (`POST /api/v1/datasets/{ds}/live` for single-dataset fallback). |
 
 The CLI adds a `sparkles dashboard` subcommand family covering listing, fetching,
 offline schema validation, importing, exporting and deleting dashboards. Offline
@@ -766,104 +925,113 @@ before merge.
 
 ## 7. Example dashboard use-cases
 
-The six reference dashboards below exercise the full combination of BI, Grafana-class
-observability and semantic graph panels. Each can be authored interactively in the UI
-or provisioned as a version 1 YAML bundle.
+The six reference dashboards below combine BI charts, operational observability
+controls and semantic graph panels. Each can be authored interactively in the UI or
+provisioned as a version 1 YAML bundle.
 
 ### 7.1 Global threat intelligence and OpenTelemetry security operations
 
-* **Data sources:** [C37](../C37-otel-threat-correlation-graph/README.md) OTLP traces,
-  metrics, eBPF/audit events and service topology joined with STIX/IOC threat feeds,
-  CrowdSec decisions and KEV advisories via F13 standing views and stored queries.
-* **Panels:** A multi-layer world map showing attack origin points and great-circle
-  arcs to targeted services colored by threat family; an alert-rate time-series with
-  warning and critical threshold bands, deployment and incident vertical annotations
-  and a C21 alert-state badge; a state timeline of collector and service health; a live
-  log stream of high-severity eBPF and audit events with Tier-2 VictoriaLogs or
-  Quickwit drill-down links; a subgraph panel displaying
-  [F14](../F14-graph-algorithms.md) blast-radius reachability from a compromised
-  workload; and a repeating row per targeted service with error-rate gauges.
-* **Interaction:** Clicking an attack arc or service node sets the `?service` and
-  `?ioc` parameters, filtering the log stream and blast-radius subgraph, while clicking
-  any IOC row opens the Provenance drawer showing
-  [C25](../C25-evidence-and-assessments.md) feed sources and F13 `view:why` detection
-  witnesses.
+This dashboard joins [C37](../C37-otel-threat-correlation-graph/README.md) OTLP traces,
+metrics, eBPF and audit events, and service topology with STIX and IOC threat feeds,
+CrowdSec decisions and KEV advisories through F13 standing views and stored queries.
+
+Its layout combines a multi-layer world map of attack origin points and great-circle
+arcs to targeted services colored by threat family, an alert-rate time-series with
+warning and critical threshold bands, deployment and incident vertical annotations, and
+a viewer-authorized alert-state badge. A state timeline tracks collector and service
+health beside a live log stream of high-severity eBPF and audit events with Tier-2
+VictoriaLogs or Quickwit drill-down links. A subgraph panel renders
+[F14](../F14-graph-algorithms.md) blast-radius reachability from a compromised
+workload, and a repeating row displays per-service error-rate gauges.
+
+Clicking an attack arc or service node sets the `?service` and `?ioc` parameters across
+the log stream and blast-radius subgraph. Clicking any IOC row or alert triple opens
+the Provenance drawer to inspect [C25](../C25-evidence-and-assessments.md) feed sources
+alongside F13 `SERVICE view:read` table witnesses or `SERVICE view:why` ground-triple
+witnesses when the caller has underlying input-triple read access.
 
 ### 7.2 Geospatial telemetry and asset operations
 
-* **Data sources:** Live IoT sensor readings, fleet positions and network asset
-  topologies indexed with [G01](../G01-geosparql/README.md) WKT geometries, F13 live
-  views and [F07](../F07-path-search.md) shortest-path dependency queries.
-* **Panels:** A regional or global GeoSPARQL map layering clustered asset markers,
-  choropleth outage-density polygons and upstream dependency arcs; outage count and SLA
-  stat cards with delta sparklines; a state timeline of asset availability; repeating
-  rows per operational region with latency bar-gauge strips; and a dependency impact
-  subgraph showing shortest failure propagation paths.
-* **Interaction:** Panning with viewport filtering enabled binds a `geof:sfWithin`
-  bounding polygon across all KPI cards and asset tables; clicking a degraded region
-  cross-filters regional metrics and triggers shortest-path impact highlighting.
+This dashboard monitors live IoT sensor readings, fleet positions and network asset
+topologies indexed with [G01](../G01-geosparql/README.md) WKT geometries, F13 live
+views and [F07](../F07-path-search.md) shortest-path dependency queries.
+
+A regional or global GeoSPARQL map layers clustered asset markers, choropleth
+outage-density polygons and upstream dependency arcs. Companion panels display outage
+count and SLA stat cards with delta sparklines, a state timeline of asset availability,
+repeating rows per operational region with latency bar-gauge strips, and a dependency
+impact subgraph showing shortest failure propagation paths.
+
+Panning with viewport filtering enabled binds a `geof:sfWithin` bounding polygon across
+all KPI cards and asset tables. Clicking a degraded region cross-filters regional
+metrics and highlights shortest-path failure propagation in the dependency subgraph.
 
 ### 7.3 GraphRAG topic and HNSW cluster observatory
 
-* **Data sources:** Document corpus entities,
-  [C22](../C22-graph-rag-community-summaries.md) Leiden community summaries
-  (`urn:x-sparkles:graphrag:reports`), [F04](../F04-vector-search.md) HNSW embeddings
-  via [U11](../U11-linked-views.md) projections and
-  [C25](../C25-evidence-and-assessments.md) source passages.
-* **Panels:** A Leiden communities hierarchy treemap showing multi-level clusters with
-  summary previews; a 2D HNSW embedding scatter plot colored by community or entity
-  class; a histogram of retrieval similarity scores; a table of constituent entities
-  and ranked findings; and a stat row tracking community report freshness and token
-  budget usage.
-* **Interaction:** Clicking a Leiden community or lassoing an HNSW vector cluster
-  injects the selected entity IRIs via `VALUES` into sibling tables and histograms;
-  clicking any finding opens the Provenance drawer to inspect span-verified
-  `ev:Passage` quotes and `ev:SourceRevision` digests.
+This dashboard inspects document corpus entities,
+[C22](../C22-graph-rag-community-summaries.md) Leiden community summaries
+(`urn:x-sparkles:graphrag:reports`), [F04](../F04-vector-search.md) HNSW embeddings
+through [U11](../U11-linked-views.md) projections and
+[C25](../C25-evidence-and-assessments.md) source passages.
+
+A Leiden communities hierarchy treemap presents multi-level clusters with summary
+previews alongside a 2D HNSW PCA scatter plot colored by community or entity class. A
+histogram tracks retrieval similarity scores, a table ranks constituent entities and
+findings, and a stat row tracks community report freshness and token budget usage.
+
+Clicking a Leiden community or lassoing an HNSW vector cluster injects the selected
+entity IRIs via `VALUES` into sibling tables and histograms. Clicking any finding opens
+the Provenance drawer to inspect span-verified `ev:Passage` quotes and
+`ev:SourceRevision` digests.
 
 ### 7.4 Knowledge graph and ontology governance health
 
-* **Data sources:** Commit statistics ([CI](../CI-commit-identity.md)),
-  [F24](../F24-owl-classification/README.md) OWL 2 classification runs,
-  [U07](../U07-data-quality-and-schema-diagram.md) SHACL and ShEx validation timelines
-  and [C31](../C31-checks-and-protected-merges/README.md) protected-branch gate runs.
-* **Panels:** Quad and commit growth time-series with ontology-release vertical
-  annotations; OWL classification latency gauges and memory headroom stat cards with
-  threshold alerts; a stacked bar and time-series chart of SHACL and ShEx violations by
-  shape and severity; a status-history strip of protected-branch release gates; and a
-  governance table of active failing shapes and unsatisfiable classes.
-* **Interaction:** Drag-zooming across a spike in SHACL violations pins the time window
-  to the introducing commit range (via `/validation/introduced`), and clicking any
-  failing shape opens the Workbench editor or the Provenance drawer showing
-  [F18](../F18-explanations-and-entailment-diffs.md) entailment justifications.
+This dashboard tracks commit statistics ([CI](../CI-commit-identity.md)),
+[F24](../F24-owl-classification/README.md) OWL 2 classification runs,
+[U07](../U07-data-quality-and-schema-diagram.md) SHACL and ShEx validation timelines
+and [C31](../C31-checks-and-protected-merges/README.md) protected-branch gate runs.
+
+Quad and commit growth time-series overlay ontology-release vertical annotations beside
+OWL classification latency gauges and memory headroom stat cards with threshold alerts.
+A stacked bar and time-series panel breaks down SHACL and ShEx violations by shape and
+severity, a status-history strip tracks protected-branch release gates, and a
+governance table lists active failing shapes and unsatisfiable classes.
+
+Drag-zooming across a spike in SHACL violations pins the window to the introducing
+commit range through `/validation/introduced`. Clicking any failing shape opens the
+Workbench editor or the Provenance drawer to inspect
+[F18](../F18-explanations-and-entailment-diffs.md) entailment justifications.
 
 ### 7.5 Software supply chain and SBOM security dashboard
 
-* **Data sources:** CycloneDX and SPDX SBOM graphs
-  ([C37](../C37-otel-threat-correlation-graph/README.md),
-  [A02](../A02-nimbus-binary-cache-backend/README.md)), OSV, NVD and KEV vulnerability
-  feeds, build provenance attestations and SHACL compliance shapes.
-* **Panels:** Live affected-artifact and critical-CVE stat cards with threshold states;
-  CVSS severity breakdown bar gauges and stacked bar panels; a subgraph panel
-  visualizing transitive dependency exposure from vulnerable packages to deployed
-  services; a table of missing-attestation SHACL failures; and repeating rows per
-  product or Nix closure.
-* **Interaction:** Selecting a CVE or severity band cross-filters the transitive
-  exposure subgraph and affected-artifact list; clicking a missing-attestation row
-  opens the Provenance drawer listing build derivations and SHACL violation paths.
+This dashboard correlates CycloneDX and SPDX SBOM graphs
+([C37](../C37-otel-threat-correlation-graph/README.md),
+[A02](../A02-nimbus-binary-cache-backend/README.md)), OSV, NVD and KEV vulnerability
+feeds, build provenance attestations and SHACL compliance shapes.
+
+Live affected-artifact and critical-CVE stat cards pair with CVSS severity bar gauges
+and stacked bar panels. A subgraph panel visualizes transitive dependency exposure from
+vulnerable packages to deployed services, a table flags missing-attestation SHACL
+failures, and repeating rows group metrics by product or Nix closure.
+
+Selecting a CVE or severity band cross-filters the transitive exposure subgraph and
+affected-artifact table. Clicking a missing-attestation row opens the Provenance drawer
+listing build derivations and SHACL violation paths.
 
 ### 7.6 AI agent memory and provenance monitor
 
-* **Data sources:** Agent-authored [C17](../C17-agent-memory.md) and
-  [C25](../C25-evidence-and-assessments.md) `ev:Claim`, `prov:Activity`,
-  `ev:Assessment` and `ev:ReviewDecision` triples plus F13 live feeds.
-* **Panels:** A live log stream of incoming agent PROV-O claims and tool writes
-  filtered by agent principal and polarity; a confidence-score histogram and
-  contradiction-rate time-series with threshold warnings; recall latency and citation
-  coverage stat cards; and a conflict and revision review inbox table.
-* **Interaction:** Filtering by agent principal or claim polarity updates all charts
-  and the live claim stream; clicking a conflicted claim opens the Provenance drawer
-  displaying supporting versus contradicting `ev:EvidenceLink` records and review
-  decisions.
+This dashboard tracks agent-authored [C17](../C17-agent-memory.md) and
+[C25](../C25-evidence-and-assessments.md) `ev:Claim`, `prov:Activity`,
+`ev:Assessment` and `ev:ReviewDecision` triples together with F13 live feeds.
+
+A live log stream tails incoming agent PROV-O claims and tool writes filtered by agent
+principal and polarity. Companion panels show a confidence-score histogram, a
+contradiction-rate time-series with threshold warnings, recall latency and citation
+coverage stat cards, and a conflict and revision review inbox table.
+
+Filtering by agent principal or claim polarity updates every chart and the live claim
+stream. Clicking a conflicted claim opens the Provenance drawer displaying supporting
+and contradicting `ev:EvidenceLink` records alongside review decisions.
 
 ## 8. Phased delivery and acceptance
 
@@ -879,159 +1047,214 @@ Module paths below are relative to each named crate's `src` directory or `ui/src
 | Layer | Crate and modules | Responsibility |
 |---|---|---|
 | Schema, storage and provisioning | `sparkles-runtime`: `dashboards/schema.rs`, `store.rs`, `provision.rs`, `coalesce.rs` | Version 1 closed schema, `dashboards.json` versioned storage, directory watcher, ACL-fingerprinted subscription hub |
-| HTTP and WebSocket routes | `sparkles-http`: `dashboards.rs`, `live/ws.rs` | CRUD, validation, `If-Match` ETags, parameterized `VALUES` injection, multiplexed dashboard WS |
+| Backup and clone registry | `sparkles-backup`: `layout.rs` (`ROOT_FILES`, whole-server layout) | Closed backup allowlist registration for dataset and catalog `dashboards.json` files |
+| HTTP and WebSocket routes | `sparkles-http`: `dashboards.rs`, `live.rs`, `live/ws.rs` | CRUD, visibility, `If-Match` ETags, parameterized `VALUES` injection, viewer-authorized alerts, multiplexed WS and typed SSE fallback |
 | OpenAPI and CLI | `sparkles-openapi`: `paths/dashboards.rs`; `sparkles-cli`: `cli/commands/dashboard.rs` | OpenAPI 3.1 parity, offline validation, import/export and dashboard management commands |
 | Web UI and Desktop | `ui/src`: `routes/dashboards/`, `lib/components/dashboards/` | 24-column grid, panel editor, time picker, charts, maps, graph/community/embedding cards, provenance drawer, kiosk mode |
 
 ### Phase 1. Schema, storage, provisioning, ACL execution and core panels
 
-* **Scope:** Closed version 1 JSON and YAML schema with refusal of unknown versions;
-  versioned `dashboards.json` storage (dataset and server scopes) with `If-Match`
-  ETags; directory provisioning loader with hot-reload rollback; OpenAPI routes and CLI
-  commands; typed `initial_bindings` and algebra `VALUES` parameterization; global
-  time-range picker; 24-column drag-and-resize grid; multi-query panel execution (up to
-  8 targets); bounded client-side transforms; thresholds and display/unit overrides;
-  and stat, gauge, bar-gauge, time-series, bar, scatter, histogram, heatmap, table and
-  text panels.
-* **Dependencies:** [C09](../C09-dataset-access-control.md),
-  [C12](../C12-graph-access-control.md), [C12b](../C12b-triple-access-control.md),
-  [C16](../C16-stored-queries.md), [C19](../C19-layered-settings.md) and
-  [U14](../U14-unified-connections/README.md).
-* **Acceptance gates:**
-  * `A1` Version refusal and schema strictness: `POST /api/v1/dashboards/validate` and
-    CLI validation accept valid version 1 JSON and YAML and reject version 2, unknown
-    fields, update queries in targets and invalid relative time expressions.
-  * `A2` Zero query injection: parameter fuzzing with quotes, braces, comments and
-    SPARQL keywords never alters parsed algebra shape across both single-value
-    `initial_bindings` and multi-value `VALUES` injection.
-  * `A3` Viewer-scoped ACL isolation: an admin creates a dashboard over restricted
-    graphs and C12b-masked triples; a restricted viewer sees only permitted data on
-    readable panels and receives scoped access-denied cards on forbidden datasets
-    without leaking counts or error details.
-  * `A4` Provisioning and concurrency: invalid file edits during watch reload preserve
-    the prior provisioned generation; HTTP mutations against provisioned IDs return
-    HTTP 403; stale `If-Match` edits on saved dashboards return HTTP 412.
+Phase 1 delivers the closed version 1 JSON and YAML schema with refusal of unknown
+versions, private visibility and owner semantics, versioned `dashboards.json` storage
+for dataset and server scopes with `If-Match` ETags, and registration of
+`dashboards.json` in F05's closed `ROOT_FILES` allowlist and C06 clones. It adds the
+dedicated `dashboards/provision.rs` directory loader with strict root containment and
+atomic reload rollback, OpenAPI routes, `dashboard:write` permission support and CLI
+commands.
+
+On the query and UI layers, Phase 1 delivers typed `initial_bindings` and algebra
+`VALUES` parameterization, the global time-range picker, F06 historical pin handling,
+the 24-column drag-and-resize grid, multi-query panel execution up to 8 targets,
+bounded client-side transforms, thresholds and display overrides, and the stat, gauge,
+bar-gauge, time-series, bar, scatter, histogram, heatmap, table and text panels.
+
+Phase 1 depends on [C09](../C09-dataset-access-control.md),
+[C12](../C12-graph-access-control.md), [C12b](../C12b-triple-access-control.md),
+[C16](../C16-stored-queries.md), [C19](../C19-layered-settings.md),
+[F05](../F05-snapshot-repositories/README.md) and
+[U14](../U14-unified-connections/README.md).
+
+Phase 1 passes when the following four acceptance gates succeed:
+
+* `A1` checks version refusal and schema strictness. `POST /api/v1/dashboards/validate`
+  and CLI validation accept valid version 1 JSON and YAML documents and reject version
+  2, unknown fields, duplicate keys, YAML anchors or aliases, `private` visibility in
+  provisioned files, update queries in targets and invalid relative time expressions.
+* `A2` checks query-injection safety. Parameter fuzzing with quotes, braces, comments
+  and SPARQL keywords never alters parsed algebra shape across both single-value
+  `initial_bindings` and multi-value `VALUES` injection.
+* `A3` checks viewer-scoped ACL and private-visibility isolation. An admin creates
+  dashboards over restricted graphs and C12b-masked triples while separate users save
+  private dashboards. Restricted viewers see only permitted data on readable panels,
+  receive scoped access-denied cards on forbidden datasets without leaking counts or
+  error details, receive HTTP 404 on another owner's private dashboard, receive HTTP
+  409 on namespace collisions, and never see historical private revisions after a
+  dashboard is published.
+* `A4` checks provisioning, concurrency and F05 persistence. Symlinks escaping a
+  provisioning root and invalid edits during watch reload are rejected while preserving
+  the prior provisioned generation. HTTP mutations against provisioned IDs return HTTP
+  403, stale `If-Match` edits return HTTP 412, and F05 backup/restore and C06 clones
+  preserve dataset `dashboards.json` while continuing to reject unregistered files.
 
 ### Phase 2. Live streaming, subscription coalescing, observability and cross-filtering
 
-* **Scope:** Extended F13 WebSocket commands (stored queries, typed parameters, VALUES
-  lists, branches and row limits) and cross-dataset `/api/v1/dashboards/live/ws`;
-  server-side subscription coalescing keyed by canonical query, bindings and
-  `acl_fingerprint`; immediate policy-epoch detachment on grant changes; C29, X08 and
-  X19 memory admission and degradation (coalescing backoff, polling fallback and
-  per-panel HTTP 429 or 507); synchronized crosshairs and click-drag time zoom; global
-  and per-panel vertical event annotations; F13 and C21 alert-state header badges;
-  collapsible and repeating rows and panels; live log tailing panel; and interactive
-  cross-filtering across sibling panels.
-* **Dependencies:** Phase 1, [F13](../F13-incremental-views-and-provenance.md),
-  [C21](../C21-outbound-notifications.md),
-  [C29](../C29-bounded-view-preparation/README.md),
-  [X08](../X08-disk-spill-and-server-memory.md) and
-  [X19](../X19-charged-buffers/README.md).
-* **Acceptance gates:**
-  * `A5` ACL-safe coalescing: 20 concurrent viewers with identical C09, C12 and C12b
-    grants open the same live dashboard and share one F13 circuit; 2 viewers with
-    different C12 graph grants or C12b caller attributes never share a circuit and
-    observe strictly distinct rows.
-  * `A6` Policy-epoch revocation: revoking a viewer's graph grant while a live
-    dashboard is open detaches that viewer's coalesced subscription immediately and
-    emits an `access-policy-changed` error frame before any subsequent commit diff.
-  * `A7` Admission and degradation: under a tight memory pool cap, excess live
-    subscriptions widen coalescing or demote cleanly to interval polling with a visible
-    degraded badge without crashing the server or stalling healthy sibling panels.
-  * `A8` Repeating rows and cross-filtering: selecting 30 services enforces `maxRepeats`
-    cleanly with a truncation notice; brushing a histogram or dragging a time zoom
-    updates sibling panels and preserves zoom-out history.
+Phase 2 extends F13 WebSocket commands with stored queries, views, typed parameters,
+`VALUES` lists, branches and row limits, adds cross-dataset
+`/api/v1/dashboards/live/ws` and typed JSON POST SSE fallback routes, and suspends live
+subscriptions whenever F06 `at=` pins are active.
+
+It introduces the `dashboards/coalesce.rs` subscription hub above F13's shared circuits
+with independent pre-attachment subscriber authorization, `acl_fingerprint` keying
+across C09, C12, C12b and explicit `view:{name}` grants plus restricted disclosure
+stamps, and continuous per-subscriber F13 `access_current()` invalidation emitting
+`access-changed`.
+
+Phase 2 also wires C29, X08 and X19 memory admission and degradation (coalescing
+backoff, polling fallback, HTTP 429 or 507 before upgrade and per-subscription
+WebSocket error frames after upgrade), synchronized crosshairs, click-drag time zoom,
+event annotations, the viewer-authorized alert-state interface, collapsible and
+repeating rows and panels, the live log tailing panel and cross-filtering across
+sibling panels.
+
+Phase 2 depends on Phase 1, [F13](../F13-incremental-views-and-provenance.md),
+[C21](../C21-outbound-notifications.md),
+[C29](../C29-bounded-view-preparation/README.md),
+[X08](../X08-disk-spill-and-server-memory.md) and
+[X19](../X19-charged-buffers/README.md).
+
+Phase 2 passes when the following four acceptance gates succeed:
+
+* `A5` checks ACL-safe coalescing and pre-attachment authorization. Twenty concurrent
+  viewers with identical C09, C12, explicit `view:{name}` and C12b grants share one hub
+  entry and underlying F13 circuit while emitting individual `view_access` audit
+  records on declassified view attachment. Viewers with different endpoint grants, C12
+  graph grants, C12b caller bindings (`?user, ?role, ?group`) or evidence visibility
+  stamps never share a hub entry and observe strictly distinct rows.
+* `A6` checks live invalidation across all F13 access transitions. Changing policy
+  epochs, revoking or expiring a subscriber's credential, renaming a branch, or
+  altering managed-registry or evidence visibility state for a restricted viewer
+  detaches that subscriber immediately and emits `access-changed` before any subsequent
+  commit diff or remaining snapshot page.
+* `A7` checks admission, degradation and transport semantics. Under a tight memory pool
+  cap, excess live subscriptions widen coalescing or demote to interval polling with a
+  degraded badge without crashing the server or stalling healthy sibling panels.
+  Over-quota subscriptions on an upgraded WebSocket receive per-subscription JSON error
+  frames without closing healthy sibling subscriptions, typed parameters survive `POST`
+  SSE fallback, and setting `at=` suspends live updates cleanly.
+* `A8` checks repeating rows, viewer-authorized alert badges and cross-filtering.
+  Selecting 30 services enforces `maxRepeats` with a truncation notice, brushing a
+  histogram or dragging a time zoom updates sibling panels with zoom-out history, and
+  ordinary viewers read derived Normal, Pending, Firing and Silenced badges from
+  `/alerts` without seeing `server-admin` C21 delivery configuration or logs.
 
 ### Phase 3. Geospatial maps, state timelines and OTel/C37 observability templates
 
-* **Scope:** Multi-layer GeoSPARQL map panel (point, cluster, choropleth, great-circle
-  arcs with antimeridian splitting, viewport `geof:sfWithin` filter and bundled offline
-  basemap fallback); state-timeline and status-history panels; Tier-2 raw log
-  drill-down links gated by `dashboards.allowedLinkOrigins`; and provisioned template
-  bundles for OTel and C37 security operations and geospatial asset monitoring.
-* **Dependencies:** Phase 2, [G01](../G01-geosparql/README.md),
-  [U11](../U11-linked-views.md) Phase 1 and
-  [C37](../C37-otel-threat-correlation-graph/README.md) (for OTel and threat templates).
-* **Acceptance gates:**
-  * `A9` Multi-layer GeoSPARQL rendering: a single map panel overlays WKT polygons,
-    clustered points and antimeridian-crossing arcs from separate targets, converts
-    non-WGS84 CRSs via `/$/geo/convert`, renders offline without external tile access
-    and injects a valid `geo:wktLiteral` viewport filter on pan.
-  * `A10` Operational telemetry and safe links: state-timeline, status-history and log
-    panels stay synchronized under crosshair hover and drag zoom; Tier-2 log drill-down
-    links reject origins outside `dashboards.allowedLinkOrigins` and reject
-    non-HTTP(S) schemes.
+Phase 3 delivers the multi-layer GeoSPARQL map panel (point, cluster, choropleth and
+antimeridian-splitting great-circle arcs, viewport `geof:sfWithin` filtering and a
+bundled offline basemap fallback), the state-timeline and status-history panels, Tier-2
+raw log drill-down links gated by `dashboards.allowedLinkOrigins`, and provisioned
+template bundles for OTel and C37 security operations and geospatial asset monitoring.
+
+Phase 3 depends on Phase 2, [G01](../G01-geosparql/README.md),
+[U11](../U11-linked-views.md) Phase 1 and
+[C37](../C37-otel-threat-correlation-graph/README.md) Phases 1 through 3 (for the OTel
+and threat-correlation templates, leaving C37 Phase 4's own Threat Dashboard route and
+acceptance gates unchanged).
+
+Phase 3 passes when the following two acceptance gates succeed:
+
+* `A9` checks multi-layer GeoSPARQL rendering. A single map panel overlays WKT
+  polygons, clustered points and antimeridian-crossing arcs from separate targets,
+  converts non-WGS84 CRSs through `POST /api/v1/tools/geo/convert`, renders offline
+  without external tile access and injects a valid `geo:wktLiteral` viewport filter on
+  pan.
+* `A10` checks operational telemetry panels and safe links. State-timeline,
+  status-history and log panels stay synchronized under crosshair hover and drag zoom,
+  while Tier-2 log drill-down links reject origins outside
+  `dashboards.allowedLinkOrigins` and reject non-HTTP(S) schemes.
 
 ### Phase 4. GraphRAG, HNSW clusters, subgraphs, provenance drawer and polish
 
-* **Scope:** Interactive subgraph panel (sigma.js and Cytoscape with U10 lenses);
-  GraphRAG Leiden community hierarchy panel; HNSW 2D cluster scatter panel with box and
-  lasso `VALUES` cross-filtering; slide-over Provenance inspector drawer (F18
-  justifications, F13 `view:why` and C25 `ev:Passage` citations); SHACL, OWL and C31
-  governance summary panel; canonical deep links; television and kiosk display modes;
-  JSON and YAML import and export; and Desktop and U14 multi-backend verification.
-* **Dependencies:** Phase 2, [U01](../U01-time-slider.md),
-  [U06](../U06-large-graph-rendering.md),
-  [U07](../U07-data-quality-and-schema-diagram.md), [U10](../U10-canvas-lenses.md),
-  [U11](../U11-linked-views.md) Phase 3, [U13](../U13-desktop-application/README.md),
-  [U14](../U14-unified-connections/README.md),
-  [C22](../C22-graph-rag-community-summaries.md),
-  [C25](../C25-evidence-and-assessments.md),
-  [C31](../C31-checks-and-protected-merges/README.md), [F04](../F04-vector-search.md),
-  [F14](../F14-graph-algorithms.md),
-  [F18](../F18-explanations-and-entailment-diffs.md) and
-  [F24](../F24-owl-classification/README.md).
-* **Acceptance gates:**
-  * `A11` Semantic cross-filtering and vector ACL parity: lassoing an HNSW cluster or
-    clicking a Leiden community updates sibling entity tables and score histograms via
-    `VALUES` within bounded latency; a caller with partial graph access sees a scoped
-    refusal on the embedding panel per [U11](../U11-linked-views.md) §5.
-  * `A12` Provenance inspection: clicking an inferred edge, live view alert or AI claim
-    opens the Provenance drawer with exact F18 derivation steps, F13 witness triples or
-    span-verified C25 source quotes.
-  * `A13` Kiosk, deep links and accessibility: opening a deep link restores dataset,
-    branch, time window and parameters identically across web and Desktop; kiosk mode
-    hides all mutation controls while enforcing caller auth; every panel passes
-    keyboard navigation, ARIA live-region and table-alternative Playwright checks.
+Phase 4 delivers the interactive subgraph panel (sigma.js and Cytoscape with U10
+lenses), the GraphRAG Leiden community hierarchy panel, the HNSW 2D cluster scatter
+panel with box and lasso `VALUES` cross-filtering, the slide-over Provenance inspector
+drawer (F18 justifications, F13 `SERVICE view:read` and `SERVICE view:why` witnesses
+and C25 `ev:Passage` citations), the SHACL, OWL and C31 governance summary panel,
+canonical deep links, television and kiosk display modes, JSON and YAML import and
+export, and Desktop and U14 multi-backend verification.
+
+Phase 4 depends on Phase 2, [U01](../U01-time-slider.md),
+[U06](../U06-large-graph-rendering.md),
+[U07](../U07-data-quality-and-schema-diagram.md), [U10](../U10-canvas-lenses.md),
+[U11](../U11-linked-views.md) Phase 3, [U13](../U13-desktop-application/README.md),
+[U14](../U14-unified-connections/README.md),
+[C22](../C22-graph-rag-community-summaries.md),
+[C25](../C25-evidence-and-assessments.md),
+[C31](../C31-checks-and-protected-merges/README.md), [F04](../F04-vector-search.md),
+[F14](../F14-graph-algorithms.md),
+[F18](../F18-explanations-and-entailment-diffs.md) and
+[F24](../F24-owl-classification/README.md).
+
+Phase 4 passes when the following three acceptance gates succeed:
+
+* `A11` checks semantic cross-filtering and U11 vector ACL parity. Lassoing an HNSW
+  cluster or clicking a Leiden community updates sibling entity tables and score
+  histograms via `VALUES` within bounded latency. A restricted caller receives a
+  filtered PCA projection computed strictly from readable vectors (and HTTP 404 when
+  no readable vectors exist), while neighbor-graph and force layout requests return
+  HTTP 403 per [U11](../U11-linked-views.md).
+* `A12` checks provenance inspection and witness authorization. Clicking an inferred
+  edge, table view row, CONSTRUCT view triple or AI claim opens the Provenance drawer
+  with exact F18 derivation steps, `SERVICE view:read` table witnesses,
+  `SERVICE view:why` ground-triple witnesses or span-verified C25 source quotes. A
+  restricted viewer who holds a declassified `view:{name}` grant without underlying
+  input-triple read access can read the view panel but receives a scoped HTTP 403
+  refusal when requesting witnesses, without disclosing hidden triples or counts.
+* `A13` checks kiosk mode, deep links and accessibility. Opening a deep link restores
+  dataset, branch, time window and parameters identically across web and Desktop. Kiosk
+  mode hides all mutation controls while enforcing caller authentication, and every
+  panel passes keyboard navigation, ARIA live-region and table-alternative Playwright
+  checks.
 
 ## 9. Provenance
 
 This specification was authored clean-room from Sparkles' existing architecture and
-public technical standards:
+public technical standards, with no external code copied.
 
-* **Standards:** W3C SPARQL 1.1 and 1.2 Query Language and Protocol, OGC GeoSPARQL 1.1,
-  W3C SHACL and ShEx, W3C PROV-O, RFC 3339 timestamps, RFC 6265 cookie isolation and
-  WAI-ARIA Authoring Practices.
-* **UI rendering foundations already in Sparkles:** MapLibre GL JS, sigma.js,
-  Cytoscape, Graphology and Svelte 5 components in `ui/src/lib/components/`.
-* **Design inspiration (public documentation only, zero code copied):** Grafana's
-  public dashboard JSON model, file-based directory provisioning, time-range picker,
-  repeating rows, thresholds, annotations and overrides; Metabase and Apache Superset's
-  public documentation of interactive cross-filtering and BI cards.
-* **Internal Sparkles specifications:** [CI](../CI-commit-identity.md),
-  [C09](../C09-dataset-access-control.md), [C12](../C12-graph-access-control.md),
-  [C12b](../C12b-triple-access-control.md), [C16](../C16-stored-queries.md),
-  [C17](../C17-agent-memory.md), [C19](../C19-layered-settings.md),
-  [C21](../C21-outbound-notifications.md),
-  [C22](../C22-graph-rag-community-summaries.md),
-  [C25](../C25-evidence-and-assessments.md),
-  [C29](../C29-bounded-view-preparation/README.md),
-  [C31](../C31-checks-and-protected-merges/README.md),
-  [C34](../C34-audit-and-erasure/README.md),
-  [C37](../C37-otel-threat-correlation-graph/README.md),
-  [F04](../F04-vector-search.md), [F06](../F06-snapshots-and-point-in-time.md),
-  [F07](../F07-path-search.md), [F10](../F10-replication.md),
-  [F13](../F13-incremental-views-and-provenance.md),
-  [F14](../F14-graph-algorithms.md),
-  [F18](../F18-explanations-and-entailment-diffs.md),
-  [F24](../F24-owl-classification/README.md), [G01](../G01-geosparql/README.md),
-  [U01](../U01-time-slider.md), [U05](../U05-notebooks.md),
-  [U06](../U06-large-graph-rendering.md),
-  [U07](../U07-data-quality-and-schema-diagram.md),
-  [U10](../U10-canvas-lenses.md), [U11](../U11-linked-views.md),
-  [U13](../U13-desktop-application/README.md) and
-  [U14](../U14-unified-connections/README.md).
+Standards referenced are W3C SPARQL 1.1 and 1.2 Query Language and Protocol, OGC
+GeoSPARQL 1.1, W3C SHACL and ShEx, W3C PROV-O, RFC 3339 timestamps, RFC 6265 cookie
+isolation and WAI-ARIA Authoring Practices.
+
+UI rendering foundations already present in Sparkles include MapLibre GL JS, sigma.js,
+Cytoscape, Graphology and Svelte 5 components in `ui/src/lib/components/`. Design
+concepts draw from public documentation only: Grafana's public documentation of its
+dashboard JSON model, file-based directory provisioning, time-range picker, repeating
+rows, thresholds, annotations and overrides, and Metabase and Apache Superset's public
+documentation of interactive cross-filtering and BI cards.
+
+Internal Sparkles specifications referenced are [CI](../CI-commit-identity.md),
+[C09](../C09-dataset-access-control.md), [C12](../C12-graph-access-control.md),
+[C12b](../C12b-triple-access-control.md), [C16](../C16-stored-queries.md),
+[C17](../C17-agent-memory.md), [C19](../C19-layered-settings.md),
+[C21](../C21-outbound-notifications.md),
+[C22](../C22-graph-rag-community-summaries.md),
+[C25](../C25-evidence-and-assessments.md),
+[C29](../C29-bounded-view-preparation/README.md),
+[C31](../C31-checks-and-protected-merges/README.md),
+[C34](../C34-audit-and-erasure/README.md),
+[C37](../C37-otel-threat-correlation-graph/README.md),
+[F04](../F04-vector-search.md), [F05](../F05-snapshot-repositories/README.md),
+[F06](../F06-snapshots-and-point-in-time.md), [F07](../F07-path-search.md),
+[F10](../F10-replication.md), [F13](../F13-incremental-views-and-provenance.md),
+[F14](../F14-graph-algorithms.md),
+[F18](../F18-explanations-and-entailment-diffs.md),
+[F24](../F24-owl-classification/README.md), [G01](../G01-geosparql/README.md),
+[U01](../U01-time-slider.md), [U05](../U05-notebooks.md),
+[U06](../U06-large-graph-rendering.md),
+[U07](../U07-data-quality-and-schema-diagram.md),
+[U10](../U10-canvas-lenses.md), [U11](../U11-linked-views.md),
+[U13](../U13-desktop-application/README.md) and
+[U14](../U14-unified-connections/README.md).
 
 ## 10. Outcome
 
