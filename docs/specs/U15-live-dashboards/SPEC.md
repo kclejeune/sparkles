@@ -264,7 +264,7 @@ network fetches.
 | `transforms` | object[] | Optional pipeline of bounded client-side series transformations. |
 | `thresholds` | object[] | Ordered `{ value, state, color, label }` rules (`ok`, `warning`, `critical`). |
 | `overrides` | object[] | Field-name or regex display overrides (`unit`, `decimals`, `displayName`, `color`, `mappings`). |
-| `alerts` | object | Optional alert-state binding referencing an F13 standing view or panel threshold breach (`pendingForSec`, `thresholdState`, optional `silenceId` and `server-admin` C21 `notificationRoute`). |
+| `alerts` | object | Optional alert-state binding for an F13 standing view or threshold breach (`pendingForSec`, `thresholdState`, `silenceId`) plus a `server-admin`-only C21 `notificationRoute` redacted from non-admin reads and mutations. |
 | `interactions` | object[] | Cross-filter parameter bindings and drill-down link templates. |
 | `limits` | object | Optional per-panel `maxRows`, `timeoutMs` and `coalesceMs`, strictly capped by server ceilings. |
 | `options` | object | Kind-specific visualization settings validated against a closed per-kind schema. |
@@ -368,7 +368,7 @@ panels:
       view: high_severity_alert_rule
       pendingForSec: 60
       thresholdState: critical
-      notificationRoute: secops-pager
+      notificationRoute: secops-pager # server-admin only; redacted for other callers
     overrides:
       - match: { field: rate }
         unit: ops/min
@@ -548,12 +548,12 @@ when visibility returns.
 F13's incremental runtime already shares one underlying circuit across live queries and
 views that ask the same question under identical access. The dashboard subscription hub
 in `sparkles-runtime` (`dashboards/coalesce.rs`) sits above F13's circuit layer to
-deduplicate dashboard-level work across concurrent tabs and wallboards: resolving
+deduplicate dashboard-level work across concurrent tabs and wallboards by resolving
 parameterized stored-query targets and algebra `VALUES` bindings once per unique key,
-sharing `coalesceMs` diff-merging windows and serialized frame fan-out across
-subscribers in the same coalescing bucket, multiplexing cross-dataset subscriptions on
-`/api/v1/dashboards/live/ws`, and enforcing per-dashboard admission and degradation
-policies.
+sharing `coalesceMs` diff-merging windows and inner result or delta payload
+serialization across caught-up subscribers with matching effective row limits,
+multiplexing cross-dataset subscriptions on `/api/v1/dashboards/live/ws`, and enforcing
+per-dashboard admission and degradation policies.
 
 Before attaching to any hub entry or computing `acl_fingerprint`, every incoming
 subscriber must independently pass full authorization. That check covers C09 dataset
@@ -580,9 +580,25 @@ CoalesceKey = (
   canonical_bindings_and_values_hash,
   reasoning_mode,
   acl_fingerprint,
+  effective_max_rows,
   coalesce_bucket_ms
 )
 ```
+
+Shared payload caching applies strictly to the inner result or delta payload body after
+per-subscriber catch-up, row-limit enforcement and transport framing are isolated. A
+subscriber connecting with an older `after` or `Last-Event-ID` resume cursor, or
+requiring an initial snapshot, runs independent per-subscriber catch-up under its own
+`LiveAccess` until it reaches the hub's current live head commit, and only then joins
+shared coalesced live diff fan-out.
+
+Keying `CoalesceKey` on `effective_max_rows` (the subscriber's requested `maxRows` or
+query limit clamped to the server ceiling) keeps row caps and truncation metadata
+isolated across subscribers with different limits. Each subscriber's transport writer
+wraps the shared inner payload in its own WebSocket envelope (subscription `id` and
+per-subscription sequence or cursor fields) or SSE event frame (event identifier, event
+name and data lines) so subscribers never cross-contaminate subscription identifiers,
+cursor progressions or row limits.
 
 The `acl_fingerprint` is a SHA-256 digest over the subscriber's effective authorization
 and disclosure state on that dataset:
@@ -755,8 +771,11 @@ drawer queries:
   (breach sustained for at least that duration, or immediately when zero) and Silenced
   (covered by an active operator silence record). Viewers see only the derived header
   pill, transition timestamp and panel rule identifier for views they may read, never
-  C21 channel targets, routes or delivery logs. Links to C21 notification delivery
-  history render only for callers holding `server-admin`.
+  C21 channel targets, routes or delivery logs. The optional `notificationRoute` field
+  is restricted to `server-admin` callers, is redacted from all non-admin GET,
+  version-history, alert-status and export responses, and can be created, modified or
+  removed only by a server administrator. Links to C21 notification delivery history
+  render only for server administrators.
 * Display and unit overrides match columns by exact name or regex to set unit
   formatting (milliseconds, seconds, bytes, binary sizes, percentages and rates),
   decimal precision, display labels, series colors and value mappings that translate
@@ -891,6 +910,20 @@ private revisions, private payloads or private authors. Export commands refuse a
 principal's private dashboard with HTTP 404 and omit internal owner metadata on shared
 exports unless requested by an admin.
 
+Panel `alerts.notificationRoute` bindings are restricted to `server-admin` across
+storage, HTTP and CLI surfaces. Every dashboard GET, `/versions`, alert-status and CLI
+export response omits the notification route for callers without server-admin
+privileges, while continuing to derive `ETag` from the stored version digest so
+optimistic concurrency works unchanged.
+
+Creating, modifying or removing `notificationRoute` requires `server-admin`. Any PUT,
+DELETE, import or rollback from a non-admin caller (including `dashboard:write`,
+dataset write or admin writers, and private dashboard owners) that supplies a
+notification route (non-empty or null) or removes a dashboard or panel carrying an
+existing notification route returns HTTP 403 without naming the route or modifying the
+dashboard. Ordinary non-admin edits that omit the field preserve existing server-side
+route bindings on retained panels without reading or clobbering them.
+
 If a provisioned file and a saved dashboard share an identifier, the server rejects the
 collision at load time with an explicit diagnostic and keeps the provisioned definition
 authoritative. Every create, update, delete, publish, rollback and provisioning-reload
@@ -908,13 +941,13 @@ to delegate authoring of shared server-scoped dashboards without granting full
 | Method | Path | Access | Behaviour |
 |---|---|---|---|
 | `GET` | `/api/v1/dashboards` | Authenticated reader | Lists readable provisioned, shared and caller-owned private dashboards with source class, visibility, folder, tags and version metadata. |
-| `GET` | `/api/v1/dashboards/{id}` | Reader | Returns the version 1 dashboard as JSON (`application/json`) or YAML (`application/yaml`) with `ETag`. |
-| `PUT` | `/api/v1/dashboards/{id}` | `server-admin` or `dashboard:write` (shared); owner (private) | Validates and saves a server-scoped dashboard with `If-Match` / `If-None-Match`. Returns `403` on provisioned IDs and `409` on namespace collisions. |
-| `DELETE` | `/api/v1/dashboards/{id}` | `server-admin` or `dashboard:write` (shared); owner (private) | Deletes a server-scoped saved dashboard with `If-Match`. |
-| `GET` | `/api/v1/dashboards/{id}/versions` | Reader | Lists retained revision metadata filtered by per-revision `visibility` (authors redacted per C16 rules). |
+| `GET` | `/api/v1/dashboards/{id}` | Reader | Returns the version 1 dashboard as JSON (`application/json`) or YAML (`application/yaml`) with `ETag`, redacting `alerts.notificationRoute` for non-`server-admin` callers. |
+| `PUT` | `/api/v1/dashboards/{id}` | `server-admin` or `dashboard:write` (shared); owner (private) | Validates and saves a server-scoped dashboard with `If-Match` / `If-None-Match`. Returns `403` on provisioned IDs or non-`server-admin` `notificationRoute` mutations, and `409` on collisions. |
+| `DELETE` | `/api/v1/dashboards/{id}` | `server-admin` or `dashboard:write` (shared); owner (private) | Deletes a server-scoped saved dashboard with `If-Match`. Returns `403` for non-`server-admin` callers if any panel carries a `notificationRoute`. |
+| `GET` | `/api/v1/dashboards/{id}/versions` | Reader | Lists retained revision metadata filtered by per-revision `visibility`, redacting authors per C16 rules and `notificationRoute` for non-`server-admin` callers. |
 | `GET` | `/api/v1/dashboards/{id}/alerts` | Reader | Evaluates panel `alerts` bindings under the caller's own dataset and F13 view grants, returning `Normal`, `Pending`, `Firing` or `Silenced` states. |
 | `POST` | `/api/v1/dashboards/validate` | Authenticated reader | Validates a version 1 JSON or YAML dashboard document without persisting it. |
-| `GET/PUT/DELETE` | `/api/v1/datasets/{ds}/dashboards[/{id}]` | Dataset `read` (list/get/private) / `write` or `admin` (shared) | Dataset-scoped dashboard CRUD, `/versions` history and `/alerts` viewer-authorized status. |
+| `GET/PUT/DELETE` | `/api/v1/datasets/{ds}/dashboards[/{id}]` | Dataset `read` (list/get/private) / `write` or `admin` (shared) | Dataset-scoped dashboard CRUD, `/versions` history and `/alerts` status, enforcing the same `server-admin` `notificationRoute` redaction and mutation rules. |
 | `GET` | `/api/v1/dashboards/live/ws` | Authenticated reader | Cross-dataset multiplexed live WebSocket with ACL-safe subscription coalescing and per-subscription error frames. |
 | `POST` | `/api/v1/dashboards/live/sse` | Authenticated reader | Cross-dataset SSE fallback accepting typed JSON subscription frames (`POST /api/v1/datasets/{ds}/live` for single-dataset fallback). |
 
@@ -1104,10 +1137,10 @@ Phase 2 extends F13 WebSocket commands with stored queries, views, typed paramet
 subscriptions whenever F06 `at=` pins are active.
 
 It introduces the `dashboards/coalesce.rs` subscription hub above F13's shared circuits
-with independent pre-attachment subscriber authorization, `acl_fingerprint` keying
-across C09, C12, C12b and explicit `view:{name}` grants plus restricted disclosure
-stamps, and continuous per-subscriber F13 `access_current()` invalidation emitting
-`access-changed`.
+with independent pre-attachment subscriber authorization, `acl_fingerprint` and
+`effective_max_rows` keying across C09, C12, C12b and explicit named-view grants plus
+restricted disclosure stamps, independent per-subscriber cursor catch-up and envelope
+framing, and continuous per-subscriber F13 access re-checks emitting `access-changed`.
 
 Phase 2 also wires C29, X08 and X19 memory admission and degradation (coalescing
 backoff, polling fallback, HTTP 429 or 507 before upgrade and per-subscription
@@ -1124,12 +1157,20 @@ Phase 2 depends on Phase 1, [F13](../F13-incremental-views-and-provenance.md),
 
 Phase 2 passes when the following four acceptance gates succeed:
 
-* `A5` checks ACL-safe coalescing and pre-attachment authorization. Twenty concurrent
-  viewers with identical C09, C12, explicit `view:{name}` and C12b grants share one hub
-  entry and underlying F13 circuit while emitting individual `view_access` audit
-  records on declassified view attachment. Viewers with different endpoint grants, C12
-  graph grants, C12b caller bindings (`?user, ?role, ?group`) or evidence visibility
-  stamps never share a hub entry and observe strictly distinct rows.
+* `A5` checks ACL-safe coalescing, pre-attachment authorization and delivery-state
+  isolation. Twenty concurrent viewers with identical C09, C12, named-view, C12b grants
+  and effective row limits at live head share one hub entry and underlying F13 circuit
+  while receiving distinct per-subscriber WebSocket or SSE envelopes and emitting
+  individual `view_access` audit records on declassified view attachment. Under mixed
+  cursors and row limits with identical ACLs, a subscriber joining from an older
+  resume cursor replays independently until reaching live head before joining shared
+  fan-out, while subscribers with different `maxRows` limits allocate separate hub
+  entries and observe their own row cap and truncation metadata. Viewers with different
+  endpoint grants, C12 graph grants, C12b caller bindings or evidence visibility stamps
+  allocate separate hub entries with distinct `CoalesceKey` values, and every
+  subscriber observes the exact result set returned by an independently authorized
+  query, including a restricted graph and triple-visibility case where the restricted
+  caller omits denied rows that an unrestricted caller receives.
 * `A6` checks live invalidation across all F13 access transitions. Changing policy
   epochs, revoking or expiring a subscriber's credential, renaming a branch, or
   altering managed-registry or evidence visibility state for a restricted viewer
@@ -1141,11 +1182,17 @@ Phase 2 passes when the following four acceptance gates succeed:
   Over-quota subscriptions on an upgraded WebSocket receive per-subscription JSON error
   frames without closing healthy sibling subscriptions, typed parameters survive `POST`
   SSE fallback, and setting `at=` suspends live updates cleanly.
-* `A8` checks repeating rows, viewer-authorized alert badges and cross-filtering.
-  Selecting 30 services enforces `maxRepeats` with a truncation notice, brushing a
-  histogram or dragging a time zoom updates sibling panels with zoom-out history, and
-  ordinary viewers read derived Normal, Pending, Firing and Silenced badges from
-  `/alerts` without seeing `server-admin` C21 delivery configuration or logs.
+* `A8` checks repeating rows, viewer-authorized alert badges, `notificationRoute`
+  isolation and cross-filtering. Selecting 30 services enforces `maxRepeats` with a
+  truncation notice, and brushing a histogram or dragging a time zoom updates sibling
+  panels with zoom-out history. Ordinary viewers and `dashboard:write` callers read
+  derived Normal, Pending, Firing and Silenced badges from the alerts endpoint without
+  seeing server-admin C21 delivery configuration or logs, while the notification route
+  is redacted from all non-admin GET, version-history and export responses. Attempts by
+  non-admin writers (including dashboard-write and dataset write callers) to set,
+  modify or remove the notification route, including supplying null or deleting a panel
+  or dashboard carrying one, return HTTP 403, whereas ordinary non-admin edits omitting
+  the field preserve existing server-side route bindings.
 
 ### Phase 3. Geospatial maps, state timelines and OTel/C37 observability templates
 
