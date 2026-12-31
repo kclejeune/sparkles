@@ -779,6 +779,9 @@ pub struct Builder {
     flush_error: Mutex<Option<Error>>,
     next_batch: AtomicUsize,
     next_bnode: AtomicU64,
+    // Only fast_prefix submits multiple records together for object IRI probes.
+    #[cfg(test)]
+    window_iri_probes: AtomicUsize,
     prefixes: Mutex<BTreeMap<String, String>>,
     input_quads: AtomicU64,
     // Includes the rows staged before parsing, shared by all parser workers.
@@ -1030,6 +1033,8 @@ impl Builder {
             dir: dir.to_path_buf(),
             tmp,
             next_bnode: AtomicU64::new(opts.first_bnode),
+            #[cfg(test)]
+            window_iri_probes: AtomicUsize::new(0),
             hot: hotkeys::HotKeys::new(memory.hot_key_bytes as u64),
             opts,
             memory,
@@ -3471,6 +3476,8 @@ impl Encoder<'_> {
 
     #[inline]
     fn probe_iri(&self, iri: &str) -> IriProbe {
+        #[cfg(test)]
+        self.b.window_iri_probes.fetch_add(1, Ordering::Relaxed);
         let hash = KeySet::hash_prefixed(b'<', iri.as_bytes());
         let (cached, id) = self.iri_cache[hash as usize & (IRI_CACHE - 1)];
         let candidate = if cached == hash && id != u32::MAX {
@@ -5138,10 +5145,14 @@ _:b1 ex:p ex:a .
             opts.batch_quads = Some(7);
             opts.hot_key_bytes = Some(0);
             let b = Builder::new(dir.path(), opts).unwrap();
-            let mut src = Source::from_bytes(data.as_bytes().to_vec(), RdfFormat::NQuads, None);
+            let mut src = Source::from_bytes(lines::gzip(data.as_bytes()), RdfFormat::NQuads, None);
             src.lenient = true;
             src.parse_mode = mode;
             b.add_source(&src).unwrap();
+            assert_eq!(
+                b.window_iri_probes.load(Ordering::Relaxed),
+                if mode == ParseMode::Auto { 43 } else { 0 }
+            );
             assert_eq!(
                 b.next_bnode.load(Ordering::Relaxed),
                 b.opts.first_bnode + 27
@@ -5169,13 +5180,17 @@ _:b1 ex:p ex:a .
         let mut b = Builder::new(dir.path(), BuildOptions::new().with_threads(1)).unwrap();
         b.cap_preview(1);
         let mut src = Source::from_bytes(
-            b"_:a <urn:p> <urn:o> .\n_:b <urn:p> <urn:o> .\n_:c <urn:p> <urn:o> .\nbroken\n"
-                .to_vec(),
+            lines::gzip(
+                b"_:a <urn:p> <urn:o> .\n_:b <urn:p> <urn:o> .\n_:c <urn:p> <urn:o> .\nbroken\n",
+            ),
             RdfFormat::NTriples,
             None,
         );
         src.lenient = true;
         let error = b.add_source(&src).unwrap_err().to_string();
+        // The three probes precede encoding, but the second row fails before
+        // allocating its blank node or parsing the malformed suffix.
+        assert_eq!(b.window_iri_probes.load(Ordering::Relaxed), 3);
         assert!(error.contains("bulk preview exceeds 1 quads"), "{error}");
         assert_eq!(b.next_bnode.load(Ordering::Relaxed), b.opts.first_bnode + 1);
     }
@@ -5199,10 +5214,15 @@ _:b1 ex:p ex:a .
             opts.sort_mem_quads = Some(3072);
             opts.hot_key_bytes = Some(hot);
             let b = Builder::new(dir.path(), opts).unwrap();
-            let mut src = Source::from_bytes(data.as_bytes().to_vec(), RdfFormat::NQuads, None);
+            let mut src = Source::from_bytes(lines::gzip(data.as_bytes()), RdfFormat::NQuads, None);
             src.lenient = true;
             src.parse_mode = mode;
             b.add_source(&src).unwrap();
+            assert_eq!(
+                b.window_iri_probes.load(Ordering::Relaxed),
+                if mode == ParseMode::Auto { 12_345 } else { 0 }
+            );
+            assert!(b.batches.lock().len() > 1);
             let meta = b.finish_partitioned(uuid::Uuid::new_v4(), 1, true).unwrap();
             let d = meta.directory.unwrap();
             d.verify(dir.path(), true, || Ok(())).unwrap();

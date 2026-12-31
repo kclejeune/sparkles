@@ -1190,6 +1190,14 @@ impl<R: Read> Read for Lines<R> {
 }
 
 #[cfg(test)]
+pub(super) fn gzip(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    writer.write_all(data).unwrap();
+    writer.finish().unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::builder::{
@@ -1702,12 +1710,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    fn gzip(data: &[u8]) -> Vec<u8> {
-        let mut writer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        writer.write_all(data).unwrap();
-        writer.finish().unwrap()
     }
 
     #[test]

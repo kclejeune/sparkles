@@ -1522,6 +1522,41 @@ mod tests {
     }
 
     #[test]
+    fn sparse_sample_matches_full_column_decode_at_the_production_limit() {
+        use crate::index::{BLOCK_ROWS, PermWriter, SEG_ROWS};
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = PermWriter::create(dir.path(), Perm::Spo).unwrap();
+        // Skip entire segments and put the last midpoint in a partial segment.
+        let n = links::LIMIT;
+        let rows = n * SEG_ROWS + BLOCK_ROWS + 3 * SEG_ROWS / 4;
+        for i in 0..rows as u64 {
+            w.push([i, i % 13, u64::MAX - i, 0]).unwrap();
+        }
+        w.finish(dir.path(), Perm::Spo).unwrap();
+        let cols = Columns::open(dir.path(), Perm::Spo, 0, None).unwrap();
+        assert!(cols.file.is_some() && cols.resident.is_none());
+        assert!(cols.rows > (n * cols.segs.seg_rows) as u64);
+        let sampled = links::sample_edges(&cols, cols.rows, n, &|| Ok(())).unwrap();
+
+        // Reproduce the original sampler from whole block columns, independently
+        // of the segment offsets and the positional reader.
+        let mut expected = Vec::with_capacity(n);
+        for (b, block) in cols.blocks.iter().enumerate() {
+            let [s, p, o] = [0, 1, 2].map(|c| cols.decode_col(b, c).unwrap());
+            while expected.len() < n {
+                let row = links::position(expected.len(), cols.rows, n) - block.row_start;
+                if row >= u64::from(block.rows) {
+                    break;
+                }
+                let i = row as usize;
+                expected.push([s[i], p[i], o[i]]);
+            }
+        }
+        assert_eq!(expected.len(), n);
+        assert_eq!(sampled, expected);
+    }
+
+    #[test]
     fn sparse_sample_skips_unselected_frames_and_checks_selected_codecs() {
         use crate::index::{PermWriter, SEG_ROWS};
         let dir = tempfile::tempdir().unwrap();
