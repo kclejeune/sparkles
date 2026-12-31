@@ -376,6 +376,8 @@ WHERE  { sbom:auth-proxy sbom:dependsOn sbom:libasn1-legacy }
 
 Deleting an asserted triple removes only that edge; any `rdf:reifies` provenance reifiers attached to its triple term stay in the graph as historical audit evidence unless deleted explicitly.
 
+Treat this alias rewrite as a standalone mutation example and leave it unapplied on the shared store. The `ASK` query below and the subsequent ontology, reasoning, and six-rule proof chapters run against the original unmodified `sbom-kb.trig` dataset, where Auth Proxy still depends on `sbom:libasn1-legacy` and requires `owl:sameAs` in `sbom:advisory-feed`.
+
 Together, these operators cover the full query workflow on `sbom-kb.trig`: property paths trace multi-hop dependency links to `sbom:asn1-parser`, optional patterns surface the missing review ticket on `sbom:auth-proxy`, named-graph clauses inspect `sbom:advisory-feed`, annotation patterns read advisory citations, and atomic updates normalize live edges safely.
 
 ## In Sparkles
@@ -384,7 +386,7 @@ Sparkles executes SPARQL 1.2 queries and atomic updates over local directories a
 
 Its planner orders triple-pattern leaves before property paths within one BGP, applies cursor-based early stopping for `LIMIT` only when ordering and whole-input execution do not apply, falls back from top-k heaps to external sort under spill pressure or spilling `DISTINCT`, and prints estimated cardinalities in `EXPLAIN` without executing the query.
 
-Its default `DESCRIBE` implementation returns Concise Bounded Descriptions together with attached RDF 1.2 reifiers, and the special IRI `<urn:x-arq:DefaultGraph>` lets a `FROM` clause merge the store's default graph with a named graph such as `sbom:advisory-feed`:
+Its default `DESCRIBE` implementation returns Concise Bounded Descriptions together with attached RDF 1.2 reifiers. Against the original unmodified `sbom-kb.trig` dataset, the special IRI `<urn:x-arq:DefaultGraph>` lets a `FROM` clause merge the store's default graph with `sbom:advisory-feed` to check whether Auth Proxy reaches any security advisory:
 
 ```sparql
 PREFIX sbom: <https://example.org/sbom#>

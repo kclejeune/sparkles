@@ -10,10 +10,10 @@ A plain RDF triple records a single subject-predicate-object fact and has no fou
 
 ## Per-edge metadata limits
 
-A triple `(subject, predicate, object)` provides three positions and omits edge attributes. Plain-RDF workarounds fail once multiple statements share a subject:
+A triple `(subject, predicate, object)` provides three positions and omits edge attributes. Plain-RDF workarounds fail once multiple statements share a subject (the advisory identifiers EX-ADV-0001 and EX-ADV-0002, OSV/NVD feed URLs under `https://example.org/osv#`, dates, and CVSS or confidence scores in these examples are synthetic teaching data):
 
-- **Subject-attached metadata:** adding `prov:wasDerivedFrom` and `sbom:triagedOn` directly to ASN.1 Parser breaks once the library is affected by two separate advisories (CVE-2026-4102 and CVE-2026-4189) backed by different upstream bulletins and triage dates. Nothing binds a source or date to one specific `sbom:affectedBy` edge.
-- **One named graph per triple:** isolating each edge in a singleton named graph works syntactically, yet named graphs already partition ingestion feeds, access boundaries, and bulk replacements. Minting millions of single-triple graphs fragments graph management and conflates feed provenance with per-claim audit metadata.
+- Attaching `prov:wasDerivedFrom` and `sbom:triagedOn` directly to ASN.1 Parser breaks once the library is affected by two separate advisories (EX-ADV-0001 and EX-ADV-0002) backed by different upstream bulletins and triage dates, because nothing binds a source or date to one specific `sbom:affectedBy` edge.
+- Isolating each edge in a singleton named graph works syntactically, yet named graphs already partition ingestion feeds, access boundaries, and bulk replacements. Minting millions of single-triple graphs fragments graph management and conflates feed provenance with per-claim audit metadata.
 
 ```turtle
 PREFIX sbom: <https://example.org/sbom#>
@@ -21,18 +21,18 @@ PREFIX osv:  <https://example.org/osv#>
 PREFIX prov: <http://www.w3.org/ns/prov#>
 PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
 
-sbom:asn1-parser sbom:affectedBy sbom:cve-2026-4102 , sbom:cve-2026-4189 ;
-    prov:wasDerivedFrom osv:OSV-2026-4102 , osv:OSV-2026-4189 ;
+sbom:asn1-parser sbom:affectedBy sbom:adv-example-1 , sbom:adv-example-2 ;
+    prov:wasDerivedFrom osv:OSV-EX-0001 , osv:OSV-EX-0002 ;
     sbom:triagedOn "2026-02-18"^^xsd:date , "2026-03-04"^^xsd:date .
 ```
 
-Every outgoing edge shares the same subject node `sbom:asn1-parser`, so a query cannot determine whether `osv:OSV-2026-4102` and 2026-02-18 back `sbom:cve-2026-4102` or `sbom:cve-2026-4189`. RDF requires a direct representation for **statements about statements** within the graph.
+Every outgoing edge shares the same subject node `sbom:asn1-parser`, so a query cannot determine whether `osv:OSV-EX-0001` and 2026-02-18 back `sbom:adv-example-1` or `sbom:adv-example-2`. RDF requires a direct representation for **statements about statements** within the graph.
 
 ## Classic RDF reification
 
 In RDF, **reification** means turning a triple into a resource of its own so other triples can make statements about it. RDF 1.0 **standard reification** (defined in [W3C RDF 1.2 Schema](https://www.w3.org/TR/rdf12-schema/#ch_reificationvocab)) models a statement as an intermediate `rdf:Statement` resource with three structural edges pointing to its subject, predicate, and object.
 
-Recording that triage claim `sbom:claim-42` verified that `sbom:asn1-parser` is affected by `sbom:cve-2026-4102` from an OSV bulletin (via `prov:wasDerivedFrom` from W3C PROV-O, the Provenance Ontology introduced below) takes seven triples:
+Recording that triage claim `sbom:claim-42` verified that `sbom:asn1-parser` is affected by `sbom:adv-example-1` from an OSV bulletin (via `prov:wasDerivedFrom` from W3C PROV-O, the Provenance Ontology introduced below) takes seven triples:
 
 ```turtle
 PREFIX sbom: <https://example.org/sbom#>
@@ -41,13 +41,13 @@ PREFIX prov: <http://www.w3.org/ns/prov#>
 PREFIX rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
 
-sbom:asn1-parser sbom:affectedBy sbom:cve-2026-4102 .
+sbom:asn1-parser sbom:affectedBy sbom:adv-example-1 .
 
 sbom:claim-42 a rdf:Statement ;
     rdf:subject sbom:asn1-parser ;
     rdf:predicate sbom:affectedBy ;
-    rdf:object sbom:cve-2026-4102 ;
-    prov:wasDerivedFrom osv:OSV-2026-4102 ;
+    rdf:object sbom:adv-example-1 ;
+    prov:wasDerivedFrom osv:OSV-EX-0001 ;
     sbom:triagedOn "2026-02-18"^^xsd:date .
 ```
 
@@ -76,20 +76,20 @@ PREFIX prov: <http://www.w3.org/ns/prov#>
 PREFIX rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
 
-sbom:asn1-parser sbom:affectedBy sbom:cve-2026-4102 .
+sbom:asn1-parser sbom:affectedBy sbom:adv-example-1 .
 
-sbom:claim-42 rdf:reifies <<( sbom:asn1-parser sbom:affectedBy sbom:cve-2026-4102 )>> ;
-    prov:wasDerivedFrom osv:OSV-2026-4102 ;
+sbom:claim-42 rdf:reifies <<( sbom:asn1-parser sbom:affectedBy sbom:adv-example-1 )>> ;
+    prov:wasDerivedFrom osv:OSV-EX-0001 ;
     sbom:confidence 0.96 ;
     sbom:triagedOn "2026-02-18"^^xsd:date .
 
-sbom:claim-57 rdf:reifies <<( sbom:asn1-parser sbom:affectedBy sbom:cve-2026-4102 )>> ;
-    prov:wasDerivedFrom osv:NVD-2026-4102 ;
+sbom:claim-57 rdf:reifies <<( sbom:asn1-parser sbom:affectedBy sbom:adv-example-1 )>> ;
+    prov:wasDerivedFrom osv:NVD-EX-0001 ;
     sbom:confidence 0.99 ;
     sbom:triagedOn "2026-02-20"^^xsd:date .
 ```
 
-Separating the **reifier** from the **triple term** prevents metadata conflation. When a follow-up NVD verification (`sbom:claim-57`) confirms the same vulnerability from a separate bulletin (`osv:NVD-2026-4102`), each reifier links to the shared triple term via `rdf:reifies` while keeping its own citation, confidence score, and triage date isolated. Attaching attributes directly to the triple term would merge both bulletins, scores, and dates onto one node, erasing which feed produced which confidence score.
+Separating the **reifier** from the **triple term** prevents metadata conflation. When a follow-up NVD verification (`sbom:claim-57`) confirms the same vulnerability from a separate bulletin (`osv:NVD-EX-0001`), each reifier links to the shared triple term via `rdf:reifies` while keeping its own citation, confidence score, and triage date isolated. Attaching attributes directly to the triple term would merge both bulletins, scores, and dates onto one node, erasing which feed produced which confidence score.
 
 | Mechanism | Structural triples | Integrity guarantee | Multiple independent citations |
 |---|---|---|---|
@@ -98,11 +98,11 @@ Separating the **reifier** from the **triple term** prevents metadata conflation
 
 ### Asserted vs. unasserted claims
 
-Under [W3C RDF 1.2 Semantics](https://www.w3.org/TR/rdf12-semantics/), an `rdf:reifies` triple does **not** assert its embedded triple in the graph. The asserted edge `sbom:asn1-parser sbom:affectedBy sbom:cve-2026-4102 .` and the reification triple `sbom:claim-42 rdf:reifies <<( ... )>> .` are logically independent.
+Under [W3C RDF 1.2 Semantics](https://www.w3.org/TR/rdf12-semantics/), an `rdf:reifies` triple does **not** assert its embedded triple in the graph. The asserted edge `sbom:asn1-parser sbom:affectedBy sbom:adv-example-1 .` and the reification triple `sbom:claim-42 rdf:reifies <<( ... )>> .` are logically independent.
 
 That separation lets a knowledge base store disputed, retracted, or scanner-flagged hypotheses without polluting live queries. When a vulnerability finding turns out to be a false positive or is superseded by a revocation notice, deleting the asserted triple excludes the claim from active release gates while preserving its triage reifier as audit history.
 
-> **Check your intuition:** A dataset contains `sbom:claim-42 rdf:reifies <<( sbom:asn1-parser sbom:affectedBy sbom:cve-2026-4102 )>>` and its PROV-O metadata, with no standalone triple asserting the vulnerability edge. Does a query for `sbom:asn1-parser sbom:affectedBy ?advisory` return `sbom:cve-2026-4102`?
+> **Check your intuition:** A dataset contains `sbom:claim-42 rdf:reifies <<( sbom:asn1-parser sbom:affectedBy sbom:adv-example-1 )>>` and its PROV-O metadata, with no standalone triple asserting the vulnerability edge. Does a query for `sbom:asn1-parser sbom:affectedBy ?advisory` return `sbom:adv-example-1`?
 
 <details>
 <summary>Reveal answer</summary>
@@ -120,8 +120,8 @@ PREFIX sbom: <https://example.org/sbom#>
 PREFIX osv:  <https://example.org/osv#>
 PREFIX prov: <http://www.w3.org/ns/prov#>
 
-sbom:asn1-parser sbom:affectedBy sbom:cve-2026-4102
-    {| prov:wasDerivedFrom osv:OSV-2026-4102 ;
+sbom:asn1-parser sbom:affectedBy sbom:adv-example-1
+    {| prov:wasDerivedFrom osv:OSV-EX-0001 ;
        sbom:confidence 0.96 |} .
 ```
 
@@ -129,9 +129,9 @@ The parser expands that block into four triples: the asserted edge, a blank-node
 
 ```mermaid
 flowchart TD
-    comp["sbom:asn1-parser"] -->|"sbom:affectedBy"| cve["sbom:cve-2026-4102"]
-    r["Reifier _:r"] -->|"rdf:reifies"| term["<<( sbom:asn1-parser sbom:affectedBy sbom:cve-2026-4102 )>>"]
-    r -->|"prov:wasDerivedFrom"| osv["osv:OSV-2026-4102"]
+    comp["sbom:asn1-parser"] -->|"sbom:affectedBy"| adv["sbom:adv-example-1"]
+    r["Reifier _:r"] -->|"rdf:reifies"| term["<<( sbom:asn1-parser sbom:affectedBy sbom:adv-example-1 )>>"]
+    r -->|"prov:wasDerivedFrom"| osv["osv:OSV-EX-0001"]
     r -->|"sbom:confidence"| conf["0.96 (xsd:decimal)"]
 ```
 
@@ -142,8 +142,8 @@ PREFIX sbom: <https://example.org/sbom#>
 PREFIX osv:  <https://example.org/osv#>
 PREFIX prov: <http://www.w3.org/ns/prov#>
 
-sbom:asn1-parser sbom:affectedBy sbom:cve-2026-4102 ~ sbom:claim-42
-    {| prov:wasDerivedFrom osv:OSV-2026-4102 ;
+sbom:asn1-parser sbom:affectedBy sbom:adv-example-1 ~ sbom:claim-42
+    {| prov:wasDerivedFrom osv:OSV-EX-0001 ;
        sbom:confidence 0.96 |} .
 ```
 
@@ -167,14 +167,14 @@ PREFIX rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
 
 sbom:claim-1 rdf:reifies <<( sbom:asn1-parser sbom:advisoryStatus sbom:UnderReview )>> ;
-    prov:wasDerivedFrom osv:OSV-2026-4102 ;
+    prov:wasDerivedFrom osv:OSV-EX-0001 ;
     prov:wasAttributedTo sbom:triage-bot ;
     sbom:effectiveFrom "2026-02-18T00:00:00Z"^^xsd:dateTime ;
     sbom:effectiveUntil "2026-03-01T00:00:00Z"^^xsd:dateTime ;
     prov:invalidatedAtTime "2026-03-04T14:00:00Z"^^xsd:dateTime .
 
 sbom:asn1-parser sbom:advisoryStatus sbom:ConfirmedVulnerable ~ sbom:claim-2
-    {| prov:wasDerivedFrom osv:NVD-2026-4102 ;
+    {| prov:wasDerivedFrom osv:NVD-EX-0001 ;
        prov:wasAttributedTo sbom:secops-team ;
        prov:wasRevisionOf sbom:claim-1 ;
        sbom:effectiveFrom "2026-03-01T00:00:00Z"^^xsd:dateTime ;
@@ -194,8 +194,8 @@ Time-varying knowledge bases separate two independent timelines, an approach cal
 
 Suppose an upstream NVD bulletin upgrades the advisory status of `sbom:asn1-parser` effective March 1 (`2026-03-01T00:00:00Z`), and the advisory ingestion pipeline commits the update on March 4 (`2026-03-04T14:00:00Z`).
 
-- **Audit query (transaction time):** "Which advisory status did a release-gate query observe for `sbom:asn1-parser` on March 2 at noon?" Answer: `sbom:UnderReview`, because the March 4 commit did not exist yet.
-- **Domain query (valid time):** "Given current security intelligence, what was the effective advisory status of `sbom:asn1-parser` on March 2 at noon?" Answer: `sbom:ConfirmedVulnerable`, because the backdated valid-time interval begins March 1.
+- A transaction-time audit query asking which advisory status a release gate observed for `sbom:asn1-parser` on March 2 at noon returns `sbom:UnderReview`, because the March 4 commit did not exist yet.
+- A valid-time domain query asking what the effective advisory status of `sbom:asn1-parser` was on March 2 at noon under current security intelligence returns `sbom:ConfirmedVulnerable`, because the backdated valid-time interval begins March 1.
 
 Both queries inspect the same valid-time instant (`2026-03-02T12:00:00Z`) against two different transaction-time commits:
 
@@ -219,7 +219,7 @@ Valid time updates retroactively so queries over March 2's real-world interval r
 
 </details>
 
-With these additions, `sbom-kb.trig` stays auditable without changing live vulnerability queries. Active edges answer live reads, `sbom:claim-42` cites `osv:OSV-2026-4102` with a confidence score on the advisory edge, retired triage claims remain queryable via `rdf:reifies`, and separate timelines isolate store commits from real-world effective dates.
+With these additions, `sbom-kb.trig` stays auditable without changing live vulnerability queries. Active edges answer live reads, `sbom:claim-42` cites `osv:OSV-EX-0001` with a confidence score on the advisory edge, retired triage claims remain queryable via `rdf:reifies`, and separate timelines isolate store commits from real-world effective dates.
 
 ## In Sparkles
 

@@ -6,7 +6,7 @@ description: Learn how RDFS, SKOS, and OWL 2 encode shared domain rules directly
 
 An RDF graph stores assertions about individual entities, while the meaning of its classes and relationships stays implicit unless a shared vocabulary defines them formally. Without a machine-readable terminology layer, every downstream query duplicates domain classifications, subclass chains, and equivalence rules in application code, drifting out of sync as the taxonomy grows.
 
-A Semantic Web **ontology** separates shared domain terminology (its schema layer, called a **TBox**) from instance data (**ABox**) while storing both inside the RDF graph ([Graphs, IRIs, and triples](rdf-graphs.md#graph-databases-ontologies-and-knowledge-graphs)). In [Querying and updating with SPARQL](sparql.md), tracing whether Auth Proxy reaches CVE-2026-4102 across `sbom-kb.trig` and `sbom:advisory-feed` required a hand-written path alternating `sbom:dependsOn` and `owl:sameAs` edges before crossing `sbom:affectedBy`. Encoding those class hierarchies, transitive properties, and classification rules once in RDFS and OWL 2 lets a reasoner supporting the required OWL 2 rules, such as OWL 2 RL, derive the same memberships directly from the graph. Lighter profiles such as RDFS and OWL 2 QL do not cover all OWL 2 constructs, including transitive property closure.
+A Semantic Web **ontology** separates shared domain terminology (its schema layer, called a **TBox**) from instance data (**ABox**) while storing both inside the RDF graph ([Graphs, IRIs, and triples](rdf-graphs.md#graph-databases-ontologies-and-knowledge-graphs)). In [Querying and updating with SPARQL](sparql.md), checking whether Auth Proxy reaches any security advisory across the unmodified `sbom-kb.trig` dataset and `sbom:advisory-feed` required a hand-written path alternating `sbom:dependsOn` and `owl:sameAs` edges before crossing `sbom:affectedBy`. Encoding those class hierarchies, transitive properties, and classification rules once in RDFS and OWL 2 lets a reasoner supporting the required OWL 2 rules, such as OWL 2 RL, derive the same memberships directly from the graph. Lighter profiles such as RDFS and OWL 2 QL do not cover all OWL 2 constructs, including transitive property closure.
 
 ## Schemas vs. ontologies
 
@@ -107,11 +107,11 @@ No. Under open-world semantics, `rdfs:domain` is an inference rule instead of a 
 
 RDFS keeps its rule set small so closure computation stays fast, leaving several modeling requirements outside the language:
 
-1. **Transitivity and inverse edges:** RDFS cannot state that `sbom:dependsOn` chains across multiple hops (connecting `sbom:gateway-api` to `sbom:asn1-parser`), nor that `sbom:dependedOnBy` is its exact reverse.
-2. **Multi-predicate property chains:** RDFS cannot compose two distinct predicates into one relationship, such as inferring that a release depending on a vulnerable component is `sbom:affectedBy` its advisory or `sbom:flaggedByNotice` its security notice.
-3. **Entity identity:** RDFS has no equality primitive (`owl:sameAs`) and no inequality primitive (`owl:differentFrom`), so `sbom:libasn1-legacy` and `sbom:asn1-parser` remain disconnected nodes.
-4. **Mutually exclusive classes and contradictions:** RDFS has no class negation or disjointness, so it cannot forbid overlap between `sbom:VerifiedClean` and `sbom:AffectedArtifact`. Outside datatype clashes under D-entailment (the semantics of recognized datatypes, including value equality and ill-typed literals, defined independently of RDFS), RDFS cannot express contradictions.
-5. **Intensional class definitions:** RDFS supports only **extensional** membership (explicitly asserting instance types or inheriting up `rdfs:subClassOf`). It cannot define a class by logical conditions on its outgoing edges, such as "every release artifact affected by at least one advisory."
+1. RDFS cannot state that `sbom:dependsOn` chains transitively across multiple hops (connecting `sbom:gateway-api` to `sbom:asn1-parser`), nor declare `sbom:dependedOnBy` as its exact inverse.
+2. RDFS cannot compose two distinct predicates into one property chain, such as inferring that a release depending on a vulnerable component is `sbom:affectedBy` its advisory or `sbom:flaggedByNotice` its security notice.
+3. RDFS provides neither an equality primitive (`owl:sameAs`) nor an inequality primitive (`owl:differentFrom`), leaving `sbom:libasn1-legacy` and `sbom:asn1-parser` as disconnected nodes.
+4. RDFS provides no class negation or disjointness to forbid overlap between `sbom:VerifiedClean` and `sbom:AffectedArtifact`. Outside datatype clashes under D-entailment (the semantics of recognized datatypes, including value equality and ill-typed literals, defined independently of RDFS), RDFS cannot express contradictions.
+5. Under [RDF 1.2 Semantics](https://www.w3.org/TR/rdf12-semantics/), RDFS supports subclass, subproperty, domain, and range inference, yet cannot express the conjunction and qualified existential restriction needed to define a class such as every release artifact affected by at least one advisory.
 
 ## SKOS taxonomies vs. OWL classes
 

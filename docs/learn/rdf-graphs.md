@@ -14,8 +14,8 @@ Local primary keys fail across database boundaries because two independent inven
 
 RDF replaces local keys with **IRIs** (Internationalized Resource Identifiers), a Unicode generalization of URIs defined by [RFC 3987](https://www.rfc-editor.org/rfc/rfc3987). DNS domains are delegated globally, and Uniform Resource Names (URNs) are standardized as persistent, location-independent identifiers in [RFC 8141](https://www.rfc-editor.org/rfc/rfc8141), so organizations minting identifiers within their own delegated domains or URN namespaces avoid accidental collisions without central coordination.
 
-- **Opaque names:** an RDF processor treats `<https://example.org/sbom#tls-core>` as an identifier string for equality comparison. Loading or querying RDF never performs an HTTP request to fetch a web page for an IRI (dereference it).
-- **IRIs as edge labels:** relationships carry IRIs in the same way entities do. Because `<https://example.org/sbom#dependsOn>` is an IRI, another graph can attach human labels, documentation, or logical rules directly to the relationship itself.
+- An RDF processor compares `<https://example.org/sbom#tls-core>` as an opaque identifier string without performing an HTTP request to dereference it. Network retrieval occurs only when an explicit operation loads a remote graph or queries a remote endpoint, such as SPARQL `LOAD` or federated `SERVICE`.
+- Relationships carry IRIs in the same way entities do. Because `<https://example.org/sbom#dependsOn>` is an IRI, another graph can attach human labels, documentation, or logical rules directly to the relationship itself.
 
 ## Triples and directed labeled graphs
 
@@ -197,10 +197,10 @@ Recording which graph holds a triple extends `(subject, predicate, object)` into
 
 **[TriG](https://www.w3.org/TR/rdf12-trig/)** extends Turtle with `GRAPH` blocks so one file populates both the default graph and named graphs.
 
-The software supply-chain dataset (`sbom-kb.trig`) below is the shared running example across these foundational guides:
+The software supply-chain dataset (`sbom-kb.trig`) below is the shared running example across these foundational guides. Its example advisory identifiers (`EX-ADV-0001`), OSV/NVD feed URLs and notices, dates, and CVSS scores are synthetic teaching data.
 
-- **Default graph:** records three release artifacts (Gateway API, Billing Worker, and Auth Proxy) with licenses, review tickets, and package sizes, plus TLS Core, ASN.1 Parser (affected by `sbom:cve-2026-4102`), Metrics SDK, and the security advisory itself. `sbom:auth-proxy` depends on `sbom:libasn1-legacy` and intentionally omits a security review ticket and package size.
-- **Named graph (`sbom:advisory-feed`):** equates `sbom:libasn1-legacy` to `sbom:asn1-parser` as two identifiers for the same library using OWL's `owl:sameAs` ([Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md)) and records a security revocation notice reported for the parser.
+- The default graph records three release artifacts (Gateway API, Billing Worker, and Auth Proxy) with licenses, review tickets, and package sizes, plus TLS Core, ASN.1 Parser (affected by `sbom:adv-example-1`), Metrics SDK, and the security advisory itself. Auth Proxy (`sbom:auth-proxy`) depends on `sbom:libasn1-legacy` and intentionally omits a security review ticket and package size.
+- The named graph `sbom:advisory-feed` equates `sbom:libasn1-legacy` with `sbom:asn1-parser` as two identifiers for the same library using OWL's `owl:sameAs` ([Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md)) and records a security revocation notice reported for the parser.
 
 ```trig
 PREFIX sbom: <https://example.org/sbom#>
@@ -239,15 +239,15 @@ sbom:asn1-parser a sbom:CriticalVulnComponent ;
     rdfs:label "ASN.1 Parser"@en ;
     sbom:license "MIT" ;
     sbom:packageSizeKb 428.5 ;
-    sbom:affectedBy sbom:cve-2026-4102 .
+    sbom:affectedBy sbom:adv-example-1 .
 
 sbom:metrics-sdk a sbom:UtilityLibrary ;
     rdfs:label "Metrics SDK"@en ;
     sbom:license "MIT" ;
     sbom:packageSizeKb 94.0 .
 
-sbom:cve-2026-4102 a sbom:SecurityAdvisory ;
-    rdfs:label "CVE-2026-4102 ASN.1 buffer overflow"@en ;
+sbom:adv-example-1 a sbom:SecurityAdvisory ;
+    rdfs:label "EX-ADV-0001 ASN.1 buffer overflow"@en ;
     sbom:severity "critical" ;
     sbom:cvssScore "9.1"^^xsd:decimal .
 
