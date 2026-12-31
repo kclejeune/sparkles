@@ -1,12 +1,35 @@
 # Sparkles desktop
 
 Sparkles opens the [SvelteKit workbench](../ui/README.md) in a Tauri v2 window.
-The first launch creates a persistent `main` dataset under `workspace` in the OS
-application data directory for `io.github.kclejeune.sparkles`. No login is required.
+Opening an empty workspace creates a persistent `main` dataset. No login is required.
 
 The [CLI instance list](../docs/USAGE.md#named-instances) records a startup
 selection for clients. Desktop still opens its own workspace. Close a window
 that holds a catalog before opening that catalog directly from the CLI.
+
+## Storage layout
+
+Explicit `--config PATH` arguments take precedence over `SPARKLES_CONFIG`.
+Quit Desktop before starting it with a different configuration.
+Without either setting Desktop uses the CLI's
+[configuration search](../docs/reference/configuration.md#named-instances).
+If distinct files exist, set `SPARKLES_CONFIG` to choose one. Discovery leaves
+the files in place and creates no configuration.
+
+The native layout keeps `recent.json` in the application config directory and
+`workspace` in the application data directory for `io.github.kclejeune.sparkles`.
+On macOS both directories are under `~/Library/Application Support`. An existing
+installation keeps these paths unless the selected layout changes.
+
+An implicit configuration found only under XDG selects XDG even on the first
+macOS launch. The root's `storage.layout` can select `native` or `xdg` without
+moving the document. XDG uses `$XDG_CONFIG_HOME/sparkles/recent.json` and
+`$XDG_DATA_HOME/sparkles/workspace`. Empty or unset variables default to
+`~/.config` and `~/.local/share` respectively. Overrides must be absolute.
+
+If the other layout contains workspace data, Desktop shows both workspace
+and history paths. Choose which pair to open or cancel startup. The choice
+applies to this launch. Desktop never copies or merges the directories.
 
 ## Working with data
 
@@ -56,7 +79,7 @@ mise run ui:wasm ui:build
 cd desktop/src-tauri
 mbx check --locked
 mbx test --locked
-node --test ../tests/initialize.test.mjs
+node --test ../tests/initialize.test.mjs ../tests/initialize.property.test.mjs
 ```
 
 The bundles appear in `desktop/src-tauri/target/release/bundle`. The desktop
@@ -79,6 +102,11 @@ live-query WebSocket handshake. The server strips it before routing to Sparkles,
 which sees a local user. The token stays in memory. There is no saved credential
 or server child process. Workbench preferences in browser storage are scoped to
 the temporary origin and may reset on relaunch.
+
+The private `POST /_desktop/v1/save` and `POST /_desktop/v1/view` routes require
+the listener origin and a capability for the current window and view generation.
+Closing a window revokes its access. The native save dialog chooses the destination.
+These routes exist only in Desktop.
 
 Desktop mode is for trusted, single-user data directories. It does not load a
 server deployment's access policy. The desktop build includes ontology editing,

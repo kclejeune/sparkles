@@ -1,16 +1,19 @@
 //! Save an authenticated entity response to a user-chosen file. WebKitGTK
 //! does not reliably save synthetic download anchors in an embedded view.
-use crate::report;
+use crate::{
+    report,
+    server::{SAVE, Window},
+};
 use anyhow::{Context, Result};
 use axum::{
-    Router,
+    Extension, Router,
     body::Body,
     http::{HeaderMap, StatusCode},
     routing::post,
 };
 use http_body_util::BodyExt;
 use std::path::Path;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
 use tokio::io::AsyncWriteExt;
 
@@ -32,43 +35,62 @@ fn suggestion(name: &str) -> Option<String> {
     }
 }
 
-pub fn routes(app: AppHandle) -> Router {
+pub fn routes<F>(
+    save: impl FnOnce(Window, String, Body) -> F + Clone + Send + Sync + 'static,
+) -> Router
+where
+    F: Future<Output = StatusCode> + Send + 'static,
+{
     Router::new().route(
-        "/$/desktop/save",
-        post(move |headers: HeaderMap, body: Body| async move {
-            let Some(name) = headers
-                .get("X-Sparkles-Filename")
-                .and_then(|h| h.to_str().ok())
-                .and_then(suggestion)
-            else {
-                return StatusCode::BAD_REQUEST;
-            };
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            app.dialog()
-                .file()
-                .set_title("Save RDF")
-                .set_file_name(name)
-                .save_file(move |file| {
-                    let _ = tx.send(file);
-                });
-            let result = async {
-                if let Some(choice) = rx.await? {
-                    save(&choice.into_path()?, body).await?;
-                }
-                Ok(())
-            }
-            .await;
-            if result.is_err() {
-                report(&app, result);
-                return StatusCode::INTERNAL_SERVER_ERROR;
-            }
-            StatusCode::NO_CONTENT
-        }),
+        SAVE,
+        post(
+            move |Extension(access): Extension<Window>, headers: HeaderMap, body: Body| async move {
+                let Some(name) = headers
+                    .get("X-Sparkles-Filename")
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(suggestion)
+                else {
+                    return StatusCode::BAD_REQUEST;
+                };
+                save(access, name, body).await
+            },
+        ),
     )
 }
 
+pub async fn dialog(app: AppHandle, access: Window, name: String, body: Body) -> StatusCode {
+    let Some(window) = app.get_webview_window(&access.label) else {
+        return StatusCode::CONFLICT;
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_parent(&window)
+        .set_title("Save RDF")
+        .set_file_name(name)
+        .save_file(move |file| {
+            let _ = tx.send(file);
+        });
+    let result: Result<StatusCode> = async {
+        if let Some(choice) = rx.await? {
+            let path = choice.into_path()?;
+            let temp = receive(&path, body).await?;
+            let Some(result) = access.while_current(|| temp.persist(path)) else {
+                return Ok(StatusCode::CONFLICT);
+            };
+            result?;
+        }
+        Ok(StatusCode::NO_CONTENT)
+    }
+    .await;
+    result.unwrap_or_else(|error| {
+        report(&app, Err(error));
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
 // A cancelled request must not leave a partial file or truncate an existing one.
-async fn save(path: &Path, mut body: Body) -> Result<()> {
+async fn receive(path: &Path, mut body: Body) -> Result<tempfile::TempPath> {
     let temp =
         tempfile::NamedTempFile::new_in(path.parent().context("Missing destination directory")?)?;
     let (file, temp) = temp.into_parts();
@@ -80,8 +102,7 @@ async fn save(path: &Path, mut body: Body) -> Result<()> {
     }
     file.flush().await?;
     drop(file);
-    temp.persist(path)?;
-    Ok(())
+    Ok(temp)
 }
 
 #[cfg(test)]
@@ -112,7 +133,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let dest = dir.path().join("chosen.ttl");
         let rdf = "<urn:s> <urn:p> <urn:o> .";
-        save(&dest, Body::from(rdf)).await?;
+        std::fs::write(&dest, "previous")?;
+        drop(receive(&dest, Body::from("cancelled")).await?);
+        assert_eq!(std::fs::read_to_string(&dest)?, "previous");
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        receive(&dest, Body::from(rdf)).await?.persist(&dest)?;
         assert_eq!(std::fs::read_to_string(dest)?, rdf);
         Ok(())
     }

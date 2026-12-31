@@ -189,6 +189,16 @@ pub(super) fn expand(
             anyhow::ensure!(!insecure, "insecure HTTP requires a server");
             let fallback = instances.storage.map_or(roots.layout, |s| s.layout);
             let dir = entry.catalog(name, fallback)?;
+            if matches!(entry, Instance::Embedded { data_dir: None, .. }) {
+                let other = entry.layout(fallback).other().workspace(name)?;
+                anyhow::ensure!(
+                    !sparkles_runtime::config::layout::populated_alternative(&dir, &other)?,
+                    "managed workspace {} contains data in the other layout. Choose {} or {} explicitly with --data-dir",
+                    other.display(),
+                    other.display(),
+                    dir.display()
+                );
+            }
             args.extend(["--data-dir".into(), dir.into_os_string()]);
             if dataset && let Some(ds) = entry.dataset() {
                 args.extend(["--dataset".into(), ds.into()]);

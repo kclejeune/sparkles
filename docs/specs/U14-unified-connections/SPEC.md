@@ -708,5 +708,12 @@ implementation. Platform adapter selection and license review belong to Phase 4.
 Phase 1 adds named embedded and remote instances to version 1 documents,
 offline CLI edits, per-entry provenance, CLI selection and native and XDG
 paths. The startup selection is stored for later launch support. The web
-object remains reserved. [Item 1827](../../ROADMAP-DETAILS.md#graph-interaction-ui)
-tracks Phases 2 through 6.
+object remains reserved.
+
+Phase 2 shares native and XDG discovery across Desktop and the CLI. Desktop
+retains the unnamed workspace and recent history in each layout. It asks which
+paths to use when the other layout holds data. The CLI requires an explicit
+catalog path in that case. Save and view use the private Desktop listener with
+a separate capability for each window. The old paths have no aliases.
+[Item 1827](../../ROADMAP-DETAILS.md#graph-interaction-ui) tracks platform
+acceptance and Phases 3 through 6.

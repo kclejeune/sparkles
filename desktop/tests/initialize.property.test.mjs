@@ -12,7 +12,7 @@ import { propTest } from '@anomaly/tear/pbt/node';
 
 const SOURCE = readFileSync(new URL('../src-tauri/src/initialize.js', import.meta.url), 'utf8');
 const ORIGIN = 'http://127.0.0.1:1234';
-const VIEW_PATH = '/$/desktop/view';
+const VIEW_PATH = '/_desktop/v1/view';
 
 registerProfile('desktop-vm', { slowCaseMs: null, totalGenerationTimeoutMs: null });
 const options = {
@@ -174,7 +174,9 @@ function createHarness({ origin = ORIGIN, token, label, href = origin + '/ui/', 
 
   const script = SOURCE.replace('__ORIGIN__', origin)
     .replace('__TOKEN__', token)
-    .replace('__LABEL__', label);
+    .replace('__LABEL__', label)
+    .replace('__CAPABILITY__', 'private-' + label)
+    .replace('__GENERATION__', '7');
   vm.runInNewContext(script, sandbox);
 
   const fireObserver = (times = 1) => {
@@ -262,7 +264,7 @@ const actionGen = gen.frequency([
 const sequenceGen = gen.array(actionGen, { minLength: 1, maxLength: 32 });
 
 propTest(
-  'initialize.js serializes /$/desktop/view updates, deduplicates transitions, isolates bearer tokens, and recovers from errors',
+  'initialize.js serializes /_desktop/v1/view updates, deduplicates transitions, isolates bearer tokens, and recovers from errors',
   options,
   property(
     sequenceGen,
@@ -292,8 +294,8 @@ propTest(
         let recoveryObserved = false;
 
         const checkInvariants = () => {
-          assert.ok(h.maxInFlightViews <= 1, `max concurrent /$/desktop/view was ${h.maxInFlightViews}`);
-          assert.ok(h.inFlightViews <= 1, `active /$/desktop/view was ${h.inFlightViews}`);
+          assert.ok(h.maxInFlightViews <= 1, `max concurrent /_desktop/v1/view was ${h.maxInFlightViews}`);
+          assert.ok(h.inFlightViews <= 1, `active /_desktop/v1/view was ${h.inFlightViews}`);
           assert.ok(
             h.viewCalls.length <= expectedQueue.length,
             `sent ${h.viewCalls.length} view updates for ${expectedQueue.length} accepted transitions`,
@@ -301,6 +303,11 @@ propTest(
           for (let i = 0; i < h.viewCalls.length; i++) {
             const call = h.viewCalls[i];
             assert.equal(call.method, 'POST');
+            assert.equal(call.init.redirect, 'error');
+            assert.equal(call.init.mode, 'same-origin');
+            assert.equal(call.headers.get('X-Sparkles-Capability'), 'private-' + label);
+            assert.equal(call.headers.get('X-Sparkles-Window'), label);
+            assert.equal(call.headers.get('X-Sparkles-Generation'), '7');
             assert.equal(call.headers.get('Authorization'), 'Bearer ' + token);
             assert.equal(call.headers.get('Content-Type'), 'application/json');
             assert.equal(call.body, expectedQueue[i], `view update ${i} out of order or wrong body`);
@@ -308,6 +315,7 @@ propTest(
             assert.equal(parsed.label, label);
           }
           for (const call of h.otherCalls) {
+            assert.equal(call.headers.has('X-Sparkles-Capability'), false);
             if (call.isLocal) {
               assert.equal(call.headers.get('Authorization'), 'Bearer ' + token);
             } else {
@@ -491,6 +499,9 @@ propTest(
       { href: 'https://example.com/ui/', framed: false },
       { href: ORIGIN + '/api/v1/auth/me', framed: false },
       { href: ORIGIN + '/main/data', framed: false },
+      { href: ORIGIN + '/_desktop/v1/view', framed: false },
+      { href: ORIGIN + '/ui/%2Fmain', framed: false },
+      { href: 'http://user@127.0.0.1:1234/ui/', framed: false },
       { href: ORIGIN + '/ui/', framed: true },
     ),
     gen.constantFrom('synth-tok-isolated-1', 'synth-tok-isolated-2'),

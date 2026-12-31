@@ -134,10 +134,9 @@ pub fn handle(app: &AppHandle, id: &str) -> Result<()> {
             };
             match id {
                 "new" => {
-                    let path = workspaces(app)
-                        .views
-                        .get(window.label())
-                        .map(|view| view.path.clone());
+                    // Keep this view's catalog even if another window just
+                    // changed the first entry in the layout's recent list.
+                    let path = workspaces(app).path(window.label()).map(ToOwned::to_owned);
                     if let Some(path) = path {
                         open(app, path)?;
                     }

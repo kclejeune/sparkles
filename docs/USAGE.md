@@ -1336,6 +1336,10 @@ describes discovery and layout. Repeat `--config PATH` to compose roots and
 select one with `--edit-root PATH` for edits. Edit included definitions in their
 own files. Clear references before removing a definition.
 
+If the other layout has data for the same managed name, the CLI reports both
+paths before opening a catalog. Use `--data-dir PATH` in place of the profile
+to choose one or set an explicit `dataDir` in the definition.
+
 ```sh
 sparkles instance set-default --clear
 sparkles instance set-startup --clear

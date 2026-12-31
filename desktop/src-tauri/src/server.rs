@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
     extract::{Request, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
@@ -12,57 +12,172 @@ use sparkles_runtime::{
     state::{AppState, DbType},
 };
 use std::{
+    collections::HashMap,
     net::TcpListener,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::Duration,
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::{oneshot, watch};
 
+pub const SAVE: &str = "/_desktop/v1/save";
+pub const VIEW: &str = "/_desktop/v1/view";
+const WINDOW: &str = "x-sparkles-window";
+const CAPABILITY: &str = "x-sparkles-capability";
+const GENERATION: &str = "x-sparkles-generation";
+
+fn secret() -> Result<String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[derive(Clone)]
+pub struct Grant {
+    pub capability: String,
+    pub generation: u64,
+}
+
+type Windows = Arc<Mutex<HashMap<String, Grant>>>;
+
+#[derive(Clone)]
+pub struct Window {
+    pub label: String,
+    generation: u64,
+    windows: Windows,
+}
+
+impl Window {
+    // Closing the window revokes even an already streaming save. Serialize
+    // the final rename with revocation, never the dialog or body transfer.
+    pub fn while_current<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+        let windows = self.windows.lock().unwrap();
+        let grant = windows.get(&self.label)?;
+        (grant.generation == self.generation).then(action)
+    }
+}
+
 #[derive(Clone)]
 pub struct Session {
     pub origin: String,
     pub token: String,
+    windows: Windows,
     stopped: watch::Receiver<()>,
+}
+
+fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
 }
 
 impl Session {
     fn new(listener: &TcpListener, stopped: watch::Receiver<()>) -> Result<Self> {
-        let mut bytes = [0; 32];
-        getrandom::fill(&mut bytes)?;
-        let token = bytes.iter().map(|b| format!("{b:02x}")).collect();
         Ok(Self {
             origin: format!("http://{}", listener.local_addr()?),
-            token,
+            token: secret()?,
+            windows: Windows::default(),
             stopped,
         })
     }
 
-    // The workbench uses fetch and XHR. WebSocket constructors only allow
-    // subprotocols, so negotiate a constant name and strip the secret offer.
-    async fn authorize(State(session): State<Self>, mut request: Request, next: Next) -> Response {
-        let headers = request.headers_mut();
-        if headers.get(header::HOST).and_then(|h| h.to_str().ok())
-            != session.origin.strip_prefix("http://")
+    pub fn grant(&self, label: &str, generation: u64) -> Result<Grant> {
+        let grant = Grant {
+            capability: secret()?,
+            generation,
+        };
+        self.windows
+            .lock()
+            .unwrap()
+            .insert(label.into(), grant.clone());
+        Ok(grant)
+    }
+
+    pub fn revoke(&self, label: &str) {
+        self.windows.lock().unwrap().remove(label);
+    }
+
+    fn window(&self, headers: &HeaderMap) -> Result<Window, StatusCode> {
+        let capability = single(headers, CAPABILITY).ok_or(StatusCode::UNAUTHORIZED)?;
+        let label = single(headers, WINDOW).ok_or(StatusCode::FORBIDDEN)?;
+        let windows = self.windows.lock().unwrap();
+        let grant = windows.get(label).ok_or(StatusCode::CONFLICT)?;
+        if !bool::from(capability.as_bytes().ct_eq(grant.capability.as_bytes())) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if single(headers, GENERATION).and_then(|n| n.parse().ok()) != Some(grant.generation) {
+            return Err(StatusCode::CONFLICT);
+        }
+        Ok(Window {
+            label: label.into(),
+            generation: grant.generation,
+            windows: self.windows.clone(),
+        })
+    }
+
+    // Even public assets must come from this listener. Reject foreign
+    // origins before dispatch, including browser preflights.
+    async fn check_origin(State(session): State<Self>, request: Request, next: Next) -> Response {
+        let headers = request.headers();
+        if single(headers, "host") != session.origin.strip_prefix("http://")
+            || (headers.contains_key(header::ORIGIN)
+                && single(headers, "origin") != Some(session.origin.as_str()))
         {
             return StatusCode::FORBIDDEN.into_response();
         }
-        let ws = headers.contains_key(header::SEC_WEBSOCKET_KEY);
+        next.run(request).await
+    }
+
+    // WebSocket constructors only allow subprotocols. Never treat an
+    // arbitrary HTTP request carrying a WebSocket key as an upgrade.
+    async fn authorize(State(session): State<Self>, mut request: Request, next: Next) -> Response {
+        let path = request.uri().path();
+        let private = matches!(path, SAVE | VIEW);
+        if !private
+            && (matches!(path, "/_desktop" | "/$/desktop")
+                || path.starts_with("/_desktop/")
+                || path.starts_with("/$/desktop/"))
+        {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let ws = !private
+            && request.method() == Method::GET
+            && request.headers().contains_key(header::SEC_WEBSOCKET_KEY)
+            && single(request.headers(), "upgrade")
+                .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+        let headers = request.headers();
         let supplied = if ws {
-            headers.remove(header::SEC_WEBSOCKET_PROTOCOL)
+            single(headers, "sec-websocket-protocol").and_then(|v| v.strip_prefix("sparkles,"))
         } else {
-            headers.remove(header::AUTHORIZATION)
+            single(headers, "authorization").and_then(|v| v.strip_prefix("Bearer "))
         };
-        let prefix = if ws { "sparkles," } else { "Bearer " };
-        let valid = supplied
-            .as_ref()
-            .and_then(|h| h.to_str().ok())
-            .and_then(|v| v.strip_prefix(prefix))
-            .is_some_and(|v| bool::from(v.trim_start().as_bytes().ct_eq(session.token.as_bytes())));
-        if !valid {
+        if !supplied
+            .is_some_and(|v| bool::from(v.trim_start().as_bytes().ct_eq(session.token.as_bytes())))
+        {
             return StatusCode::UNAUTHORIZED.into_response();
+        }
+        // Browsers can omit Origin on same-origin reads. Writes and
+        // upgrades must provide the exact origin checked above.
+        if (ws || !matches!(*request.method(), Method::GET | Method::HEAD))
+            && !headers.contains_key(header::ORIGIN)
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        if private {
+            match session.window(headers) {
+                Ok(window) => {
+                    request.extensions_mut().insert(window);
+                }
+                Err(status) => return status.into_response(),
+            }
+        }
+        let headers = request.headers_mut();
+        headers.remove(header::AUTHORIZATION);
+        headers.remove(header::SEC_WEBSOCKET_PROTOCOL);
+        for name in [WINDOW, CAPABILITY, GENERATION] {
+            headers.remove(name);
         }
         let mut response = next.run(request).await;
         if ws && response.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -112,7 +227,12 @@ impl Server {
                 session.clone(),
                 Session::authorize,
             ));
-        let app = assets.fallback_service(api);
+        let app = assets
+            .fallback_service(api)
+            .layer(middleware::from_fn_with_state(
+                session.clone(),
+                Session::check_origin,
+            ));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .thread_stack_size(THREAD_STACK)
             .worker_threads(2)
@@ -172,6 +292,7 @@ impl Server {
 
     pub fn stop(&mut self) {
         // Dropping the only sender stops the listener and any pending imports.
+        self.session.windows.lock().unwrap().clear();
         self.stop.take();
     }
 
@@ -266,6 +387,7 @@ impl Session {
         let response = client
             .post(format!("{}/{dataset}/data", self.origin))
             .bearer_auth(&self.token)
+            .header(header::ORIGIN, &self.origin)
             .header(header::CONTENT_TYPE, mime)
             .body(reqwest::Body::wrap_stream(
                 tokio_util::io::ReaderStream::new(file),
@@ -285,6 +407,159 @@ mod tests {
 
     fn start(path: &Path) -> Result<Server> {
         Server::open(path.to_owned(), Router::new(), Router::new())
+    }
+
+    #[test]
+    fn private_bridge_is_bound_to_a_live_window_on_this_listener() -> Result<()> {
+        use axum::routing::get;
+        let dir = tempfile::tempdir()?;
+        let assets = Router::new().route("/ui/", get(|| async { "shell" }));
+        let save = crate::download::routes(|window, name, _| async move {
+            assert_eq!(window.label, "one");
+            assert_eq!(name, "entity.ttl");
+            StatusCode::NO_CONTENT
+        });
+        let bridge = crate::with_view(save, |view, update| {
+            assert_eq!(view.label, "one");
+            assert_eq!(update.dataset.as_deref(), Some("main"));
+            StatusCode::NO_CONTENT
+        })
+        .route(
+            "/echo",
+            get(|headers: HeaderMap| async move {
+                for name in [
+                    "authorization",
+                    "sec-websocket-protocol",
+                    WINDOW,
+                    CAPABILITY,
+                    GENERATION,
+                ] {
+                    assert!(!headers.contains_key(name));
+                }
+                StatusCode::NO_CONTENT
+            }),
+        );
+        let mut server = Server::open(dir.path().into(), assets, bridge)?;
+        let session = &server.session;
+        let first = session.grant("one", 1)?;
+        let second = session.grant("two", 2)?;
+        let client = reqwest::blocking::Client::builder().no_proxy().build()?;
+        let url = |path: &str| format!("{}{path}", session.origin);
+        let post = |path: &str| {
+            client
+                .post(url(path))
+                .header(header::ORIGIN, &session.origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("X-Sparkles-Filename", "entity.ttl")
+                .body(r#"{"label":"one","dataset":"main","theme":"dark"}"#)
+        };
+        let authorized = |path: &str| post(path).bearer_auth(&session.token);
+        let private = |path: &str| {
+            authorized(path)
+                .header(WINDOW, "one")
+                .header(GENERATION, 1)
+                .header(CAPABILITY, &first.capability)
+        };
+
+        assert_eq!(client.get(url("/ui/")).send()?.text()?, "shell");
+        for path in ["/ui/", "/api/v1/datasets", SAVE] {
+            assert_eq!(
+                client
+                    .get(url(path))
+                    .header(header::HOST, "foreign.test")
+                    .send()?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                client
+                    .get(url(path))
+                    .header(header::ORIGIN, "https://foreign.test")
+                    .send()?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            client
+                .request(Method::OPTIONS, url(VIEW))
+                .header(header::ORIGIN, "https://foreign.test")
+                .send()?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .post(url("/main/data"))
+                .bearer_auth(&session.token)
+                .send()?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        for path in [
+            "/$/desktop/save",
+            "/$/desktop/view",
+            "/_desktop/v1/other",
+            "/_desktop/v2/save",
+        ] {
+            assert_eq!(private(path).send()?.status(), StatusCode::NOT_FOUND);
+        }
+        for path in [SAVE, VIEW] {
+            assert_eq!(
+                client.post(url(path)).send()?.status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(post(path).send()?.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(authorized(path).send()?.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                authorized(path)
+                    .header(WINDOW, "one")
+                    .header(GENERATION, 1)
+                    .header(CAPABILITY, &second.capability)
+                    .send()?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                authorized(path)
+                    .header(WINDOW, "one")
+                    .header(GENERATION, 0)
+                    .header(CAPABILITY, &first.capability)
+                    .send()?
+                    .status(),
+                StatusCode::CONFLICT
+            );
+            assert_eq!(private(path).send()?.status(), StatusCode::NO_CONTENT);
+        }
+        assert_eq!(
+            private(VIEW)
+                .body(r#"{"label":"two","theme":"dark"}"#)
+                .send()?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(url("/echo"))
+                .bearer_auth(&session.token)
+                .header(header::SEC_WEBSOCKET_PROTOCOL, "hidden")
+                .header(WINDOW, "one")
+                .header(CAPABILITY, &first.capability)
+                .header(GENERATION, 1)
+                .send()?
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let pending = session.window(private(SAVE).build()?.headers()).unwrap();
+        session.revoke("one");
+        assert!(
+            pending
+                .while_current(|| panic!("stale save committed"))
+                .is_none()
+        );
+        assert_eq!(private(SAVE).send()?.status(), StatusCode::CONFLICT);
+        server.stop();
+        server.wait()
     }
 
     #[test]

@@ -155,7 +155,9 @@ command explicitly allows HTTP for that invocation.
 fallback. Serve stops there. Client discovery looks for `sparkles.json`,
 `sparkles.jsonc`, `sparkles.yaml` or `sparkles.yml` in the native application
 config directory for `io.github.kclejeune.sparkles` and in the XDG config
-directory for `sparkles`. Distinct files require an explicit choice.
+directory for `sparkles`. [Desktop](../../desktop/README.md#storage-layout)
+uses the same search, including on macOS. Links to one file count once.
+Distinct files require an explicit choice. Discovery creates no files.
 
 The native layout follows the application config and data directories. The XDG
 layout uses `$XDG_CONFIG_HOME/sparkles` and `$XDG_DATA_HOME/sparkles`, with

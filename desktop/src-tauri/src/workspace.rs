@@ -1,4 +1,4 @@
-use crate::server::{SHUTDOWN_WAIT, Server, Session};
+use crate::server::{Grant, SHUTDOWN_WAIT, Server, Session};
 use anyhow::{Context, Result, ensure};
 use axum::Router;
 use serde::{Deserialize, Serialize};
@@ -47,13 +47,22 @@ impl Recent {
 }
 
 pub struct View {
-    pub path: PathBuf,
+    path: PathBuf,
     pub dataset: Option<String>,
     pub pending: Vec<PathBuf>,
     pub zoom: i32,
 }
 
 impl View {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            dataset: None,
+            pending: vec![],
+            zoom: 100,
+        }
+    }
+
     pub fn select(&mut self, dataset: Option<String>) -> Vec<PathBuf> {
         self.dataset = dataset;
         if self.dataset.is_some() {
@@ -98,7 +107,7 @@ impl Workspaces {
         path: &Path,
         assets: Router,
         bridge: Router,
-    ) -> Result<(String, Session)> {
+    ) -> Result<(String, Session, Grant)> {
         ensure!(self.shutdown.is_none(), "Sparkles is shutting down");
         let path = path.canonicalize()?;
         ensure!(path.is_dir(), "Expected a Sparkles data directory");
@@ -111,16 +120,11 @@ impl Workspaces {
         let session = self.servers[&path].session.clone();
         self.next += 1;
         let label = format!("workbench-{}", self.next);
-        self.views.insert(
-            label.clone(),
-            View {
-                path,
-                dataset: None,
-                pending: vec![],
-                zoom: 100,
-            },
-        );
-        Ok((label, session))
+        // A view keeps one catalog for its lifetime. A new window, even on
+        // a shared listener, always receives a new generation and secret.
+        let grant = session.grant(&label, self.next)?;
+        self.views.insert(label.clone(), View::new(path));
+        Ok((label, session, grant))
     }
 
     fn finish_close(&mut self, path: &Path, timeout: Duration) -> Result<()> {
@@ -139,14 +143,19 @@ impl Workspaces {
         self.recent.record(&view.path, &self.history)
     }
 
+    pub fn path(&self, label: &str) -> Option<&Path> {
+        Some(&self.views.get(label)?.path)
+    }
+
     pub fn session(&self, label: &str) -> Option<&Session> {
-        Some(&self.servers.get(&self.views.get(label)?.path)?.session)
+        Some(&self.servers.get(self.path(label)?)?.session)
     }
 
     pub fn close(&mut self, label: &str) {
         let Some(view) = self.views.remove(label) else {
             return;
         };
+        self.servers[&view.path].session.revoke(label);
         if !self.views.values().any(|v| v.path == view.path)
             && let Some(mut server) = self.servers.remove(&view.path)
         {
@@ -257,14 +266,20 @@ mod tests {
         fs::create_dir(&b)?;
         let history = root.path().join("recent.json");
         let mut work = Workspaces::new(history.clone())?;
-        let (one, first) = work.open(&a, Router::new(), Router::new())?;
+        let (one, first, first_grant) = work.open(&a, Router::new(), Router::new())?;
         work.remember(&one)?;
-        let (two, shared) = work.open(&a.join("."), Router::new(), Router::new())?;
+        let (two, shared, shared_grant) = work.open(&a.join("."), Router::new(), Router::new())?;
         assert_eq!(first.origin, shared.origin);
+        assert_ne!(first_grant.generation, shared_grant.generation);
+        assert_ne!(first_grant.capability, shared_grant.capability);
         assert!(work.open(&history, Router::new(), Router::new()).is_err());
         assert_eq!(work.recent(), &[a.canonicalize()?]);
-        let (three, switched) = work.open(&b, Router::new(), Router::new())?;
+        let (three, switched, _) = work.open(&b, Router::new(), Router::new())?;
         work.remember(&three)?;
+        assert_eq!(work.path(&one), Some(a.canonicalize()?.as_path()));
+        assert_eq!(work.path(&three), Some(b.canonicalize()?.as_path()));
+        let reopened = Workspaces::new(history)?;
+        assert_eq!(reopened.recent(), &[b.canonicalize()?, a.canonicalize()?]);
         assert_ne!(first.origin, switched.origin);
         assert_ne!(first.token, switched.token);
         work.close(&one);
@@ -291,7 +306,7 @@ mod tests {
                 std::future::pending::<()>().await
             }),
         );
-        let (label, old) = work.open(root.path(), Router::new(), bridge)?;
+        let (label, old, _) = work.open(root.path(), Router::new(), bridge)?;
         let host = old.origin.strip_prefix("http://").unwrap();
         let mut socket = TcpStream::connect(host)?;
         write!(
@@ -303,7 +318,7 @@ mod tests {
         work.close(&label);
         work.reap(Duration::ZERO)?;
         assert_eq!(work.draining.len(), 1, "lost the completion handle");
-        let (_, new) = work.open(root.path(), Router::new(), Router::new())?;
+        let (_, new, _) = work.open(root.path(), Router::new(), Router::new())?;
         assert_ne!(old.token, new.token);
         assert!(work.draining.is_empty());
         work.begin_shutdown()
@@ -329,7 +344,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let path = root.path().canonicalize()?;
         let mut work = Workspaces::new(path.join("recent.json"))?;
-        let (label, _) = work.open(&path, Router::new(), Router::new())?;
+        let (label, _, _) = work.open(&path, Router::new(), Router::new())?;
         let release = hold_maintenance(&work.servers[&path])?;
         work.close(&label);
         work.reap(sparkles_runtime::shutdown::CANCEL_WAIT + Duration::from_secs(1))?;
@@ -394,7 +409,7 @@ mod tests {
         for name in ["already-closing", "still-open"] {
             let path = root.path().join(name);
             fs::create_dir(&path)?;
-            let (label, _) = work.open(&path, Router::new(), Router::new())?;
+            let (label, _, _) = work.open(&path, Router::new(), Router::new())?;
             let server = &work.servers[&path.canonicalize()?];
             releases.push(hold_maintenance(server)?);
             locks.push(

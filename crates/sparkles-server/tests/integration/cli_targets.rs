@@ -163,6 +163,99 @@ fn implicit_discovery_is_read_only_and_layout_is_per_instance() {
 }
 
 #[test]
+#[cfg(unix)]
+fn xdg_bootstrap_and_layout_changes_preserve_existing_catalogs() {
+    let home = tempfile::tempdir().unwrap();
+    let p = home.path();
+    let mut command = Command::new(BIN);
+    command
+        .current_dir(p)
+        .env_remove("SPARKLES_CONFIG")
+        .env_remove("SPARKLES_SERVER")
+        .env("HOME", p)
+        .env("XDG_CONFIG_HOME", "")
+        .env("XDG_DATA_HOME", "")
+        .args(["instance", "list", "--format", "json"]);
+    let xdg = p.join(".config/sparkles");
+    std::fs::create_dir_all(&xdg).unwrap();
+    let root = xdg.join("sparkles.yaml");
+    std::fs::write(
+        &root,
+        "version: 1\ninclude: [team/instances.json]\ninstances:\n  desk:\n    kind: embedded\n    environment: local\n",
+    ).unwrap();
+    std::fs::create_dir(xdg.join("team")).unwrap();
+    std::fs::write(
+        xdg.join("team/instances.json"),
+        r#"{"version":1,"instances":{"archive":{"kind":"embedded","environment":"local","dataDir":"old","storage":{"layout":"native"}}}}"#,
+    ).unwrap();
+    let list = |cmd: &mut Command| {
+        let result = cmd.output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()["instances"].clone()
+    };
+    let rows = list(&mut command);
+    let selected = p.join(".local/share/sparkles/workspaces/desk");
+    assert_eq!(rows["desk"]["target"], selected.to_str().unwrap());
+    assert_eq!(rows["archive"]["layout"], "native");
+    assert_eq!(
+        rows["archive"]["target"],
+        xdg.join("team/old").to_str().unwrap()
+    );
+    assert!(!p.join(".local").exists());
+    assert!(!p.join("Library").exists());
+    let old = if cfg!(target_os = "macos") {
+        p.join("Library/Application Support")
+    } else {
+        p.join(".local/share")
+    }
+    .join("io.github.kclejeune.sparkles/workspaces/desk");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("sentinel"), "data").unwrap();
+    let result = Command::new(BIN)
+        .current_dir(p)
+        .env("HOME", p)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("SPARKLES_CONFIG")
+        .env_remove("SPARKLES_SERVER")
+        .args(["--profile", "desk", "query", "--dataset", "main", "ASK {}"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(
+        error.contains(old.to_str().unwrap()) && error.contains(selected.to_str().unwrap()),
+        "{error}"
+    );
+    assert!(!selected.exists());
+    assert_eq!(
+        std::fs::read_to_string(old.join("sentinel")).unwrap(),
+        "data"
+    );
+
+    for key in ["XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+        let failure = command.env(key, "relative").output().unwrap();
+        assert!(!failure.status.success());
+        assert!(String::from_utf8_lossy(&failure.stderr).contains(key));
+        command.env_remove(key);
+    }
+    let explicit = p.join("explicit.json");
+    std::fs::write(&explicit, r#"{"version":1}"#).unwrap();
+    assert_eq!(
+        list(command.env("SPARKLES_CONFIG", &explicit)),
+        serde_json::json!({})
+    );
+    assert_eq!(
+        list(command.arg("--config").arg(&root))["desk"]["layout"],
+        "native"
+    );
+}
+
+#[test]
 fn explicit_local_targets_and_bare_queries_ignore_broken_discovery() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();

@@ -7,7 +7,9 @@ const origin = 'http://127.0.0.1:1234';
 const init = readFileSync(new URL('../src-tauri/src/initialize.js', import.meta.url), 'utf8')
   .replace('__ORIGIN__', origin)
   .replace('__TOKEN__', 'sample')
-  .replace('__LABEL__', 'workbench-1');
+  .replace('__LABEL__', 'workbench-1')
+  .replace('__CAPABILITY__', 'private')
+  .replace('__GENERATION__', '1');
 
 function webview(href = origin + '/ui/', framed = false, response) {
   const calls = [];
@@ -44,6 +46,11 @@ test('workbench fetch preserves headers and authenticates only the runtime origi
   assert.equal(calls[1][1].body, 'rdf');
   assert.equal(calls[2][1], undefined);
   assert.equal(calls[3][1], undefined);
+  window.fetch('/_desktop/v1/save', { method: 'POST' });
+  assert.equal(calls[4][1].headers.has('X-Sparkles-Capability'), false);
+  window.document.baseURI = 'https://example.com/';
+  window.fetch('/main/data');
+  assert.equal(calls[5][1], undefined);
 });
 
 test('XHR and live queries keep the token on the same port', () => {
@@ -83,8 +90,14 @@ test('entity anchors save the authenticated RDF bytes with the server filename',
   assert.equal(calls[0][0], href);
   assert.equal(calls[0][1].headers.get('Authorization'), 'Bearer sample');
   const [url, init] = calls[1];
-  assert.equal(url, '/$/desktop/save');
+  assert.equal(url, origin + '/_desktop/v1/save');
+  assert.equal(init.mode, 'same-origin');
   assert.equal(init.method, 'POST');
+  assert.equal(init.redirect, 'error');
+  assert.equal(init.headers.get('X-Sparkles-Window'), 'workbench-1');
+  assert.equal(init.headers.get('X-Sparkles-Capability'), 'private');
+  assert.equal(init.headers.get('X-Sparkles-Generation'), '1');
+  assert.equal(calls[0][1].headers.has('X-Sparkles-Capability'), false);
   assert.equal(init.headers.get('Authorization'), 'Bearer sample');
   assert.equal(init.headers.get('X-Sparkles-Filename'), 'subject.ttl');
   assert.equal(await init.body.text(), rdf);

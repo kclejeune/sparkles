@@ -11,11 +11,12 @@ mod workspace;
 
 use anyhow::{Context, Result};
 use axum::{
-    Json, Router,
-    http::{HeaderMap, StatusCode, Uri, header},
+    Extension, Json, Router,
+    http::{StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use sparkles_runtime::config::layout::{DesktopPaths, Roots, populated_alternative};
 use std::{
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
@@ -24,7 +25,7 @@ use tauri::{
     AppHandle, DragDropEvent, Manager, RunEvent, Url, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent, webview::NewWindowResponse,
 };
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
 use tauri_plugin_opener::OpenerExt;
 use workspace::Workspaces;
 
@@ -111,13 +112,26 @@ struct Update {
 }
 
 fn bridge(app: AppHandle) -> Router {
-    download::routes(app.clone()).route(
-        "/$/desktop/view",
+    let save = app.clone();
+    let routes =
+        download::routes(move |window, name, body| download::dialog(save, window, name, body));
+    with_view(routes, move |view, update| update_view(app, view, update))
+}
+
+fn with_view(
+    routes: Router,
+    apply: impl FnOnce(server::Window, Update) -> StatusCode + Clone + Send + Sync + 'static,
+) -> Router {
+    routes.route(
+        server::VIEW,
         post(
-            move |headers: HeaderMap, Json(update): Json<Update>| async move {
+            move |Extension(view): Extension<server::Window>, Json(update): Json<Update>| async move {
+                if view.label != update.label {
+                    return StatusCode::FORBIDDEN;
+                }
                 // A simultaneous reopen may be waiting on a draining workspace.
                 // Keep the HTTP runtime free to cancel this request during shutdown.
-                tauri::async_runtime::spawn_blocking(move || update_view(app, headers, update))
+                tauri::async_runtime::spawn_blocking(move || apply(view, update))
                     .await
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
             },
@@ -125,22 +139,19 @@ fn bridge(app: AppHandle) -> Router {
     )
 }
 
-fn update_view(app: AppHandle, headers: HeaderMap, update: Update) -> StatusCode {
-    let Some(window) = app.get_webview_window(&update.label) else {
-        return StatusCode::NOT_FOUND;
+fn update_view(app: AppHandle, access: server::Window, update: Update) -> StatusCode {
+    let Some(window) = app.get_webview_window(&access.label) else {
+        return StatusCode::CONFLICT;
     };
     let paths = {
         let mut work = workspaces(&app);
-        let Some(session) = work.session(&update.label) else {
-            return StatusCode::NOT_FOUND;
+        let Some(view) = work.views.get_mut(&access.label) else {
+            return StatusCode::CONFLICT;
         };
-        if headers.get(header::HOST).and_then(|v| v.to_str().ok())
-            != session.origin.strip_prefix("http://")
-        {
-            return StatusCode::FORBIDDEN;
-        }
-        let view = work.views.get_mut(&update.label).unwrap();
-        view.select(update.dataset)
+        let Some(paths) = access.while_current(|| view.select(update.dataset)) else {
+            return StatusCode::CONFLICT;
+        };
+        paths
     };
     let theme = match update.theme.as_str() {
         "dark" => Some(tauri::Theme::Dark),
@@ -205,26 +216,38 @@ fn drain_on_exit(work: &Mutex<Workspaces>) -> Result<()> {
     shutdown.wait(|| eprintln!("Sparkles is still waiting for workspace shutdown"))
 }
 
+fn trusted_navigation(shell: &Url, url: &Url) -> bool {
+    url.scheme() == "http"
+        && url.origin() == shell.origin()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path().starts_with("/ui/")
+        && !url.path().to_ascii_lowercase().contains("%2f")
+        && !url.path().to_ascii_lowercase().contains("%5c")
+}
+
 fn open_window(app: &AppHandle, path: &Path) -> Result<()> {
-    let (label, session) = workspaces(app)
+    let (label, session, grant) = workspaces(app)
         .open(path, assets(app), bridge(app.clone()))
         .with_context(|| format!("Could not open {}", path.display()))?;
     let url = Url::parse(&format!("{}/ui/", session.origin))?;
     let init = include_str!("initialize.js")
         .replace("__ORIGIN__", &session.origin)
         .replace("__TOKEN__", &session.token)
-        .replace("__LABEL__", &label);
+        .replace("__LABEL__", &label)
+        .replace("__CAPABILITY__", &grant.capability)
+        .replace("__GENERATION__", &grant.generation.to_string());
     let nav = app.clone();
     let popup = app.clone();
-    let origin = url.origin();
+    let shell = url.clone();
     let result = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
         .title(format!("Sparkles — {}", path.display()))
         .inner_size(1240., 820.)
         .min_inner_size(760., 500.)
         .initialization_script(init)
         .on_navigation(move |url| {
-            if url.origin() == origin {
-                return url.path().starts_with("/ui/");
+            if url.origin() == shell.origin() {
+                return trusted_navigation(&shell, url);
             }
             external(&nav, url);
             false
@@ -285,11 +308,81 @@ fn open_files(app: &AppHandle, paths: Vec<PathBuf>) {
     }
 }
 
+fn launch(app: &AppHandle, paths: DesktopPaths) -> Result<()> {
+    let work = Workspaces::new(paths.history)?;
+    std::fs::create_dir_all(&paths.workspace)?;
+    app.manage(Mutex::new(work));
+    open_window(app, &paths.workspace)?;
+    let pending = app.state::<Mutex<LaunchFiles>>().lock().unwrap().ready();
+    open_files(app, pending);
+    Ok(())
+}
+
+fn choose_workspace(app: &AppHandle, config: Vec<PathBuf>) -> Result<()> {
+    let layout = Roots::discover(config)?.desktop_layout()?;
+    let selected = layout.desktop()?;
+    let other = layout.other().desktop()?;
+    if !populated_alternative(&selected.workspace, &other.workspace)? {
+        return launch(app, selected);
+    }
+    let handle = app.clone();
+    app.dialog()
+        .message(format!(
+            "Another layout contains data. No files will be moved.\n\nYes opens the configured workspace, initializing it if empty.\n{}\nHistory: {}\n\nNo reopens the other workspace.\n{}\nHistory: {}",
+            selected.workspace.display(), selected.history.display(), other.workspace.display(), other.history.display()
+        ))
+        .title("Choose a Sparkles workspace")
+        .buttons(MessageDialogButtons::YesNoCancel)
+        .show_with_result(move |choice| {
+            let paths = match choice {
+                MessageDialogResult::Yes => selected,
+                MessageDialogResult::No => other,
+                _ => return handle.exit(0),
+            };
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Err(e) = launch(&handle, paths) {
+                    let exit = handle.clone();
+                    handle.dialog().message(format!("{e:#}")).show(move |_| exit.exit(1));
+                }
+            });
+        });
+    Ok(())
+}
+
+// A configuration argument must never reach the RDF import queue, even on
+// a second invocation forwarded by the single-instance plugin.
+fn launch_args(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut config = Vec::new();
+    let mut files = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            files.extend(args.map(PathBuf::from));
+            break;
+        }
+        let path = if arg == "--config" {
+            args.next().context("Expected a path after --config")?
+        } else if let Some(path) = arg.to_str().and_then(|v| v.strip_prefix("--config=")) {
+            path.into()
+        } else {
+            files.push(arg.into());
+            continue;
+        };
+        anyhow::ensure!(!path.is_empty(), "Expected a path after --config");
+        config.push(path.into());
+    }
+    Ok((config, files))
+}
+
 fn main() -> Result<()> {
-    #[cfg(target_os = "macos")]
-    let pending = vec![]; // macOS delivers paths in RunEvent::Opened.
-    #[cfg(not(target_os = "macos"))]
-    let pending = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let (config, pending) = launch_args(std::env::args_os().skip(1))?;
+    // macOS delivers file associations in RunEvent::Opened.
+    let pending = if cfg!(target_os = "macos") {
+        vec![]
+    } else {
+        pending
+    };
     tauri::Builder::default()
         .manage(Mutex::new(LaunchFiles {
             ready: false,
@@ -297,12 +390,20 @@ fn main() -> Result<()> {
         }))
         .manage(closing::Guard::default())
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-            let paths = args
-                .into_iter()
-                .skip(1)
-                .map(|p| Path::new(&cwd).join(p))
-                .collect();
-            open_files(app, paths);
+            let result = launch_args(args.into_iter().skip(1).map(Into::into)).and_then(
+                |(config, files)| {
+                    anyhow::ensure!(
+                        config.is_empty(),
+                        "Quit Sparkles before selecting another configuration"
+                    );
+                    open_files(
+                        app,
+                        files.into_iter().map(|p| Path::new(&cwd).join(p)).collect(),
+                    );
+                    Ok(())
+                },
+            );
+            report(app, result);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(
@@ -310,16 +411,15 @@ fn main() -> Result<()> {
                 .open_js_links_on_click(false)
                 .build(),
         )
-        .setup(|app| {
-            let history = app.path().app_config_dir()?.join("recent.json");
-            let data = app.path().app_data_dir()?.join("workspace");
-            std::fs::create_dir_all(&data)?;
-            app.manage(Mutex::new(Workspaces::new(history)?));
+        .setup(move |app| {
             #[cfg(target_os = "macos")]
             macos::install(app.handle())?;
-            open_window(app.handle(), &data)?;
-            let paths = app.state::<Mutex<LaunchFiles>>().lock().unwrap().ready();
-            open_files(app.handle(), paths);
+            if let Err(e) = choose_workspace(app.handle(), config) {
+                let handle = app.handle().clone();
+                app.dialog()
+                    .message(format!("{e:#}"))
+                    .show(move |_| handle.exit(1));
+            }
             Ok(())
         })
         .on_menu_event(|app, event| report(app, menu::handle(app, event.id().as_ref())))
@@ -348,7 +448,8 @@ fn main() -> Result<()> {
                 closing::request(app, Some(&label), 0);
             }
             RunEvent::ExitRequested { api, code, .. }
-                if !app.state::<closing::Guard>().approved() =>
+                if app.try_state::<Mutex<Workspaces>>().is_some()
+                    && !app.state::<closing::Guard>().approved() =>
             {
                 api.prevent_exit();
                 closing::request(app, None, code.unwrap_or(0));
@@ -392,16 +493,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_roots_never_become_imports() -> Result<()> {
+        let (config, files) = launch_args(
+            [
+                "--config",
+                "one.yml",
+                "a.rdf",
+                "--config=two.json",
+                "--",
+                "--config.ttl",
+            ]
+            .into_iter()
+            .map(Into::into),
+        )?;
+        assert_eq!(
+            config,
+            [PathBuf::from("one.yml"), PathBuf::from("two.json")]
+        );
+        assert_eq!(
+            files,
+            [PathBuf::from("a.rdf"), PathBuf::from("--config.ttl")]
+        );
+        assert!(launch_args(["--config"].into_iter().map(Into::into)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_local_workbench_navigation_is_trusted() {
+        let shell = Url::parse("http://127.0.0.1:1234/ui/").unwrap();
+        assert!(trusted_navigation(
+            &shell,
+            &shell.join("datasets/main?tab=query").unwrap()
+        ));
+        for target in [
+            "https://example.org/ui/",
+            "http://127.0.0.1:4321/ui/",
+            "http://user@127.0.0.1:1234/ui/",
+            "/ui/../main/data",
+            "/ui/%2fmain",
+            "/ui/%5cmain",
+            "/_desktop/v1/view",
+            "/api/v1/auth/me",
+            "blob:http://127.0.0.1:1234/ui/",
+        ] {
+            assert!(
+                !trusted_navigation(&shell, &shell.join(target).unwrap()),
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
     fn cold_start_files_wait_for_window_and_selected_dataset() {
         let mut launch = LaunchFiles::default();
         let file = PathBuf::from("ontology.owl");
         assert!(launch.receive(vec![file.clone()]).is_none());
-        let mut view = workspace::View {
-            path: PathBuf::new(),
-            dataset: None,
-            pending: launch.ready(),
-            zoom: 100,
-        };
+        let mut view = workspace::View::new(PathBuf::new());
+        view.pending = launch.ready();
         assert!(view.select(None).is_empty());
         assert_eq!(view.select(Some("main".into())), vec![file]);
         assert!(view.select(Some("second".into())).is_empty());

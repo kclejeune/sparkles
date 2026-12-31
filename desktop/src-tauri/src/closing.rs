@@ -128,6 +128,13 @@ pub fn request_with_reply(
     label: Option<&str>,
     reply: impl FnOnce(bool) + Send + 'static,
 ) -> Decision {
+    // Startup can still be waiting for a layout choice.
+    if app
+        .try_state::<std::sync::Mutex<crate::Workspaces>>()
+        .is_none()
+    {
+        return Decision::Now;
+    }
     let decision = app.state::<Guard>().begin();
     if decision != Decision::Later {
         return decision;
