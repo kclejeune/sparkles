@@ -153,19 +153,22 @@ While an author edits a view query, the workspace runs debounced dry-run checks 
 POST `/api/v1/datasets/{ds}/view-explain` (accepting an optional branch query parameter
 defaulting to main). The route enforces branch-specific dataset read authorization on
 the Query endpoint before parsing, compiling or disclosing diagnostics or budget
-metadata, returning HTTP 404 for hidden datasets or hidden branches. Under the caller's
-own `GraphAccess`, the handler wraps `Runtime::explain` in sparkles-incremental without
-creating or mutating view state.
+metadata. For authenticated callers, denied access to `main` on a visible dataset
+returns HTTP 403. Hidden datasets and hidden non-`main` branches return HTTP 404.
+Under the caller's own `GraphAccess`, the handler wraps `Runtime::explain` in
+sparkles-incremental without creating or mutating view state.
 
 Because `Runtime::explain` returns a query kind and operator plan (`(Kind, PlanNode)`)
 and accepts ASK queries, the endpoint layers F13's named-view validation rules on top
 of it: rejecting ASK and DESCRIBE queries, requiring CONSTRUCT for graph mode,
 enforcing `ViewDef` constraints (exclusive query or storedQuery, custom graph and
-declassify restricted to graph mode, valid output graph IRIs, asynchronous maintenance
-for graph views, commit-time maintenance for reject onFailure, non-empty branches,
-positive memoryBytes and the serialized definition size limit), compiling graph views
-with their own output graph excluded from read access, and checking the
-declassify-required rule on restricted datasets. The diagnostics pane distinguishes
+`declassify: true` restricted to graph mode, valid output graph IRIs, asynchronous
+maintenance for graph views, commit-time maintenance for reject onFailure, non-empty
+branches, positive memoryBytes and the serialized definition size limit), compiling
+graph views with their own output graph excluded from read access, and checking the
+declassify-required rule on restricted datasets.
+
+The diagnostics pane distinguishes
 per-operator recompute nodes in the plan (such as correlated subqueries or unexpanded
 paths) from whole-query `evaluationReason` fallbacks (such as materialized inferences,
 RDFS on read, data-dependent triple protections or support-aware projection
@@ -180,16 +183,17 @@ guidance:
   graph views (CONSTRUCT). In graph mode, authors configure a custom target IRI through
   the `graph` request field (distinct from the response-only `outputGraph` member,
   which PUT strips); omitting it defaults to `urn:x-sparkles:view:{name}`, validated as
-  an absolute IRI without wildcards outside built-in managed or inferred graphs. Setting
-  a custom graph or `declassify` is permitted only in graph mode and rejected in table
-  mode, and on datasets with read restrictions the form displays F13's declassify opt-in
-  requirement and explains the declassify-required refusal when omitted.
+  an absolute IRI without wildcards outside built-in managed or inferred graphs.
+
+  In table mode, `ViewDef::check` rejects a custom graph or `declassify: true` and
+  accepts `declassify: false`, the default. For graph views on datasets with read
+  restrictions, the form explains F13's declassify-required refusal unless the author
+  opts in.
 * Dataset and branch targeting matches F13's stored view model, where each definition
   lives in dataset settings on the main branch and maintains per-branch state for every
   branch matched by `branches` (defaulting to main, supporting explicit branch names or
   globs such as `release-*`). The selector lists only datasets and branches visible to
-  the caller, and hidden datasets or hidden branch requests return HTTP 404 without
-  leaking existence.
+  the caller. Requests for hidden datasets or hidden non-`main` branches return HTTP 404.
 * Maintenance, provenance and memory controls configure `maintenance` (asynchronous or
   commit-time, restricting graph views to asynchronous maintenance per F13),
   `onFailure` (suspend or commit-time reject), `provenance` (none, count, why or
@@ -198,16 +202,19 @@ guidance:
   headroom. Restricted callers receive only non-disclosing budget limits without
   dataset-wide sizes or hidden graph statistics.
 
-View management enforces F13's exact HTTP authorization rules in
-`crates/sparkles-http/src/views.rs`. Listing and reading view definitions require
-dataset read access on the Info endpoint, with `rows`, `stateBytes` and detailed
-suspension reasons redacted server-side for views the caller may not read. Creating,
-updating, rebuilding and deleting views require dataset admin access on every branch
-selected by `branches` (and dataset-wide branch administration for wildcard selectors),
-and updates authorize both the existing definition's selectors and the incoming
-definition's selectors. Unauthorized definition selectors return HTTP 403, distinct
-from HTTP 404 for hidden datasets or hidden branch requests and HTTP 409 for mutations
-refused on read-only servers.
+Listing and reading view definitions require dataset read access on the Info endpoint,
+with `rows`, `stateBytes` and detailed suspension reasons redacted server-side for views
+the caller may not read.
+
+For view creation, updates, rebuilds and deletion, the authorization middleware in
+`crates/sparkles-runtime/src/auth/routes.rs` first requires dataset `admin` on `main`.
+The handlers in `crates/sparkles-http/src/views.rs` then check admin access on every
+selected branch. Wildcard selectors require dataset-wide branch administration.
+Updates check both the existing and incoming selectors.
+
+For authenticated callers, denied `main` access on a visible dataset and unauthorized
+definition selectors return HTTP 403. Hidden datasets return HTTP 404. Read-only
+servers refuse mutations with HTTP 409.
 
 Listing view-graph marks (`/api/v1/datasets/{ds}/view-graphs`), declassifying graphs
 (`/api/v1/datasets/{ds}/view-graphs/declassify`) and graph-dropping deletion
@@ -229,8 +236,9 @@ raw JSON status dump previously rendered by `ViewsPanel.svelte`. Because F13's e
 `/api/v1/datasets/{ds}/views` and `/api/v1/datasets/{ds}/views/{name}` GET routes
 accept only the main branch, U15 Phase 1 extends those two read routes to accept an
 optional branch query parameter under branch-scoped Info read authorization and
-per-branch view-reader redaction, returning HTTP 404 for hidden datasets or
-unauthorized branches while leaving view mutations on main.
+per-branch view-reader redaction. For authenticated callers, denied access to `main`
+on a visible dataset returns HTTP 403. Hidden datasets and hidden non-`main` branches
+return HTTP 404. View mutations remain on `main`.
 
 The overview header displays the view's F13 lifecycle state for the inspected branch:
 current when ready at head, behind with exact commit lag while catching up, building
@@ -280,21 +288,26 @@ own C09, C12, C12b and named-view grants:
 U15 links `/query`, the Views workspace and `/dashboards` in a two-way promotion flow
 that keeps every mutation under the caller's own permissions.
 
-From `/query` or the Queries tab of a dashboard panel editor, callers holding dataset
-admin rights on the active dataset and branch on a writable server can trigger
-**Promote to incremental view** (disabled with an explanation for non-admin or
-read-only callers). The promotion flow runs POST `/api/v1/datasets/{ds}/view-explain`
-first to display F13 eligibility, recompute fallbacks or not-incremental errors. When a
-panel query references dashboard parameters such as time bounds or filter variables,
+From `/query` or the Queries tab of a dashboard panel editor, **Promote to incremental
+view** requires a writable server and dataset `admin` on `main` and the active branch.
+Promotion from a non-`main` branch requires both grants even when the view targets
+only that branch. The UI explains why the action is disabled when a requirement fails.
+
+The promotion flow runs POST `/api/v1/datasets/{ds}/view-explain` first to display
+F13 eligibility, recompute fallbacks or not-incremental errors. When a panel query
+references dashboard parameters such as time bounds or filter variables,
 the dialog warns that F13 view definitions are parameter-free and offers to project the
 filtered columns into the materialized view while retaining typed VALUES and FILTER
 clauses in the panel's `SERVICE view:read` query.
 
-After collecting the view name, mode, optional `graph` request field and `declassify`
-flag (permitted only in graph mode for CONSTRUCT views, whereas response-only
-`outputGraph` is stripped on PUT), target branches, provenance and memory budget, the
-UI submits a create-only PUT `/api/v1/datasets/{ds}/views/{name}` request under the
-caller's credentials.
+The dialog collects the view name, mode, target branches, provenance and memory budget.
+Only graph-mode CONSTRUCT views may specify a custom `graph` or set `declassify: true`.
+Table mode accepts the default `declassify: false`.
+
+The UI submits a create-only PUT
+`/api/v1/datasets/{ds}/views/{name}` under the caller's credentials. PUT strips the
+response-only `outputGraph` field and requires `admin` first on `main` and then on
+every selected branch.
 
 To prevent silent overwrites under concurrent promotion, U15 extends view PUT to
 support an atomic create-only `If-None-Match: *` precondition checked under the view
@@ -1461,26 +1474,36 @@ Phase 2 passes when the following five acceptance gates succeed:
   the field preserve existing server-side route bindings.
 * `A14` checks incremental view authoring, result exploration, witness isolation and
   the one-click promotion loop across Phases 1 and 2. A dataset admin authors SELECT,
-  table-mode CONSTRUCT and graph-mode CONSTRUCT views in the CodeMirror workspace,
-  configuring custom target graphs via the graph request field (with declassify
-  accepted only in graph mode) and verifying POST `/api/v1/datasets/{ds}/view-explain`
-  rejects ASK queries for named views, separates per-operator recompute modes from
-  whole-query evaluation reasons, surfaces not-incremental refusals, requires
+  table-mode CONSTRUCT and graph-mode CONSTRUCT views in the CodeMirror workspace.
+  Graph mode accepts a custom target graph and `declassify: true`. In table mode,
+  `ViewDef::check` rejects either option and accepts both the omitted flag and
+  explicit `declassify: false`.
+
+  POST `/api/v1/datasets/{ds}/view-explain` rejects ASK queries for named views,
+  separates per-operator recompute modes from whole-query evaluation reasons,
+  surfaces not-incremental refusals, requires
   branch-specific Query read authorization before disclosing diagnostics or budget
-  metadata, returns HTTP 404 on hidden datasets and hidden branches, and omits
-  dataset-wide pool headroom and hidden graph sizes for restricted callers. The
-  explorer reads per-branch status through branch-scoped view GET routes, renders
+  metadata and omits dataset-wide pool headroom and hidden graph sizes for restricted
+  callers. For authenticated callers, both view-explain and the view GET routes return
+  HTTP 403 for denied `main` access on a visible dataset and HTTP 404 for hidden
+  datasets or hidden non-`main` branches.
+
+  The explorer reads per-branch status through branch-scoped view GET routes, renders
   pending lag when building lacks a commit, browses table-mode CONSTRUCT views via
   `SERVICE view:read` alongside graph-mode CONSTRUCT views over their output graph,
   streams live-diff updates and exports CSV, JSON and Turtle. Promoting from `/query`
   or a panel editor uses atomic `If-None-Match: *` on view PUT, where concurrent
   creation allows one HTTP 201, rejects collisions with HTTP 412 Precondition Failed
   and leaves the existing definition and its `view:{name}` grants untouched, while
-  pinning to a writable dashboard applies inferred visualization defaults. Non-admin
-  callers and unauthorized definition branch selectors (checking both existing and
-  incoming selectors on updates) return HTTP 403, hidden datasets and hidden branch
-  requests return HTTP 404, read-only servers refuse view mutations with HTTP 409,
-  unrestricted dataset administration governs `/api/v1/datasets/{ds}/view-graphs`,
+  pinning to a writable dashboard applies inferred visualization defaults.
+
+  Mutations check `admin` on `main` first and then on every selected branch, including
+  both existing and incoming selectors on updates. For promotion targeting a single
+  non-`main` branch, PUT returns HTTP 403 when the caller administers only that branch
+  or only `main`. It succeeds with both grants. Hidden datasets return HTTP 404.
+  Read-only servers refuse view mutations with HTTP 409.
+
+  Unrestricted dataset administration governs `/api/v1/datasets/{ds}/view-graphs`,
   `/api/v1/datasets/{ds}/view-graphs/declassify` and drop-graph deletion (dropGraph set
   to true), view rebuild succeeds under locked configuration, graph declassification
   succeeds under the replica fence, and a restricted viewer holding a declassified view
