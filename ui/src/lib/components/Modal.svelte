@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import { currentLabel } from '$lib/instances.svelte';
   import Icon from './Icon.svelte';
 
   let {
@@ -63,6 +64,7 @@
   {#if open}
     <div class="head">
       <h2 id={titleId}>{title}</h2>
+      {#if currentLabel()}<span class="badge">{currentLabel()}</span>{/if}
       <button class="btn ghost icon sm" onclick={close} aria-label="Close" disabled={closeDisabled}
         ><Icon name="x" size={14} /></button
       >

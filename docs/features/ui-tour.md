@@ -15,6 +15,11 @@ The layout adapts from a desktop sidebar to a tablet icon rail and a phone navig
 - **`?`:** saved queries.
 - **`>`:** commands.
 
+When a server [publishes other workbenches](../deploy/configure.md#published-workbenches),
+its name and environment appear in the top bar or phone drawer. The switcher
+shows each destination URL before navigation. Each host has its own sign-in
+and dataset selection, even when the dataset names match.
+
 The **Display** menu in the top bar groups entity name rendering (labels, prefixed names, and full IRIs), **Raw RDF**, theme selection, interface density, language preferences, and the keyboard shortcuts dialog while preserving full IRIs on copy.
 
 Values display in human-readable form by default, with exact RDF syntax available on hover or copy:

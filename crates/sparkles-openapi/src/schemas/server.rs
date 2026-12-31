@@ -9,6 +9,16 @@ fn counters(description: &str) -> J {
 }
 
 pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
+    put_obj! { put, "WebInstance" => {
+        *"id": string() => "The reserved id self or a published instance key.",
+        *"name": string(),
+        *"environment": or_null(string_enum(&["local", "staging", "prod"])) => "Null for an unlabelled deployment.",
+        *"uiBase": string() => "Relative for self. A peer has an absolute HTTPS URL ending in /ui/.",
+    }}
+    put_obj! { put, "ServerInstances" => {
+        *"current": sref("WebInstance"),
+        *"peers": array(sref("WebInstance")),
+    }}
     metrics(put);
     derived_table_cache(put);
     server_memory(put);

@@ -1683,6 +1683,23 @@ impl AppState {
         crate::reload::request_models(self).unwrap_or_else(|| self.models.load_full())
     }
 
+    /// Install the initial list before admitting requests. Reloads stage it with auth.
+    pub fn start_instances(
+        &mut self,
+        peers: crate::config::instances::Published,
+    ) -> anyhow::Result<()> {
+        let peers = peers.bind(crate::auth::public_url(self).as_deref())?;
+        self.generation
+            .store(Arc::new(crate::reload::Generation::initial(peers)));
+        Ok(())
+    }
+
+    pub fn server_instances(&self, authority: Option<&str>) -> serde_json::Value {
+        crate::reload::request_generation(self)
+            .published
+            .response(authority)
+    }
+
     pub fn set_models(&self, m: Option<Arc<crate::models::Models>>) {
         self.models.store(m);
     }

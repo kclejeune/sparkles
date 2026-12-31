@@ -1,7 +1,7 @@
 //! The shared version 1 document shape. Decoding never opens server resources.
 use super::{
     Documents,
-    instances::{Instance, Instances},
+    instances::{Instance, Instances, Published, Web},
     layout::StorageLayout,
 };
 use crate::server_memory;
@@ -25,6 +25,9 @@ pub struct Deployment {
     _include: Vec<PathBuf>,
     #[serde(default)]
     pub instances: BTreeMap<String, Instance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Web")]
+    pub web: Option<Web>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StorageLayout")]
     pub storage: Option<StorageLayout>,
@@ -177,7 +180,7 @@ pub enum Input {
 }
 
 /// Check the closed document shape without following any server references.
-pub fn decode(docs: &mut Documents, insecure: bool) -> Result<Deployment> {
+pub fn decode(docs: &mut Documents, insecure: bool) -> Result<(Deployment, Published)> {
     if let (Some(old), Some(new)) = (docs.origins.get("locked"), docs.origins.get("pinned")) {
         bail!(
             "conflicting locked in {} and pinned in {}",
@@ -223,13 +226,14 @@ pub fn decode(docs: &mut Documents, insecure: bool) -> Result<Deployment> {
         .context("invalid deployment configuration")?;
     ensure!(deployment.version == 1, "unsupported deployment version");
     deployment.instances = resolved.entries;
-    Ok(deployment)
+    Ok((deployment, resolved.published))
 }
 
 /// Read only client targets after validating the complete deployment document.
 pub fn client(docs: &mut Documents, insecure: bool) -> Result<Instances> {
-    let d = decode(docs, insecure)?;
+    let (d, published) = decode(docs, insecure)?;
     Ok(Instances {
+        published,
         entries: d.instances,
         default: d.default_instance,
         startup: d.startup_instance,
@@ -245,6 +249,7 @@ mod tests {
     #[test]
     fn client_rejects_positional_structs() {
         for document in [
+            json!({"version":1,"web":["east","local",[]]}),
             json!({"version":1,"server":[]}),
             json!({"version":1,"server":null}),
             json!({"version":1,"server":"localhost"}),

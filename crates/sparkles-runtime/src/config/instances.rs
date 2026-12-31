@@ -75,9 +75,132 @@ impl Instance {
     }
 }
 
+/// The only client targets a deployment opts in to showing in the browser.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Web {
+    pub name: String,
+    pub environment: Environment,
+    pub publish: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct Published {
+    current: Option<(String, Environment)>,
+    peers: Vec<Peer>,
+    public_host: Option<String>,
+}
+
+#[derive(Clone)]
+struct Peer {
+    name: String,
+    environment: Environment,
+    hostname: String,
+    ui_base: String,
+}
+
+// URL parsing canonicalizes IDNA, IPv4 spellings and IPv6. A DNS root dot
+// and a different port must not make a hostname eligible twice (RFC 6265 §8.5).
+fn hostname(url: &url::Url) -> Result<&str> {
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    ensure!(!host.is_empty(), "missing hostname");
+    Ok(host)
+}
+
+impl Published {
+    fn resolve(web: &Web, entries: &BTreeMap<String, Instance>) -> Result<Self> {
+        ensure!(valid_name(&web.name), "invalid web.name");
+        let mut hosts = std::collections::BTreeSet::new();
+        let mut peers = Vec::new();
+        for name in &web.publish {
+            ensure!(name != &web.name, "web.publish conflicts with web.name");
+            let Some(Instance::Remote {
+                environment, url, ..
+            }) = entries.get(name)
+            else {
+                anyhow::bail!("web.publish requires declared remote instances");
+            };
+            let base = url::Url::parse(url)?;
+            let host = hostname(&base)?;
+            let loopback = match base.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+                Some(url::Host::Ipv6(ip)) => {
+                    ip.is_loopback()
+                        || ip.is_unspecified()
+                        || ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback())
+                }
+                _ => host == "localhost" || host.ends_with(".localhost"),
+            };
+            ensure!(
+                base.scheme() == "https" && !loopback,
+                "web.publish requires non-loopback HTTPS"
+            );
+            ensure!(
+                hosts.insert(host.to_owned()),
+                "web.publish requires distinct hostnames"
+            );
+            peers.push(Peer {
+                name: name.clone(),
+                environment: *environment,
+                hostname: host.to_owned(),
+                ui_base: format!("{url}/ui/"),
+            });
+        }
+        Ok(Self {
+            current: Some((web.name.clone(), web.environment)),
+            peers,
+            public_host: None,
+        })
+    }
+
+    pub fn check_public_url(&self, public: Option<&str>) -> Result<()> {
+        self.validate_host(public).map(drop)
+    }
+
+    fn validate_host(&self, public: Option<&str>) -> Result<Option<String>> {
+        if let Some(public) = public {
+            let base = url::Url::parse(public)?;
+            let host = hostname(&base)?;
+            ensure!(
+                !self.peers.iter().any(|p| p.hostname == host),
+                "web.publish must use hostnames distinct from server.public_url"
+            );
+            return Ok(Some(host.to_owned()));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn bind(mut self, public: Option<&str>) -> Result<Self> {
+        self.public_host = self.validate_host(public)?;
+        Ok(self)
+    }
+
+    pub(crate) fn response(&self, authority: Option<&str>) -> Value {
+        use serde_json::json;
+        let host = authority
+            .and_then(|a| a.parse::<axum::http::uri::Authority>().ok())
+            .and_then(|a| url::Url::parse(&format!("https://{a}")).ok())
+            .and_then(|u| hostname(&u).ok().map(str::to_owned));
+        let host = host.as_ref().or(self.public_host.as_ref());
+        let peers: Vec<_> = self.peers.iter().filter_map(|p| {
+            if host.is_none_or(|h| h == &p.hostname) {
+                tracing::warn!(peer = %p.name, "omitting web.publish entry without a distinct request hostname");
+                return None;
+            }
+            Some(json!({"id": p.name, "name": p.name, "environment": p.environment, "uiBase": p.ui_base}))
+        }).collect();
+        let (name, environment) = self
+            .current
+            .as_ref()
+            .map_or(("self", None), |(n, e)| (n.as_str(), Some(*e)));
+        json!({"current": {"id":"self","name": name,"environment": environment,"uiBase":"./"}, "peers":peers})
+    }
+}
+
 #[derive(Default)]
 pub struct Instances {
     pub entries: BTreeMap<String, Instance>,
+    pub published: Published,
     pub default: Option<String>,
     pub startup: Option<String>,
     pub storage: Option<StorageLayout>,
@@ -224,6 +347,15 @@ impl Instances {
                 *selection = Some(name.to_owned());
             }
         }
+        if let Some(raw) = docs.fields.get("web") {
+            let source = docs.origins["web"].display();
+            ensure!(raw.is_object(), "invalid web in {source}");
+            let web: Web = serde_json::from_value(raw.clone())
+                .ok()
+                .with_context(|| format!("invalid web in {source}"))?;
+            result.published = Published::resolve(&web, &result.entries)
+                .with_context(|| format!("invalid web in {source}"))?;
+        }
         Ok(result)
     }
 }
@@ -312,6 +444,59 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    #[test]
+    fn browser_peers_require_distinct_normalized_https_hosts() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("web.json");
+        let check = |url: &str, names: &[&str]| -> Result<Published> {
+            let doc = json!({"version":1, "web":{"name":"east","environment":"prod","publish":names},
+            "instances":{
+                "qa":{"kind":"remote","environment":"staging","url":"https://QA.test/graphs"},
+                "east":{"kind":"remote","environment":"prod","url":"https://east.test"},
+                "desk":{"kind":"embedded","environment":"local","dataDir":"PRIVATE"},
+                "other":{"kind":"remote","environment":"prod","url":url}
+            }});
+            std::fs::write(&path, doc.to_string())?;
+            Ok(Instances::resolve(&Documents::read(std::slice::from_ref(&path))?, true)?.published)
+        };
+        for url in [
+            "https://qa.test/other",
+            "https://QA.test.:8443",
+            "https://qa.test:3030/ui",
+            "http://other.test",
+            "https://localhost.",
+            "https://qa.localhost",
+            "https://127.1",
+            "https://[::1]",
+            "https://[::ffff:127.0.0.1]",
+        ] {
+            assert!(check(url, &["qa", "other"]).is_err(), "{url}");
+        }
+        for names in [
+            vec!["unknown"],
+            vec!["east"],
+            vec!["desk"],
+            vec!["qa", "qa"],
+        ] {
+            assert!(check("https://b.test", &names).is_err());
+        }
+        let list = check("https://b.test", &["other", "qa"]).unwrap();
+        for public in ["https://QA.TEST", "https://qa.test.:444"] {
+            assert!(list.check_public_url(Some(public)).is_err());
+        }
+        assert!(list.check_public_url(Some("https://east.test")).is_ok());
+        assert_eq!(list.response(Some("east.test"))["peers"][0]["id"], "other");
+        for host in ["qa.test", "QA.test.:443", "qa.test:8443"] {
+            let response = list.response(Some(host));
+            assert_eq!(response["peers"].as_array().unwrap().len(), 1);
+            assert_eq!(response["peers"][0]["name"], "other");
+        }
+        assert_eq!(
+            Published::default().response(None),
+            json!({"current":{"id":"self","name":"self","environment":null,"uiBase":"./"},"peers":[]})
+        );
     }
 
     #[test]

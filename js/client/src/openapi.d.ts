@@ -4827,6 +4827,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/server/instances": {
+        parameters: EmptyParameters;
+        /**
+         * Published workbenches
+         * @description The serving workbench and its ordered, explicitly published HTTPS peers. Available to the same callers as server information. The response carries `Cache-Control: no-store`.
+         */
+        get: operations["getServerInstances"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/server/live": {
         parameters: EmptyParameters;
         /**
@@ -15757,6 +15772,10 @@ export interface components {
             /** @description Left out for anonymous callers when auth is on. */
             version?: string;
         };
+        ServerInstances: {
+            current: components["schemas"]["WebInstance"];
+            peers: components["schemas"]["WebInstance"][];
+        };
         /** @description The query memory pool and the caches the datasets share, with each dataset's bytes in them. */
         ServerMemory: {
             caches: {
@@ -18335,6 +18354,15 @@ export interface components {
         /** @description The last commit to mark as read. */
         WatchSeen: {
             commit: number;
+        };
+        WebInstance: {
+            /** @description Null for an unlabelled deployment. */
+            environment: ("local" | "staging" | "prod") | null;
+            /** @description The reserved id self or a published instance key. */
+            id: string;
+            name: string;
+            /** @description Relative for self. A peer has an absolute HTTPS URL ending in /ui/. */
+            uiBase: string;
         };
         Whoami: {
             authEnabled: boolean;
@@ -37816,6 +37844,24 @@ export interface operations {
                     "application/json": components["schemas"]["RoleHealthResponse"];
                 };
             };
+            default: components["responses"]["Error"];
+        };
+    };
+    getServerInstances: {
+        parameters: EmptyParameters;
+        requestBody?: never;
+        responses: {
+            /** @description The current deployment and browser destinations. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerInstances"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             default: components["responses"]["Error"];
         };
     };

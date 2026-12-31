@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { confirmWrite } from '$lib/instances.svelte';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
   import { auth, viewLeases } from '$lib/auth.svelte';
@@ -51,7 +52,7 @@
     const warn = l.stale
       ? ''
       : '\n\nThis lock is not stale. Its holder may still be working, and breaking the lock can let garbage collection delete blobs the holder needs.';
-    if (!confirm(`Break the ${l.kind} ${l.operation} lock held by ${l.holder.host}?${warn}`))
+    if (!confirmWrite(`Break the ${l.kind} ${l.operation} lock held by ${l.holder.host}?${warn}`))
       return;
     const access = lease(null, 'admin', () => repository === shown);
     if (!access) return;

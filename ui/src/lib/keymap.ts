@@ -644,7 +644,7 @@ export function hasOpenModal(
 
 /** Match the active route pathname to its primary keymap scope. */
 export function scopeForPath(pathname: string): KeymapScope | null {
-  const clean = pathname.replace(/^\/ui(?=\/|$)/, '') || '/';
+  const clean = pathname.replace(/^.*?\/ui(?=\/|$)/, '') || '/';
   if (clean.startsWith('/query') || clean.startsWith('/graphql')) return 'query';
   if (clean.startsWith('/explore')) return 'explore';
   if (clean.startsWith('/browse')) return 'browse';

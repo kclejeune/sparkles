@@ -19,6 +19,31 @@ async function* files(dir) {
   }
 }
 
+// The static fallback is shared by every route. Resolve its asset links and
+// SvelteKit startup payload at the first /ui segment, even on a deep link.
+// Do this before compression so the server hashes the final inline scripts.
+const index = join(root, 'index.html');
+const html = await readFile(index, 'utf8');
+if (!html.includes('base: "/ui"') || !html.includes('import("/ui/')) {
+  throw new Error('Unexpected SvelteKit SPA bootstrap');
+}
+const shell = html
+  .replaceAll('href="/ui/', 'data-ui-href="/')
+  .replaceAll('import("/ui/', 'import(uiBase + "/')
+  .replaceAll(': "/ui"', ': uiBase')
+  .replace(
+    '</head>',
+    `<script>
+      const uiBase = location.pathname.match(/^([^?#]*?\\/ui)(?:\\/|$)/)?.[1] || '/ui';
+      if (uiBase.startsWith('//')) throw new Error('Invalid UI path');
+      document.documentElement.dataset.uiBase = uiBase;
+      for (const link of document.querySelectorAll('link[data-ui-href]')) {
+        link.href = uiBase + link.dataset.uiHref;
+      }
+    </script></head>`,
+  );
+await writeFile(index, shell);
+
 let raw = 0;
 let br = 0;
 let n = 0;

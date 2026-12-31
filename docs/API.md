@@ -138,12 +138,21 @@ The server exposes [health checks and metrics](specs/C01-observability-and-budge
 | GET    | `/api/v1/server/live`, `/$/ping` | Liveness check. Returns a plain-text timestamp with `200` whenever the process serves HTTP. |
 | GET    | `/api/v1/server/ready` | Readiness check. Returns `200` when the server is ready and `503` otherwise. The body is always `ReadyInfo`, sent with `Cache-Control: no-store`. |
 | GET    | `/api/v1/datasets/{ds}/ready` | Readiness of one dataset. `datasets` has one entry, and `ready` is false while the dataset is opening or failed. `404` if the dataset is unknown. |
+| GET    | `/api/v1/server/instances` | Returns the current workbench and its [published peers](deploy/configure.md#published-workbenches) in configuration order. The response carries `Cache-Control: no-store`. |
 | GET    | `/api/v1/server`, `/$/server` | `{ "version", "startedAt", "uptimeSeconds", "readOnly", "datasets": [DatasetInfo], "limits": Limits, "auth": { "enabled": boolean } }`. Anonymous callers receive no `version`, `commit`, `target`, `formats` or `limits` when authentication is enabled. |
 | GET    | `/api/v1/auth/me` | The caller and its permissions. See [whoami](#whoami). |
 | GET    | `/api/v1/openapi.json`, `/api/v1/openapi.yaml` | The OpenAPI 3.1 description of the API. See [OpenAPI description](#openapi-description). |
 | POST   | `/api/v1/tools/format` | Formats a SPARQL query or update, or a Turtle, TriG, N-Triples, N-Quads or JSON-LD document. See [Formatting](#formatting). |
 | POST   | `/api/v1/tools/lint` | Lints a SPARQL query or update, or a Turtle, TriG, N-Triples, N-Quads, JSON-LD or SHACLC document. See [Linting](#linting). |
 | GET    | `/api/v1/server/metrics`, `/$/metrics` | Prometheus text 0.0.4 (`text/plain; version=0.0.4`); `?format=json` returns a JSON `MetricsSnapshot`. Returns `404` under `--no-metrics`; also served on `--metrics-addr`. See [Metrics](#metrics). |
+
+`GET /api/v1/server/instances` admits the same callers as server information.
+The response contains `current` and a `peers` array. Each entry has `id`, `name`,
+`environment` and `uiBase`. The serving entry uses `self` and the relative
+base `./`. Without a `web` declaration its name is `self`, its environment is
+null and the list is empty. Each peer uses its instance key for both names
+and an absolute HTTPS URL ending in `/ui/`. No dataset, credential or
+workspace settings accompany the entries.
 
 ```ts
 type ReadyInfo = {
@@ -15627,7 +15636,7 @@ without the permission is a `403` before any connection or file is opened, even 
 |---|---|---|
 | `/ui/*`, `/$/ping`, `/api/v1/server/ready`, `/api/v1/openapi.json`, `/api/v1/openapi.yaml` | GET | Nothing. Without `metrics`, `/api/v1/server/ready` lists only readable datasets. |
 | `/api/v1/auth/me`, `/api/v1/auth/config`, `/api/v1/auth/login`, `/api/v1/auth/oidc/*` (including the back-channel logout), `/api/v1/auth/device`, `/api/v1/auth/token` | | Nothing. Invalid credentials are still `401`. |
-| `/api/v1/server`, `/$/server`, `/$/datasets` (GET), `/$/tasks`, `/$/stats`, `/$/backups-list`, `/$/validate/*`, `/api/v1/auth/logout`, `/api/v1/tools/*` | | Any caller (tool routes honor `--format-endpoint`; listings filter to readable datasets, server tasks need `server-admin`). Cancelling a task (`POST /api/v1/server/tasks/{id}/cancel`) needs dataset `admin`. |
+| `/api/v1/server`, `/api/v1/server/instances`, `/$/server`, `/$/datasets` (GET), `/$/tasks`, `/$/stats`, `/$/backups-list`, `/$/validate/*`, `/api/v1/auth/logout`, `/api/v1/tools/*` | | Any caller (tool routes honor `--format-endpoint`; listings filter to readable datasets, server tasks need `server-admin`). Cancelling a task (`POST /api/v1/server/tasks/{id}/cancel`) needs dataset `admin`. |
 | `/api/v1/datasets/{ds}/algorithms/runs` | POST | Read-only runs need `read` through `query`, and so do view-only runs, including background ones. Runs with `write` need `write` through `update`. The body selects the policy before dataset access. |
 | `/api/v1/datasets/{ds}/algorithms/export` | POST | `read` through `query`. |
 | `/api/v1/datasets/{ds}/ai/graphrag/memberships` | POST | `read` through `query`, with the reports graph proven for the caller. |

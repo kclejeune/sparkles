@@ -38,6 +38,9 @@ pub(crate) fn schema() -> Value {
     }
     let name = json!({"type":"string","pattern":"^[a-z][a-z0-9_-]{0,62}$","not":{"enum":["self","desktop"]}});
     schema["properties"]["instances"]["propertyNames"] = name.clone();
+    schema["$defs"]["Web"]["properties"]["name"] = name.clone();
+    schema["$defs"]["Web"]["properties"]["publish"] =
+        json!({"type":"array","uniqueItems":true,"items":name});
     for field in ["defaultInstance", "startupInstance"] {
         schema["properties"][field] = name.clone();
     }
@@ -277,6 +280,18 @@ fn validate_files(a: &ServeArgs, generated_auth: bool) -> Result<Vec<PathBuf>> {
         .check_roots(std::iter::once(a.data.as_path()).chain(attached))
         .map_err(anyhow::Error::msg)?;
     let mut files = Vec::new();
+    if !generated_auth && let Some(path) = &a.auth_config {
+        #[cfg(feature = "auth")]
+        {
+            let public = auth::Auth::checked_public_url(path)
+                .map_err(|_| anyhow::anyhow!("invalid or missing auth file {}", path.display()))?;
+            a.inline.published.check_public_url(public.as_deref())?;
+            files.push(path.clone());
+        }
+        #[cfg(not(feature = "auth"))]
+        bail!("auth unavailable for {}", path.display());
+    }
+    #[cfg(feature = "backup")]
     let mut check = |file: &Option<PathBuf>,
                      name: &str,
                      f: &dyn Fn(&std::path::Path) -> Result<()>|
@@ -289,19 +304,6 @@ fn validate_files(a: &ServeArgs, generated_auth: bool) -> Result<Vec<PathBuf>> {
         }
         Ok(())
     };
-    if !generated_auth {
-        check(&a.auth_config, "auth", &|path| {
-            #[cfg(feature = "auth")]
-            {
-                auth::Auth::check_file(path)
-            }
-            #[cfg(not(feature = "auth"))]
-            {
-                let _ = path;
-                bail!("auth unavailable")
-            }
-        })?;
-    }
     #[cfg(feature = "backup")]
     check(&a.backup_config, "backup", &|p| {
         backup::validate_file(&backup::config::load(p)?, &a.data)
@@ -388,7 +390,8 @@ pub(crate) fn compile(
             );
         }
     }
-    let deployment = decode(&mut docs, false)?;
+    let (deployment, published) = decode(&mut docs, false)?;
+    a.inline.published = published;
     a.config_files = docs.files;
     let mut provenance = BTreeMap::new();
     let mut pinned = deployment.pinned.clone();
@@ -1057,6 +1060,7 @@ pub(crate) fn compile(
     });
     plan["server"].as_object_mut().unwrap().extend(limits);
     for (field, value) in [
+        ("web", json!(deployment.web)),
         ("defaultInstance", json!(deployment.default_instance)),
         ("startupInstance", json!(deployment.startup_instance)),
         ("storage", json!(deployment.storage)),
@@ -1205,7 +1209,7 @@ pub(crate) fn effective(mut plan: Value, fallback: Layout) -> Result<Value> {
             leaves(key, v, &src, &mut provenance);
         }
     }
-    for field in ["storage", "instances"] {
+    for field in ["storage", "instances", "web"] {
         if let Some(value) = plan.get(field) {
             leaves(field, value, &json!("default"), &mut provenance);
         }

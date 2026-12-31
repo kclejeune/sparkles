@@ -1284,6 +1284,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         }
     }
     st.auth = auth;
+    st.start_instances(inline.published.clone())?;
     let replication_args = replication::config::ReplicationCliArgs {
         replica_of,
         replicate,

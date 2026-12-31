@@ -34155,6 +34155,24 @@
         ],
         "type": "object"
       },
+      "ServerInstances": {
+        "properties": {
+          "current": {
+            "$ref": "#/components/schemas/WebInstance"
+          },
+          "peers": {
+            "items": {
+              "$ref": "#/components/schemas/WebInstance"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "current",
+          "peers"
+        ],
+        "type": "object"
+      },
       "ServerMemory": {
         "description": "The query memory pool and the caches the datasets share, with each dataset's bytes in them.",
         "externalDocs": {
@@ -43003,6 +43021,44 @@
         },
         "required": [
           "commit"
+        ],
+        "type": "object"
+      },
+      "WebInstance": {
+        "properties": {
+          "environment": {
+            "description": "Null for an unlabelled deployment.",
+            "oneOf": [
+              {
+                "enum": [
+                  "local",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "description": "The reserved id self or a published instance key.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "uiBase": {
+            "description": "Relative for self. A peer has an absolute HTTPS URL ending in /ui/.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "environment",
+          "uiBase"
         ],
         "type": "object"
       },
@@ -93533,6 +93589,65 @@
         "x-sparkles-family": "native",
         "x-sparkles-feature": "always",
         "x-sparkles-permission": "public"
+      }
+    },
+    "/api/v1/server/instances": {
+      "get": {
+        "description": "The serving workbench and its ordered, explicitly published HTTPS peers. Available to the same callers as server information. The response carries `Cache-Control: no-store`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#server"
+        },
+        "operationId": "getServerInstances",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerInstances"
+                }
+              }
+            },
+            "description": "The current deployment and browser destinations."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Published workbenches",
+        "tags": [
+          "Server"
+        ],
+        "x-sparkles-action": "getServerInstances",
+        "x-sparkles-checks": [
+          "Return only published browser instances."
+        ],
+        "x-sparkles-family": "native",
+        "x-sparkles-feature": "always",
+        "x-sparkles-permission": "any caller"
       }
     },
     "/api/v1/server/live": {

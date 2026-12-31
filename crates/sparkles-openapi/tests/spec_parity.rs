@@ -333,3 +333,25 @@ fn review_workflows_and_only_their_private_schemas_inherit_experimental_status()
         true
     );
 }
+
+#[test]
+fn published_instances_have_only_browser_fields() {
+    let doc = checked_in_doc();
+    let op = &doc["paths"]["/api/v1/server/instances"]["get"];
+    assert_eq!(op["operationId"], "getServerInstances");
+    assert_eq!(
+        op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ServerInstances"
+    );
+    let schemas = &doc["components"]["schemas"];
+    let entry = &schemas["WebInstance"];
+    assert_eq!(entry["properties"].as_object().unwrap().len(), 4);
+    for key in ["id", "name", "environment", "uiBase"] {
+        assert!(
+            entry["required"]
+                .as_array()
+                .unwrap()
+                .contains(&J::from(key))
+        );
+    }
+}

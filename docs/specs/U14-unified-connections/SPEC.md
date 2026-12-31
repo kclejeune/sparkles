@@ -248,13 +248,12 @@ Multi-backend web and Kubernetes peers require distinct normalized hostnames
 such as separate hostnames or subdomains. Distinct ports on one hostname do not
 isolate browser sessions because browsers share cookies across ports on the
 same host under RFC 6265 section 8.5, and Sparkles uses the same host-wide
-cookie names and `Path=/`. The workbench currently builds with a fixed `/ui`
-base path in `ui/vite.config.ts` and issues root-relative API requests, while
-the server sets host-wide session cookies at `Path=/`. Over HTTPS the session
+cookie names and `Path=/`. The workbench resolves its deployment prefix at
+startup. Over HTTPS the session
 cookie carries the `__Host-` prefix, which browsers restrict to `Path=/`, so
 peers sharing a hostname through either different ports or different path
 prefixes would share session cookies and CSRF state and, when also sharing a
-scheme and port, storage keys and root-relative API paths.
+scheme and port, browser storage keys.
 
 Validation of `web.publish` rejects duplicate normalized hostnames among
 published peers regardless of port, and rejects any peer whose normalized
@@ -270,9 +269,8 @@ the host root. Supporting multiple independent browser deployments on one
 hostname, whether separated by path prefix or by port, requires a separate
 future change. That change must replace host-prefixed cookies with
 deployment-scoped names covering session, CSRF and OIDC cookies, and for
-path-prefixed deployments it must also replace the static base and
-root-relative API paths with runtime base-path resolution and scope browser
-storage keys and cookie paths by deployment prefix.
+path-prefixed deployments it must scope browser storage keys and cookie
+paths by deployment prefix.
 
 Both shells use the same keyboard-accessible top bar switcher and text badges.
 Show the destination origin and path before leaving, repeat the badge on write
@@ -707,13 +705,17 @@ implementation. Platform adapter selection and license review belong to Phase 4.
 
 Phase 1 adds named embedded and remote instances to version 1 documents,
 offline CLI edits, per-entry provenance, CLI selection and native and XDG
-paths. The startup selection is stored for later launch support. The web
-object remains reserved.
+paths. The startup selection is stored for later launch support. Phase 1 reserved the web object.
 
 Phase 2 shares native and XDG discovery across Desktop and the CLI. Desktop
 retains the unnamed workspace and recent history in each layout. It asks which
 paths to use when the other layout holds data. The CLI requires an explicit
 catalog path in that case. Save and view use the private Desktop listener with
 a separate capability for each window. The old paths have no aliases.
-[Item 1827](../../ROADMAP-DETAILS.md#graph-interaction-ui) tracks platform
-acceptance and Phases 3 through 6.
+
+Phase 3 publishes selected HTTPS workbenches through the server API and Helm
+configuration. The request generation fixes the list. Hostname checks cover
+path and port variants, including the request host without a public URL.
+The browser resolves the deployment prefix on startup and navigates to each
+peer's own UI and login. [Item 1827](../../ROADMAP-DETAILS.md#graph-interaction-ui)
+tracks Desktop platform acceptance and Phases 4 through 6.

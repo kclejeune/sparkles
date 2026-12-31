@@ -1,6 +1,6 @@
 # U14. Named Sparkles instances
 
-The [design](SPEC.md) covers six phases. The CLI supports named instances.
+The [design](SPEC.md#outcome) covers named CLI targets and published web peers.
 Desktop shares its storage discovery and uses a private loopback bridge.
 [Item 1827](../../ROADMAP-DETAILS.md#graph-interaction-ui) covers instance
 selection, credentials and local recovery. [U13](../U13-desktop-application/README.md)

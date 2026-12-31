@@ -132,12 +132,37 @@ def check_pinned(sparkles, env, compose):
     print("Pinned document settings survive stock Compose, Helm and NixOS arguments")
 
 
+def check_instances(sparkles, env):
+    doc = {
+        "version": 1,
+        "instances": {
+            "qa": {"kind": "remote", "environment": "staging", "url": "https://qa.test/graphs"},
+            "key": {"kind": "remote", "environment": "prod", "url": "https://west.test:8443"},
+        },
+        "web": {"name": "east", "environment": "prod", "publish": ["qa", "key"]},
+    }
+    values = {"config": doc, "server": {"allowOpenNetwork": True}}
+    manifest = run("helm", "template", "example", CHART, "-f", "-", data=json.dumps(values))
+    mounted = run("yq", '-r', 'select(.kind == "ConfigMap").data["sparkles.json"]', data=manifest)
+    assert json.loads(mounted) == doc
+    assert "/etc/sparkles/config/sparkles.json" in helm(values)["template"]["spec"]["containers"][0]["args"]
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "sparkles.json"
+        for body in [json.dumps(doc), mounted]:
+            path.write_text(body)
+            cmd = [sparkles, "serve", "--dry-run", "--config", str(path)]
+            plan = json.loads(subprocess.check_output(cmd, env=env))
+            assert plan["web"] == doc["web"] and plan["instances"] == doc["instances"]
+    print("Standalone and mounted Helm workbench instances match")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sparkles", default="sparkles")
     args = parser.parse_args()
 
     env = {k: v for k, v in os.environ.items() if not k.startswith("SPARKLES_")}
+    check_instances(args.sparkles, env)
     with tempfile.TemporaryDirectory() as d:
         path = Path(d) / "deployment.json"
         doc = json.loads((ROOT / "deploy/deployment.json").read_text())

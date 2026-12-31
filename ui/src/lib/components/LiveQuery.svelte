@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { deploymentPath } from '$lib/deployment';
   import { onMount, onDestroy } from 'svelte';
   import { fade } from 'svelte/transition';
   import { errorMessage } from '$lib/api';
@@ -19,7 +20,10 @@
   function stream() {
     stop();
     error = '';
-    const url = new URL('/api/v1/datasets/' + encodeURIComponent(name) + '/live/ws', location.href);
+    const url = new URL(
+      deploymentPath('/api/v1/datasets/' + encodeURIComponent(name) + '/live/ws'),
+      location.href,
+    );
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = (socket = new WebSocket(url));
     const live = new LiveResults();

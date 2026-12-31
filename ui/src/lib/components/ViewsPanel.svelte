@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { confirmWrite } from '$lib/instances.svelte';
   import { onMount, onDestroy } from 'svelte';
   import { request, json, errorMessage } from '$lib/api';
   import { createView, listViews, type View } from '$lib/dataset-operations';
@@ -66,7 +67,7 @@
         class="btn sm danger"
         disabled={busy}
         onclick={() => {
-          if (confirm('Delete view ' + v.name + '?'))
+          if (confirmWrite('Delete view ' + v.name + '?'))
             void run(async () => {
               await request(root + '/' + encodeURIComponent(v.name), { method: 'DELETE' });
               if (detail?.name === v.name) {

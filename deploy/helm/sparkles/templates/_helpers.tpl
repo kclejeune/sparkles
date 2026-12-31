@@ -165,6 +165,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- $v := .value }}
 {{- if kindIs "string" $v }}
 {{- $plainUrl := or (regexMatch "^(models|connections)[.].*[.]endpoint$" $section) (has $section (list
+  "instances.*.url"
   "settings.server.notifications.baseUrl"
   "settings.server.notifications.channels.*.url"
   "settings.server.notifications.channels.*.server"
@@ -187,7 +188,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{/* Only the keys are names. Recurse into the values with a wildcard
      segment so a name like 'key' never becomes a schema field. */}}
 {{- $objects := has $section (list
-  "settings.datasets" "settings.server.connections.connections"
+  "instances" "settings.datasets" "settings.server.connections.connections"
   "settings.server.notifications.channels" "connections.connections" "sources.registries"
   "models.providers" "models.providers.*.models" "models.models.providers"
   "models.models.providers.*.models") }}

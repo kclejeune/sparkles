@@ -98,7 +98,7 @@ impl Documents {
                 continue;
             }
             ensure!(
-                !matches!(name.as_str(), "web" | "sessions") && !name.starts_with("instances."),
+                name != "sessions" && !name.starts_with("instances."),
                 "unsupported configuration field {name} in {}",
                 path.display()
             );

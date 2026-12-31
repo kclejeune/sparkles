@@ -983,21 +983,27 @@ impl Auth {
     }
 
     pub fn check_file(path: &Path) -> Result<()> {
+        Self::checked_public_url(path).map(drop)
+    }
+
+    pub fn checked_public_url(path: &Path) -> Result<Option<String>> {
         let (cfg, _) = FileConfig::load(path)?;
         let p = Policy::build(&cfg, &Arc::default())?;
         super::oidc::OidcState::new(&p)?;
         rebuild_cloudflare(&Default::default(), &p)?;
         crate::ratelimit::RateLimiter::new(&throttle_config(&p)).map_err(anyhow::Error::msg)?;
-        Ok(())
+        Ok(p.public_url.clone())
     }
 
-    /// Read the configuration file again. The first function returned applies what the
+    /// Return the candidate public URL so the same generation can validate browser peers.
+    /// The first function returned applies what the
     /// new policy requires before it is in force, without holding the authority, and the
     /// second installs the policy.
     #[allow(clippy::type_complexity)]
     pub(crate) fn prepare_reload(
         &self,
     ) -> Result<(
+        Option<String>,
         impl FnOnce() + '_,
         impl FnOnce(&crate::replication::ReplicationManager, &AuthorityUpdate<'_>) + '_,
     )> {
@@ -1013,6 +1019,7 @@ impl Auth {
             .map_err(anyhow::Error::msg)?;
         let next = p.clone();
         Ok((
+            p.public_url.clone(),
             move || self.restrict_views(&next),
             move |replication: &crate::replication::ReplicationManager,
                   _update: &AuthorityUpdate<'_>| {

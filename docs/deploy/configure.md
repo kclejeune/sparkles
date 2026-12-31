@@ -25,6 +25,39 @@ change. A shared settings file sets cross-dataset defaults and locks selected fi
 dataset administrators cannot override them at runtime. Per-dataset settings live inside
 the data directory and update live over HTTP or through the Web UI.
 
+### Published workbenches
+
+A deployment advertises only the remote [instances](../reference/configuration.md#named-instances)
+listed in `web.publish`. This standalone document also works as the value of
+`config` in the Helm chart. Helm mounts it as `sparkles.json`.
+
+```yaml
+version: 1
+instances:
+  qa:
+    kind: remote
+    environment: staging
+    url: https://qa.example.org/graphs
+web:
+  name: east
+  environment: prod
+  publish: [qa]
+```
+
+Selecting `qa` opens `https://qa.example.org/graphs/ui/` without forwarding
+credentials, query parameters or a referrer. Each host handles login and
+logout independently. A reciprocal entry provides a return link.
+
+Every workbench requires a distinct HTTPS hostname. Browsers share cookies
+across ports under RFC 6265 section 8.5. Sparkles rejects loopback, duplicate
+hosts and matches against the auth file's `server.public_url`. Without that
+setting it omits matches against the request host and logs a warning.
+Invalid reloads retain the previous list.
+
+The ingress must preserve the host, strip the prefix from all requests
+and restore it on local redirects. The first `/ui` segment marks the UI root.
+All [server information](../API.md#server) callers see published names and URLs.
+
 ### Dry-run verification
 
 Print the resolved JSON deployment plan for a host, including computed memory profile,

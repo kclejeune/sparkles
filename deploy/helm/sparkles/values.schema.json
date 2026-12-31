@@ -103,6 +103,20 @@
         "version": { "const": 1 },
         "$schema": { "type": "string" },
         "include": { "type": "array", "items": { "type": "string" } },
+        "instances": { "type": "object", "additionalProperties": { "type": "object" } },
+        "defaultInstance": { "type": "string" },
+        "startupInstance": { "type": "string" },
+        "storage": { "type": "object" },
+        "web": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "environment", "publish"],
+          "properties": {
+            "name": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,62}$" },
+            "environment": { "enum": ["local", "staging", "prod"] },
+            "publish": { "type": "array", "uniqueItems": true, "items": { "type": "string" } }
+          }
+        },
         "server": {
           "type": "object",
           "properties": {

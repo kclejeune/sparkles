@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { deploymentPath } from '$lib/deployment';
   import PageActions from '$components/PageActions.svelte';
   import { resolve } from '$app/paths';
   import { onMount } from 'svelte';
@@ -526,12 +527,14 @@
         <!-- the OpenAPI description of the whole HTTP API (docs/API.md, OpenAPI description) -->
         <a
           class="btn"
-          href="/api/v1/openapi.json"
+          href={deploymentPath('/api/v1/openapi.json')}
           target="_blank"
           rel="noopener"
           title="The OpenAPI 3.1 description of the HTTP API">API description</a
         >
-        <a class="btn" href="/api/v1/openapi.yaml" target="_blank" rel="noopener">YAML</a>
+        <a class="btn" href={deploymentPath('/api/v1/openapi.yaml')} target="_blank" rel="noopener"
+          >YAML</a
+        >
       </div>
       <table class="data">
         <thead

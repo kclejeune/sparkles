@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub(crate) struct Generation {
+    pub(crate) published: crate::config::instances::Published,
     pub(crate) registry: Option<crate::config::Registry>,
     pub(crate) number: u64,
     pub(crate) pending_restart_fields: Vec<String>,
@@ -32,6 +33,15 @@ struct Policies {
     declarations: Arc<settings::Declared>,
     server: Arc<settings::server::ServerValues>,
     catalog: Option<Arc<resources::CatalogFile>>,
+}
+
+impl Generation {
+    pub(crate) fn initial(published: crate::config::instances::Published) -> Self {
+        Self {
+            published,
+            ..Self::default()
+        }
+    }
 }
 
 impl Policies {
@@ -279,6 +289,10 @@ impl Sources {
                 ),
                 _ => anyhow::bail!("rate limiter topology changed"),
             };
+        let web = root.as_ref().map_or_else(
+            || previous.published.clone(),
+            |c| c.inline.published.clone(),
+        );
         #[cfg(feature = "auth")]
         let auth = st
             .auth
@@ -290,6 +304,8 @@ impl Sources {
                 })
             })
             .transpose()?;
+        #[cfg(feature = "auth")]
+        let web = web.bind(auth.as_ref().and_then(|(url, _, _)| url.as_deref()))?;
         #[cfg(feature = "backup")]
         let backup = match &st.backup {
             Some(b) => b
@@ -353,7 +369,7 @@ impl Sources {
             )
             .map_err(|e| rejected("cannot publish recovery inventory", e))?;
             #[cfg(feature = "auth")]
-            let auth = auth.map(|(before, apply)| {
+            let auth = auth.map(|(_, before, apply)| {
                 before();
                 apply
             });
@@ -379,6 +395,7 @@ impl Sources {
             models(declarations.as_ref());
             let mut generation = Generation {
                 number: published,
+                published: web,
                 ..Default::default()
             };
             if let Some(c) = root {
@@ -902,6 +919,56 @@ mod tests {
             tx.send(()).unwrap();
         };
         tokio::join!(biased; reader, publisher);
+    }
+
+    #[cfg(feature = "auth")]
+    #[tokio::test]
+    async fn request_pins_peers_and_reload_checks_the_candidate_public_url() {
+        use crate::config::{Candidate, Documents, Inline, instances::Instances};
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("web.json");
+        let auth = root.path().join("auth.toml");
+        let set_host = |host: &str| {
+            fs::write(
+                &auth,
+                format!("version = 1\n[server]\npublic_url = 'https://{host}'"),
+            )
+            .unwrap()
+        };
+        set_host("east.test");
+        fs::write(&file, r#"{"version":1,"instances":{"qa":{"kind":"remote","environment":"staging","url":"https://qa.test:8443"}},"web":{"name":"east","environment":"prod","publish":["qa"]}}"#).unwrap();
+        let peers = Instances::resolve(&Documents::read(&[file]).unwrap(), false)
+            .unwrap()
+            .published;
+        let mut st =
+            AppState::new(root.path(), Default::default(), Duration::from_secs(1)).unwrap();
+        st.auth = crate::auth::load(Some(&auth), root.path(), "127.0.0.1", false).unwrap();
+        let st = Arc::new(st);
+        let sources = Arc::new(Sources {
+            root: Some(Arc::new(move || {
+                Ok(Candidate {
+                    inline: Inline {
+                        published: peers.clone(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+            })),
+            ..Default::default()
+        });
+        let list = || st.server_instances(None)["peers"].clone();
+        let request = snapshot(&st);
+        set_host("QA.test");
+        assert!(sources.clone().reload(st.clone()).await.is_err());
+        assert_eq!(list(), serde_json::json!([]));
+        assert_eq!(
+            crate::auth::public_url(&st).as_deref(),
+            Some("https://east.test")
+        );
+        set_host("east.test");
+        assert_eq!(sources.reload(st.clone()).await.unwrap(), 1);
+        assert_eq!(list()[0]["id"], "qa");
+        REQUEST.sync_scope(request, || assert_eq!(list(), serde_json::json!([])));
     }
 
     #[tokio::test]

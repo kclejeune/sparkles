@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { confirmWrite } from '$lib/instances.svelte';
   import { onMount, onDestroy } from 'svelte';
   import { json, errorMessage } from '$lib/api';
   let {
@@ -76,7 +77,7 @@
         disabled={busy}
         onclick={() => {
           if (
-            confirm(
+            confirmWrite(
               text.trim()
                 ? 'Pin these suites at the current head?'
                 : 'Remove all gate requirements?',

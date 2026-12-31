@@ -10,6 +10,7 @@
   import { app } from '$lib/app.svelte';
   import { routes } from '$lib/routes';
   import { watchCount } from '$lib/watch-count.svelte';
+  import InstanceSwitcher from './InstanceSwitcher.svelte';
   import DatasetMenu from './DatasetMenu.svelte';
   import DisplayMenu from './DisplayMenu.svelte';
   import Icon from './Icon.svelte';
@@ -63,6 +64,7 @@
   <ScopeSearch />
 
   <div class="end">
+    <InstanceSwitcher instances={app.instances} />
     {#if watchCount.unread !== null}
       <a
         class="btn ghost sm watches"
@@ -118,6 +120,7 @@
             ><span class="name">Sparkles</span></span
           >
         </div>
+        <InstanceSwitcher instances={app.instances} />
         <DatasetMenu variant="drawer" />
         <NavLinks variant="drawer" onnavigate={closeDrawer} />
         <div class="drawer-foot">
@@ -244,6 +247,7 @@
     .brand .name {
       display: inline;
     }
+    .end > :global(.instance-switcher),
     .wide {
       display: none;
     }

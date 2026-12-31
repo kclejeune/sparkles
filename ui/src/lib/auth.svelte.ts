@@ -1,6 +1,7 @@
 // The signed-in state of the UI: `/api/v1/auth/config` and `/api/v1/auth/me`, and the request
 // hooks (CSRF header, sign-in on 401).
 
+import { uiRoot } from './deployment';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
 import { onDestroy, untrack } from 'svelte';
@@ -20,7 +21,7 @@ import {
 
 /** Pages that must stay reachable without signing in. */
 function publicPath(path: string) {
-  return path === '/ui/login' || path.startsWith('/ui/login/');
+  return path === uiRoot + '/login' || path.startsWith(uiRoot + '/login/');
 }
 
 // A superseded read resolves immediately with no caller, even if its response stalls.
@@ -298,7 +299,7 @@ class AuthStore {
       return;
     }
     await this.#start(false);
-    if (this.#session === signedOut) await goto(loginHref('/ui/'));
+    if (this.#session === signedOut) await goto(loginHref(uiRoot + '/'));
   }
 }
 

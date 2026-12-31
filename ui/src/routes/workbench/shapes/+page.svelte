@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uiRoot } from '$lib/deployment';
   import ShapeDiagram from '$components/ShapeDiagram.svelte';
   import { shaclDiagram, shapeBadges } from '$lib/shape-diagram';
   import ValidationQueue from '$components/ValidationQueue.svelte';
@@ -488,7 +489,7 @@
     transferOpen = false;
     // The graph draft stays here until the person explicitly leaves it.
     await goto(
-      `/ui/datasets/${encodeURIComponent(name)}${branch ? `?branch=${encodeURIComponent(branch)}` : ''}#validate`,
+      `${uiRoot}/datasets/${encodeURIComponent(name)}${branch ? `?branch=${encodeURIComponent(branch)}` : ''}#validate`,
     );
   }
 
@@ -748,7 +749,7 @@
                 {#if branch}
                   <a
                     class="btn ghost sm"
-                    href={`/ui/datasets/${encodeURIComponent(name)}/branches?branch=${encodeURIComponent(branch)}`}
+                    href={`${uiRoot}/datasets/${encodeURIComponent(name)}/branches?branch=${encodeURIComponent(branch)}`}
                     >Branches and merge</a
                   >
                 {/if}
@@ -947,7 +948,7 @@
       >
       {#if branch}<a
           class="btn ghost"
-          href={`/ui/datasets/${encodeURIComponent(name)}/branches?branch=${encodeURIComponent(branch)}`}
+          href={`${uiRoot}/datasets/${encodeURIComponent(name)}/branches?branch=${encodeURIComponent(branch)}`}
           >Branches and merge</a
         >{/if}
     </div>

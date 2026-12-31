@@ -649,7 +649,7 @@ fn named_instances_compose_without_loading_server_resources() {
     let schema: serde_json::Value = serde_json::from_slice(&schema.stdout).unwrap();
     assert!(schema["properties"]["instances"]["propertyNames"].is_object());
     assert!(schema["$defs"]["Instance"]["oneOf"].is_array());
-    assert!(schema["properties"].get("web").is_none());
+    assert_eq!(schema["properties"]["web"]["$ref"], "#/$defs/Web");
 
     let edit = |args: &[&str]| run(p, &[&roots[..], &["instance"], args].concat());
     assert!(err(&edit(&["set-default", "desk"])).contains("--edit-root"));
@@ -853,4 +853,33 @@ fn instance_discovery_rejects_cyclic_includes_before_an_edit() {
         assert!(err(&result).contains("cycle"), "{}", err(&result));
     }
     assert_eq!(std::fs::read_to_string(p.join("root.yml")).unwrap(), source);
+}
+
+#[cfg(feature = "auth")]
+#[test]
+fn web_publication_checks_the_auth_public_url() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(
+        dir.join("auth.toml"),
+        "version = 1\n[server]\npublic_url = \"https://qa.test\"\n",
+    )
+    .unwrap();
+    for url in [
+        "https://QA.test/graphs",
+        "https://qa.test:8443",
+        "https://other.test",
+    ] {
+        let doc = serde_json::json!({"version":1,"auth":"auth.toml",
+            "instances":{"qa":{"kind":"remote","url":url,"environment":"prod"}},
+            "web":{"name":"east","environment":"local","publish":["qa"]}});
+        std::fs::write(dir.join("web.json"), doc.to_string()).unwrap();
+        let check = run(dir, &["serve", "--config", "web.json", "--dry-run"]);
+        assert_eq!(
+            check.status.success(),
+            url == "https://other.test",
+            "{url}: {}",
+            err(&check)
+        );
+    }
 }

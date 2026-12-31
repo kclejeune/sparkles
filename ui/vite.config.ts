@@ -30,7 +30,7 @@ export default defineConfig({
       // The Rust server embeds ui/build and serves it under /ui/ (and redirects / → /ui/).
       // Dataset endpoints live at the root (/{ds}/sparql), so the UI must stay under a prefix.
       adapter: adapter({ pages: 'build', assets: 'build', fallback: 'index.html', strict: false }),
-      paths: { base: '/ui', relative: false },
+      paths: { base: '/ui', relative: true },
       // nothing reads `updated`, so an open tab does not poll the server for a new build
       version: { pollInterval: 0 },
     }),

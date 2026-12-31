@@ -1512,6 +1512,45 @@
         "added"
       ],
       "type": "object"
+    },
+    "Web": {
+      "additionalProperties": false,
+      "description": "The only client targets a deployment opts in to showing in the browser.",
+      "properties": {
+        "environment": {
+          "$ref": "#/$defs/Environment"
+        },
+        "name": {
+          "not": {
+            "enum": [
+              "self",
+              "desktop"
+            ]
+          },
+          "pattern": "^[a-z][a-z0-9_-]{0,62}$",
+          "type": "string"
+        },
+        "publish": {
+          "items": {
+            "not": {
+              "enum": [
+                "self",
+                "desktop"
+              ]
+            },
+            "pattern": "^[a-z][a-z0-9_-]{0,62}$",
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "name",
+        "environment",
+        "publish"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -2077,6 +2116,9 @@
       "maximum": 1,
       "minimum": 1,
       "type": "integer"
+    },
+    "web": {
+      "$ref": "#/$defs/Web"
     }
   },
   "required": [

@@ -151,8 +151,10 @@ post-merge optimization backlogs, alongside the remaining deferred tail phases
 of narrowed v1 umbrellas.
 
 [Named instances](specs/U14-unified-connections/README.md) connect the CLI,
-web workbench and Desktop under item 1827. Configuration and private Desktop
-routes can ship in v0.1.0. Shared switching, keychain logins and local recovery
+web workbench and Desktop under item 1827. The
+[web switcher](deploy/configure.md#published-workbenches) uses distinct
+hostnames. Private Desktop
+routes can ship in v0.1.0. Desktop switching, keychain logins and local recovery
 follow in v0.1.1 or later.
 
 [Opt-in prefix packs and dataset-scoped prefix resolution](ROADMAP-DETAILS.md#graph-interaction-ui)

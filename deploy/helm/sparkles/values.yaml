@@ -92,6 +92,8 @@ restartOnConfigChange: false
 
 # Unified version 1 document, with no credentials. An external ConfigMap is
 # mounted as a directory. Set an empty config key for sidecar files alone.
+# config.web.publish lists remote keys from config.instances. Use a distinct
+# HTTPS hostname for each workbench, even when ports or paths differ.
 config: {}
 existingConfigMap: ""
 configKeys:

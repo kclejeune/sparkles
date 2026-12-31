@@ -75,6 +75,11 @@ pub(super) fn server(p: &mut Paths) {
     }
 
     routes! { p, tag = "Server" => {
+        GET "/api/v1/server/instances" => "getServerInstances", "Published workbenches"
+            .doc("The serving workbench and its ordered, explicitly published HTTPS peers. Available to the same callers as server information. The response carries `Cache-Control: no-store`.")
+            .see("server")
+            .ok("The current deployment and browser destinations.", "ServerInstances");
+
         GET "/$/metrics" => "metrics", "Metrics"
             .doc("Prometheus text format 0.0.4, or a JSON snapshot with `format=json`. `404` with `--no-metrics`.")
             .see("metrics")

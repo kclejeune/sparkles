@@ -1502,6 +1502,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("ping", Process),
         server_only!("pingPost", Process),
         server_only!("getServer", Process),
+        server_only!("getServerInstances", Process),
         server_only!("getServerPost", Process),
         server_only!("metrics", Process),
         server_only!("serverMemory", Process),

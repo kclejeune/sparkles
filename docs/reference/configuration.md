@@ -150,6 +150,11 @@ Remote entries require an HTTP or HTTPS deployment base without credentials,
 a query or a fragment. Outside loopback the CLI requires HTTPS unless the
 command explicitly allows HTTP for that invocation.
 
+The optional [`web` object](../deploy/configure.md#published-workbenches)
+sets `name`, `environment` and an ordered `publish` list of remote keys.
+The list changes on reload. The server rejects a repeated hostname even
+when the URLs have different ports or deployment prefixes.
+
 [CLI commands](../USAGE.md#named-instances) read explicit roots first, then
 `SPARKLES_CONFIG`. Serve and inspection retain the `SPARKLES_DEPLOYMENT`
 fallback. Serve stops there. Client discovery looks for `sparkles.json`,

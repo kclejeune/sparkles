@@ -2,6 +2,7 @@
 // The UI holds no secrets: it authenticates with the server's HttpOnly session cookie
 // (or a forward-auth proxy), and keeps only the non-secret CSRF token in memory.
 
+import { uiRoot } from './deployment';
 import type { ReadonlyURLSearchParams } from '$app/state';
 
 export type Level = 'read' | 'write' | 'admin';
@@ -122,15 +123,24 @@ export function hasServer(who: Whoami | null | undefined, perm: ServerPerm) {
 
 /** A `/ui/…` path to return to after signing in; anything else becomes `/ui/`. */
 export function safeReturnTo(r: string | null | undefined): string {
-  if (!r || !r.startsWith('/ui/') || r.startsWith('//') || /[\\\r\n]/.test(r) || r.includes('/..'))
-    return '/ui/';
-  return r;
+  if (
+    !r ||
+    !r.startsWith(uiRoot + '/') ||
+    r.startsWith('//') ||
+    /[\\\r\n]/.test(r) ||
+    r.includes('/..')
+  )
+    return uiRoot + '/';
+  // The URL parser also collapses percent-encoded dot segments.
+  return new URL(r, 'https://workbench.invalid').pathname.startsWith(uiRoot + '/')
+    ? r
+    : uiRoot + '/';
 }
 
 /** The login page, asked to come back to `returnTo` afterwards. */
 export function loginHref(returnTo: string): string {
   const back = safeReturnTo(returnTo);
-  return `/ui/login?return_to=${encodeURIComponent(back)}`;
+  return `${uiRoot}/login?return_to=${encodeURIComponent(back)}`;
 }
 
 /** Whether a request with this method needs the CSRF header. */

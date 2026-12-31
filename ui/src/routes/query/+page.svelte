@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { confirmWrite } from '$lib/instances.svelte';
   import { afterNavigate, goto } from '$app/navigation';
   import { getQueryScope } from './scope';
   import { page } from '$app/state';
@@ -1015,7 +1016,9 @@
   async function deleteSaved() {
     const d = activeStored;
     if (!ds || !d) return;
-    if (!confirm(`Delete the saved query ${d.name} from /${ds}? This also deletes its versions.`))
+    if (
+      !confirmWrite(`Delete the saved query ${d.name} from /${ds}? This also deletes its versions.`)
+    )
       return;
     try {
       const name = ds;

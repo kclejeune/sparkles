@@ -7,6 +7,21 @@ pub(super) async fn ping() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/plain")], now())
 }
 
+pub(super) async fn server_instances(
+    State(st): St,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> impl IntoResponse {
+    let authority = match headers.get(header::HOST) {
+        Some(host) => host.to_str().ok(),
+        None => uri.authority().map(|a| a.as_str()),
+    };
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(st.server_instances(authority)),
+    )
+}
+
 /// `{state, docs}` of the dataset's full-text index, or null.
 fn text_summary(ds: &Dataset) -> J {
     match ds.dataset.indexes().text().status() {

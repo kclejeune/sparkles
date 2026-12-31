@@ -374,6 +374,7 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
                 .patch(rename_dataset)
                 .delete(delete_dataset),
         )
+        .route("/api/v1/server/instances", get(datasets::server_instances))
         .route("/api/v1/server", get(server_info).layer(Extension(build)))
         .route("/api/v1/server/live", get(ping))
         .route(

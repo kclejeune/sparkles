@@ -60,8 +60,8 @@ def published(bindings, actions):
         for path, methods in doc["paths"].items()
         for method, operation in methods.items()
     }
-    assert len(doc["paths"]) == 371 and len(operations) == 509
-    assert len({op["operationId"] for op in operations.values()}) == 509
+    assert len(doc["paths"]) == 372 and len(operations) == 510
+    assert len({op["operationId"] for op in operations.values()}) == 510
     for binding in bindings:
         path = binding["openapiPath"]
         if not path:
@@ -119,7 +119,7 @@ def published(bindings, actions):
                 if variant[key] is not None:
                     alternatives = node["content"]["application/json"]["schema"]["anyOf"]
                     assert 0 <= variant[key] < len(alternatives)
-    print("Verified 509 published operations, their media types, grants and tiers.")
+    print("Verified 510 published operations, their media types, grants and tiers.")
     print(f"Verified {len(reached)} stable references and {len(CATALOG['datasetSettings'])} settings kinds.")
 
 
@@ -130,9 +130,9 @@ def main():
     bindings = CATALOG["bindings"]
     actions = CATALOG["actions"]
     expected = collections.Counter((b["template"], b["method"]) for b in bindings)
-    assert len(expected) == len(bindings) == 513
+    assert len(expected) == len(bindings) == 514
     assert len({b["bindingId"] for b in bindings}) == len(bindings)
-    assert len(actions) == 541
+    assert len(actions) == 542
     assert {b["actionId"] for b in bindings} <= actions.keys()
     assert {a["resolve"] for a in actions.values() if "resolve" in a} <= CATALOG["resolvers"].keys() | {"datasetSettings"}
     compat = [b["template"] for b in bindings if b["family"] == "fuseki-compat"]
@@ -140,7 +140,7 @@ def main():
     assert len({t for t in compat if t.startswith("/$/")}) == 19
     assert len({t for t in compat if t.startswith("/{ds}")}) == 11
     assert collections.Counter(b["tier"] for b in bindings) == {
-        "stable-compat": 62, "stable-core": 60, "experimental": 391
+        "stable-compat": 62, "stable-core": 61, "experimental": 391
     }
     if args.contract:
         frozen = json.loads(args.contract.read_text())

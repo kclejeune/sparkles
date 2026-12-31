@@ -1,0 +1,52 @@
+<script lang="ts">
+  import type { ServerInstances } from '$lib/api';
+  import { environmentLabel as label } from '$lib/instances.svelte';
+  import Modal from './Modal.svelte';
+
+  let { instances }: { instances: ServerInstances | null } = $props();
+  let open = $state(false);
+</script>
+
+{#if instances?.peers?.length}
+  <button class="btn sm instance-switcher" aria-haspopup="dialog" onclick={() => (open = true)}>
+    <span class="name">{instances.current.name}</span>
+    {#if instances.current.environment}<strong>{label(instances.current.environment)}</strong>{/if}
+    <span aria-hidden="true">▾</span>
+  </button>
+  <Modal bind:open title="Switch instance">
+    <nav aria-label="Published instances">
+      {#each instances.peers as peer (peer.id)}
+        <a href={peer.uiBase} rel="noreferrer" referrerpolicy="no-referrer" data-sveltekit-reload>
+          <span>{peer.name} <strong>{label(peer.environment)}</strong></span>
+          <small>{peer.uiBase}</small>
+        </a>
+      {/each}
+    </nav>
+  </Modal>
+{/if}
+
+<style>
+  .name {
+    max-width: 12ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  a {
+    display: grid;
+    gap: var(--sp-1);
+    padding: var(--sp-3);
+    border-radius: var(--r);
+    overflow-wrap: anywhere;
+  }
+  a:hover,
+  a:focus-visible {
+    background: var(--surface-2);
+  }
+  small {
+    color: var(--text-2);
+  }
+  strong {
+    font-size: var(--fs-sm);
+    text-transform: capitalize;
+  }
+</style>

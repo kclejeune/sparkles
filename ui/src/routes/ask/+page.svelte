@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { confirmWrite } from '$lib/instances.svelte';
   // The Ask page (C18 §6.2): the app's thread at full width, with the history's threads
   // beside it. The drawer shows the same thread, so a thread moved here from the drawer
   // keeps its turns. From 761 to 1199 px and on a phone the list folds into a Threads menu.
@@ -47,7 +48,7 @@
     if (!id || askThread.deleting) return;
     if (
       askThread.remaining?.id !== id &&
-      !window.confirm(
+      !confirmWrite(
         `Delete the saved questions and answers in “${title}” from ${askThread.ds}? This cannot be undone.`,
       )
     )

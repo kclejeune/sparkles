@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { deploymentPath } from '$lib/deployment';
   // One immutable version of a resource: its files with their digests and stored bytes, its
   // licence obligations, and the graphs that hold it.
   import { sourceLeases } from '$lib/source-leases.svelte';
@@ -253,7 +254,9 @@
       <h2 id="licence-title">Licence</h2>
       {#if license.data}<span class="badge">{license.data.class}</span>{/if}
       <span class="spacer"></span>
-      <a class="btn sm" href={noticePath(id, v)} target="_blank" rel="noreferrer">NOTICE</a>
+      <a class="btn sm" href={deploymentPath(noticePath(id, v))} target="_blank" rel="noreferrer"
+        >NOTICE</a
+      >
     </div>
     <div class="panel-body stack">
       <ReadNotice

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { deploymentPath } from '$lib/deployment';
   import StructuredAxiom from '$lib/browse/StructuredAxiom.svelte';
   import ShapeForm from '$components/ShapeForm.svelte';
   import { ontologySummary } from '$lib/ontology';
@@ -2036,7 +2037,7 @@
                 />
                 <DownloadButtons
                   noun="this {kind}"
-                  href={(f) => branchPath(downloadHref(target, sel, term!.iri, f))}
+                  href={(f) => deploymentPath(branchPath(downloadHref(target, sel, term!.iri, f)))}
                 />
               {/snippet}
             </TermInfobox>

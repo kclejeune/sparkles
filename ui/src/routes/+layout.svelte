@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { uiRoot } from '$lib/deployment';
   import '@fontsource-variable/instrument-sans';
   import '@fontsource-variable/jetbrains-mono';
   import '../app.css';
@@ -25,7 +26,17 @@
   provideDatasetCreateRecovery();
 
   // sign-in and CLI approval pages render without the shell
-  const bare = $derived(/^\/ui\/(login|cli)(\/|$)/.test(page.url.pathname));
+  const bare = $derived(/^\/(login|cli)(\/|$)/.test(page.url.pathname.slice(uiRoot.length)));
+
+  $effect(() => {
+    if (bare || !auth.loaded) return;
+    const controller = new AbortController();
+    const peers = poll(() => app.refreshInstances(controller.signal), { interval: 60_000 });
+    return () => {
+      controller.abort();
+      peers.stop();
+    };
+  });
 
   // the open review items of the current dataset, on the Memory link
   $effect(() => {

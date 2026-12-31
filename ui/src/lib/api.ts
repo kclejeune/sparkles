@@ -1,5 +1,5 @@
 // Typed client for the Sparkles HTTP API (see docs/API.md — the source of truth).
-// All paths are absolute from the server root; the UI itself lives under /ui/.
+import { deploymentPath } from './deployment';
 
 import { boundedDownload, readPreview, RESULT_BYTES, type Preview } from './query-stream';
 import type { PollRetry } from './poll';
@@ -13,6 +13,25 @@ import type { GateVerdict } from './merge-gate';
 import { cloneBody, type CloneMethod, type CloneOptions } from './clone';
 import { confirmedUpload, mappingPart, patchType, tableParams } from './upload';
 import type { UploadDestination, UploadRevision } from './upload';
+
+export interface WebInstance {
+  id: string;
+  name: string;
+  environment: 'local' | 'staging' | 'prod' | null;
+  uiBase: string;
+}
+
+export interface ServerInstances {
+  current: WebInstance;
+  peers: WebInstance[];
+}
+
+export const serverInstances = (signal: AbortSignal) =>
+  json<ServerInstances>('/api/v1/server/instances', {
+    signal,
+    cache: 'no-store',
+    onUnauthorized: () => {},
+  });
 
 export type DatasetType = 'persistent' | 'mem';
 
@@ -815,7 +834,7 @@ export async function request(
   beforeSend?.();
   let res: Response;
   try {
-    res = await fetch(branchPath(path, withToken.method), withToken);
+    res = await fetch(deploymentPath(branchPath(path, withToken.method)), withToken);
   } catch (e) {
     if (e instanceof DOMException && e.name === 'AbortError') throw e;
     throw new ApiError(0, 'Cannot reach the Sparkles server', {
@@ -919,7 +938,7 @@ export function cachedServerInfo(maxAgeMs = 60_000): Promise<ServerInfo> {
 export async function ready(signal?: AbortSignal): Promise<ReadyInfo> {
   let res: Response;
   try {
-    res = await fetch('/api/v1/server/ready', { signal, cache: 'no-store' });
+    res = await fetch(deploymentPath('/api/v1/server/ready'), { signal, cache: 'no-store' });
   } catch (e) {
     if (e instanceof DOMException && e.name === 'AbortError') throw e;
     throw new ApiError(0, 'Cannot reach the Sparkles server', {
@@ -2248,7 +2267,7 @@ async function reviewedWrite(
   });
   if (csrf) headers.set(CSRF_HEADER, csrf);
   if (requestId) headers.set('X-Request-Id', requestId);
-  const res = await fetch(url, { ...init, headers, redirect: 'error' });
+  const res = await fetch(deploymentPath(url), { ...init, headers, redirect: 'error' });
   // The caller handles a 401 only while it still owns this request.
   if (!res.ok) throw await toError(res);
   const body = await res.json().catch(() => null);
@@ -2329,7 +2348,7 @@ export async function upload(
     });
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', url);
+    xhr.open('POST', deploymentPath(url));
     xhr.setRequestHeader('Accept', 'application/json');
     if (csrf) xhr.setRequestHeader(CSRF_HEADER, csrf);
     if (opts.requestId) xhr.setRequestHeader('X-Request-Id', opts.requestId);

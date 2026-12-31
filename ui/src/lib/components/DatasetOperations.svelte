@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { confirmWrite } from '$lib/instances.svelte';
   import { onDestroy, untrack } from 'svelte';
   import { json, errorMessage } from '$lib/api';
   import { retryKey } from '$lib/dataset-operations';
@@ -90,7 +91,7 @@
     }
   }
   async function act(label: string, path: string, body?: object, method = 'POST') {
-    if (!confirm(label + '?')) return;
+    if (!confirmWrite(label + '?')) return;
     const owner = ctl;
     busy = true;
     error = '';

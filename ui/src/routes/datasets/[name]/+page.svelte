@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { deploymentPath } from '$lib/deployment';
   import LoadFiles from '$components/LoadFiles.svelte';
   import TableSample from '$components/TableSample.svelte';
   import { headUrl } from '$lib/skos';
@@ -1577,7 +1578,7 @@ ex:PersonShape a sh:NodeShape ;
                           {#if !revision}<td class="tw:whitespace-nowrap"
                               ><a
                                 download
-                                href={headUrl(target, g.name)}
+                                href={deploymentPath(headUrl(target, g.name))}
                                 aria-label={'Download ' + (g.name ?? 'default graph')}
                                 >Download graph</a
                               ></td

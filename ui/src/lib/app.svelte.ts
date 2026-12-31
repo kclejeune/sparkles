@@ -1,4 +1,5 @@
 // Global UI state (Svelte 5 runes in a module).
+import { instances } from './instances.svelte';
 import * as api from './api';
 import { auth } from './auth.svelte';
 import { branchParam } from './branches';
@@ -34,6 +35,16 @@ type PendingQuery = {
 };
 
 class AppState {
+  get instances() {
+    return instances.list;
+  }
+
+  async refreshInstances(signal: AbortSignal) {
+    // Older deployments and restricted callers still have the full local UI.
+    const info = await api.serverInstances(signal).catch(() => null);
+    if (!signal.aborted) instances.list = info;
+  }
+
   #datasets = $state<api.DatasetInfo[]>([]);
   /** The dataset behind each listed name, with a number that no later one gets. */
   #stays = new Map<string, { id?: string; stay: number }>();

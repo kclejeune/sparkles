@@ -325,6 +325,7 @@ pub(super) fn matrix() -> Vec<Row> {
         on("/$/server", "GET POST", Open),
         on("/$/status", "GET", Open),
         on("/api/v1/server", "GET", Open),
+        on("/api/v1/server/instances", "GET", Open),
         on("/$/metrics", "GET", Above),
         on("/api/v1/server/metrics", "GET", Above),
         on("/api/v1/server/memory", "GET", Above),

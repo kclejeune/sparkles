@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { deploymentPath, uiRoot } from '$lib/deployment';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { onMount } from 'svelte';
@@ -20,7 +21,7 @@
   let formError = $state<string | null>(null);
 
   const ssoHref = $derived(
-    `${auth.config?.oidc?.loginUrl ?? '/api/v1/auth/oidc/login'}?return_to=${encodeURIComponent(returnTo)}`,
+    `${deploymentPath(auth.config?.oidc?.loginUrl ?? '/api/v1/auth/oidc/login')}?return_to=${encodeURIComponent('/ui' + returnTo.slice(uiRoot.length))}`,
   );
 
   async function done() {

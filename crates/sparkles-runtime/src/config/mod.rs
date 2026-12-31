@@ -174,6 +174,7 @@ impl Serialize for Provenance {
 
 #[derive(Clone, Default)]
 pub struct Inline {
+    pub published: instances::Published,
     pub settings: Option<Value>,
     pub models: Option<Value>,
     pub rate_limits: Option<Value>,
