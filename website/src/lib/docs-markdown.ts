@@ -338,13 +338,12 @@ function visibleMathText(node: HastNode): string {
 
 function parseMathLengthEm(raw: unknown): number {
   if (typeof raw !== "string") return 0;
-  const match = /^\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*([a-z%]+)?\s*$/i.exec(raw);
+  const match = /^\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))([a-z]+)\s*$/i.exec(raw);
   if (!match) return 0;
-  const value = Number(match[1]);
-  if (!Number.isFinite(value) || value <= 0) return 0;
-  const unit = (match[2] ?? "").toLowerCase();
-  const scale = MATH_SPACE_UNITS_TO_EM[unit];
-  return scale ? value * scale : 0;
+  const unit = match[2].toLowerCase();
+  if (!Object.hasOwn(MATH_SPACE_UNITS_TO_EM, unit)) return 0;
+  const em = Number(match[1]) * MATH_SPACE_UNITS_TO_EM[unit];
+  return Number.isFinite(em) && em > 0 ? em : 0;
 }
 
 function mathSpaceEm(node: HastNode): number {

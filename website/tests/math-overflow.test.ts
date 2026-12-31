@@ -104,7 +104,7 @@ describe("mathScroll HAST plugin", () => {
       );
     }
 
-    for (const width of ["-30em", "2ex", "4ch", "12px", "invalid"]) {
+    for (const width of ["-30em", "2ex", "4ch", "12px", "invalid", "30.em", "30 em", "1constructor"]) {
       const result = await Promise.resolve<unknown>(
         markdownToHtml("Raw `placeholder`.\n", {
           hastPlugins: [injectMspace(width), mathScroll()],
