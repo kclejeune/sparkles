@@ -1,0 +1,155 @@
+{
+  "suite": "owl2bench",
+  "scale": 5,
+  "profile": "owl-rl",
+  "recorded": "2026-12-31T22:48:24Z",
+  "host": {
+    "name": "Intel Core i5-13500 reference host",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+    "cpus": 20,
+    "ram_mib": 15614,
+    "kernel": "7.3.3",
+    "filesystem": "ext4",
+    "exclusive_benchmark_locks": true,
+    "idle_percent_before_load_and_each_run_1s_samples": [
+      [
+        100,
+        100
+      ],
+      [
+        100,
+        100
+      ],
+      [
+        99,
+        100
+      ],
+      [
+        99,
+        99
+      ],
+      [
+        100,
+        100
+      ],
+      [
+        100,
+        100
+      ],
+      [
+        100,
+        100
+      ]
+    ]
+  },
+  "sparkles": {
+    "version": "sparkles 0.1.0",
+    "sha256": "588268e9aeacd7a76069a0d77c4cf67ccc698e45f6d58ca05bdc718c15d549fe",
+    "commit": "ee173710bbbbc4c14e7d57abe5747ac32c837cd0",
+    "build": "MBX_LEARNED_INCREMENTAL=false mbx build --release --locked -p sparkles-server --bin sparkles -j 8",
+    "rustc": "1.99.1 (58cf8f9c3 2026-10-13)",
+    "mbx": "1.29.1"
+  },
+  "config": {
+    "runs": 3,
+    "threads": [
+      1,
+      20
+    ],
+    "incremental": false,
+    "mem_max": "13G",
+    "memory_scope": true,
+    "swap_max": 0,
+    "run_timeout": 3600,
+    "kill_after": 30,
+    "max_inferred": 0,
+    "timer": "time (GNU Time) 1.10",
+    "harness": "scripts/rl-reference/bench.sh (capped and run functions, Sparkles full materialization only)",
+    "harness_sha256": "854eff8d5f553c70afbf0be8f826e77ee08512495cb8909a3f246fccf12096f7",
+    "setup": "Fresh copy of the loaded store and sync before each run.",
+    "command": "sparkles graph reason run --store run.db --profile owl-rl --full --threads {threads} --max-inferred 0"
+  },
+  "data": {
+    "generator": "OWL2Bench b23e3b0f",
+    "parameters": "universities=5 profile=RL seed=1",
+    "input_nt_sha256": "9fc3dbc210845bd6db27f9db6c577c59515e1d5888c855fe54d166352643683d",
+    "default_graph_nt_sha256": "03be67c09fce4f3ad285250c28eb0ad33ba0bb18d4302fa80258f6b501f471d4"
+  },
+  "base_triples": 349607,
+  "derived_triples": 52966139,
+  "correctness": {
+    "check": "Derived triple count against the archived aligned Nemo closure in every run.",
+    "count_verified": true,
+    "triple_comparison_performed": false,
+    "reference": {
+      "version": "nemo-cli 0.10.1",
+      "derived_triples": 52966139,
+      "peak_rss_kib": 3003660,
+      "record": "owl2bench-5-owl-rl.json",
+      "sha256": "890c399ad470687d5cd2cf26ccfefffd9a1a3d7626f40bee6b7cae7a0d6a840b",
+      "host": "Separate Intel Core i5-13500 benchmark worker"
+    }
+  },
+  "runs": [
+    {
+      "run": "sparkles-full",
+      "round": 1,
+      "threads": 1,
+      "status": "ok",
+      "seconds": 30.09,
+      "max_rss_kib": 572400,
+      "derived_triples": 52966139,
+      "agrees": true
+    },
+    {
+      "run": "sparkles-full",
+      "round": 1,
+      "threads": 20,
+      "status": "ok",
+      "seconds": 30.49,
+      "max_rss_kib": 651540,
+      "derived_triples": 52966139,
+      "agrees": true
+    },
+    {
+      "run": "sparkles-full",
+      "round": 2,
+      "threads": 1,
+      "status": "ok",
+      "seconds": 29.89,
+      "max_rss_kib": 588456,
+      "derived_triples": 52966139,
+      "agrees": true
+    },
+    {
+      "run": "sparkles-full",
+      "round": 2,
+      "threads": 20,
+      "status": "ok",
+      "seconds": 30.33,
+      "max_rss_kib": 660500,
+      "derived_triples": 52966139,
+      "agrees": true
+    },
+    {
+      "run": "sparkles-full",
+      "round": 3,
+      "threads": 1,
+      "status": "ok",
+      "seconds": 29.88,
+      "max_rss_kib": 597664,
+      "derived_triples": 52966139,
+      "agrees": true
+    },
+    {
+      "run": "sparkles-full",
+      "round": 3,
+      "threads": 20,
+      "status": "ok",
+      "seconds": 30.27,
+      "max_rss_kib": 687484,
+      "derived_triples": 52966139,
+      "agrees": true
+    }
+  ]
+}

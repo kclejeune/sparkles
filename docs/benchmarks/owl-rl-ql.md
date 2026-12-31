@@ -6,22 +6,26 @@ description: Published OWL 2 RL materialization results against Nemo and OWL 2 Q
 
 OWL 2 RL and RDFS forward-chaining benchmarks run on LUBM and OWL2Bench, while OWL 2 QL query-rewriting benchmarks run on LUBM, NPD, and OWL2Bench. Reference runs use a quiet Intel Core i5-13500 host (20 logical CPUs, 15.6 GiB RAM).
 
-Sparkles finishes LUBM(100) RL closure in 21.08 s at 20 threads versus 305.34 s total for single-threaded Nemo 0.10.1 (using 3,085 vs 4,235 MiB RAM). It keeps LUBM(10) and OWL2Bench(1) 20-thread peak RSS at 529 MiB and 327 MiB, and beats Ontop 5.5.0 on verified LUBM (14/14, 33.44x geomean) and NPD (26/31 exact bags, 69.91x geomean) QL queries. Nemo uses less peak RAM on smaller RL inputs and on OWL2Bench(5) on a second dedicated Intel Core i5-13500 host (2,933 vs 9,808 MiB), and OWL2Bench `q20` is excluded from QL rankings for extra reflexive rows.
+Sparkles derives 52,966,139 triples on OWL2Bench(5) with peak RSS of 583 MiB at one thread and 671 MiB at 20 threads. The archived Nemo 0.10.1 run peaked at 2,933 MiB on a separate Intel Core i5-13500 host. On LUBM(100), 20-thread Sparkles finishes in 21.08 s against 305.34 s for single-threaded Nemo.
+
+Sparkles answers verified QL queries faster than Ontop 5.5.0 on LUBM (14/14, 33.44× geomean) and NPD (26/31 exact bags, 69.91× geomean). The rankings exclude OWL2Bench `q20` because Sparkles returns extra reflexive rows.
 
 [Comparison methods](reference/README.md) · [Full reasoning report](reasoning/RESULTS.md) · [Methodology](reasoning/README.md)
 
 ## OWL 2 RL materialization against Nemo 0.10.1
 
-Three-round medians compare `sparkles infer --full` from a loaded store against single-threaded Nemo 0.10.1 using aligned OWL 2 RL rules. Nemo's total time includes importing N-Triples and exporting derived facts, while `Nemo reasoning` isolates rule evaluation. Every workload produced 100% triple-for-triple identical closures with zero unexplained differences.
+The table reports median wall time and the highest peak RSS over three rounds. Sparkles materializes the full closure from a loaded store. Single-threaded Nemo 0.10.1 uses aligned OWL 2 RL rules. Nemo's total time includes importing N-Triples and exporting derived facts, while `Nemo reasoning` isolates rule evaluation. The paired runs matched triple for triple. The separate OWL2Bench(5) confirmation checks the derived count against the archived Nemo closure.
 
 | Workload | Host | Derived triples | Sparkles 20T (s) | Sparkles 1T (s) | Nemo total (s) | Nemo reasoning (s) | Speedup vs Nemo | Peak RSS, Nemo / Sparkles 20T | Incr. 1% ins / del (s) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | LUBM(10) | Reference i5-13500 | 1,038,100 | **1.84** | 2.50 | 27.28 | 18.66 | 14.8× | **437** / 529 MiB | 0.34 / 0.47 |
 | OWL2Bench(1) | Reference i5-13500 | 1,400,688 | **0.92** | 0.96 | 19.59 | 17.39 | **21.3×** | **132** / 327 MiB | 0.76 / 1.89 |
 | LUBM(100) | Reference i5-13500 | 10,907,379 | **21.08** | 33.13 | 305.34 | 204.41 | 14.5× | 4,235 / **3,085** MiB | — |
-| OWL2Bench(5) | Dedicated i5-13500 (13 GiB cap) | 52,966,139 | **55.0** | 72.0 | 752.8 | 680.0 | 13.7× | **2,933** / 9,808 MiB | — |
+| OWL2Bench(5) | Reference i5-13500 | 52,966,139 | 30.33 | 29.89 | — | — | — | 2,933 (archived) / **671** MiB | — |
 
-Base triple counts are 1,272,868 for LUBM(10), 54,815 for OWL2Bench(1), and 13,405,674 for LUBM(100). At 1 thread, LUBM(10) peaks at 338 MiB (below Nemo's 437 MiB) and OWL2Bench(1) peaks at 228 MiB. On LUBM(100), Sparkles finishes 14.5× faster than Nemo total wall time and 9.7× faster than Nemo's reasoning phase alone, while using 27% less peak RAM at 3,085 MiB versus 4,235 MiB (3,045 MiB at 1 thread). On smaller 20-thread inputs and OWL2Bench(5), Nemo uses less peak memory.
+The [OWL2Bench(5) run record](reasoning/runs/sha256-6ac4e5ea672b318c44b159c64742e6515f910d28bc9d7d424a4c609817c5e27b/owl2bench-5.rl-reference.json) covers three rounds at each thread count under a 13 GiB cap. The table omits Nemo times and speedup for this input because the archived run used a different host.
+
+Base triple counts are 1,272,868 for LUBM(10), 54,815 for OWL2Bench(1), 13,405,674 for LUBM(100), and 349,607 for OWL2Bench(5). At 1 thread, LUBM(10) peaks at 338 MiB (below Nemo's 437 MiB) and OWL2Bench(1) peaks at 228 MiB. On LUBM(100), Sparkles finishes 14.5× faster than Nemo total wall time and 9.7× faster than Nemo's reasoning phase alone, while using 27% less peak RAM at 3,085 MiB versus 4,235 MiB (3,045 MiB at 1 thread). Nemo uses less peak memory than 20-thread Sparkles on LUBM(10) and OWL2Bench(1).
 
 The immutable run records are [lubm-10.rl-reference.json](reasoning/runs/2026-12-28-forge-27b2cd3/lubm-10.rl-reference.json), [owl2bench-1.rl-reference.json](reasoning/runs/2026-12-28-forge-27b2cd3/owl2bench-1.rl-reference.json), and [lubm-100.rl-reference.json](reasoning/runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-100.rl-reference.json).
 

@@ -85,7 +85,7 @@ threads, `--max-inferred 0`, [study](../../specs/F16-materialization-at-scale.md
 ### OWL2Bench
 
 The scale test on build `29f54c39` completed through five universities.
-The [Nemo comparison](#against-nemo) checks the derived graphs at one and five.
+The [Nemo comparison](#against-nemo) checks the derived graph at one university and the derived count at five.
 Closure operators evaluate transitive and equivalence rules
 ([design](../../specs/F23-reasoner-core/SPEC.md#closure-operators)). Ranges cover three
 interleaved Forge rounds (20 threads, 14 GiB cap, no swap, including writing the inferred
@@ -247,30 +247,39 @@ exceeds the incremental bound and falls back to full materialization.
 
 ### Against Nemo
 
-Quiet `forge` medians over three rounds compare `sparkles infer --full`
-from a loaded store against single-threaded Nemo 0.10.1 using aligned OWL 2 RL rules
-(LUBM(10) and OWL2Bench(1) Sparkles cells refreshed on `27b2cd3`; LUBM(100) and peer
-baselines retained from `c02d0ffd8`). Nemo's total time includes reading encoded N-Triples
-and writing output, while `Nemo reasoning` isolates rule evaluation. Every workload matched
-the [aligned Nemo program](README.md#the-owl-2-rl-reference) triple for triple with zero
-unexplained differences.
+The table reports median wall time and the highest peak RSS over three rounds.
+Sparkles starts from a loaded store and writes the derived graph. Single-threaded
+Nemo 0.10.1 imports encoded N-Triples, evaluates the rules and exports the results.
+The reasoning column isolates rule evaluation. The paired runs matched the
+[aligned Nemo program](README.md#the-owl-2-rl-reference) triple for triple.
+
+The reference host ran Sparkles `27b2cd3` on LUBM(10) and OWL2Bench(1) and
+`c02d0ffd8` on LUBM(100). The Nemo baselines for these three workloads come
+from the paired runs with `c02d0ffd8`.
 
 | Input | Host | Profile | Derived triples | Nemo | Nemo reasoning | Sparkles, 1 thread | Sparkles, 20 threads | Peak RSS, Nemo and Sparkles at 20 threads | Incremental 1% ins / del |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| LUBM(10) | `forge` | `owl-rl` | 1,038,100 | 27.28 s | 18.66 s | 2.50 s | **1.84 s** | **437** and 529 MiB | 0.34 / 0.47 s |
-| OWL2Bench(1) | `forge` | `owl-rl` | 1,400,688 | 19.59 s | 17.39 s | 0.96 s | **0.92 s** | **132** and 327 MiB | 0.76 / 1.89 s |
-| LUBM(100) | `forge` | `owl-rl` | 10,907,379 | 305.34 s | 204.41 s | 33.13 s | **21.08 s** | 4,235 and **3,085** MiB | — |
-| OWL2Bench(5) | Atlas (15,620 MiB RAM, 13 GiB cap) | `owl-rl` | 52,966,139 | 752.8 s | 680.0 s | 72.0 s | **55.0 s** | **2,933** and 9,808 MiB | — |
-| LUBM(10) | `atlas` | `rdfs` | 526,316 | 8.33 s | 3.60 s | 2.55 s | **2.31 s** | **229** and 812 MiB | — |
-| LUBM(100) | `atlas` | `rdfs` | 5,527,675 | 93.0 s | 38.8 s | 19.5 s | **15.0 s** | **2,234** and 2,861 MiB | — |
-| OWL2Bench(1) | `atlas` | `rdfs` | 23,335 | 0.48 s | 0.19 s | **0.11 s** | 0.12 s | **22** and 221 MiB | — |
-| OWL2Bench(5) | `atlas` | `rdfs` | 148,189 | 2.83 s | 1.12 s | 0.54 s | **0.47 s** | **75** and 560 MiB | — |
+| LUBM(10) | Reference i5-13500 | `owl-rl` | 1,038,100 | 27.28 s | 18.66 s | 2.50 s | **1.84 s** | **437** and 529 MiB | 0.34 / 0.47 s |
+| OWL2Bench(1) | Reference i5-13500 | `owl-rl` | 1,400,688 | 19.59 s | 17.39 s | 0.96 s | **0.92 s** | **132** and 327 MiB | 0.76 / 1.89 s |
+| LUBM(100) | Reference i5-13500 | `owl-rl` | 10,907,379 | 305.34 s | 204.41 s | 33.13 s | **21.08 s** | 4,235 and **3,085** MiB | — |
+| OWL2Bench(5) | Reference i5-13500 | `owl-rl` | 52,966,139 | — | — | 29.89 s | 30.33 s | 2,933 (archived) and **671** MiB | — |
+| LUBM(10) | Second i5-13500 | `rdfs` | 526,316 | 8.33 s | 3.60 s | 2.55 s | **2.31 s** | **229** and 812 MiB | — |
+| LUBM(100) | Second i5-13500 | `rdfs` | 5,527,675 | 93.0 s | 38.8 s | 19.5 s | **15.0 s** | **2,234** and 2,861 MiB | — |
+| OWL2Bench(1) | Second i5-13500 | `rdfs` | 23,335 | 0.48 s | 0.19 s | **0.11 s** | 0.12 s | **22** and 221 MiB | — |
+| OWL2Bench(5) | Second i5-13500 | `rdfs` | 148,189 | 2.83 s | 1.12 s | 0.54 s | **0.47 s** | **75** and 560 MiB | — |
 
-On `forge`, Sparkles finishes LUBM(100) `owl-rl` 14.5× faster than Nemo total wall time and
+On OWL2Bench(5), [Sparkles `ee173710`](runs/sha256-6ac4e5ea672b318c44b159c64742e6515f910d28bc9d7d424a4c609817c5e27b/owl2bench-5.rl-reference.json) derived
+52,966,139 triples in each of six runs from 349,607 base triples. Peak RSS was
+583 MiB at one thread and 671 MiB at 20 threads under a 13 GiB cap with swap disabled.
+The archived Nemo 0.10.1 run (`owl2bench-5-owl-rl.json`) peaked at 2,933 MiB
+on a separate Intel Core i5-13500 host. The confirmation checked the archived
+count only. The table omits Nemo timings for this input because the hosts differ.
+
+On the reference host, Sparkles finishes LUBM(100) `owl-rl` 14.5× faster than Nemo total wall time and
 9.7× faster than Nemo's reasoning step alone, while using 27% less peak RAM at 3,085 MiB
 versus 4,235 MiB (3,045 MiB at 1 thread). At 1 thread on `27b2cd3`, LUBM(10) peaks at
-338 MiB (below Nemo's 437 MiB) and OWL2Bench(1) peaks at 228 MiB. On smaller 20-thread
-inputs and Atlas RDFS or OWL2Bench(5) runs, Nemo uses less peak RSS.
+338 MiB (below Nemo's 437 MiB) and OWL2Bench(1) peaks at 228 MiB. Nemo uses less peak
+memory on these two inputs at 20 Sparkles threads and on all four RDFS inputs.
 
 The immutable `forge` records are [lubm-10.rl-reference.json](runs/2026-12-28-forge-27b2cd3/lubm-10.rl-reference.json),
 [owl2bench-1.rl-reference.json](runs/2026-12-28-forge-27b2cd3/owl2bench-1.rl-reference.json) and
@@ -430,6 +439,7 @@ reads every fact.
 
 | Run | Host | Commit / Build | Record |
 |---|---|---|---|
+| OWL2Bench(5) full OWL 2 RL materialization | Reference Intel Core i5-13500, 13 GiB cap, no swap | Sparkles `ee173710bbbbc4c14e7d57abe5747ac32c837cd0` | [Six timed runs](runs/sha256-6ac4e5ea672b318c44b159c64742e6515f910d28bc9d7d424a4c609817c5e27b/owl2bench-5.rl-reference.json) |
 | LUBM(100), RL (`lubm-10`, `owl2bench-1`) and QL (`lubm`, `npd`, `owl2bench-1`, `owl2bench-5`) Sparkles refresh | `forge` (Intel Core i5-13500, Linux `7.3.3`, quiet single-job) | Sparkles `27b2cd3aaa2c44c412de06d94f51e8ede3aa3305` (SHA-256 `891de77f9dbc8f44775d99195c8eb906120bbc143e510f9072b9091202eb8298`), Ontop 5.5.0 | [lubm-100-record.json](runs/2026-12-28-forge-27b2cd3/lubm-100-record.json), [lubm-10.rl-reference.json](runs/2026-12-28-forge-27b2cd3/lubm-10.rl-reference.json), [owl2bench-1.rl-reference.json](runs/2026-12-28-forge-27b2cd3/owl2bench-1.rl-reference.json), [lubm.ql-record.json](runs/2026-12-28-forge-27b2cd3/lubm.ql-record.json), [npd.ql-record.json](runs/2026-12-28-forge-27b2cd3/npd.ql-record.json), [owl2bench-1.ql-record.json](runs/2026-12-28-forge-27b2cd3/owl2bench-1.ql-record.json), [owl2bench-5.ql-record.json](runs/2026-12-28-forge-27b2cd3/owl2bench-5.ql-record.json) |
 | OWL 2 RL against Nemo 0.10.1 (quiet `forge` baseline) | `forge` (Intel Core i5-13500, 20 CPUs, 15.6 GiB RAM) | Sparkles `c02d0ffd8fcfe3a9fdb00f532ad1609dec09f12b`, Nemo 0.10.1 | [lubm-10.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-10.rl-reference.json), [owl2bench-1.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-1.rl-reference.json), [lubm-100.rl-reference.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm-100.rl-reference.json) |
 | OWL 2 QL against Ontop 5.5.0 (quiet `forge`) | `forge` (Intel Core i5-13500, 4 Rayon threads, 12 GiB cap) | Sparkles `c131e42c3b8716e710c15d5b43ccfd9067136005`, Ontop 5.5.0 (H2 2.3.232) | [lubm.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/lubm.record.json), [npd.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/npd.record.json), [owl2bench-1.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-1.record.json), [owl2bench-5.record.json](runs/2026-12-15-rl-ql-forge-c02d0ffd8/owl2bench-5.record.json) |
