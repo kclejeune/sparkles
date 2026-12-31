@@ -519,9 +519,13 @@ struct Lease {
     remaining: Vec<PathBuf>,
     lock_id: Identity,
 }
+
+#[cfg(test)]
+type BeforeResumeHook = fn(&Path) -> Result<()>;
+
 #[cfg(test)]
 thread_local! {
-    static BEFORE_RESUME: std::cell::Cell<Option<fn(&Path) -> Result<()>>> = const { std::cell::Cell::new(None) };
+    static BEFORE_RESUME: std::cell::Cell<Option<BeforeResumeHook>> = const { std::cell::Cell::new(None) };
     static FAIL_RELOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 impl Lease {
@@ -1139,6 +1143,51 @@ mod tests {
 
     #[test]
     fn live_inventory_rejects_replaced_catalog_lock_root_and_registry() -> Result<()> {
+        let dir = fixture()?;
+        let path = dir.path();
+        let mut catalog = Catalog::open(path, Default::default())?;
+        let (root, lock) = catalog.inner.opened.unwrap();
+        let other = tempfile::tempdir()?;
+        let donor = Catalog::open(other.path(), Default::default())?;
+        donor.create("third", &Default::default())?;
+        let (other_root, other_lock) = donor.inner.opened.unwrap();
+        drop(donor);
+
+        // Vary one recorded identity at a time without moving any open files.
+        for ids in [(root, other_lock), (other_root, lock)] {
+            std::sync::Arc::get_mut(&mut catalog.inner).unwrap().opened = Some(ids);
+            assert!(!eligible(path, &catalog));
+            assert_eq!(
+                inspect_live(path, &catalog).unwrap_err().to_string(),
+                "opened catalog changed"
+            );
+        }
+        std::sync::Arc::get_mut(&mut catalog.inner).unwrap().opened = Some((root, lock));
+        assert!(eligible(path, &catalog));
+        inspect_live(path, &catalog)?;
+
+        // Install a valid registry with a closed store unknown to the live catalog.
+        let mut registry = crate::catalog::read_registry(path)?;
+        registry
+            .datasets
+            .extend(crate::catalog::read_registry(other.path())?.datasets);
+        fs::rename(
+            other.path().join(DB).join("third"),
+            path.join(DB).join("third"),
+        )?;
+        crate::catalog::write_registry(path, &registry)?;
+        inspect(path)?;
+        assert!(!eligible(path, &catalog));
+        assert_eq!(
+            inspect_live(path, &catalog).unwrap_err().to_string(),
+            "registry differs from the open catalog"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_inventory_rejects_renaming_open_catalog_files() -> Result<()> {
         let dir = fixture()?;
         let path = dir.path();
         let catalog = Catalog::open(path, Default::default())?;

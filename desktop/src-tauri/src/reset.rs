@@ -254,11 +254,13 @@ struct Commit {
     id: String,
 }
 
+type WindowSelections = Vec<(String, u64)>;
+
 #[derive(PartialEq)]
 struct Snapshot {
     path: PathBuf,
     layout: Layout,
-    windows: Vec<(String, u64)>,
+    windows: WindowSelections,
     inventory: Inventory,
     settings: Option<config::Config>,
 }
@@ -270,7 +272,7 @@ pub struct Plan {
     snapshot: Snapshot,
 }
 
-fn active(work: &Workspaces, label: &str) -> Result<(Launch, PathBuf, Vec<(String, u64)>)> {
+fn active(work: &Workspaces, label: &str) -> Result<(Launch, PathBuf, WindowSelections)> {
     ensure!(!work.frozen, "busy");
     let req = work
         .views
