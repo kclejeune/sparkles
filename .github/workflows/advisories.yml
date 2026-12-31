@@ -45,7 +45,7 @@ permissions:
 
 jobs:
   release-tag:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions: {contents: read, actions: read}
     uses: ./.github/workflows/release-tag.yml
 
   # Debian can publish a fix for one architecture before the other, so the packages of both

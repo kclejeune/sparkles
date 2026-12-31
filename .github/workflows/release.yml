@@ -61,13 +61,15 @@ jobs:
 
   advisories:
     needs: preflight
+    permissions: {contents: read, actions: read}
     uses: ./.github/workflows/advisories.yml
 
   candidates:
     needs: preflight
     # The reusable workflow declares OIDC for its remote builder jobs.
-    # The local jobs selected here have only contents: read.
+    # Only the release tag lookup needs to read workflow runs.
     permissions:
+      actions: read
       contents: read
       id-token: write
     uses: ./.github/workflows/server-artifacts.yml

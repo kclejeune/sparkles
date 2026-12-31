@@ -51,7 +51,7 @@ env:
 
 jobs:
   release-tag:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions: {contents: read, actions: read}
     uses: ./.github/workflows/release-tag.yml
 
   # A passing API inventory alone cannot authorize skipping a Rust build.
@@ -71,9 +71,9 @@ jobs:
       base: ${{ steps.base.outputs.base }}
     steps:
       - uses: actions/checkout@v5
-      - name: Base of a push to main
+      - name: Trusted API base for main and release tags
         id: base
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push'
         # A missing API base must fail Checks without suppressing Rust and Clippy.
         continue-on-error: true
         timeout-minutes: 2
@@ -83,7 +83,7 @@ jobs:
         run: python3 scripts/ci-main-base.py --repo "$GITHUB_REPOSITORY" --run-number "$GITHUB_RUN_NUMBER" --head "$GITHUB_SHA" --accepted "$ACCEPTED" >> "$GITHUB_OUTPUT"
       - name: Last successful Rust and Clippy build on main
         id: rust-base
-        if: steps.base.outcome == 'success'
+        if: steps.base.outcome == 'success' && github.ref == 'refs/heads/main'
         continue-on-error: true
         timeout-minutes: 1
         env:
@@ -141,8 +141,8 @@ jobs:
         env:
           API_BASE_REF: ${{ github.event.pull_request.base.sha || needs.changes.outputs.base }}
         run: |
-          if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF == refs/heads/main && -z "$API_BASE_REF" ]]; then
-            echo 'No trusted API base for main. See the Changes job.' >&2
+          if [[ $GITHUB_EVENT_NAME == push && -z "$API_BASE_REF" ]]; then
+            echo 'No trusted API base for this push. See the Changes job.' >&2
             exit 1
           fi
           # BEGIN API EVENT BASE FETCH

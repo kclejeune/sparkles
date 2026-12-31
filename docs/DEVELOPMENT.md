@@ -1085,7 +1085,7 @@ The workflow in `.github/workflows/ci.yml` runs on pushes to `main`, tags matchi
 
 | Job | What it runs |
 |---|---|
-| Release tag | On a push to `main`, the workflow skips the remaining jobs if a [release tag](#releases) already points to the commit. |
+| Release tag | On a push to `main`, the workflow checks whether a [server release](#releases) covers the same commit. |
 | Changes | The selector finds affected Rust checks and the trusted base for the API inventory. |
 | Checks | The job checks formatting, scripts, documentation paths, licenses, API compatibility and generated clients. It builds and tests the UI. |
 | Rust | The job runs nextest, doctests, PKCS#11 handshakes and Jena clients. |
@@ -1111,10 +1111,11 @@ diff confined to Markdown under `docs/` or the root README, CONTRIBUTING, AGENTS
 and CLAUDE files can skip both jobs. API documentation in `docs/API.md`, license
 notices and the compatibility changelog always select both jobs.
 
-The API inventory uses its own baseline, the latest completed push that passed
-Changes and the inventory step, even if Rust failed. `CI_MAIN_ACCEPTED_BASE` can
-supply a reviewed inventory baseline for an initial run or a release update. A
-missing inventory baseline fails Checks. CI result still verifies every job decision.
+Pushes to `main` and `v*` tags check the API inventory against the latest earlier
+completed push to `main` that passed Changes and the inventory step, even if
+Rust failed. `CI_MAIN_ACCEPTED_BASE` can supply a reviewed inventory baseline for
+an initial run or a release update. A missing inventory baseline fails Checks.
+CI result still verifies every job decision.
 
 Each Linux Rust job runs `scripts/ci-rust.sh` under its own Boxington target lease.
 In the test job, Cargo resolves features across the workspace. The first nextest
@@ -1444,11 +1445,17 @@ the workflows start. Replace `vX.Y.Z` with the local release tag.
 git push --atomic origin HEAD:refs/heads/main refs/tags/vX.Y.Z
 ```
 
-When a remote `v*` tag points to the pushed commit, the tag runs full CI, server
-candidate builds, binding builds and advisory scans. The corresponding `main` runs
-skip that work. A later tag push can duplicate builds that already started on
-`main`. If the tag lookup fails, the `main` builds run as usual. Nix still warms
-the cache on matching pushes to `main`.
+A `vX.Y.Z` or `vX.Y.Z-rc.N` tag starts full CI, binding builds and the server
+release. The release checks that the commit belongs to `main` before it builds
+server candidates and scans advisories. The corresponding `main` workflows skip
+duplicate work only when the release for that tag and commit has succeeded or
+is running with a successful preflight.
+
+A tag pushed before `main` can fail the ancestry check. The `main` builds run as
+usual if the release failed, has not passed preflight or cannot be verified.
+The lookup retries once after 20 seconds if the release is queued or preflight
+is pending. Even an atomic push can start duplicate builds if preflight takes
+longer. Nix still warms the cache on matching pushes to `main`.
 
 ### Language packages
 

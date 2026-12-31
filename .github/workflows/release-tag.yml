@@ -4,13 +4,15 @@ on:
   workflow_call:
     outputs:
       tagged:
-        description: A release tag on the remote points to this commit
+        description: A matching server release can replace the main build
         value: ${{ jobs.lookup.outputs.tagged }}
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  # A skipped lookup also skips descendants that implicitly require success().
   lookup:
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -20,19 +22,71 @@ jobs:
       - id: tags
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: python
         run: |
-          # Include peeled annotated tags (^{}) and lightweight tags. Like the
-          # v* push filter, exclude names containing a slash. On error, build.
-          remote="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          tagged=false
-          if refs=$(timeout 30 git -c credential.helper='!gh auth git-credential' ls-remote --tags "$remote" 'refs/tags/v*'); then
-            while read -r sha ref; do
-              if [[ $sha == "$GITHUB_SHA" && $ref =~ ^refs/tags/v[^/]*$ ]]; then
-                tagged=true
-                break
-              fi
-            done <<< "$refs"
-          else
-            echo "::warning::Could not check release tags. Running the main build."
-          fi
-          echo "tagged=$tagged" >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+
+          def api(path):
+              return json.loads(subprocess.check_output(["gh", "api", path], timeout=12))
+
+          def replaced():
+              if os.environ["GITHUB_EVENT_NAME"] != "push" or os.environ["GITHUB_REF"] != "refs/heads/main":
+                  return False
+
+              repo = os.environ["GITHUB_REPOSITORY"]
+              head = os.environ["GITHUB_SHA"]
+              remote = f"{os.environ['GITHUB_SERVER_URL']}/{repo}.git"
+              refs = subprocess.check_output([
+                  "git", "-c", "credential.helper=!gh auth git-credential",
+                  "ls-remote", "--tags", remote, "refs/tags/v*",
+              ], text=True, timeout=30)
+              # Match server_preflight.py, including peeled annotated tags.
+              version = re.compile(r"v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}(-rc\.[1-9][0-9]*)?")
+              tags = set()
+              for line in refs.splitlines():
+                  sha, ref = line.split("\t")
+                  tag = ref.removeprefix("refs/tags/").removesuffix("^{}")
+                  if sha == head and version.fullmatch(tag):
+                      tags.add(tag)
+              if not tags:
+                  return False
+
+              actions = f"repos/{repo}/actions"
+              result = release_ready(actions, head, tags)
+              if result is None:
+                  # An atomic push starts the lookup and preflight together.
+                  # Recheck the run as well as its jobs in case it has failed.
+                  time.sleep(20)
+                  result = release_ready(actions, head, tags)
+              return result is True
+
+          def release_ready(actions, head, tags):
+              runs = api(f"{actions}/workflows/release.yml/runs?event=push&head_sha={head}")
+              for run in runs["workflow_runs"]:
+                  if run["event"] != "push" or run["head_sha"] != head or run["head_branch"] not in tags:
+                      continue
+                  if run["status"] == "completed":
+                      return run["conclusion"] == "success"
+                  if run["status"] == "queued":
+                      return None
+                  if run["status"] == "in_progress" and run["conclusion"] is None:
+                      # A tag pushed before main can still fail the ancestry check.
+                      jobs = api(f"{actions}/runs/{run['id']}/jobs?per_page=100")
+                      for job in jobs["jobs"]:
+                          if job["name"] == "preflight" and job["conclusion"] is not None:
+                              return job["conclusion"] == "success"
+                      return None
+                  return False
+              return False
+
+          try:
+              tagged = replaced()
+          except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+              print("::warning::Could not verify the release. Running the main build.")
+              tagged = False
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"tagged={str(tagged).lower()}", file=output)

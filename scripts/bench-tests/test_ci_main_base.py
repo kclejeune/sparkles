@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -210,18 +211,19 @@ class Workflow(unittest.TestCase):
         for event in ("pull_request", "merge_group", "workflow_dispatch"):
             self.assertIn(f"  {event}:\n", triggers)
 
-    def test_main_pushes_discover_independent_api_and_rust_bases(self):
+    def test_all_pushes_require_the_trusted_api_base_but_only_main_uses_a_rust_base(self):
         changes, checks = self.text.split("\n  changes:\n", 1)[1].split("\n  checks:\n", 1)
         checks = checks.split("\n  clippy:\n", 1)[0]
         self.assertIn("scripts/ci-main-base.py", changes)
         self.assertIn("actions: read", changes)
         self.assertIn('--head "$GITHUB_SHA"', changes)
-        self.assertIn("id: base\n        if: github.event_name == 'push' && github.ref == 'refs/heads/main'", changes)
+        self.assertIn("id: base\n        if: github.event_name == 'push'\n", changes)
         self.assertIn("base: ${{ steps.base.outputs.base }}", changes)
         self.assertIn("BASE: ${{ github.event.pull_request.base.sha || steps.rust-base.outputs.rust_base }}", changes)
-        self.assertIn("if: steps.base.outcome == 'success'", changes)
+        self.assertIn("if: steps.base.outcome == 'success' && github.ref == 'refs/heads/main'", changes)
         self.assertIn("scripts/ci-main-base.py --rust", changes)
-        self.assertIn('refs/heads/main && -z "$API_BASE_REF"', checks)
+        self.assertIn('if [[ $GITHUB_EVENT_NAME == push && -z "$API_BASE_REF" ]]; then', checks)
+        self.assertIn('python3 scripts/api-compat.py --check-manifest --base-ref "$API_BASE_REF"', checks)
         self.assertIn("Cited doc paths", checks)
         self.assertIn('python3 scripts/ci-select.py "$BASE"', changes)
         self.assertIn("ACCEPTED: ${{ vars.CI_MAIN_ACCEPTED_BASE }}", changes)
@@ -229,6 +231,27 @@ class Workflow(unittest.TestCase):
         self.assertIn("API_BASE_REF: ${{ github.event.pull_request.base.sha || needs.changes.outputs.base }}", checks)
         self.assertNotIn("github.event.before", self.text)
         self.assertIn("      - name: " + base.API_STEP + "\n", checks)
+
+    def test_tag_inventory_step_requires_and_uses_the_trusted_base(self):
+        step = self.text.split("      - name: " + base.API_STEP + "\n", 1)[1].split("      - name:", 1)[0]
+        command = textwrap.dedent(step.split("run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            for tool in ("mise", "python3"):
+                path = Path(tmp, tool)
+                path.write_text('#!/bin/sh\necho "$@"\n')
+                path.chmod(0o755)
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+            env = dict(os.environ, GITHUB_EVENT_NAME="push", GITHUB_REF="refs/tags/v1.2.3",
+                       PATH=f"{tmp}:{os.environ['PATH']}")
+            for value in ("", sha):
+                r = subprocess.run(["bash", "-eo", "pipefail", "-c", command], cwd=ROOT,
+                                   env=dict(env, API_BASE_REF=value), capture_output=True, text=True)
+                if value:
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertIn(f"scripts/api-compat.py --check-manifest --base-ref {sha}", r.stdout)
+                else:
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn("No trusted API base", r.stderr)
 
     def test_tag_release_and_manual_runs_have_independent_groups(self):
         for name in ("ci", "desktop", "advisories", "codeql", "windows-storage"):

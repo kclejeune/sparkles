@@ -1,14 +1,17 @@
 """Check native build reuse without building the bindings."""
 import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
+import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import tempfile
 import textwrap
 import tomllib
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
@@ -18,65 +21,125 @@ PYTHON = (WORKFLOWS / "python-wheels.yml").read_text()
 
 
 class ReleaseTag(unittest.TestCase):
-    def test_remote_tag_lookup(self):
+    head, other = "a" * 40, "b" * 40
+
+    def lookup(self, refs, *, event="push", ref="refs/heads/main", runs=None,
+               preflight=("success",), git_status=0, api_status=0):
         workflow = (WORKFLOWS / "release-tag.yml").read_text()
+        self.assertIn("shell: python", workflow)
         command = textwrap.dedent(workflow.split("run: |\n", 1)[1])
-        head, other = "a" * 40, "b" * 40
+        attempts = iter(preflight)
+
+        def request(args, **kwargs):
+            if args[0] == "git":
+                self.assertEqual(args[-4:], ["ls-remote", "--tags", "https://example.invalid/owner/repo.git",
+                                             "refs/tags/v*"])
+                if git_status:
+                    raise subprocess.CalledProcessError(git_status, args)
+                return refs
+            self.assertEqual(args[:2], ["gh", "api"])
+            if api_status:
+                raise subprocess.CalledProcessError(api_status, args)
+            if args[2].startswith("repos/owner/repo/actions/runs/42/jobs?"):
+                return json.dumps({"jobs": [{"name": "preflight", "conclusion": next(attempts)}]})
+            self.assertEqual(args[2], f"repos/owner/repo/actions/workflows/release.yml/runs?event=push&head_sha={self.head}")
+            return json.dumps({"workflow_runs": runs or []})
+
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            git = root / "git"
-            git.write_text("""#!/bin/bash
-[[ $* == *'ls-remote --tags https://example.invalid/owner/repo.git refs/tags/v*' ]] || exit 1
-echo "$REFS"
-exit "$STATUS"
-""")
-            git.chmod(0o755)
-            output = root / "output"
-            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", GITHUB_SHA=head,
+            script = Path(directory, "lookup.py")
+            script.write_text(command)
+            output = Path(directory, "output")
+            env = dict(GITHUB_SHA=self.head, GITHUB_EVENT_NAME=event, GITHUB_REF=ref,
                        GITHUB_SERVER_URL="https://example.invalid", GITHUB_REPOSITORY="owner/repo",
                        GITHUB_OUTPUT=str(output))
-            for refs, status, tagged in [
-                ("", 0, False),
-                (f"{other}\trefs/tags/v1", 0, False),
-                (f"{head}\trefs/tags/py-v1", 0, False),
-                (f"{head}\trefs/tags/v1/nested", 0, False),
-                (f"{head}\trefs/tags/v1", 0, True),
-                (f"{other}\trefs/tags/v1\n{head}\trefs/tags/v1^{{}}", 0, True),
-                (f"{head}\trefs/tags/v1", 1, False),
-            ]:
-                with self.subTest(refs=refs, status=status):
-                    output.write_text("")
-                    subprocess.run(["bash", "-eo", "pipefail", "-c", command], cwd=root, check=True,
-                                   env=dict(env, REFS=refs, STATUS=str(status)), capture_output=True)
-                    self.assertEqual(output.read_text(), f"tagged={str(tagged).lower()}\n")
+            with (mock.patch.dict(os.environ, env), mock.patch("time.sleep"), mock.patch("sys.stdout"),
+                  mock.patch("subprocess.check_output", side_effect=request) as calls):
+                runpy.run_path(str(script))
+            if event != "push" or ref != "refs/heads/main":
+                calls.assert_not_called()
+            self.assertIn(output.read_text(), ("tagged=true\n", "tagged=false\n"))
+            return output.read_text() == "tagged=true\n"
 
-    def test_only_main_pushes_check_for_duplicate_builds(self):
-        for name, roots in {
-            "ci": ["changes", "result"],
-            "server-artifacts": ["production-ui", "windows-validation"],
-            "python-wheels": ["linux"],
-            "node-packages": ["native", "client-server"],
-            "jvm-bindings": ["natives"],
-            "advisories": ["image", "scan"],
-        }.items():
+    def test_only_main_pushes_query_the_remote(self):
+        for event, ref in [
+            ("push", "refs/tags/v1.2.3"), ("push", "refs/heads/topic"),
+            ("pull_request", "refs/pull/1/merge"), ("merge_group", "refs/heads/queue"),
+            ("workflow_dispatch", "refs/heads/main"), ("schedule", "refs/heads/main"),
+        ]:
+            with self.subTest(event=event, ref=ref):
+                self.assertFalse(self.lookup(f"{self.head}\trefs/tags/v1.2.3", event=event, ref=ref))
+
+    def test_only_a_matching_release_can_replace_main(self):
+        tag = "v1.2.3"
+        refs = f"{self.head}\trefs/tags/{tag}"
+        run = dict(id=42, event="push", head_branch=tag, head_sha=self.head, status="completed", conclusion="success")
+        self.assertTrue(self.lookup(refs, runs=[run]))
+        rc = "v0.1.2-rc.3"
+        annotated = f"{self.other}\trefs/tags/{rc}\n{self.head}\trefs/tags/{rc}^{{}}"
+        active = dict(run, head_branch=rc, status="in_progress", conclusion=None)
+        self.assertTrue(self.lookup(annotated, runs=[active]))
+        self.assertTrue(self.lookup(annotated, runs=[active], preflight=(None, "success")))
+        for preflight in ((None, None), (None, "failure"), ("failure",), ("cancelled",)):
+            self.assertFalse(self.lookup(annotated, runs=[active], preflight=preflight))
+        for name in ("v1", "v1.2.3/other", "py-v1.2.3", "v1.02.3", "v1.2.3-rc.0", "v1.2.3-beta"):
+            with self.subTest(name=name):
+                self.assertFalse(self.lookup(f"{self.head}\trefs/tags/{name}", runs=[dict(run, head_branch=name)]))
+        for override in (dict(head_sha=self.other), dict(head_branch=rc), dict(event="workflow_dispatch"),
+                         dict(status="queued", conclusion=None), dict(conclusion="failure"),
+                         dict(conclusion="cancelled"), dict(conclusion="skipped")):
+            with self.subTest(override=override):
+                self.assertFalse(self.lookup(refs, runs=[dict(run, **override)]))
+        self.assertFalse(self.lookup(""))
+        self.assertFalse(self.lookup(refs))
+        self.assertFalse(self.lookup(f"{self.other}\trefs/tags/{tag}", runs=[run]))
+        self.assertFalse(self.lookup(refs, runs=[run], git_status=1))
+        self.assertFalse(self.lookup(refs, runs=[run], api_status=1))
+
+    def test_release_tag_is_a_successful_ancestor_of_every_build_chain(self):
+        # A skipped ancestor suppresses implicit success() even when an intermediate
+        # job has its own status check. Follow needs all the way to the consumers.
+        for name, roots, consumers in [
+            ("ci", ["changes", "result"], ["checks", "rust", "clippy", "features", "result"]),
+            ("server-artifacts", ["production-ui", "windows-validation"],
+             ["collect", "images", "images-arm", "images-local", "images-local-arm"]),
+            ("python-wheels", ["linux"], ["collect", "publish", "installed"]),
+            ("node-packages", ["native", "client-server"], ["collect", "publish", "installed"]),
+            ("jvm-bindings", ["natives"], ["jars", "compatibility", "staged", "publish"]),
+            ("advisories", ["image", "scan"], ["scan"]),
+        ]:
             workflow = (WORKFLOWS / f"{name}.yml").read_text()
             jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  \S|\Z)", workflow.split("\njobs:\n")[1]))
             with self.subTest(name=name):
-                self.assertIn("if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n",
-                              jobs["release-tag"])
-                self.assertIn("uses: ./.github/workflows/release-tag.yml", jobs["release-tag"])
+                lookup = jobs["release-tag"]
+                self.assertNotIn("if:", lookup)
+                self.assertIn("uses: ./.github/workflows/release-tag.yml", lookup)
+                self.assertIn("actions: read", lookup)
                 for job in roots:
                     self.assertRegex(jobs[job], r"    needs: \[?release-tag\b")
                     self.assertIn("needs.release-tag.outputs.tagged != 'true'", jobs[job])
-                    # The lookup is skipped on every other event.
                     self.assertIn("always()" if job == "result" else "!cancelled()", jobs[job])
+                for job in consumers:
+                    ancestors = set()
+                    pending = [job]
+                    while pending:
+                        needs = re.search(r"(?m)^    needs: (.+)$", jobs[pending.pop()])
+                        if needs:
+                            parents = set(needs[1].strip("[]").split(", "))
+                            pending.extend(parents - ancestors)
+                            ancestors.update(parents)
+                    self.assertIn("release-tag", ancestors, job)
+                    self.assertTrue(ancestors.intersection(roots), job)
         self.assertNotIn("release-tag", (WORKFLOWS / "nix.yml").read_text())
 
     def test_only_binding_publishers_request_dependency_scans_without_images(self):
         for workflow in (PYTHON, NODE, JVM):
             scan = workflow.split("\n  advisories:\n")[1].split("\n  publish:\n")[0]
+            self.assertIn("actions: read", scan)
             self.assertIn("uses: ./.github/workflows/advisories.yml\n    with:\n      dependencies-only: true", scan)
-        self.assertNotIn("dependencies-only", (WORKFLOWS / "release.yml").read_text())
+        release = (WORKFLOWS / "release.yml").read_text()
+        self.assertNotIn("dependencies-only", release)
+        for job in ("advisories", "candidates"):
+            self.assertIn("actions: read", release.split(f"\n  {job}:\n")[1].split("\n\n")[0])
 
 
 class BindingWorkflows(unittest.TestCase):

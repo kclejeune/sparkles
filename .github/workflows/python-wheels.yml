@@ -90,7 +90,7 @@ env:
 
 jobs:
   release-tag:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions: {contents: read, actions: read}
     uses: ./.github/workflows/release-tag.yml
 
   linux:
@@ -332,6 +332,7 @@ jobs:
   # A package is published only after a clean scan of the commit's dependencies.
   advisories:
     if: github.event_name == 'push' && github.ref_type == 'tag'
+    permissions: {contents: read, actions: read}
     uses: ./.github/workflows/advisories.yml
     with:
       dependencies-only: true
