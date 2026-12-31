@@ -1,4 +1,4 @@
-# Tag and manual runs build all native targets. Only stable release pushes can publish.
+# Tag and manual runs build all native targets unless a dispatch reuses release candidates.
 name: Node packages
 # Pushes to main and pull requests run when the Node packages or a crate the addon builds
 # on changes, or when the server used by the remote client tests changes. Tests, benches
@@ -88,6 +88,10 @@ on:
         description: Force GitHub runners even when Namespace or a Windows runner is selected
         type: boolean
         default: false
+      publish_from_run_id:
+        description: Optional prior release run ID whose npm-candidates artifact to publish without rebuilding
+        type: string
+        default: ''
 permissions:
   contents: read
 # Untagged main pushes test the development configuration at HEAD.
@@ -116,7 +120,7 @@ jobs:
 
   native:
     needs: release-tag
-    if: ${{ !cancelled() && needs.release-tag.outputs.tagged != 'true' }}
+    if: ${{ !cancelled() && needs.release-tag.outputs.tagged != 'true' && inputs.publish_from_run_id == '' }}
     timeout-minutes: 150
     # Pushes to main and pull requests build and test linux-x64 only. Tags and manual runs
     # build every platform.
@@ -280,7 +284,7 @@ jobs:
   # workspace's nextest binary. Reuse only an exact match from this job on main.
   client-server:
     needs: release-tag
-    if: ${{ !cancelled() && needs.release-tag.outputs.tagged != 'true' }}
+    if: ${{ !cancelled() && needs.release-tag.outputs.tagged != 'true' && inputs.publish_from_run_id == '' }}
     name: Remote client against a server
     timeout-minutes: 60
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
@@ -380,7 +384,7 @@ jobs:
   musl:
     timeout-minutes: 150
     # tags and manual runs only
-    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    if: (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && inputs.publish_from_run_id == ''
     strategy:
       fail-fast: false
       matrix:
@@ -416,7 +420,7 @@ jobs:
           if-no-files-found: error
   collect:
     needs: [native, client-server, musl]
-    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    if: (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && inputs.publish_from_run_id == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -490,6 +494,79 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: python3 scripts/package_publish.py npm publish
       - run: python3 scripts/package_publish.py npm verify
+
+  publish-from-run:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.publish_from_run_id != '' &&
+      github.ref == 'refs/heads/main' && vars.NPM_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: npm
+    concurrency:
+      group: publish-npm
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: {ref: main, fetch-depth: 0, persist-credentials: false}
+      - name: Validate the original release run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.publish_from_run_id }}
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+
+          run_id = os.environ["RUN_ID"]
+          if not re.fullmatch(r"^[0-9]+$", run_id):
+              raise SystemExit("Expected a numeric release run ID")
+          endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
+          run = json.loads(subprocess.check_output(["gh", "api", endpoint]))
+          tag, sha = run["head_branch"], run["head_sha"]
+          if (run["path"] != ".github/workflows/node-packages.yml" or run["event"] != "push"
+                  or run["status"] != "completed" or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?", tag)):
+              raise SystemExit("Expected a completed Node release tag push")
+          commit = subprocess.check_output(["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"], text=True)
+          if commit.strip() != sha:
+              raise SystemExit("Release tag differs from the source run")
+          subprocess.run(["git", "merge-base", "--is-ancestor", sha, "refs/remotes/origin/main"], check=True)
+
+          # Collection can finish even when the parallel dependency scan fails.
+          jobs = json.loads(subprocess.check_output(["gh", "api", endpoint + "/jobs?per_page=100"]))
+          passed = {job["name"] for job in jobs["jobs"] if job["conclusion"] == "success"}
+          if not {"collect", "advisories / Scan shipped dependencies"} <= passed:
+              raise SystemExit("Release collection and dependency scan must have passed")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"RELEASE_TAG={tag}", file=env)
+      - name: Check the tagged versions with the publisher from main
+        run: |
+          git restore --source="refs/tags/$RELEASE_TAG" -- Cargo.toml CHANGELOG.md deploy/helm/sparkles/Chart.yaml \
+            crates/sparkles-{py,ffi,node}/Cargo.toml jvm/gradle.properties 'js/*/package.json'
+          GITHUB_REF_NAME="$RELEASE_TAG" python3 scripts/package_publish.py npm check
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-candidates
+          run-id: ${{ inputs.publish_from_run_id }}
+          github-token: ${{ github.token }}
+          path: dist
+      - run: (cd dist && sha256sum --check --strict SHA256SUMS)
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with: {node-version: '24', registry-url: 'https://registry.npmjs.org'}
+      - run: npm install --global npm@11.6.2
+      - name: Publish missing native packages before the engine
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: GITHUB_REF_NAME="$RELEASE_TAG" python3 scripts/package_publish.py npm publish
+      - run: GITHUB_REF_NAME="$RELEASE_TAG" python3 scripts/package_publish.py npm verify
 
   installed:
     needs: publish

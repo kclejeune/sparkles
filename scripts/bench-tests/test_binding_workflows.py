@@ -142,6 +142,88 @@ class ReleaseTag(unittest.TestCase):
             self.assertIn("actions: read", release.split(f"\n  {job}:\n")[1].split("\n\n")[0])
 
 
+class NpmPublishFromRun(unittest.TestCase):
+    jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  \S|\Z)", NODE.split("\njobs:\n")[1]))
+    retry = jobs["publish-from-run"]
+
+    def test_dispatch_reuses_candidates_without_builds(self):
+        self.assertRegex(NODE, r"publish_from_run_id:\n        description: .*\n        type: string\n        default: ''")
+        for job in ("native", "client-server", "musl", "collect"):
+            self.assertRegex(self.jobs[job], r"(?m)^    if: .*&& inputs.publish_from_run_id == ''")
+        for job in ("advisories", "publish"):
+            self.assertIn("if: github.event_name == 'push' && github.ref_type == 'tag'", self.jobs[job])
+        self.assertNotIn("needs:", self.retry)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.publish_from_run_id != ''", self.retry)
+        self.assertIn("github.ref == 'refs/heads/main' && vars.NPM_PUBLISH == 'true'", self.retry)
+        self.assertIn("environment: npm", self.retry)
+        self.assertIn("group: publish-npm\n      cancel-in-progress: false\n      queue: max", self.retry)
+        for permission in ("contents: read", "actions: read", "id-token: write",
+                           "attestations: write", "artifact-metadata: write"):
+            self.assertIn(permission, self.retry)
+
+    def test_source_must_be_a_scanned_release_on_main_even_when_publication_failed(self):
+        script = textwrap.dedent(self.retry.split("shell: python\n        run: |\n")[1].split("\n      - ")[0])
+        sha = "a" * 40
+        run = dict(path=".github/workflows/node-packages.yml", event="push", status="completed",
+                   conclusion="failure", head_branch="v0.1.0", head_sha=sha)
+        jobs = [{"name": name, "conclusion": "success"}
+                for name in ("collect", "advisories / Scan shipped dependencies")]
+        endpoint = "repos/owner/repo/actions/runs/53035661987"
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory, "source.py")
+            source.write_text(script)
+            env = Path(directory, "env")
+
+            def validate(run_id="53035661987", *, ancestor=True, scan=True, **overrides):
+                env.unlink(missing_ok=True)
+                responses = [json.dumps(dict(run, **overrides)), sha + "\n",
+                             json.dumps({"jobs": jobs if scan else jobs[:1]})]
+                with (mock.patch.dict(os.environ, RUN_ID=run_id, GITHUB_REPOSITORY="owner/repo", GITHUB_ENV=str(env)),
+                      mock.patch("subprocess.check_output", side_effect=responses) as query,
+                      mock.patch("subprocess.run") as git):
+                    if not ancestor:
+                        git.side_effect = subprocess.CalledProcessError(1, "git merge-base")
+                    runpy.run_path(str(source))
+                    self.assertEqual(query.call_args_list, [
+                        mock.call(["gh", "api", endpoint]),
+                        mock.call(["git", "rev-parse", "--verify", "refs/tags/v0.1.0^{commit}"], text=True),
+                        mock.call(["gh", "api", endpoint + "/jobs?per_page=100"]),
+                    ])
+                    git.assert_called_once_with(["git", "merge-base", "--is-ancestor", sha,
+                                                 "refs/remotes/origin/main"], check=True)
+                self.assertEqual(env.read_text(), "RELEASE_TAG=v0.1.0\n")
+
+            validate()
+            for run_id in ("", "42/jobs", "-1", "123\n", "１２"):
+                with self.subTest(run_id=run_id), self.assertRaisesRegex(SystemExit, "numeric"):
+                    validate(run_id)
+            for override in (dict(path=".github/workflows/other.yml"), dict(event="workflow_dispatch"),
+                             dict(status="in_progress"), dict(head_branch="main"), dict(head_branch="node-v0.1.0"),
+                             dict(head_sha="b" * 40), dict(scan=False)):
+                with self.subTest(override=override), self.assertRaises(SystemExit):
+                    validate(**override)
+            with self.assertRaises(subprocess.CalledProcessError):
+                validate(ancestor=False)
+            self.assertFalse(env.exists())
+
+    def test_check_download_publish_and_verify_use_the_release_tag(self):
+        publisher = 'GITHUB_REF_NAME="$RELEASE_TAG" python3 scripts/package_publish.py npm '
+        steps = [
+            "ref: main, fetch-depth: 0, persist-credentials: false",
+            "RUN_ID: ${{ inputs.publish_from_run_id }}",
+            'git restore --source="refs/tags/$RELEASE_TAG" -- Cargo.toml CHANGELOG.md',
+            publisher + "check",
+            "actions/download-artifact@", "name: npm-candidates", "run-id: ${{ inputs.publish_from_run_id }}",
+            "github-token: ${{ github.token }}", "path: dist",
+            "(cd dist && sha256sum --check --strict SHA256SUMS)",
+            "node-version: '24', registry-url: 'https://registry.npmjs.org'",
+            "npm install --global npm@11.6.2", "NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}",
+            publisher + "publish", publisher + "verify",
+        ]
+        positions = [self.retry.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+
+
 class BindingWorkflows(unittest.TestCase):
     def test_each_workflow_covers_its_locked_workspace_crates(self):
         for binding, workflow in (("sparkles-ffi", JVM), ("sparkles-node", NODE), ("sparkles-py", PYTHON)):
