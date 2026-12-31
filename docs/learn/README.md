@@ -4,11 +4,33 @@ description: A practical, first-principles guide to RDF graphs, provenance, SPAR
 
 # The Semantic Web book
 
-Knowledge graphs connect facts authored across independent sources using global identifiers, formal vocabularies, and logical rules stored alongside the data. Standard W3C specifications separate data representation, statement provenance, graph querying, ontological inference, structural validation, and cross-vocabulary alignment into composable layers. These guides require no prior Semantic Web background and build each layer from first principles on one shared running dataset.
+A Semantic Web stack merges facts across independent sources under global identifiers, tracks statement provenance, derives implied classifications with auditable proofs, enforces structural contracts, and aligns external vocabularies on one graph model. Standard W3C layers store these rules beside the data. No prior Semantic Web background is required. The guides build every layer from first principles on one shared dataset.
+
+## End-to-end example
+
+The foundational guides build a clinical pharmacology graph (`bio-kb.trig`) to answer one multi-layer question: which drugs reach an oncogenic signaling pathway, carry audited clinical evidence and required registry references, and align safely with external regulatory and clinical vocabularies?
+
+In `bio-kb.trig`, the default graph links imatinib through BCR-ABL1 to the STAT5 oncogenic pathway, links pimozide directly to that pathway, and links asciminib to the alias `bio:abl1-fusion` without a registry reference. Named graph `bio:literature-feed` equates that alias with BCR-ABL1 via `owl:sameAs` and records a cardiotoxicity signal.
+
+- [Graphs, IRIs, and triples](rdf-graphs.md) stores drugs, targets, and pathways under global IRIs and isolates `bio:literature-feed` in a named graph.
+- [RDF 1.2, provenance, and time](statements-and-provenance.md) attaches PubMed citations, confidence scores, revision chains, and valid-time bounds to indication and approval edges while keeping retired claims unasserted.
+- [Querying and updating with SPARQL](sparql.md) traces `bio:affects+` paths, queries named graphs and annotations, surfaces missing registry links, and normalizes edges atomically.
+- [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) and [Logic foundations](logic-foundations.md) define pathway hierarchies, transitive targeting, safety-signal chains, and `bio:OncologyCandidate` rules grounded in open-world model theory and complexity bounds.
+- [Inference, profiles, and proofs](reasoning-and-proofs.md) closes both selected graphs under OWL 2 RL when reasoning is enabled, classifying imatinib, pimozide, and asciminib as `bio:OncologyCandidate`, tracing asciminib's six-rule proof, and flagging disjoint `bio:NonOncologyAgent` conflicts.
+- [Validation with SHACL and ShEx](validation-and-shapes.md) catches asciminib's missing `bio:registryRef` and checks `bio:clinicalTrial` links on inferred candidates when reasoning is enabled over the selected graphs.
+- [Ontology alignment](ontology-alignment.md) aligns pharmacology with pharmacovigilance and clinical vocabularies via Basic Formal Ontology, SKOS, SSSOM, and locality modules so reaction processes and safety reports cannot clash silently.
+
+## Applied architectures
+
+Five worked architectures in [Applied use cases](use-cases/README.md) apply the full stack to production workloads.
+
+- [Biomedical ontologies](use-cases/biomedical-ontology.md) classifies anatomy and disease axioms with OWL 2 EL and DL, runs Manchester DL queries, isolates unsatisfiability justifications, and enforces SHACL gates on ROBOT-compatible releases.
+- [Cited agent memory](use-cases/agent-memory.md) and [Document QA and GraphRAG](use-cases/document-qa-graphrag.md) store span-cited RDF 1.2 PROV-O claims in per-source and audience-scoped graphs with revision chains, BM25 and vector retrieval, and Leiden community reports.
+- [Geospatial networks](use-cases/geospatial-network.md) and [Software operations](use-cases/software-operations.md) chain GeoSPARQL proximity lookups into weighted RDF 1.2 routing and trace vulnerability blast radius across service dependencies and package aliases on patch branches.
 
 ## Reading order
 
-The guides below follow a recommended bottom-up reading order, starting from atomic triples and progressing through provenance, querying, ontologies, formal logic, reasoning, validation, alignment, and applied architectures. Readers who already know RDF and SPARQL can start at [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md), [Logic foundations](logic-foundations.md), [Validation with SHACL and ShEx](validation-and-shapes.md), or [Applied use cases](use-cases/README.md).
+The guides below proceed bottom-up from atomic triples to applied architectures. Readers familiar with RDF and SPARQL can start at [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md), [Logic foundations](logic-foundations.md), [Validation with SHACL and ShEx](validation-and-shapes.md), or [Applied use cases](use-cases/README.md).
 
 | Guide | Topics |
 |---|---|
@@ -24,6 +46,8 @@ The guides below follow a recommended bottom-up reading order, starting from ato
 
 ## Stack overview
 
+### Layer data flow
+
 Every layer operates on the same graph model. When reasoning is enabled and the relevant graphs are selected, inferred facts feed into queries and entailed-graph validation.
 
 ```mermaid
@@ -35,9 +59,9 @@ flowchart TD
     rules -->|"inferred types"| shapes
 ```
 
-## Familiar equivalents
+### Familiar equivalents
 
-Each core standard parallels a familiar database or schema tool and extends it for connected data.
+Each W3C standard extends a familiar database or schema tool for connected data.
 
 | Standard | Familiar equivalent | What it adds |
 |---|---|---|
@@ -49,4 +73,4 @@ Each core standard parallels a familiar database or schema tool and extends it f
 
 ## Running the examples
 
-The foundational guides from [Graphs, IRIs, and triples](rdf-graphs.md) through [Validation with SHACL and ShEx](validation-and-shapes.md) share one biomedical and clinical pharmacology knowledge graph (`bio-kb.trig`) covering drugs, molecular targets, signaling pathways, literature provenance, and regulatory approvals, and [Ontology alignment](ontology-alignment.md) extends it with pharmacovigilance registry and clinical terminology vocabularies. The examples use standard W3C syntax, though the RDF 1.2, SPARQL 1.2, reasoning, and ShEx examples require a store that implements those features. Each foundational guide ends with an **In Sparkles** section linking to the matching feature guide. See [Install](../get-started/install.md) to set up Sparkles and run the examples locally.
+[Graphs, IRIs, and triples](rdf-graphs.md) through [Validation with SHACL and ShEx](validation-and-shapes.md) share `bio-kb.trig`, which [Ontology alignment](ontology-alignment.md) extends with pharmacovigilance and clinical vocabularies. Examples use W3C syntax, though RDF 1.2, SPARQL 1.2, reasoning, and ShEx require a store supporting those features. Each foundational guide ends with an **In Sparkles** section linking to its feature guide. See [Install](../get-started/install.md) to run the examples locally.
