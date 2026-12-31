@@ -208,7 +208,8 @@ fn allowed(method: &str, path: &str) -> bool {
                 "sparql" | "sparql/plan" | "update" | "patch" | "upload"
             ) | (
                 "GET",
-                "live"
+                "branches"
+                    | "live"
                     | "stats"
                     | "schema"
                     | "schema/profiles"
@@ -357,6 +358,11 @@ mod tests {
         assert!(!allowed("POST", "/api/v1/server/live"));
         assert!(allowed("POST", "/api/v1/datasets/main/update"));
         assert!(allowed("POST", "/api/v1/datasets/my%2Ddataset/sparql"));
+        let branches = "/api/v1/datasets/main/branches";
+        assert!(allowed("GET", branches));
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            assert!(!allowed(method, branches), "{method} {branches}");
+        }
         for path in [
             "/_desktop/v1/save",
             "/_desktop/v1/view",
@@ -367,10 +373,11 @@ mod tests {
             "/api/v1/datasets/main%2Fsettings/sparql",
             "/api/v1/datasets/../update",
             "/api/v1/datasets/main/settings",
+            "/api/v1/datasets/main/branches/review",
             "/$/datasets",
             "/$/data",
         ] {
-            for method in ["GET", "PUT", "POST", "DELETE"] {
+            for method in ["GET", "PUT", "POST", "PATCH", "DELETE"] {
                 assert!(!allowed(method, path), "{method} {path}")
             }
         }

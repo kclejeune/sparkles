@@ -573,7 +573,32 @@ mod tests {
             .send()?
             .error_for_status()?;
         assert!(!health.text()?.is_empty());
+        let branches = "/api/v1/datasets/main/branches";
+        let create = request(Method::POST, branches)
+            .header("content-type", "application/json")
+            .body(r#"{"name":"forbidden"}"#)
+            .send()?;
+        assert_eq!(create.status(), 403);
+        // The workbench verifies the destination and head before each write.
+        let revision = || -> Result<(String, u64)> {
+            let response = request(Method::GET, branches).send()?.error_for_status()?;
+            let list: serde_json::Value = serde_json::from_slice(&response.bytes()?)?;
+            assert_eq!(list["dataset"], "main");
+            assert_eq!(list["uploadBranchIfMatch"], true);
+            let main = list["branches"]
+                .as_array()
+                .context("missing branches")?
+                .iter()
+                .find(|row| row["name"] == "main")
+                .context("missing main branch")?;
+            assert_eq!(main["id"], list["datasetId"]);
+            let id = main["id"].as_str().context("missing branch id")?;
+            let head = main["head"].as_u64().context("missing branch head")?;
+            Ok((id.to_owned(), head))
+        };
+        let (dataset, initial) = revision()?;
         let upload = request(Method::POST, "/main/upload?receipt=true")
+            .header("if-match", format!("W/\"{dataset}:{initial}:ttl\""))
             .header("accept", "application/json")
             .header("content-type", "multipart/form-data; boundary=part")
             .body(concat!(
@@ -582,10 +607,11 @@ mod tests {
             ))
             .send()?
             .error_for_status()?;
-        let dataset = upload.headers()["sparkles-dataset-id"].to_str()?.to_owned();
-        let head = upload.headers()["sparkles-commit"]
-            .to_str()?
-            .parse::<u64>()?;
+        let (id, head) = revision()?;
+        assert_eq!(id, dataset);
+        assert_eq!(head, initial + 1);
+        assert_eq!(upload.headers()["sparkles-dataset-id"], dataset);
+        assert_eq!(upload.headers()["sparkles-commit"], head.to_string());
         let receipt: serde_json::Value = serde_json::from_slice(&upload.bytes()?)?;
         assert_eq!(receipt["committed"], true);
         assert_eq!(receipt["commit"]["seq"], head);
