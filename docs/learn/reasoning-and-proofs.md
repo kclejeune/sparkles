@@ -6,7 +6,7 @@ description: Learn how semantic reasoners execute RDFS, OWL 2 profiles (EL, QL, 
 
 Declaring ontology axioms inside an RDF graph does not compute their consequences automatically: querying raw asserted triples still misses implied subclass memberships, property-chain links, entity equivalences, and logical contradictions until a **reasoner** (software that computes entailed facts, class hierarchies, and contradictions from data and ontology rules) evaluates them. Like a static type checker that deduces implicit types and rejects impossible definitions, a deterministic reasoner derives implied facts ($\mathcal{K} \vdash \alpha$), detects unsatisfiable classes or inconsistent datasets, and produces inspectable proofs.
 
-[Logic foundations](logic-foundations.md) established model-theoretic entailment ($\mathcal{K} \models \alpha$), soundness, completeness, and the four complexity regimes spanning $\text{AC}^0$ to $\text{N2ExpTime}$. Because richer logic carries higher worst-case cost, W3C standardized three tractable [OWL 2 profiles](https://www.w3.org/TR/owl2-profiles/) (restricted subsets named EL, QL, and RL) beside RDFS and full OWL 2 DL ([W3C OWL 2 Overview](https://www.w3.org/TR/owl2-overview/)). OWL 2 EL classifies large schemas via Horn completion rules, OWL 2 QL rewrites queries without materialization, and OWL 2 RL derives a five-rule proof over `ops-catalog.trig` and `ops:telemetry-feed` that `ops:refund-worker` requires human approval.
+[Logic foundations](logic-foundations.md) established model-theoretic entailment ($\mathcal{K} \models \alpha$), soundness, completeness, and the four complexity regimes spanning $\text{AC}^0$ to $\text{N2ExpTime}$. Because richer logic carries higher worst-case cost, W3C standardized three tractable [OWL 2 profiles](https://www.w3.org/TR/owl2-profiles/) (restricted subsets named EL, QL, and RL) beside RDFS and full OWL 2 DL ([W3C OWL 2 Overview](https://www.w3.org/TR/owl2-overview/)). OWL 2 EL classifies large schemas via Horn completion rules, OWL 2 QL rewrites queries without materialization, and OWL 2 RL derives a six-rule proof over `bio-kb.trig` and `bio:literature-feed` that `bio:asciminib` is an oncology candidate.
 
 ## RDFS and OWL 2 profiles
 
@@ -16,9 +16,9 @@ Each profile below solves a distinct modeling problem, executes a dedicated deri
 
 RDFS provides lightweight vocabulary inheritance through `rdfs:subClassOf`, `rdfs:subPropertyOf`, `rdfs:domain`, and `rdfs:range`.
 
-On the operations dataset, asserting `ops:ledger-db a ops:PiiStore` alongside `ops:PiiStore rdfs:subClassOf ops:SensitiveStore` entails `ops:ledger-db a ops:SensitiveStore` in $\text{PTIME}$ data complexity.
+On the pharmacology dataset, asserting `bio:stat5-pathway a bio:OncogenicPathway` alongside `bio:OncogenicPathway rdfs:subClassOf bio:ClinicalPathway` entails `bio:stat5-pathway a bio:ClinicalPathway` in $\text{PTIME}$ data complexity.
 
-RDFS omits transitivity, inverse properties, property chains, `owl:sameAs`, disjointness, and class restrictions. It can never connect `ops:refund-worker` across `ops:payments-gateway` to `ops:ledger-db`, and outside recognized datatype clashes under D-entailment it cannot detect logical contradictions.
+RDFS omits transitivity, inverse properties, property chains, `owl:sameAs`, disjointness, and class restrictions. It can never connect `bio:asciminib` across `bio:abl1-fusion` to `bio:stat5-pathway`, and outside recognized datatype clashes under D-entailment it cannot detect logical contradictions.
 
 Choose RDFS for self-describing vocabularies and basic class/property hierarchies where ontological consistency checking and multi-hop rules are unneeded.
 
@@ -26,33 +26,33 @@ Choose RDFS for self-describing vocabularies and basic class/property hierarchie
 
 **OWL 2 EL** (Existential Logic, grounded in the Description Logic $\mathcal{EL}^{++}$ introduced by [Baader, Brandt, and Lutz (IJCAI 2005)](https://www.ijcai.org/Proceedings/05/Papers/0372.pdf)) targets **polynomial-time TBox classification** of large class hierarchies, such as clinical ontologies (SNOMED CT, Gene Ontology) or deep systems-engineering taxonomies containing hundreds of thousands of classes.
 
-Consider a standalone TBox with **zero instance triples** modeling how a payment module contained in a billing cluster (`ops:partOf`) inherits that cluster's PCI compliance zone (`ops:locatedIn`) to become a regulated component:
+Consider a standalone TBox with **zero instance triples** modeling how an ABL1 kinase domain contained in a BCR-ABL1 protein complex (`bio:partOf`) inherits that complex's cellular location (`bio:locatedIn`) to become a myeloid target:
 
 ```turtle
-PREFIX ops:  <https://ops.example/>
+PREFIX bio:  <https://bio.example/>
 PREFIX owl:  <http://www.w3.org/2002/07/owl#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
 # Property chain: partOf followed by locatedIn implies locatedIn
-ops:locatedIn owl:propertyChainAxiom ( ops:partOf ops:locatedIn ) .
+bio:locatedIn owl:propertyChainAxiom ( bio:partOf bio:locatedIn ) .
 
 # TBox existential definitions (no ABox individuals required)
-ops:PaymentModule rdfs:subClassOf [
+bio:Abl1KinaseDomain rdfs:subClassOf [
     a owl:Restriction ;
-    owl:onProperty ops:partOf ;
-    owl:someValuesFrom ops:BillingCluster
+    owl:onProperty bio:partOf ;
+    owl:someValuesFrom bio:BcrAblComplex
 ] .
 
-ops:BillingCluster rdfs:subClassOf [
+bio:BcrAblComplex rdfs:subClassOf [
     a owl:Restriction ;
-    owl:onProperty ops:locatedIn ;
-    owl:someValuesFrom ops:PciZone
+    owl:onProperty bio:locatedIn ;
+    owl:someValuesFrom bio:MyeloidCell
 ] .
 
-ops:RegulatedComponent owl:equivalentClass [
+bio:MyeloidTarget owl:equivalentClass [
     a owl:Restriction ;
-    owl:onProperty ops:locatedIn ;
-    owl:someValuesFrom ops:PciZone
+    owl:onProperty bio:locatedIn ;
+    owl:someValuesFrom bio:MyeloidCell
 ] .
 ```
 
@@ -64,7 +64,7 @@ $$
 \frac{C \sqsubseteq \exists R.D \qquad D \sqsubseteq \exists S.E \qquad R \circ S \sqsubseteq T}{C \sqsubseteq \exists T.E}
 $$
 
-Applying the existential chain rule above proves $\text{PaymentModule} \sqsubseteq \exists \text{locatedIn}.\text{PciZone}$, and subsumption chaining against the equivalence definition proves `ops:PaymentModule rdfs:subClassOf ops:RegulatedComponent` purely at the schema level, without a single instance of `ops:PaymentModule` existing in the graph.
+Applying the existential chain rule above proves $\text{Abl1KinaseDomain} \sqsubseteq \exists \text{locatedIn}.\text{MyeloidCell}$, and subsumption chaining against the equivalence definition proves `bio:Abl1KinaseDomain rdfs:subClassOf bio:MyeloidTarget` purely at the schema level, without a single instance of `bio:Abl1KinaseDomain` existing in the graph.
 
 To keep classification polynomial, OWL 2 EL omits disjunction ($A \sqcup B$), complements ($\neg A$), universal restrictions ($\forall P.C$), inverse properties ($P^-$), and cardinality maxima (${\le}\,n\,P.C$).
 
@@ -76,35 +76,35 @@ Choose OWL 2 EL when classifying large, deeply nested taxonomies driven by inter
 
 **OWL 2 QL** (Query Language, grounded in $\text{DL-Lite}_{\mathcal{R}}$) supports **query rewriting over large ABoxes** without materialization. Writes stay fast and storage holds only asserted triples, while queries receive complete answers under the TBox.
 
-Suppose a lightweight operations TBox declares that every `ops:Service` has at least one `ops:owner` belonging to an `ops:Team` (a right-hand existential restriction, $\text{Service} \sqsubseteq \exists \text{owner}.\text{Team}$), and declares `ops:dependedOnBy` as the inverse of dependency edges ($\text{dependedOnBy} \equiv \text{dependsOn}^-$):
+Suppose a lightweight pharmacology TBox declares that every `bio:Drug` has at least one `bio:registryRef` belonging to a `bio:RegistryRecord` (a right-hand existential restriction, $\text{Drug} \sqsubseteq \exists \text{registryRef}.\text{RegistryRecord}$), and declares `bio:affectedBy` as the inverse of target links ($\text{affectedBy} \equiv \text{affects}^-$):
 
 ```turtle
-PREFIX ops:  <https://ops.example/>
+PREFIX bio:  <https://bio.example/>
 PREFIX owl:  <http://www.w3.org/2002/07/owl#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 
-ops:Service rdfs:subClassOf [
+bio:Drug rdfs:subClassOf [
     a owl:Restriction ;
-    owl:onProperty ops:owner ;
-    owl:someValuesFrom ops:Team
+    owl:onProperty bio:registryRef ;
+    owl:someValuesFrom bio:RegistryRecord
 ] .
 
-ops:dependedOnBy owl:inverseOf ops:dependsOn .
+bio:affectedBy owl:inverseOf bio:affects .
 ```
 
-When a caller asks which components `ops:checkout` depends on via the inverse predicate (`SELECT ?x WHERE { ?x ops:dependedOnBy ops:checkout }`), an OWL 2 QL reasoner does not materialize inverse edges across the store. It rewrites the query at execution time into a **finite union of conjunctive queries (UCQ)** over asserted triples:
+When a caller asks which targets `bio:imatinib` affects via the inverse predicate (`SELECT ?x WHERE { ?x bio:affectedBy bio:imatinib }`), an OWL 2 QL reasoner does not materialize inverse edges across the store. It rewrites the query at execution time into a **finite union of conjunctive queries (UCQ)** over asserted triples:
 
 ```sparql
-PREFIX ops: <https://ops.example/>
+PREFIX bio: <https://bio.example/>
 
 SELECT ?x WHERE {
-  { ?x ops:dependedOnBy ops:checkout }
+  { ?x bio:affectedBy bio:imatinib }
   UNION
-  { ops:checkout ops:dependsOn ?x }
+  { bio:imatinib bio:affects ?x }
 }
 ```
 
-Similarly, an existential test (`ASK { ops:refund-worker ops:owner ?t }`) rewrites to match either an explicit `ops:owner` triple or `ops:refund-worker a ops:Service`, answering `true` even if the owner triple was omitted, because the TBox guarantees an owner exists.
+Similarly, an existential test (`ASK { bio:asciminib bio:registryRef ?r }`) rewrites to match either an explicit `bio:registryRef` triple or `bio:asciminib a bio:Drug`, answering `true` even if the registry reference triple was omitted, because the TBox guarantees a registry record exists.
 
 To guarantee finite rewrites, OWL 2 QL omits `owl:TransitiveProperty`, property chains, `owl:sameAs`, functional properties, and left-hand intersections ($A \sqcap B \sqsubseteq C$).
 
@@ -123,52 +123,55 @@ An inverse property unfolds in one fixed step (`{ ?x q ?y } UNION { ?y p ?x }`),
 
 ### OWL 2 RL
 
-**OWL 2 RL** (Rule Language) supports **forward-chaining rule execution over instance graphs** where operational data drives entailment.
+**OWL 2 RL** (Rule Language) supports **forward-chaining rule execution over instance graphs** where curated and extracted facts drive entailment.
 
 W3C standardizes the OWL 2 RL/RDF ruleset, a partial axiomatization of the OWL 2 RDF-Based Semantics expressed as first-order Datalog rules. Those rules cover `owl:sameAs`, transitivity, inverses, symmetry, property chains, functional properties, existential restrictions on the left-hand side of subclass axioms, and disjointness contradiction checks.
 
-Applying OWL 2 RL to `ops-catalog.trig` (default graph plus `ops:telemetry-feed`) and the operations ontology from [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) derives `ops:refund-worker a ops:RequiresHumanApproval` in five deterministic rule applications, linking the worker to `ops:ledger-db` through the blank-node restriction `_:r1`:
+Applying OWL 2 RL to `bio-kb.trig` (default graph plus `bio:literature-feed`) and the pharmacology ontology from [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) derives `bio:asciminib a bio:OncologyCandidate` in six deterministic rule applications, linking the drug to `bio:stat5-pathway` through the anonymous existential restriction and class intersection:
 
 ```mermaid
 flowchart TD
-    a1["ops:refund-worker<br/>ops:dependsOn<br/>ops:payments-gateway"] --> s1["[eq-rep-o]<br/>refund-worker<br/>dependsOn billing-api"]
-    a2["ops:payments-gateway<br/>owl:sameAs<br/>ops:billing-api"] --> s1
-    s1 --> s2["[prp-trp]<br/>refund-worker<br/>dependsOn ledger-db"]
-    a3["ops:billing-api<br/>ops:dependsOn<br/>ops:ledger-db"] --> s2
-    t1["ops:dependsOn a<br/>TransitiveProperty"] --> s2
-    a4["ops:ledger-db<br/>a ops:PiiStore"] --> s3["[cax-sco]<br/>ledger-db a<br/>SensitiveStore"]
-    a5["ops:PiiStore<br/>rdfs:subClassOf<br/>ops:SensitiveStore"] --> s3
-    s2 --> s4["[cls-svf1]<br/>refund-worker<br/>a _:r1"]
+    a1["bio:asciminib<br/>bio:affects<br/>bio:abl1-fusion"] --> s1["[eq-rep-o]<br/>asciminib<br/>affects bcr-abl"]
+    a2["bio:abl1-fusion<br/>owl:sameAs<br/>bio:bcr-abl"] --> s1
+    s1 --> s2["[prp-trp]<br/>asciminib<br/>affects stat5-pathway"]
+    a3["bio:bcr-abl<br/>bio:affects<br/>bio:stat5-pathway"] --> s2
+    t1["bio:affects a<br/>TransitiveProperty"] --> s2
+    a4["bio:stat5-pathway<br/>a bio:OncogenicPathway"] --> s3["[cax-sco]<br/>stat5-pathway a<br/>ClinicalPathway"]
+    a5["bio:OncogenicPathway<br/>rdfs:subClassOf<br/>bio:ClinicalPathway"] --> s3
+    s2 --> s4["[cls-svf1]<br/>asciminib<br/>a _:r1"]
     s3 --> s4
-    t2["_:r1: ∃dependsOn.<br/>SensitiveStore"] --> s4
-    s4 --> s5["[cax-sco]<br/>refund-worker a<br/>RequiresHumanApproval"]
-    t3["_:r1 rdfs:subClassOf<br/>RequiresHumanApproval"] --> s5
+    t2["_:r1: ∃affects.<br/>ClinicalPathway"] --> s4
+    s4 --> s5["[cls-int1]<br/>asciminib<br/>a _:c1"]
+    a6["bio:asciminib<br/>a bio:Drug"] --> s5
+    t3["_:c1: Drug ⊓ _:r1"] --> s5
+    s5 --> s6["[cax-sco]<br/>asciminib a<br/>OncologyCandidate"]
+    t4["_:c1 rdfs:subClassOf<br/>OncologyCandidate"] --> s6
 ```
 
-Once those rules close over the dataset, a single triple pattern returns four IRIs (`ops:billing-api`, `ops:checkout`, `ops:payments-gateway`, and `ops:refund-worker`).
+Once those rules close over the dataset, a single triple pattern returns three IRIs (`bio:asciminib`, `bio:imatinib`, and `bio:pimozide`).
 
-Those four IRIs form three equivalence classes under the known `owl:sameAs` relationships (without additional inequality axioms, OWL leaves further identities open):
+Without additional inequality axioms, OWL leaves whether any two of those three drug IRIs denote distinct compounds open:
 
 ```sparql
-PREFIX ops: <https://ops.example/>
+PREFIX bio: <https://bio.example/>
 
-SELECT ?service WHERE {
-  ?service a ops:RequiresHumanApproval .
+SELECT ?drug WHERE {
+  ?drug a bio:OncologyCandidate .
 }
-ORDER BY ?service
+ORDER BY ?drug
 ```
 
-If a stale automation script later asserts `ops:refund-worker a ops:AutoDeployEligible`, OWL 2 RL's disjointness rule (`cax-dw`) fires immediately and flags a contradiction against `ops:RequiresHumanApproval`.
+If a stale curation import later asserts `bio:asciminib a bio:NonOncologyAgent`, OWL 2 RL's disjointness rule (`cax-dw`) fires immediately and flags a contradiction against `bio:OncologyCandidate`.
 
-To guarantee termination in forward chaining, OWL 2 RL forbids **right-hand existential restrictions** ($\text{Service} \sqsubseteq \exists \text{owner}.\text{Team}$) and **right-hand disjunctions** ($A \sqsubseteq B \sqcup C$).
+To guarantee termination in forward chaining, OWL 2 RL forbids **right-hand existential restrictions** ($\text{Drug} \sqsubseteq \exists \text{registryRef}.\text{RegistryRecord}$) and **right-hand disjunctions** ($A \sqsubseteq B \sqcup C$).
 
-Forward chaining materializes concrete triples, so a right-hand existential forces the engine to mint a fresh blank node ("some anonymous team"). When two existential rules form a cycle (every team has a lead who belongs to a team), forward chaining mints blank nodes forever.
+Forward chaining materializes concrete triples, so a right-hand existential forces the engine to mint a fresh blank node ("some anonymous registry record"). When two existential rules form a cycle (every drug has a registry record that references a drug), forward chaining mints blank nodes forever.
 
-Forbidding right-hand existentials and disjunctions guarantees a finite fixpoint in $\text{PTIME}$ data complexity. That is why [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) writes $\exists \text{dependsOn}.\text{SensitiveStore} \sqsubseteq \text{RequiresHumanApproval}$ as a one-way `rdfs:subClassOf` axiom instead of `owl:equivalentClass`, which would add a forbidden right-hand existential in reverse.
+Forbidding right-hand existentials and disjunctions guarantees a finite fixpoint in $\text{PTIME}$ data complexity. That is why [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) writes $\text{Drug} \sqcap \exists \text{affects}.\text{ClinicalPathway} \sqsubseteq \text{OncologyCandidate}$ as a one-way `rdfs:subClassOf` axiom instead of `owl:equivalentClass`, which would add a forbidden right-hand existential in reverse.
 
-Choose OWL 2 RL for operational knowledge graphs, entity resolution with `owl:sameAs`, transitive impact chains, and rule-based policy checks over instance data.
+Choose OWL 2 RL for pharmacology knowledge graphs, entity resolution with `owl:sameAs`, transitive pathway chains, and rule-based classification checks over instance data.
 
-> **Check your intuition:** Why does OWL 2 RL forbid right-hand existential restrictions such as stating that every service has some owner team?
+> **Check your intuition:** Why does OWL 2 RL forbid right-hand existential restrictions such as stating that every drug has some registry record?
 
 <details>
 <summary>Reveal answer</summary>
@@ -181,44 +184,44 @@ Forward chaining materializes concrete triples in the ABox. Materializing a righ
 
 **OWL 2 DL** implements the decidable Description Logic [$\mathcal{SROIQ}(\mathcal{D})$](https://www.cs.ox.ac.uk/ian.horrocks/Publications/download/2006/HoKS06a.pdf) (Horrocks, Kutz, and Sattler, 2006). It allows arbitrary combinations of disjunctions ($A \sqcup B$), complements ($\neg A$), universal restrictions ($\forall P.C$), qualified cardinalities (${\ge}\,n\,P.C$, ${\le}\,n\,P.C$), nominals, inverses, and property chains, subject to the chain-regularity and simple-role rules from [Logic foundations](logic-foundations.md#soundness-completeness-and-decidability).
 
-Consider a high-assurance deployment policy that none of the three tractable profiles can express completely. Every component is either an approved or a legacy component (both tracked), and a hardened service must depend only on approved components while running at least two replicas in distinct regions via a separate simple property `ops:hasReplicaIn` (because `ops:dependsOn` is transitive):
+Consider a clinical prioritization rule that none of the three tractable profiles can express completely. Every molecular target is either a validated or an exploratory target (both cataloged), and a prioritized candidate must affect only validated targets while carrying support from at least two distinct clinical trials via a separate simple property `bio:supportedByTrial` (because `bio:affects` is transitive):
 
 ```turtle
-PREFIX ops:  <https://ops.example/>
+PREFIX bio:  <https://bio.example/>
 PREFIX owl:  <http://www.w3.org/2002/07/owl#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
 
-# Covering axiom using disjunction: every component is approved or legacy
-ops:Component rdfs:subClassOf [
+# Covering axiom using disjunction: every target is validated or exploratory
+bio:Target rdfs:subClassOf [
     a owl:Class ;
-    owl:unionOf ( ops:ApprovedComponent ops:LegacyComponent )
+    owl:unionOf ( bio:ValidatedTarget bio:ExploratoryTarget )
 ] .
-ops:ApprovedComponent owl:disjointWith ops:LegacyComponent .
-ops:ApprovedComponent rdfs:subClassOf ops:TrackedComponent .
-ops:LegacyComponent   rdfs:subClassOf ops:TrackedComponent .
+bio:ValidatedTarget owl:disjointWith bio:ExploratoryTarget .
+bio:ValidatedTarget   rdfs:subClassOf bio:CatalogedTarget .
+bio:ExploratoryTarget rdfs:subClassOf bio:CatalogedTarget .
 
 # Universal restriction + qualified cardinality on a simple property
-ops:HardenedService owl:equivalentClass [
+bio:PrioritizedCandidate owl:equivalentClass [
     a owl:Class ;
     owl:intersectionOf (
-        ops:Service
+        bio:Drug
         [ a owl:Restriction ;
-          owl:onProperty ops:dependsOn ;
-          owl:allValuesFrom ops:ApprovedComponent ]
+          owl:onProperty bio:affects ;
+          owl:allValuesFrom bio:ValidatedTarget ]
         [ a owl:Restriction ;
-          owl:onProperty ops:hasReplicaIn ;
+          owl:onProperty bio:supportedByTrial ;
           owl:minQualifiedCardinality "2"^^xsd:nonNegativeInteger ;
-          owl:onClass ops:Region ]
+          owl:onClass bio:ClinicalTrial ]
     )
 ] .
 ```
 
-Different axioms drive distinct DL inferences here. Proving $\text{Component} \sqsubseteq \text{TrackedComponent}$ forces **case-splitting over the covering union** ($\text{ApprovedComponent} \sqcup \text{LegacyComponent}$) to verify that both branches entail `ops:TrackedComponent`, and deducing that any non-legacy component must belong to `ops:ApprovedComponent` relies on that same disjunction.
+Different axioms drive distinct DL inferences here. Proving $\text{Target} \sqsubseteq \text{CatalogedTarget}$ forces **case-splitting over the covering union** ($\text{ValidatedTarget} \sqcup \text{ExploratoryTarget}$) to verify that both branches entail `bio:CatalogedTarget`, and deducing that any non-exploratory target must belong to `bio:ValidatedTarget` relies on that same disjunction.
 
-Separately, proving that a class combining `ops:HardenedService` with a dependency on `ops:LegacyComponent` is **unsatisfiable** ($\equiv \bot$) applies universal propagation ($\forall \text{dependsOn}.\text{ApprovedComponent}$) together with `owl:disjointWith`.
+Separately, proving that a class combining `bio:PrioritizedCandidate` with a target edge to `bio:ExploratoryTarget` is **unsatisfiable** ($\equiv \bot$) applies universal propagation ($\forall \text{affects}.\text{ValidatedTarget}$) together with `owl:disjointWith`.
 
-A DL classifier also catches numerical contradictions, such as a class requiring both ${\ge}\,2$ and ${\le}\,1$ replicas in `ops:Region`.
+A DL classifier also catches numerical contradictions, such as a class requiring both ${\ge}\,2$ and ${\le}\,1$ trials in `bio:ClinicalTrial`.
 
 Deciding consistency, class satisfiability, and class subsumption in full OWL 2 DL is $\text{N2ExpTime}$-complete in combined complexity and relies on **tableaux** (model-building search with branching and backtracking), hypertableaux, or disjunctive consequence-based search. Production workloads bound DL runs with explicit time, work, or memory budgets.
 
@@ -279,32 +282,35 @@ Automated inference without explanations turns a knowledge graph into an opaque 
 A **derivation tree** traces an inferred triple step by step back to the exact rules and asserted named graphs that produced it:
 
 ```text
-derivation 1 of 1 (depth 4):
-  ops:refund-worker a ops:RequiresHumanApproval    [cax-sco]
-    _:r1 rdfs:subClassOf ops:RequiresHumanApproval (TBox)
-    ops:refund-worker a _:r1                       [cls-svf1]
-      _:r1 owl:onProperty ops:dependsOn            (TBox)
-      _:r1 owl:someValuesFrom ops:SensitiveStore   (TBox)
-      ops:ledger-db a ops:SensitiveStore           [cax-sco]
-        ops:PiiStore rdfs:subClassOf ops:SensitiveStore (TBox)
-        ops:ledger-db a ops:PiiStore               (default)
-      ops:refund-worker ops:dependsOn ops:ledger-db [prp-trp]
-        ops:dependsOn a owl:TransitiveProperty     (TBox)
-        ops:refund-worker ops:dependsOn ops:billing-api [eq-rep-o]
-          ops:payments-gateway owl:sameAs ops:billing-api (telemetry)
-          ops:refund-worker ops:dependsOn ops:payments-gateway (default)
-        ops:billing-api ops:dependsOn ops:ledger-db (default)
+derivation 1 of 1 (depth 5):
+  bio:asciminib a bio:OncologyCandidate              [cax-sco]
+    _:c1 rdfs:subClassOf bio:OncologyCandidate       (TBox)
+    bio:asciminib a _:c1                             [cls-int1]
+      _:c1 owl:intersectionOf ( bio:Drug _:r1 )      (TBox)
+      bio:asciminib a bio:Drug                       (default)
+      bio:asciminib a _:r1                           [cls-svf1]
+        _:r1 owl:onProperty bio:affects              (TBox)
+        _:r1 owl:someValuesFrom bio:ClinicalPathway  (TBox)
+        bio:stat5-pathway a bio:ClinicalPathway      [cax-sco]
+          bio:OncogenicPathway rdfs:subClassOf bio:ClinicalPathway (TBox)
+          bio:stat5-pathway a bio:OncogenicPathway   (default)
+        bio:asciminib bio:affects bio:stat5-pathway  [prp-trp]
+          bio:affects a owl:TransitiveProperty       (TBox)
+          bio:asciminib bio:affects bio:bcr-abl      [eq-rep-o]
+            bio:abl1-fusion owl:sameAs bio:bcr-abl   (literature-feed)
+            bio:asciminib bio:affects bio:abl1-fusion (default)
+          bio:bcr-abl bio:affects bio:stat5-pathway  (default)
 ```
 
-Retracting `ops:telemetry-feed` removes the `owl:sameAs` premise and invalidates the proof. Conversely, a **Why-not** diagnosis reports which candidate rules matched partially and which exact missing premise prevented an expected triple from deriving.
+Retracting `bio:literature-feed` removes the `owl:sameAs` premise and invalidates the proof. Conversely, a **Why-not** diagnosis reports which candidate rules matched partially and which exact missing premise prevented an expected triple from deriving.
 
 ### Minimal justifications for contradictions
 
-When a TBox contains an unsatisfiable class or an ABox triggers a contradiction (such as asserting `ops:refund-worker a ops:AutoDeployEligible`), scanning thousands of ontology axioms by hand is impractical.
+When a TBox contains an unsatisfiable class or an ABox triggers a contradiction (such as asserting `bio:asciminib a bio:NonOncologyAgent`), scanning thousands of ontology axioms by hand is impractical.
 
 A **minimal justification** isolates an inclusion-minimal subset of asserted axioms that still entails the contradiction (removing any single axiom breaks the entailment, though another justification with a different axiom count may exist), pinpointing the exact conflicting definitions so authors can repair the root cause.
 
-On the running operations platform, these pieces fit together in two layers: an OWL 2 EL or DL classifier audits the TBox schema for unsatisfiable classes before release, while OWL 2 RL closes the catalog and `ops:telemetry-feed` ABox so `ops:RequiresHumanApproval` derivations and `ops:AutoDeployEligible` contradictions come with inspectable proofs.
+On the running pharmacology platform, these pieces fit together in two layers: an OWL 2 EL or DL classifier audits the TBox schema for unsatisfiable classes before release, while OWL 2 RL closes `bio-kb.trig` and `bio:literature-feed` so `bio:OncologyCandidate` derivations and `bio:NonOncologyAgent` contradictions come with inspectable proofs.
 
 ## In Sparkles
 
@@ -312,7 +318,7 @@ Sparkles implements both rule-based ABox reasoning and native Rust TBox classifi
 
 - **Rule-based reasoning (RDFS, OWL 2 RL, OWL 2 QL, SWRL, Jena rules, Datalog):** supports forward materialization into `urn:x-sparkles:inferred` (or layered canonical-equality storage), query-time demand derivation, OWL 2 QL rewriting, derivation trees, Why-not diagnostics, and entailment diffs.
 
-  Rule routers report outside-profile warnings and counts so callers can spot unsupported axioms. By default, reasoning reads only the default graph, so multi-graph examples configure named graphs such as `ops:telemetry-feed` explicitly in the reasoning inputs. See [Reasoning and rules](../features/reasoning-and-rules.md).
+  Rule routers report outside-profile warnings and counts so callers can spot unsupported axioms. By default, reasoning reads only the default graph, so multi-graph examples configure named graphs such as `bio:literature-feed` explicitly in the reasoning inputs. See [Reasoning and rules](../features/reasoning-and-rules.md).
 - **Tiered OWL 2 classification (`EL`, `Horn-SHIQ`, `DL`):** selects the lowest required consequence-based tier in native Rust (with bounded memory, work, and width caps and one-way fallbacks on overrun), caches kept taxonomies on disk, answers Manchester DL Queries, extracts locality modules, and isolates minimal unsatisfiability justifications. See [OWL 2 classification](../features/owl-classification.md).
 - **Partial-run reporting:** a stopped partial classification run sets both `complete` and `completeForTaken` to false, whereas a finished run with excluded axioms reports `complete: false` and `completeForTaken: true`, so callers never mistake an incomplete stop or exclusion for proof of consistency or non-entailment.
 

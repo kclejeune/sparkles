@@ -10,13 +10,13 @@ Model-theoretic logic explains those behaviors from first principles. Separating
 
 ## Syntax, interpretations, and models
 
-An ontology or RDF graph begins as **syntax**: finite strings of axioms and triples stored in a knowledge base $\mathcal{K}$. As raw text, symbols such as `ops:PiiStore`, `ops:dependsOn`, and `ops:ledger-db` carry no built-in meaning.
+An ontology or RDF graph begins as **syntax**: finite strings of axioms and triples stored in a knowledge base $\mathcal{K}$. As raw text, symbols such as `bio:OncogenicPathway`, `bio:affects`, and `bio:stat5-pathway` carry no built-in meaning.
 
 In [Description Logic](https://arxiv.org/abs/1201.4089) (the formal logic underlying [OWL 2](https://www.w3.org/TR/owl2-primer/)), a knowledge base $\mathcal{K}$ groups its axioms into three conceptual parts, even when all three live together as RDF triples:
 
-- **TBox (Terminological Box):** schema-level axioms defining classes and how categories relate, such as declaring every `ops:PiiStore` to be an `ops:SensitiveStore`.
-- **RBox (Role Box):** schema-level axioms about properties (called *roles*), such as declaring `ops:dependsOn` transitive or composing a property chain. Many introductions fold the RBox into the TBox.
-- **ABox (Assertional Box):** instance-level facts asserting which concrete individuals belong to which classes or link to one another, such as `ops:ledger-db a ops:PiiStore`.
+- **TBox (Terminological Box):** schema-level axioms defining classes and how categories relate, such as declaring every `bio:OncogenicPathway` to be a `bio:ClinicalPathway`.
+- **RBox (Role Box):** schema-level axioms about properties (called *roles*), such as declaring `bio:affects` transitive or composing a property chain. Many introductions fold the RBox into the TBox.
+- **ABox (Assertional Box):** instance-level facts asserting which concrete individuals belong to which classes or link to one another, such as `bio:stat5-pathway a bio:OncogenicPathway`.
 
 **Semantics** assigns precise meaning to those symbols through a mathematical **interpretation** $\mathcal{I} = (\Delta^{\mathcal{I}}, \cdot^{\mathcal{I}})$, defined in [W3C OWL 2 Direct Semantics](https://www.w3.org/TR/owl2-direct-semantics/). An interpretation pairs a **non-empty domain** of individual elements $\Delta^{\mathcal{I}}$ (kept disjoint from a separate datatype domain $\Delta_{\mathcal{D}}$ for literals) with an interpretation function $\cdot^{\mathcal{I}}$ that maps every symbol to a set, relation, or element:
 
@@ -40,11 +40,11 @@ An interpretation $\mathcal{I}$ **satisfies** an axiom $\alpha$, written $\mathc
 
 An interpretation that satisfies every axiom in $\mathcal{K}$ simultaneously is a **model** of $\mathcal{K}$, written $\mathcal{I} \models \mathcal{K}$.
 
-Consider a minimal knowledge base $\mathcal{K}$ drawn from `ops-catalog.trig` with two statements: `ops:PiiStore rdfs:subClassOf ops:SensitiveStore` and `ops:ledger-db a ops:PiiStore`. Three candidate interpretations show how satisfaction separates models from non-models:
+Consider a minimal knowledge base $\mathcal{K}$ drawn from `bio-kb.trig` and the pharmacology TBox with two statements: `bio:OncogenicPathway rdfs:subClassOf bio:ClinicalPathway` and `bio:stat5-pathway a bio:OncogenicPathway`. Three candidate interpretations show how satisfaction separates models from non-models:
 
-- **Model $\mathcal{I}_1$:** sets $\text{ledger-db}^{\mathcal{I}_1} = d_1$, $\text{PiiStore}^{\mathcal{I}_1} = \{d_1\}$, and $\text{SensitiveStore}^{\mathcal{I}_1} = \{d_1\}$. Both axioms hold.
-- **Model $\mathcal{I}_2$:** keeps those assignments and adds an extra element $d_2$ so $\text{SensitiveStore}^{\mathcal{I}_2} = \{d_1, d_2\}$. Both axioms still hold.
-- **Non-model $\mathcal{I}_3$:** sets $\text{ledger-db}^{\mathcal{I}_3} = d_1$, $\text{PiiStore}^{\mathcal{I}_3} = \{d_1\}$, and $\text{SensitiveStore}^{\mathcal{I}_3} = \emptyset$. This violates the subclass inclusion $\text{PiiStore}^{\mathcal{I}_3} \subseteq \text{SensitiveStore}^{\mathcal{I}_3}$.
+- **Model $\mathcal{I}_1$:** sets $\text{stat5-pathway}^{\mathcal{I}_1} = d_1$, $\text{OncogenicPathway}^{\mathcal{I}_1} = \{d_1\}$, and $\text{ClinicalPathway}^{\mathcal{I}_1} = \{d_1\}$. Both axioms hold.
+- **Model $\mathcal{I}_2$:** keeps those assignments and adds an extra element $d_2$ so $\text{ClinicalPathway}^{\mathcal{I}_2} = \{d_1, d_2\}$. Both axioms still hold.
+- **Non-model $\mathcal{I}_3$:** sets $\text{stat5-pathway}^{\mathcal{I}_3} = d_1$, $\text{OncogenicPathway}^{\mathcal{I}_3} = \{d_1\}$, and $\text{ClinicalPathway}^{\mathcal{I}_3} = \emptyset$. This violates the subclass inclusion $\text{OncogenicPathway}^{\mathcal{I}_3} \subseteq \text{ClinicalPathway}^{\mathcal{I}_3}$.
 
 ![Two-panel diagram showing interpretations I1, I2, and I3 of K beside concentric interpretation sets illustrating entailment, monotonic model shrinking, and zero-model inconsistency](../images/learn-model-entailment.svg)
 
@@ -52,22 +52,22 @@ Consider a minimal knowledge base $\mathcal{K}$ drawn from `ops-catalog.trig` wi
 
 Model theory separates mathematical consequence from mechanical computation using two distinct turnstile symbols:
 
-- **Entailment ($\mathcal{K} \models \alpha$):** semantic consequence. Knowledge base $\mathcal{K}$ entails $\alpha$ when $\alpha$ holds in **every** model of $\mathcal{K}$ (every interpretation $\mathcal{I}$ with $\mathcal{I} \models \mathcal{K}$ also satisfies $\mathcal{I} \models \alpha$). In the two-axiom example above, every model of $\mathcal{K}$ forces $\text{ledger-db}^{\mathcal{I}} \in \text{PiiStore}^{\mathcal{I}} \subseteq \text{SensitiveStore}^{\mathcal{I}}$, so $\mathcal{K} \models \text{SensitiveStore}(\text{ledger-db})$.
+- **Entailment ($\mathcal{K} \models \alpha$):** semantic consequence. Knowledge base $\mathcal{K}$ entails $\alpha$ when $\alpha$ holds in **every** model of $\mathcal{K}$ (every interpretation $\mathcal{I}$ with $\mathcal{I} \models \mathcal{K}$ also satisfies $\mathcal{I} \models \alpha$). In the two-axiom example above, every model of $\mathcal{K}$ forces $\text{stat5-pathway}^{\mathcal{I}} \in \text{OncogenicPathway}^{\mathcal{I}} \subseteq \text{ClinicalPathway}^{\mathcal{I}}$, so $\mathcal{K} \models \text{ClinicalPathway}(\text{stat5-pathway})$.
 - **Derivation ($\mathcal{K} \vdash \alpha$, read "$\mathcal{K}$ derives $\alpha$"):** syntactic output. A reasoner derives $\alpha$ from $\mathcal{K}$ when a finite sequence of inference rules or search steps produces $\alpha$ from the written axioms of $\mathcal{K}$.
 
 Entailment quantifies over all possible interpretations (often infinitely many), independent of any algorithm. Derivation executes a concrete finite procedure that emits an inspectable proof.
 
 This definition explains both open-world principles from [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md) directly:
 
-- **Open-World Assumption (OWA):** because `ops-catalog.trig` omits any `ops:runbook` triple for `ops:refund-worker`, $\mathcal{K}$ admits models where $\text{refund-worker}^{\mathcal{I}}$ has an outgoing `ops:runbook` pair and models where it has none. Neither presence nor absence holds in every model, so $\mathcal{K}$ entails neither statement.
-- **No Unique-Name Assumption (No-UNA):** before `ops:telemetry-feed` enters the graph, $\mathcal{K}$ admits models where $\text{payments-gateway}^{\mathcal{I}} = \text{billing-api}^{\mathcal{I}}$ and models where they map to distinct elements. Asserting `owl:sameAs` eliminates all models where they differ; asserting `owl:differentFrom` eliminates all models where they coincide.
+- **Open-World Assumption (OWA):** because `bio-kb.trig` omits any `bio:registryRef` triple for `bio:asciminib`, $\mathcal{K}$ admits models where $\text{asciminib}^{\mathcal{I}}$ has an outgoing `bio:registryRef` pair and models where it has none. Neither presence nor absence holds in every model, so $\mathcal{K}$ entails neither statement.
+- **No Unique-Name Assumption (No-UNA):** before `bio:literature-feed` enters the graph, $\mathcal{K}$ admits models where $\text{abl1-fusion}^{\mathcal{I}} = \text{bcr-abl}^{\mathcal{I}}$ and models where they map to distinct elements. Asserting `owl:sameAs` eliminates all models where they differ; asserting `owl:differentFrom` eliminates all models where they coincide.
 
-> **Check your intuition:** The operations catalog $\mathcal{K}$ contains `ops:refund-worker a ops:Service` and no `ops:runbook` triple for `ops:refund-worker`. Does $\mathcal{K}$ entail that `ops:refund-worker` has no runbook?
+> **Check your intuition:** The pharmacology knowledge base $\mathcal{K}$ contains `bio:asciminib a bio:Drug` and no `bio:registryRef` triple for `bio:asciminib`. Does $\mathcal{K}$ entail that `bio:asciminib` has no registry reference?
 
 <details>
 <summary>Reveal answer</summary>
 
-No. Entailment ($\mathcal{K} \models \alpha$) requires $\alpha$ to hold in every model of $\mathcal{K}$. Because $\mathcal{K}$ admits at least one model $\mathcal{I}_1$ where `ops:refund-worker` links to a runbook and another model $\mathcal{I}_2$ where it does not, neither having a runbook nor lacking one holds in all models.
+No. Entailment ($\mathcal{K} \models \alpha$) requires $\alpha$ to hold in every model of $\mathcal{K}$. Because $\mathcal{K}$ admits at least one model $\mathcal{I}_1$ where `bio:asciminib` links to a registry reference and another model $\mathcal{I}_2$ where it does not, neither having a registry reference nor lacking one holds in all models.
 
 </details>
 
@@ -82,14 +82,14 @@ Ontology diagnostics separate a broken class definition from a broken dataset:
 - **Class satisfiability:** a class $C$ is **satisfiable** under $\mathcal{K}$ when at least one model $\mathcal{I}$ of $\mathcal{K}$ puts an element inside it ($C^{\mathcal{I}} \neq \emptyset$). When $C^{\mathcal{I}} = \emptyset$ in every model, $C$ is **unsatisfiable** ($C \equiv \bot$, equivalent to `owl:Nothing`). An unsatisfiable class signals a bug in the TBox yet leaves $\mathcal{K}$ consistent as long as no assertion or axiom (such as $\top \sqsubseteq \exists R.C$) forces an instance into $C$.
 - **Consistency and logical explosion:** a knowledge base $\mathcal{K}$ is **consistent** when at least one model satisfies all its axioms simultaneously, and **inconsistent** when zero models exist. With zero models, the universal quantifier "in every model of $\mathcal{K}$" holds vacuously, so $\mathcal{K} \models \alpha$ becomes true for **every** statement $\alpha$. That collapse is called **logical explosion** (*ex falso quodlibet*).
 
-For example, defining a class as a subclass of both disjoint classes `ops:AutoDeployEligible` and `ops:RequiresHumanApproval` makes that class unsatisfiable while keeping $\mathcal{K}$ consistent if no service is tagged with it. Once the reasoner derives `ops:refund-worker a ops:RequiresHumanApproval`, asserting `ops:refund-worker a ops:AutoDeployEligible` eliminates every remaining model and renders $\mathcal{K}$ inconsistent.
+For example, defining a class as a subclass of both disjoint classes `bio:NonOncologyAgent` and `bio:OncologyCandidate` makes that class unsatisfiable while keeping $\mathcal{K}$ consistent if no drug is tagged with it. Once the reasoner derives `bio:asciminib a bio:OncologyCandidate`, asserting `bio:asciminib a bio:NonOncologyAgent` eliminates every remaining model and renders $\mathcal{K}$ inconsistent.
 
-> **Check your intuition:** A TBox declares `ops:AutoDeployEligible` and `ops:RequiresHumanApproval` disjoint, and defines a new class `ops:FastTrackSensitiveService` as a subclass of both. The ABox contains zero instances of `ops:FastTrackSensitiveService`. Is the knowledge base consistent or inconsistent?
+> **Check your intuition:** A TBox declares `bio:NonOncologyAgent` and `bio:OncologyCandidate` disjoint, and defines a new class `bio:NonOncologyCandidate` as a subclass of both. The ABox contains zero instances of `bio:NonOncologyCandidate`. Is the knowledge base consistent or inconsistent?
 
 <details>
 <summary>Reveal answer</summary>
 
-Consistent, though `ops:FastTrackSensitiveService` is unsatisfiable ($\equiv \bot$). Models still exist by assigning $\text{FastTrackSensitiveService}^{\mathcal{I}} = \emptyset$. The knowledge base turns inconsistent only if an assertion (or another axiom) forces at least one individual into that empty class.
+Consistent, though `bio:NonOncologyCandidate` is unsatisfiable ($\equiv \bot$). Models still exist by assigning $\text{NonOncologyCandidate}^{\mathcal{I}} = \emptyset$. The knowledge base turns inconsistent only if an assertion (or another axiom) forces at least one individual into that empty class.
 
 </details>
 
@@ -105,7 +105,7 @@ Every model of the enlarged knowledge base $\mathcal{K}'$ also satisfies the sma
 
 Open-world RDFS and OWL 2 entailment are strictly monotonic, which lets independent teams merge graphs without invalidating existing proofs.
 
-Closed-world checks are **non-monotonic** because adding one triple can reverse a prior result. In SHACL and ShEx ([Validation with SHACL and ShEx](validation-and-shapes.md)), adding a missing `ops:runbook` triple on `ops:refund-worker` flips a validation violation into a pass.
+Closed-world checks are **non-monotonic** because adding one triple can reverse a prior result. In SHACL and ShEx ([Validation with SHACL and ShEx](validation-and-shapes.md)), adding a missing `bio:registryRef` triple on `bio:asciminib` flips a validation violation into a pass.
 
 SQL `NOT EXISTS`, SPARQL `FILTER NOT EXISTS`, and SPARQL `MINUS` are also non-monotonic (while differing on disjoint variables, as [Querying and updating with SPARQL](sparql.md) explains).
 
@@ -130,12 +130,12 @@ OWL 2 DL enforces two global structural constraints to preserve decidability:
 
 [A Description Logic Primer](https://arxiv.org/abs/1201.4089) introduces a compact mathematical notation for OWL 2 axioms. Reading this shorthand makes ontology specifications, reasoner logs, and profile rules much easier to follow.
 
-On the operations dataset from [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md), the core policy axioms read directly in Description Logic notation:
+On the pharmacology dataset from [Vocabularies, RDFS, and OWL](vocabularies-and-ontologies.md), the core classification and safety axioms read directly in Description Logic notation:
 
-- **Class inclusion:** $\text{PiiStore} \sqsubseteq \text{SensitiveStore}$ states that every PII store is a sensitive store.
-- **Existential approval rule:** $\exists \text{dependsOn}.\text{SensitiveStore} \sqsubseteq \text{RequiresHumanApproval}$ classifies any component with at least one sensitive dependency.
-- **Disjointness:** $\text{AutoDeployEligible} \sqcap \text{RequiresHumanApproval} \sqsubseteq \bot$ forbids any individual from belonging to both classes.
-- **Property chain (RBox):** $\text{dependsOn} \circ \text{affectedBy} \sqsubseteq \text{impactedBy}$ composes two predicates into one incident-impact relation.
+- **Class inclusion:** $\text{OncogenicPathway} \sqsubseteq \text{ClinicalPathway}$ states that every oncogenic signaling pathway is a clinical pathway.
+- **Existential candidate rule:** $\text{Drug} \sqcap \exists \text{affects}.\text{ClinicalPathway} \sqsubseteq \text{OncologyCandidate}$ classifies any drug affecting at least one clinical pathway as an oncology candidate.
+- **Disjointness:** $\text{NonOncologyAgent} \sqcap \text{OncologyCandidate} \sqsubseteq \bot$ forbids any individual from belonging to both classes.
+- **Property chain (RBox):** $\text{affects} \circ \text{hasSignal} \sqsubseteq \text{flaggedBySignal}$ composes two predicates into one drug-to-safety-signal relation.
 
 Every Description Logic constructor maps to an OWL 2 keyword and a set-theoretic interpretation rule over $\mathcal{I} = (\Delta^{\mathcal{I}}, \cdot^{\mathcal{I}})$:
 
@@ -175,7 +175,7 @@ RDFS, the three [W3C OWL 2 profiles](https://www.w3.org/TR/owl2-profiles/), and 
 - **$\text{PTIME}$ combined complexity (OWL 2 EL):** deterministic **Horn completion rules** (inference rules with no `OR` branching on the right-hand side) propagate subsumptions and existential links monotonically over a polynomial number of class pairs.
 - **$\text{N2ExpTime}$-complete combined complexity (full OWL 2 DL, $\mathcal{SROIQ}(\mathcal{D})$):** deciding consistency, class satisfiability, and class subsumption reaches non-deterministic doubly exponential time because four expressive constructs interact combinatorially:
   1. **Disjunction ($A \sqcup B$) and negation ($\neg A$) force case-splitting:** when an individual belongs to $A \sqcup B$, a **tableaux** reasoner (a search algorithm that builds a candidate model step by step from the axioms, branching on `OR` choices and backtracking on contradictions) must test separate candidate worlds. Stacking $k$ independent disjunctions spawns up to $2^k$ branches.
-  2. **Interacting existential ($\exists$), universal ($\forall$), and inverse ($R^-$) chains build unbounded models:** if every service depends on a component whose inverse parent must depend on another service, tableaux expansion creates an infinite chain of anonymous nodes unless **blocking** rules detect repeating label patterns to stop.
+  2. **Interacting existential ($\exists$), universal ($\forall$), and inverse ($R^-$) chains build unbounded models:** if every compound affects a molecular target whose inverse modulator must affect another compound, tableaux expansion creates an infinite chain of anonymous nodes unless **blocking** rules detect repeating label patterns to stop.
   3. **Qualified cardinality (${\ge}\,n\,R.C$, ${\le}\,n\,R.C$) and nominals (`owl:oneOf`) add combinatorial counting:** enforcing exact counts of distinct elements under No-UNA forces guessing which targets merge via `owl:sameAs` and which stay separate via `owl:differentFrom`.
   4. **Complex role inclusions ($R \circ S \sqsubseteq T$, `owl:propertyChainAxiom`) add the second exponential:** adding complex role inclusions to $\mathcal{SHOIQ}$ (which is $\text{NExpTime}$-complete) pushes $\mathcal{SROIQ}$ to $\text{N2ExpTime}$-complete (Kazakov, KR 2008) because chains interact with universals, inverses, and counting to encode doubly exponential structure.
 
@@ -183,7 +183,7 @@ Because $\text{N2ExpTime}$ is intractable on adversarial inputs, W3C standardize
 
 ![Expressivity lattice showing RDFS branching into OWL 2 QL, RL, and EL before converging into OWL 2 DL below the decidability ceiling of OWL 2 Full](../images/learn-owl-complexity-lattice.svg)
 
-Applied to the running operations catalog, model theory explains each concrete outcome. Missing `ops:runbook` triples raise no contradiction because models exist both with and without them under OWA. Tagging `ops:refund-worker` as `ops:AutoDeployEligible` beside `ops:RequiresHumanApproval` eliminates every model and triggers logical explosion. Keeping operational policies inside tractable Horn or rule fragments avoids exponential tableaux branching.
+Applied to the running pharmacology knowledge base, model theory explains each concrete outcome. Missing `bio:registryRef` triples raise no contradiction because models exist both with and without them under OWA. Tagging `bio:asciminib` as `bio:NonOncologyAgent` beside `bio:OncologyCandidate` eliminates every model and triggers logical explosion. Keeping curation rules inside tractable Horn or rule fragments avoids exponential tableaux branching.
 
 ## In Sparkles
 

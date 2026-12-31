@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 420" width="680" height="420" role="img" aria-labelledby="title desc">
   <title id="title">Interpretations, models, entailment, monotonicity, and inconsistency</title>
-  <desc id="desc">Two-panel logic diagram for K = {PiiStore subclass of SensitiveStore, ledger-db type PiiStore}. The left panel shows three concrete interpretations: I1 and I2 satisfy K and both make ledger-db a SensitiveStore, while I3 violates the subclass axiom because SensitiveStore is empty. The right panel shows concentric sets in interpretation space: All Interpretations contains Models(K) where every model I satisfies alpha (so K entails alpha), shrinking monotonically to Models(K') when axioms are added (so K entails alpha implies K' entails alpha), down to the empty model set for an inconsistent extension K'' where everything follows vacuously.</desc>
+  <desc id="desc">Two-panel logic diagram for K = {OncogenicPathway subclass of ClinicalPathway, stat5-pathway type OncogenicPathway}. The left panel shows three concrete interpretations: I1 and I2 satisfy K and both make stat5-pathway a ClinicalPathway, while I3 violates the subclass axiom because ClinicalPathway is empty. The right panel shows concentric sets in interpretation space: All Interpretations contains Models(K) where every model I satisfies alpha (so K entails alpha), shrinking monotonically to Models(K') when axioms are added (so K entails alpha implies K' entails alpha), down to the empty model set for an inconsistent extension K'' where everything follows vacuously.</desc>
   <style>
     :root {
       --sp-card: #ffffff;
@@ -47,7 +47,7 @@
 
   <!-- Header -->
   <text x="22" y="34" fill="var(--sp-fg)" font-size="14.5" font-weight="700">Models, Entailment (⊨), and Monotonicity</text>
-  <text x="658" y="34" text-anchor="end" fill="var(--sp-muted-fg)" font-size="12" class="mono">K = { Pii ⊑ Sens, db : Pii }</text>
+  <text x="658" y="34" text-anchor="end" fill="var(--sp-muted-fg)" font-size="12" class="mono">K = { Onco ⊑ Clin, stat5 : Onco }</text>
 
   <!-- ================= LEFT PANEL: Concrete interpretations ================= -->
   <rect x="20" y="52" width="314" height="318" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border)" stroke-width="1" />
@@ -57,24 +57,24 @@
   <rect x="34" y="90" width="286" height="72" rx="8" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1.5" />
   <text x="46" y="111" fill="var(--sp-fg)" font-size="13.5" font-weight="700" class="mono">I₁</text>
   <text x="308" y="111" text-anchor="end" fill="var(--sp-ok)" font-size="12" font-weight="700">✓ Model (I₁ ⊨ K)</text>
-  <text x="46" y="132" fill="var(--sp-fg)" font-size="12" class="mono">Δ = {d₁} · Pii = {d₁} ⊆ Sens = {d₁}</text>
-  <text x="46" y="151" fill="var(--sp-muted-fg)" font-size="12">ledger-db ↦ d₁ ∈ Sens (I₁ satisfies α)</text>
+  <text x="46" y="132" fill="var(--sp-fg)" font-size="12" class="mono">Δ = {d₁} · Onco = {d₁} ⊆ Clin = {d₁}</text>
+  <text x="46" y="151" fill="var(--sp-muted-fg)" font-size="12">stat5-pathway ↦ d₁ ∈ Clin (I₁ ⊨ α)</text>
 
   <!-- I2 -->
   <rect x="34" y="172" width="286" height="72" rx="8" fill="var(--sp-ok-wash)" stroke="var(--sp-ok)" stroke-width="1.5" />
   <text x="46" y="193" fill="var(--sp-fg)" font-size="13.5" font-weight="700" class="mono">I₂</text>
   <text x="308" y="193" text-anchor="end" fill="var(--sp-ok)" font-size="12" font-weight="700">✓ Model (I₂ ⊨ K)</text>
-  <text x="46" y="214" fill="var(--sp-fg)" font-size="12" class="mono">Δ={d₁,d₂} · Pii={d₁} ⊆ Sens={d₁,d₂}</text>
-  <text x="46" y="233" fill="var(--sp-muted-fg)" font-size="12">ledger-db ↦ d₁ ∈ Sens (I₂ satisfies α)</text>
+  <text x="46" y="214" fill="var(--sp-fg)" font-size="12" class="mono">Δ={d₁,d₂} · Onco={d₁} ⊆ Clin={d₁,d₂}</text>
+  <text x="46" y="233" fill="var(--sp-muted-fg)" font-size="12">stat5-pathway ↦ d₁ ∈ Clin (I₂ ⊨ α)</text>
 
   <!-- I3 -->
   <rect x="34" y="254" width="286" height="72" rx="8" fill="var(--sp-danger-wash)" stroke="var(--sp-danger)" stroke-width="1.5" stroke-dasharray="5 3" />
   <text x="46" y="275" fill="var(--sp-fg)" font-size="13.5" font-weight="700" class="mono">I₃</text>
   <text x="308" y="275" text-anchor="end" fill="var(--sp-danger)" font-size="12" font-weight="700">✗ Not a model (I₃ ⊭ K)</text>
-  <text x="46" y="296" fill="var(--sp-fg)" font-size="12" class="mono">Δ = {d₁} · Pii = {d₁} ⊈ Sens = ∅</text>
-  <text x="46" y="315" fill="var(--sp-muted-fg)" font-size="12">Violates Pii ⊑ Sens — excluded</text>
+  <text x="46" y="296" fill="var(--sp-fg)" font-size="12" class="mono">Δ = {d₁} · Onco = {d₁} ⊈ Clin = ∅</text>
+  <text x="46" y="315" fill="var(--sp-muted-fg)" font-size="12">Violates Onco ⊑ Clin — excluded</text>
 
-  <text x="177" y="352" text-anchor="middle" fill="var(--sp-ok)" font-size="12" font-weight="700">Holds in every model ⇒ K ⊨ ledger-db : Sens</text>
+  <text x="177" y="352" text-anchor="middle" fill="var(--sp-ok)" font-size="12" font-weight="700">Holds in every model ⇒ K ⊨ stat5 : Clin</text>
 
   <!-- ================= RIGHT PANEL: Interpretation space ================= -->
   <rect x="346" y="52" width="314" height="318" rx="10" fill="var(--sp-muted)" stroke="var(--sp-border)" stroke-width="1" />
