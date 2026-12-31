@@ -7,9 +7,9 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::{self, File},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -161,8 +161,8 @@ fn writable(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn lock(root: &Path) -> Result<File> {
-    let mut lock_path = root.as_os_str().to_owned();
+fn lock(path: &Path, is_root: bool) -> Result<Option<File>> {
+    let mut lock_path = path.as_os_str().to_owned();
     lock_path.push(".lock");
     let mut options = File::options();
     options.read(true).write(true).create(true);
@@ -171,10 +171,24 @@ fn lock(root: &Path) -> Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let lock = options.open(lock_path)?;
+    let lock = match options.open(lock_path) {
+        Ok(lock) => lock,
+        // Shared includes can live in a read-only directory. They still
+        // participate in the identity and content check before publication.
+        Err(e)
+            if !is_root
+                && matches!(
+                    e.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
     lock.try_lock()
-        .with_context(|| format!("config edit busy at {}", root.display()))?;
-    Ok(lock)
+        .with_context(|| format!("config edit busy at {}", path.display()))?;
+    Ok(Some(lock))
 }
 
 /// Lock stable siblings across replacement. An implicit first edit publishes
@@ -202,7 +216,7 @@ pub fn commit(
         writable(root)?;
     }
     let mut inputs = BTreeMap::<PathBuf, Input>::new();
-    let mut files = BTreeSet::new();
+    let mut files = BTreeMap::new();
     let mut docs = Documents::read_using(paths, |path| {
         let creating = create && path == root;
         let canonical = if creating {
@@ -215,8 +229,9 @@ pub fn commit(
         };
         // An edit must replace exactly one occurrence in the composed document,
         // including roots also reached through an include or a path alias.
+        let is_root = path == root || paths.iter().any(|p| p == path);
         ensure!(
-            files.insert(canonical),
+            files.insert(canonical, is_root).is_none(),
             "duplicate config input {}",
             path.display()
         );
@@ -232,12 +247,13 @@ pub fn commit(
         inputs.insert(path.into(), input);
         Ok(value)
     })?;
-    // Discover includes first, then take all locks in canonical path order.
-    // Recheck the snapshot under these locks and retain them through publish.
-    let _locks = files
-        .iter()
-        .map(|path| lock(path))
-        .collect::<Result<Vec<_>>>()?;
+    // Lock every root and writable include in canonical order through publish.
+    let mut locks = Vec::new();
+    for (path, is_root) in files {
+        if let Some(lock) = lock(&path, is_root)? {
+            locks.push(lock);
+        }
+    }
     let source = &inputs
         .get(root)
         .context("edit target is not a loaded root")?
@@ -589,6 +605,44 @@ mod tests {
         let result = commit(std::slice::from_ref(&root), &root, false, change, validate);
         assert!(result.unwrap_err().to_string().contains("linked"));
         assert_eq!(fs::read_to_string(root).unwrap(), text);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edits_recheck_includes_in_read_only_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("root.yaml");
+        let shared = d.path().join("shared");
+        let child = shared.join("team.yaml");
+        fs::create_dir(&shared).unwrap();
+        fs::write(&root, "version: 1\ninclude: [shared/team.yaml]\n").unwrap();
+        let team = "version: 1\ninstances:\n  desk: {kind: embedded, environment: local}\n";
+        fs::write(&child, team).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let paths = std::slice::from_ref(&root);
+        let select = Change::Select("defaultInstance", Some("desk".into()));
+        commit(paths, &root, false, select, validate).unwrap();
+        assert_eq!(
+            Documents::read(paths).unwrap().fields["defaultInstance"],
+            "desk"
+        );
+        assert_eq!(fs::read_to_string(&child).unwrap(), team);
+
+        let before = fs::read_to_string(&root).unwrap();
+        let clear = Change::Select("defaultInstance", None);
+        let result = commit(paths, &root, false, clear, |docs| {
+            validate(docs)?;
+            if !docs.fields.contains_key("defaultInstance") {
+                fs::write(&child, "version: 1\n")?;
+            }
+            Ok(())
+        });
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.unwrap_err().to_string().contains("changed"));
+        assert_eq!(fs::read_to_string(root).unwrap(), before);
     }
 
     #[test]

@@ -816,10 +816,15 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
         )
         .into());
     };
-    let mut step_end = args.len();
+    let mut tail = inherited;
+    tail.extend(args.split_off(end));
+    args.truncate(first);
+    // Color applies to the entire chain, even when supplied on a later step.
+    let color = take(&mut tail, "--color")?;
+    let mut step_end = tail.len();
     if cmd.get_arguments().any(|a| a.is_trailing_var_arg_set())
-        && let Some(step) = positional_indices(cmd, &args[end..]).find(|&i| {
-            let word = args[end + i].to_str();
+        && let Some(step) = positional_indices(cmd, &tail).find(|&i| {
+            let word = tail[i].to_str();
             #[cfg(feature = "ontology")]
             if path.starts_with("robot ") {
                 return word.is_some_and(super::commands::robot::is_chain_command);
@@ -830,14 +835,16 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
             )
         })
     {
-        step_end = end + step;
+        step_end = step;
     }
+    // Each subsequent step owns its flags, including its reasoning profile.
+    // Keep them out of first-step target selection and option translation.
+    let chain = tail.split_off(step_end);
     // Check scoped globals at the selected leaf, even if supplied before
     // the root or inherited from a parent group.
-    for word in args[1..first]
+    for word in args[1..]
         .iter()
-        .chain(&inherited)
-        .chain(args[end..step_end].iter().take_while(|a| *a != "--"))
+        .chain(tail.iter().take_while(|a| *a != "--"))
     {
         let Some(flag) = word
             .to_str()
@@ -875,12 +882,6 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
             .into());
         }
     }
-    // Each subsequent step owns its flags, including its reasoning profile.
-    // Keep them out of first-step target selection and option translation.
-    let chain = args.split_off(step_end);
-    let mut tail = inherited;
-    tail.extend(args.split_off(end));
-    args.truncate(first);
     let non_interactive = option(&args, "--non-interactive").is_some()
         || option(&tail, "--non-interactive").is_some();
     ensure!(
@@ -895,7 +896,6 @@ pub(crate) fn parse(mut args: Args) -> Result<(Command, ArgMatches, Option<spark
     // Resolve variants after removing common global flags that could obscure
     // a leading positional setting or operation.
     let yes = switch(&mut tail, "--yes");
-    let color = take(&mut tail, "--color")?;
     super::target::expand(cmd, &path, &mut args, &mut tail)?;
     let catalog_target = cmd.get_arguments().any(|a| a.get_id() == "catalog-dir");
     let mut catalog = resolve(cmd, &path, catalog_target, &mut handler, &mut tail)?;
@@ -1209,6 +1209,7 @@ mod tests {
                     "sparkles robot --color never reason -r ELK -i in.ofn relax reduce -o out.ofn",
                     "sparkles robot --color=never reason -r ELK -i in.ofn relax reduce -o out.ofn",
                     "sparkles robot reason --color never -r ELK -i in.ofn relax reduce -o out.ofn",
+                    "sparkles robot reason --input in.ofn relax --color never reduce -o out.ofn",
                 ] {
                     let cli = parse_line(line).unwrap_or_else(|e| panic!("{line}: {e:#}"));
                     assert_eq!(cli.color, ColorChoice::Never, "{line}");
@@ -1285,6 +1286,19 @@ mod tests {
                 };
                 assert_eq!(reason.io.input, Some(PathBuf::from("x.owl")));
                 assert_eq!(reason.io.rest, vec!["relax", "reduce", "--output", "y.omn"]);
+
+                let cli = parse_line(
+                    "sparkles graph ontology reason --input x.owl check --profile el --color=never",
+                )
+                .unwrap();
+                assert_eq!(cli.color, ColorChoice::Never);
+                let crate::Cmd::Ontology {
+                    cmd: OntologyCmd::Reason(reason),
+                } = cli.cmd
+                else {
+                    panic!("expected OntologyCmd::Reason");
+                };
+                assert_eq!(reason.io.rest, vec!["check", "--profile", "el"]);
             })
             .unwrap()
             .join()
