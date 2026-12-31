@@ -377,17 +377,45 @@ async fn send(
             response = response.header(name, v);
         }
     }
-    // A cancelled download must fail, never look like a successful short body.
-    let body =
-        futures_util::stream::try_unfold((remote, stale), |(mut remote, stale)| async move {
-            let chunk = tokio::select! {
-                biased;
-                _ = stale.cancelled() => anyhow::bail!("saved login changed"),
-                result = remote.chunk() => result?,
-            };
-            Ok(chunk.map(|bytes| (bytes, (remote, stale))))
-        });
-    Ok(response.body(Body::from_stream(body))?)
+    Ok(response.body(response_body(remote, stale))?)
+}
+
+fn response_body(mut remote: reqwest::Response, stale: Arc<CancellationToken>) -> Body {
+    // Hyper can stop polling the body while flushing a stalled socket. Keep
+    // the upstream read independently cancellable, with one chunk of lookahead.
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let cancel = stale.clone();
+    tokio::spawn(async move {
+        let pump = async {
+            while let Ok(permit) = tx.reserve().await {
+                let chunk = remote.chunk().await;
+                let done = !matches!(chunk, Ok(Some(_)));
+                permit.send(chunk);
+                if done {
+                    break;
+                }
+            }
+        };
+        // Interrupt both the wait for channel capacity and an idle read.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => (),
+            _ = tx.closed() => (),
+            _ = pump => (),
+        }
+    });
+
+    // Reject queued bytes after logout. Only an explicit upstream EOF can
+    // finish a download successfully.
+    Body::from_stream(futures_util::stream::try_unfold(
+        (rx, stale),
+        |(mut rx, stale)| async move {
+            let result = rx.recv().await;
+            anyhow::ensure!(!stale.is_cancelled(), "saved login changed");
+            let chunk = result.ok_or_else(|| anyhow::anyhow!("response interrupted"))??;
+            Ok(chunk.map(|bytes| (bytes, (rx, stale))))
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -578,10 +606,25 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn windows_require_reconnect_after_cli_login_and_logout() -> anyhow::Result<()> {
-        use sparkles_client::credentials::{self, ServerCreds};
+    async fn dropping_downstream_interrupts_idle_upstream_read() -> anyhow::Result<()> {
+        let (started, reading) = tokio::sync::oneshot::channel();
+        let (mut peer, data) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        let stream = futures_util::stream::once(async move {
+            started.send(()).unwrap();
+            data.await
+        });
+        let remote = axum::http::Response::new(reqwest::Body::wrap_stream(stream));
+        let body = response_body(remote.into(), Arc::new(CancellationToken::new()));
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, reading).await??;
+        drop(body);
+        tokio::time::timeout(limit, peer.closed()).await?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn in_login_child(test: &str) -> anyhow::Result<bool> {
         // Run the real CLI storage API with an isolated config and no session
         // bus. Changing the parent process environment would race other tests.
         if std::env::var_os("SPARKLES_TEST_LOGIN_CHILD").is_none() {
@@ -593,12 +636,91 @@ mod tests {
                     "DBUS_SESSION_BUS_ADDRESS",
                     format!("unix:path={}/absent", home.path().display()),
                 )
-                .args([
-                    "--exact",
-                    "transport::tests::windows_require_reconnect_after_cli_login_and_logout",
-                ])
+                .arg("--exact")
+                .arg(format!("transport::tests::{test}"))
                 .status()?;
             assert!(status.success());
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn logout_disconnects_upstream_with_stalled_reader() -> anyhow::Result<()> {
+        use sparkles_client::credentials::{self, ServerCreds};
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::{TcpListener, TcpSocket},
+            time::timeout,
+        };
+        if !in_login_child("logout_disconnects_upstream_with_stalled_reader")? {
+            return Ok(());
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        credentials::save(
+            &base,
+            &ServerCreds {
+                token: "first".into(),
+                ..Default::default()
+            },
+            false,
+        )?;
+        let mut server = Server::start(Target::Remote(base.clone()), Router::new(), Router::new())?;
+        let host = server.session.origin.strip_prefix("http://").unwrap();
+        let socket = TcpSocket::new_v4()?;
+        socket.set_recv_buffer_size(4096)?;
+        let mut downstream = socket.connect(host.parse()?).await?;
+        let request = format!(
+            "GET /api/v1/server HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\n\r\n",
+            server.session.token
+        );
+        downstream.write_all(request.as_bytes()).await?;
+
+        // Never read from the shell. Wait for backpressure to reach the peer
+        // before logging out, so the relay cannot rely on another body poll.
+        let limit = Duration::from_secs(5);
+        let (mut upstream, _) = timeout(limit, listener.accept()).await??;
+        let mut headers = BufReader::new(&mut upstream).lines();
+        while !timeout(limit, headers.next_line())
+            .await??
+            .unwrap()
+            .is_empty()
+        {}
+        upstream
+            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            .await?;
+        let chunk = vec![0; 64 * 1024];
+        timeout(limit, async {
+            while let Ok(result) =
+                timeout(Duration::from_millis(250), upstream.write_all(&chunk)).await
+            {
+                result?;
+            }
+            std::io::Result::Ok(())
+        })
+        .await??;
+        credentials::forget(&base, "first")?;
+        match timeout(limit, upstream.read(&mut [0]))
+            .await
+            .expect("upstream stayed open after logout")
+        {
+            Ok(0) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
+            other => panic!("expected upstream disconnect, got {other:?}"),
+        }
+        drop(downstream);
+        server.stop();
+        server.completion(limit).unwrap()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn windows_require_reconnect_after_cli_login_and_logout() -> anyhow::Result<()> {
+        use sparkles_client::credentials::{self, ServerCreds};
+        if !in_login_child("windows_require_reconnect_after_cli_login_and_logout")? {
             return Ok(());
         }
         let writes = Arc::new(Mutex::new(Vec::new()));
