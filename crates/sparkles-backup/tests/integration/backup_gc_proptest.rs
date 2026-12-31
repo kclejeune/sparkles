@@ -1,9 +1,8 @@
 //! Real captures and restores against a small graph and file model. Increase
 //! PROPTEST_CASES for longer runs. All interleavings use explicit suspension points.
-mod common;
 
+use crate::common::{self, InterruptedPut, WriteStep};
 use chrono::{TimeDelta, Utc};
-use common::{InterruptedPut, WriteStep};
 use futures::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path as Key};
 use proptest::prelude::*;

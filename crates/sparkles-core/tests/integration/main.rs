@@ -3,6 +3,9 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+#[path = "../support/reference/mod.rs"]
+mod reference;
+
 mod aggregate_errors;
 mod annotations;
 mod arq_aggregates;
@@ -14,6 +17,7 @@ mod bigint_decimal;
 mod borrowed_vocab_serialization;
 mod bound_read_source_adapter;
 mod bound_service;
+mod branch_compaction_proptest;
 mod charged_parity;
 mod charged_state;
 mod check;
@@ -21,10 +25,12 @@ mod clone;
 mod clone_configuration_history;
 mod commits;
 mod competitive_generality;
+mod compound_path_bench;
 mod compression;
 mod configuration_versions;
 mod cursor_history;
 mod cursor_inventory;
+mod cursor_optional_probe;
 mod cursor_pathsearch;
 mod cursor_propertyfn;
 mod cursor_service;
@@ -53,6 +59,8 @@ mod fsst_vocab;
 mod geo;
 #[cfg(feature = "geo")]
 mod geo_jena;
+#[cfg(feature = "geo")]
+mod geo_join;
 #[cfg(feature = "geo")]
 mod geo_rewrite;
 mod graph_access;
@@ -89,7 +97,9 @@ mod path_search_all_shortest;
 mod path_search_filters;
 mod permission_preparation;
 mod point_patterns;
+mod predicate_vectors_api;
 mod query_aggregates;
+mod query_cursor;
 mod query_extension_batches;
 mod query_extensions;
 mod query_memory_domain;
@@ -109,7 +119,10 @@ mod service_enhancer;
 mod shared_caches;
 mod simulation;
 mod snapshot_access_escapes;
+mod sparql_diff_proptest;
+mod sparql_memory_model_check;
 mod spill_group;
+mod spill_join;
 mod spill_sort;
 mod streaming_compaction;
 mod streaming_load;

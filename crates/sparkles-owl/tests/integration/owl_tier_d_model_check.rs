@@ -16,6 +16,7 @@
 //! 4. **Incremental vs full consistency:** Incremental `Classifier` and `Saturation` runs match
 //!    fresh full classification across add/remove edit sequences and tier transitions.
 
+use crate::finite_domain::*;
 use sparkles_owl::classify::{
     Changes, Classification, Classifier, Consistency, Error, Expansion, Limits, Saturation, Tier,
     logical,
@@ -27,10 +28,6 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-
-#[path = "support/finite_domain.rs"]
-mod finite_domain;
-use finite_domain::*;
 
 fn format_axioms(axioms: &[Axiom]) -> String {
     let writer = ofn::Renderer::new([("", EX)]);

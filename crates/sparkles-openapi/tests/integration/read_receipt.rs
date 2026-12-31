@@ -8,9 +8,9 @@ use std::collections::BTreeSet;
 
 #[test]
 fn the_shared_fixtures_agree() {
-    let doc: J = serde_json::from_str(include_str!("../../../docs/openapi.json")).unwrap();
+    let doc: J = serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
     let fixtures: J =
-        serde_json::from_str(include_str!("../../../testsuite/read-receipt/v1.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../testsuite/read-receipt/v1.json")).unwrap();
     let schema = &doc["components"]["schemas"]["ReadReceiptV1"];
     let mut written = BTreeSet::new();
     for c in fixtures["accepted"].as_array().unwrap() {
@@ -32,7 +32,7 @@ fn the_shared_fixtures_agree() {
 /// takes a UUID in any case.
 #[test]
 fn other_uuid_members_keep_their_spelling() {
-    let doc: J = serde_json::from_str(include_str!("../../../docs/openapi.json")).unwrap();
+    let doc: J = serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
     let schemas = &doc["components"]["schemas"];
     let upper = J::from("3F1C9A2E-7B4D-4C1E-9A55-0C2B8E61D7AA");
     for key in ["datasetId", "branchId"] {

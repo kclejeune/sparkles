@@ -1,8 +1,4 @@
-#![cfg(feature = "s3")]
-
-mod common;
-
-use common::*;
+use crate::common::*;
 use sparkles_backup::{
     Code, CopyOptions, Ctl, FileKind, GcOptions, ObjectLock, ObjectLockMode, RestoreOptions,
     StorageClass, layout,
@@ -10,7 +6,7 @@ use sparkles_backup::{
 use sparkles_core::outbound::{OutboundPolicy, Resolver};
 use std::time::Duration;
 
-include!("common/s3.rs");
+include!("../common/s3.rs");
 
 #[tokio::test]
 async fn protects_shared_blobs_and_reports_retained_denied_and_retried_deletes() {

@@ -227,7 +227,7 @@ complete it between the claim listing and the claim read.
 
 A gateway timeout also exposed a retry that released the claim while the
 first PUT was pending. The repository now sends the manifest once. The
-[S3 test](../../../crates/sparkles-backup/tests/s3_controls.rs) counts
+[S3 test](../../../crates/sparkles-backup/tests/integration/s3_controls.rs) counts
 requests after a 504 response. The collection regression completes the
 original PUT after another backup takes the name and is pruned.
 
@@ -363,7 +363,7 @@ recoverable in S3. Sparkles writes immutable keys with a create condition. Wave 
 (`8def2b1d9`) delivered the `sparkles-backup` library recovery API in
 `crates/sparkles-backup/src/storage/recovery.rs` (`ProtectedVersions`,
 `Repository::protected_versions`, `Repository::shadowed_objects` and
-`Repository::restore_protected`), verified by `crates/sparkles-backup/tests/s3_controls.rs`.
+`Repository::restore_protected`), verified by `crates/sparkles-backup/tests/integration/s3_controls.rs`.
 Item 1336 exposes [offline commands](../../USAGE.md#recover-protected-s3-versions)
 and [server-admin routes](../../API.md#protected-s3-versions). A check validates
 the pinned manifest and retained blob versions before comparing current keys.

@@ -20,9 +20,8 @@
 //! `SPARKLES_W3C_DIR`) and `SPARKLES_SHACL_TESTS`; each test is skipped when its corpus
 //! is absent.
 
-mod corpus;
-
-use corpus::rdf::{self, RdfCase};
+use crate::corpus;
+use crate::corpus::rdf::{self, RdfCase};
 use sparkles_fmt::check;
 use sparkles_fmt::lex::{LexMode, TokenKind, lex};
 use sparkles_fmt::turtle::Turtle;

@@ -6,6 +6,7 @@ mod common;
 #[path = "../../examples/shared_entity_replay/mod.rs"]
 mod replay;
 
+mod auth_commit_contract;
 mod auto_compaction;
 #[cfg(feature = "reasoning")]
 mod auto_reasoning;
@@ -23,14 +24,17 @@ mod dataset_handles;
 mod editable_validation;
 #[cfg(feature = "reasoning")]
 mod entailment_diff;
+mod evidence_binding;
 mod evidence_claims;
 mod evidence_dependents;
 mod evidence_identity;
 mod evidence_profile;
 mod evidence_propose;
+mod evidence_reauth;
 mod evidence_resolve;
 mod evidence_review;
 mod evidence_settings;
+mod evidence_visibility;
 mod format_coverage;
 #[cfg(feature = "shacl")]
 mod forms;
@@ -42,6 +46,9 @@ mod forms_nested_edit;
 mod forms_paths;
 #[cfg(feature = "shacl")]
 mod forms_skos;
+mod git_sync;
+#[cfg(all(feature = "shacl", feature = "shex"))]
+mod guard_parity;
 mod handles;
 mod hierarchical_budget_views;
 mod history_limited;
@@ -51,6 +58,8 @@ mod jobs_control;
 mod jobs_restore;
 #[cfg(feature = "reasoning")]
 mod justifications;
+#[cfg(feature = "reasoning")]
+mod layered_plans;
 mod managed_sources_baseline;
 mod mapping_native_control;
 mod mapping_stored_control;
@@ -75,6 +84,8 @@ mod shared_entity_replay;
 #[cfg(feature = "shacl")]
 mod skos_shapes;
 mod snapshot_reports;
+#[cfg(feature = "ontology")]
+mod terminology_oracle;
 mod valid_time;
 #[cfg(feature = "backup")]
 mod view_backup;

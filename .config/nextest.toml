@@ -108,14 +108,14 @@ sparql::join_tests::flat_hash_joins_give_the_rows_of_a_nested_loop_join_part_[1-
 spill_group::distinct_over_order_by_keeps_the_order_or_fails|\
 sparql::opt_tests::(range_filters_read_only_matching_id_ranges|numeric_comparisons_on_an_unordered_column_match_the_generic_filter)|\
 scan_block_budget::full_block_scan_answers_at_every_larger_budget|\
-a_heavy_key_joins_as_a_block_nested_loop|\
+spill_join::a_heavy_key_joins_as_a_block_nested_loop|\
 distinct_(spilled|two_columns|numbered_duplicates)_fits_every_budget_it_fitted_before|\
 exists_auto::deep_exists_enforces_tight_memory_budget_and_cancellation|\
 sparql::cursor::joinspill::tests::spilled_distinct_of_colliding_rows_is_not_amplified|\
-spilled_optional_and_minus_handle_unbound_keys_optional|\
+spill_join::spilled_optional_and_minus_handle_unbound_keys_optional|\
 query::closure_tests::random_sessions_derive_what_the_joins_derive_part_[1-3]_of_3|\
-why_not_a3|\
-compact_dense_type_demand_preserves_sound_replay|\
+explain_demand::why_not_a3|\
+explain_demand::compact_dense_type_demand_preserves_sound_replay|\
 random_ontologies_derive_the_same_facts|\
 classify::retained_norm_tests::copying_wide_sets_polls_inside_them|\
 classify::anchor_subsumption_tests::the_anchors_answer_as_the_scan_on_the_(counting|shoi_and_sroiq)_fixtures|\
@@ -129,7 +129,7 @@ classify::differential_tests::dl_tier_d::(a_stop_among_redundant_choices_leaves_
 dl_attempt::the_attempts_of_the_fixtures_finish_within_the_default_bound|\
 classify::differential_tests::dl_nom_sweep::the_fixtures_the_nom_rule_opens_run_rooted_and_agree_with_hermit|\
 classify::differential_tests::dl_automata::levels_0_and_2_answer_alike_across_the_fixture_corpus|\
-part_8::every_run_answers_as_hermit_does_for_the_whole_case|\
+terminology_oracle::part_8::every_run_answers_as_hermit_does_for_the_whole_case|\
 cli_ontology::classify_leaves_the_consistency_unknown_when_stopped_early\
 )$/)"""
 priority = 75
@@ -148,16 +148,16 @@ crash_images_during_background_full_text_checkpoints_(ordinary|grouped)|\
 crash_images_of_a_dataset_with_full_text_search_(grouped|ordinary)|\
 crash_images_keep_every_acknowledged_commit_(group|group_of_one|ordinary)_(direct|buffered)|\
 sparql::exprcache_tests::(the_table_and_batch_algorithms_agree_with_rows_on_both_sides_of_the_threshold|random_queries_agree_with_and_without_the_cache)|\
-morsel_filters_and_ordered_top_k_agree_with_eager_on_mixed_terms|\
-ordered_top_k_dedups_union_graph_rows_across_morsels|\
+query_cursor::morsel_filters_and_ordered_top_k_agree_with_eager_on_mixed_terms|\
+query_cursor::ordered_top_k_dedups_union_graph_rows_across_morsels|\
 sparql::join_tests::galloping_index_joins_match_scans_per_cluster_across_blocks_part_[1-6]_of_6|\
 store::group_model::concurrent_random_writes_on_an_indexed_dataset_match_a_sequential_model|\
-random_joins_and_nearest_neighbours_agree|\
+geo_join::random_joins_and_nearest_neighbours_agree|\
 keyed_join::ask_over_a_large_keyed_join_reads_both_sides_alternately|\
 f16_keeping_after_commit_stays_within_limit|\
-every_inferred_triple_has_a_sound_demand_tree_owl_rl_seed_[123]|\
-demand_answers_like_materialization_owl_rl_seeds_[135]_and_[246]|\
-equality_table_respects_graph_visibility_and_commits|\
+explain_demand::every_inferred_triple_has_a_sound_demand_tree_owl_rl_seed_[123]|\
+demand::demand_answers_like_materialization_owl_rl_seeds_[135]_and_[246]|\
+demand::equality_table_respects_graph_visibility_and_commits|\
 explain::every_inferred_triple_is_explained_after_incremental_deletions|\
 random_ontologies_close_as_the_rules_do|\
 incremental::the_consequences_of_a_deletion_stop_across_evaluations|\
@@ -179,14 +179,14 @@ classify::tests::el_phase2_retained_metadata_shed_lets_required_marking_round_fi
 classify::differential_tests::dl_incremental::(eager_)?seeded_edits(_of_tier_d)?_keep_contexts_often_enough_to_test_them|\
 classify::anchor_subsumption_tests::the_anchors_answer_as_the_scan_on_the_(rooted|mixed_data_and_hand)_fixtures|\
 classify::dt_wiring_tests::a_cancellation_polled_once_stops_a_checker_run_wherever_it_comes|\
-part_[1-79]::every_run_answers_as_hermit_does_for_the_whole_case|\
+terminology_oracle::part_[1-79]::every_run_answers_as_hermit_does_for_the_whole_case|\
 ask::claims_tests::policy_scoped_text_search_(ignores_excluded_hits_across_pushdown_threshold_and_max_hits|enumerates_many_small_reports_and_deduplicates_links)|\
 cli_ontology::classify_answers_in_part_under_a_deadline|\
 mcp::tests::a_basic_graph_pattern_at_the_plan_limit|\
 http::pool_tests::dropping_a_default_streamed_body_releases_its_query_grant|\
 http::obs_tests::a_late_failure_of_a_default_stream_aborts_the_transfer|\
 evidence::reauth::tests::reauthenticate_long_graph_iri_distinct_receipts_exhausts_at_quad_planning|\
-comment_sweeps|\
+w3c_turtle::comment_sweeps|\
 memory_stays_bounded\
 )$/)"""
 priority = 50

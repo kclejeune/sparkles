@@ -4,7 +4,6 @@
 //! switched off): in the default graph, under `GRAPH ?g`, over a merged default graph,
 //! with optional parts and duplicate rows, and with rows written after the index was
 //! built.
-#![cfg(feature = "geo")]
 
 use oxrdf::Term;
 use sparkles_core::geo::GeoConfig;

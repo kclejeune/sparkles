@@ -1,5 +1,4 @@
 //! The S3 backend of tiered segments against the versioned S3 double.
-#![cfg(feature = "s3")]
 // The shared double also serves the repository tests.
 #![allow(dead_code, unused_imports)]
 
@@ -13,7 +12,7 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-include!("common/s3.rs");
+include!("../common/s3.rs");
 
 const ID: Uuid = Uuid::from_u128(0x1764);
 

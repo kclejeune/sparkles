@@ -1,9 +1,7 @@
 //! Support-aware visibility of C25 accepted projections (spec C25 §5 and §7, F18 §7.1,
 //! roadmap item 582).
 
-mod common;
-
-use common::evidence::{
+use crate::common::evidence::{
     DECISIONS, OUTPUT, SUPPORTS, Target, affected_cve, all, claim_batch, claim_input, decision,
     evidence_link, iri, key, local, memory_with_history_and_retention, metadata_revision,
     passage_ref, policy, predicate_rule, prep, propose_all, read_only as reading, record_of,

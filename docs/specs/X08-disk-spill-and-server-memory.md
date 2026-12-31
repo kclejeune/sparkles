@@ -1626,7 +1626,7 @@ update's WHERE clause (open question 3) is not offered, because updates run eage
 Item 85 added hash-join spill, the merge-join spool, a DISTINCT below its ORDER BY and
 encrypted spill. These are enabled with `serve --spill on` or `encrypted`. The code is in
 `sparql/cursor/joinspill.rs`, `binary.rs`, `merge.rs`, `distinct.rs` and `spill.rs`. The
-tests are `tests/spill_join.rs`, the unit tests of `joinspill.rs`, `merge.rs` and
+tests are `tests/integration/spill_join.rs`, the unit tests of `joinspill.rs`, `merge.rs` and
 `spill.rs`, and `distinct_below_order_by_spills_and_keeps_the_order` in
 `tests/spill_group.rs`.
 

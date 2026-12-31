@@ -1,9 +1,7 @@
 //! End-to-end integration tests for the unified Authorized, Commit-Pinned Read/Write
 //! Contract (Wave D item 1; specs C25, C27, C29).
 
-mod common;
-
-use common::evidence::{
+use crate::common::evidence::{
     CLAIMS, DECISIONS, IDENTITIES, MAP, MAPS, OUTPUT, SOURCES, SUPPORTS, affected,
     claim_batch as make_claim_batch, configured_memory_with_history, identity_input, iri,
     jan_validity, key, mask_predicates_in, matching_policy, method, persistent_with_history,

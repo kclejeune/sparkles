@@ -17,6 +17,7 @@
 //! dataset and the query, and a found defect gets a regression test beside the code at
 //! fault.
 
+use crate::reference;
 use oxrdf::Term;
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -34,9 +35,6 @@ use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::Arc;
-
-#[path = "support/reference/mod.rs"]
-mod reference;
 
 /// How many cases a run without `PROPTEST_CASES` draws.
 const CASES: u32 = 1000;

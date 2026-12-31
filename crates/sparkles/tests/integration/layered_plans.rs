@@ -1,5 +1,4 @@
 //! A physical index can cover every assertion and still miss the best answer.
-#![cfg(feature = "reasoning")]
 
 use sparkles::Dataset;
 use sparkles_core::io::{RdfFormat, Source};

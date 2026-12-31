@@ -1,10 +1,7 @@
 //! Shrinkable EL edits, exhaustive small DL interpretations and cancellation points.
 //! Set PROPTEST_CASES=1000 for a longer sweep.
 
-#[path = "support/finite_domain.rs"]
-mod finite_domain;
-
-use finite_domain::*;
+use crate::finite_domain::*;
 use proptest::prelude::*;
 use sparkles_owl::classify::{Classification, Classifier, Consistency, Error, Gap, Limits};
 use sparkles_owl::model::*;

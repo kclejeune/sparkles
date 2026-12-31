@@ -1,3 +1,4 @@
+use crate::reference;
 use oxrdf::Term;
 use oxrdfio::RdfFormat;
 use sparkles_core::io::Source;
@@ -28,11 +29,6 @@ fn uncached_flat() -> StoreOptions {
     options.build.index_format = Some(sparkles_core::builder::IndexFormat::Flat);
     options
 }
-
-// The test-only reference evaluator (roadmap item 512), the oracle of the seeded
-// differential queries.
-#[path = "support/reference/mod.rs"]
-mod reference;
 
 // Explicit application-model copies for semantic comparisons only. Retained
 // ownership regressions below keep their real OwnedTerm/OwnedRow handles.

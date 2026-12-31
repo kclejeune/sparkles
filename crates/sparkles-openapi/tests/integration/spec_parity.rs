@@ -148,7 +148,7 @@ fn schema_builder_matches_published_components_and_operation_sources() {
         }
     }
     let catalog: J = serde_json::from_str(include_str!(
-        "../../sparkles-runtime/src/http/operations.json"
+        "../../../sparkles-runtime/src/http/operations.json"
     ))
     .unwrap();
     for binding in catalog["bindings"].as_array().unwrap() {

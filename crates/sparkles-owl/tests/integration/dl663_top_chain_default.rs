@@ -10,22 +10,23 @@ use sparkles_owl::model::{Axiom, AxiomKind, Class, NamedIndividual, SubObjectPro
 use sparkles_owl::ofn_read;
 use std::time::Duration;
 
-const ALL_TOP: &str = include_str!("fixtures/dl663_top_chain_default/01-all-top.ofn");
-const ALL_TOP_CLASH: &str = include_str!("fixtures/dl663_top_chain_default/02-all-top-clash.ofn");
+const ALL_TOP: &str = include_str!("../fixtures/dl663_top_chain_default/01-all-top.ofn");
+const ALL_TOP_CLASH: &str =
+    include_str!("../fixtures/dl663_top_chain_default/02-all-top-clash.ofn");
 const SUPERROLES: &str =
-    include_str!("fixtures/dl663_top_chain_default/03-trailing-superroles.ofn");
-const ABOX: &str = include_str!("fixtures/dl663_top_chain_default/04-trailing-abox.ofn");
+    include_str!("../fixtures/dl663_top_chain_default/03-trailing-superroles.ofn");
+const ABOX: &str = include_str!("../fixtures/dl663_top_chain_default/04-trailing-abox.ofn");
 const CONDITIONAL: &str =
-    include_str!("fixtures/dl663_top_chain_default/05-trailing-conditional.ofn");
+    include_str!("../fixtures/dl663_top_chain_default/05-trailing-conditional.ofn");
 const ORDINARY_VACUOUS: &str =
-    include_str!("fixtures/dl663_top_chain_default/06-ordinary-vacuous.ofn");
-const ORDINARY: &str = include_str!("fixtures/dl663_top_chain_default/07-ordinary-only.ofn");
-const VACUOUS: &str = include_str!("fixtures/dl663_top_chain_default/08-vacuous-only.ofn");
-const TAUTOLOGY: &str = include_str!("fixtures/dl663_top_chain_default/09-tautology-only.ofn");
-const REFLEXIVE: &str = include_str!("fixtures/dl663_top_chain_default/10-reflexive-prefix.ofn");
+    include_str!("../fixtures/dl663_top_chain_default/06-ordinary-vacuous.ofn");
+const ORDINARY: &str = include_str!("../fixtures/dl663_top_chain_default/07-ordinary-only.ofn");
+const VACUOUS: &str = include_str!("../fixtures/dl663_top_chain_default/08-vacuous-only.ofn");
+const TAUTOLOGY: &str = include_str!("../fixtures/dl663_top_chain_default/09-tautology-only.ofn");
+const REFLEXIVE: &str = include_str!("../fixtures/dl663_top_chain_default/10-reflexive-prefix.ofn");
 const DIRECT_BOTTOM: &str =
-    include_str!("fixtures/dl663_top_chain_default/11-direct-bottom-domain.ofn");
-const NO_MATCH: &str = include_str!("fixtures/dl663_top_chain_default/12-no-match.ofn");
+    include_str!("../fixtures/dl663_top_chain_default/11-direct-bottom-domain.ofn");
+const NO_MATCH: &str = include_str!("../fixtures/dl663_top_chain_default/12-no-match.ofn");
 
 // The partial reason is public through Gap::Partial. The normalizer's constant is private.
 const TOP_CHAIN: &str = "property chains through the top object property";

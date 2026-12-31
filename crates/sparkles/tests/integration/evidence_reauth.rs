@@ -6,9 +6,7 @@
 //! against their recorded digests, retained content, passage spans and publication
 //! receipts, and atomically marks verified records under the current protection.
 
-mod common;
-
-use common::evidence::{
+use crate::common::evidence::{
     CLAIMS, DECISIONS, EV, IDENTITY, MAPS, OUTPUT, SOURCES, SUPPORTS, all, claim_input, digest_of,
     evidence_link, evidence_ref_input, identity_input, iri, iri_of, key, local,
     managed_code as code, matching_policy, memory_with_history_and_retention, metadata_revision,

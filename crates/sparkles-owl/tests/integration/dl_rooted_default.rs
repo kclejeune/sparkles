@@ -109,7 +109,7 @@ fn el_only_reports_the_disjunction() {
     assert!(!out.taxonomy.is_subclass(&c("K"), &c("Ans")));
 }
 
-const ROOTED_DEFINITION: &str = include_str!("fixtures/dl1599/rooted-datatype-definition.ofn");
+const ROOTED_DEFINITION: &str = include_str!("../fixtures/dl1599/rooted-datatype-definition.ofn");
 const SMALL: &str = r#"DatatypeRestriction(xsd:integer xsd:minInclusive "1"^^xsd:integer xsd:maxInclusive "2"^^xsd:integer)"#;
 
 fn assert_datatype_subsumption(out: &Classification) {

@@ -1,4 +1,3 @@
-#![cfg(feature = "ontology")]
 //! A classification answers for the whole ontology, assertions included (roadmap item
 //! 1271). Wherever it calls its answer complete, and for every class it leaves outside
 //! `incomplete`, the answer must be the one of a complete reasoner given the whole file:
@@ -11,7 +10,7 @@
 //! so that the split between the terminology and the streamed assertions is the one the
 //! commands use.
 
-#[path = "../../sparkles-owl/tests/support/oracle_store.rs"]
+#[path = "../../../sparkles-owl/tests/support/oracle_store.rs"]
 mod oracle_store;
 
 use sparkles::Dataset;

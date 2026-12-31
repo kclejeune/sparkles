@@ -1,5 +1,3 @@
-#![cfg(all(feature = "shacl", feature = "shex"))]
-
 use serde_json::{Value, json};
 use sparkles_core::Error;
 use sparkles_core::guard::config::{Baseline, CONFIG_FILE, STATUS_FILE, StatusFile, sha256_hex};

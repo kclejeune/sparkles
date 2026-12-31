@@ -2049,7 +2049,7 @@ fn path_views_follow_each_commit_including_the_last_support() {
         plan.operator == "FixedPoint" || plan.children.iter().any(uses_fixpoint)
     }
 
-    let mut fixture = include_str!("../../../testsuite/consolidation/paths.tsv")
+    let mut fixture = include_str!("../../../../testsuite/consolidation/paths.tsv")
         .lines()
         .filter(|line| !line.starts_with('#'));
     let graph = fixture.next().unwrap();

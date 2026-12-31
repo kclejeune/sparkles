@@ -1896,7 +1896,7 @@ fixed memory budgets with constant and changing batch caps while the consumer ho
 or releases earlier output.
 `tests/exists_auto.rs` checks that automatic execution keeps the EXISTS conditions
 eager and that a strict cursor returns the eager answers at one, three and 1,000 rows
-per batch with the merge on and off. A `tests/query_cursor.rs` test checks that the
+per batch with the merge on and off. A `tests/integration/query_cursor.rs` test checks that the
 conditional OPTIONAL honours `merge_left_join` and names its algorithm in both plans.
 The cursor's EXPLAIN reports EXISTS counters only on a FILTER in the internal pull path
 for an eager ASK or LIMIT, so its merge OPTIONAL and its ordinary streaming SELECT plan

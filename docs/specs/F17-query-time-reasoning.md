@@ -827,7 +827,7 @@ in small. A6 holds in `budget_stops_a_runaway_rule`, A7 in the server test
 A4, A5, A8 and A9's second part belong to Phase 2.
 
 **Review.** The Codex review of the phase found eight problems, each fixed with a
-regression test in `crates/sparkles-reasoner/tests/demand.rs` that failed before the
+regression test in `crates/sparkles-reasoner/tests/integration/demand.rs` that failed before the
 fix. Imports were resolved before the caller's graph filter, which exposed the imports of
 denied graphs in warnings (`imports_follow_the_graph_view`). The linear rewriting dropped
 stored facts of the recursive predicate (`linear_recursion_reads_stored_facts`). The

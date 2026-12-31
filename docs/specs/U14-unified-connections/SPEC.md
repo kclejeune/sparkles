@@ -620,7 +620,7 @@ In `ui/src`, update `routes/+layout.svelte`, `lib/components/TopBar.svelte`,
 
 Test the same config directly and through
 `deploy/helm/sparkles/templates/configmap.yaml` with `deploy/test-parity.py`.
-Extend `cli_watch_config.rs` and `crates/sparkles-openapi/tests/spec_parity.rs`.
+Extend `cli_watch_config.rs` and `crates/sparkles-openapi/tests/integration/spec_parity.rs`.
 Run `mise run ui:test` and `mise run ui:e2e` against two distinct normalized
 hostnames with identical dataset names, including at least one deployment
 mounted behind a non-root path prefix such as `/graphs`.

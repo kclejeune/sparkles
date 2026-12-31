@@ -212,7 +212,7 @@ converges to the program's least fixpoint by Knaster and Tarski, and recomputing
 operator over the remaining edges after a deletion gives the facts a full run would derive
 for that relation. Non-monotonic rules are outside this argument. The full run evaluates
 `noValue` against the facts visible when the rule fires, as Jena's forward engine does, so
-a negated rule can fire before another rule derives its blocker, and `tests/demand.rs`
+a negated rule can fire before another rule derives its blocker, and `tests/integration/demand.rs`
 records a program where the stratified answer differs. Maintenance stratum by stratum
 gives the stratified answer, so it can equal a full run only once the full run evaluates
 stratifiable programs by strata too, which changes results. [Decision 4](#decisions)
@@ -301,7 +301,7 @@ of its own.
 The phases are listed in dependency order. Each names the roadmap item that holds it, its
 files, what is routine and what needs judgment, and its gates. A gate common to every phase
 is that `tests/owl_rl_rules.rs`, `tests/closure.rs`, `tests/incremental.rs`,
-`tests/witnesses.rs`, `tests/demand.rs` and `mise run test:rl-reference` pass, and that
+`tests/witnesses.rs`, `tests/integration/demand.rs` and `mise run test:rl-reference` pass, and that
 `mise run bench:rl-reference lubm 1` and `owl2bench 1` report equal closures before and
 after every insertion and deletion. The reasoner's speed target against its reference is
 three to five times faster than Nemo on full runs at every scale and thread count that

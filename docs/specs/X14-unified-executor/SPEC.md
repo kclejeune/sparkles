@@ -548,7 +548,7 @@ a SAMPLE, a MIN or MAX among unordered values, a GROUP_CONCAT order, a RAND, a U
 or a new blank node, makes its column open, and an open value that decides which rows
 there are, in a FILTER, a join, a group key or DISTINCT, makes the rows open. For an
 ordered or sliced answer it reports each row's sort key, including keys the query does
-not project. The seeded queries of `tests/query_cursor.rs` compare the eager answer and
+not project. The seeded queries of `tests/integration/query_cursor.rs` compare the eager answer and
 the cursor answers at batch sizes 1, 2, 3 and 4,096 with it over a compacted base, a
 pending delta, several index blocks and a masked view, and the optimizer, index-join and
 string-filter tests compare `Optimizations::ALL` with it as well as with

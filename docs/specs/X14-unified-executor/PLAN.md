@@ -307,21 +307,21 @@ several pairs per left row and the admission of an OPTIONAL whose condition hold
 EXISTS. The UNDEF-compatible nested loop of `join_pairs` stays as the kernel's fallback
 for keys the hash cannot take.
 
-The regression tests that fail before the change are a test in `tests/query_cursor.rs`
+The regression tests that fail before the change are a test in `tests/integration/query_cursor.rs`
 that the cursor plan of an OPTIONAL over sorted inputs names the merge OPTIONAL with
 `merge_left_join` on and the hash OPTIONAL with it off, as the eager plan does, a test in
-`tests/spill_join.rs` that runs an eager hash join under a budget its build does not fit
+`tests/integration/spill_join.rs` that runs an eager hash join under a budget its build does not fit
 and expects the spilled answer rather than a memory error, and a unit test that the one
 galloping search agrees with `partition_point` on random sorted slices. The conditional
 OPTIONAL across candidate chunks is already covered at batch sizes 1, 2, 3 and 4,096 in
-`tests/query_cursor.rs`, and that coverage stays. The edge cases are UNDEF on a join key,
+`tests/integration/query_cursor.rs`, and that coverage stays. The edge cases are UNDEF on a join key,
 a key column with every row equal, a build side larger than the probe side, an OPTIONAL
 whose condition reads a variable only the right side binds, MINUS with no shared
 variable, and a spill that partitions a heavy key three levels deep.
 
-Its gates are the differential tests of `tests/query_cursor.rs` and `charged_state.rs`,
+Its gates are the differential tests of `tests/integration/query_cursor.rs` and `charged_state.rs`,
 `mise run test:w3c:streaming` with no new eager fallback, the plain and encrypted spill
-matrices of the batch gate, `tests/spill_join.rs` and `tests/keyed_join.rs`,
+matrices of the batch gate, `tests/integration/spill_join.rs` and `tests/keyed_join.rs`,
 `tests/eager_memory_retry.rs` with its count of retries lowered where joins now spill,
 and the performance gates on `star-join`, `optional-chain`, `optional-count`,
 `distinct-join`, `minus`, `exists-join`, `star-lookup`, `values-star` and the BSBM
@@ -645,7 +645,7 @@ the cursor merges it but is slower than eager execution at higher fan-out, item 
 removed the earlier four-level nesting cap, and an EXISTS pattern that calls a SERVICE
 stays eager because a cursor cannot repeat its effects.
 
-The regression tests that fail before the change are a test in `tests/query_cursor.rs`
+The regression tests that fail before the change are a test in `tests/integration/query_cursor.rs`
 that a streaming request over each former fallback form returns a cursor plan without a
 materializing subtree, a differential test per form at a batch size of one, and a test
 that a vector search with `k` of one over candidates split across two input batches
@@ -655,7 +655,7 @@ first batch, which aborts the transfer as X05 specifies, a text search whose hit
 algorithm call inside a transaction.
 
 Its gates are the W3C streaming count, the differential tests, `tests/exists_service.rs`,
-`tests/service_enhancer.rs`, `tests/geo_join.rs` and the text and vector test suites,
+`tests/service_enhancer.rs`, `tests/integration/geo_join.rs` and the text and vector test suites,
 and a performance comparison of its base and its tip on atlas over the queries of
 `scripts/bench-text.sh`, `scripts/bench-geo.sh` and `scripts/bench-vector.sh`. Those
 scripts compare engines and index variants and send no `execution` parameter, so the
@@ -680,7 +680,7 @@ second executor to compare with. It is routine work with an exact specification,
 SPARQL 1.1 algebra, and its semantics are validated on the W3C suites by the planner. It
 runs in parallel with stage 5 and must land before the merge phase starts. Its gate is
 that it agrees with the engine on every W3C query test and on the seeded queries of
-`tests/query_cursor.rs` at both modes.
+`tests/integration/query_cursor.rs` at both modes.
 
 The evaluator has landed and passed this gate, apart from the disagreements that items
 1064, 1065 and 1071 held. Items 1064 and 1071 have shipped; the tests compare the
@@ -803,7 +803,7 @@ alone is left to the batch screen and the forge matrix after the push.
 
 ### Correctness and conformance
 
-The differential tests of `tests/query_cursor.rs` run their seeded queries at batch sizes
+The differential tests of `tests/integration/query_cursor.rs` run their seeded queries at batch sizes
 1, 2, 3 and 4,096 against the eager answer, and after the merge against item 512's
 evaluator. `charged_state.rs` compares both modes under budgets, `opt_tests.rs` compares
 every optimization with `Optimizations::NONE`, and `plan_fidelity_tests.rs` checks that

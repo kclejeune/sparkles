@@ -504,7 +504,7 @@ of all external suites and prints environment exports
   156 s to 66 s on a 20-core gate host). All suites pass: SPARQL 482/482, 328/328,
   157/157, and 269/269; SHACL 98/98 and 20/20; 8 SHACL 1.2 list tests; and 32 SHACLC
   round-trip pairs (`w3c-known-failures.txt` is empty).
-- **Reference evaluator oracle:** `reference_` tests in `w3c.rs`, `tests/query_cursor.rs`,
+- **Reference evaluator oracle:** `reference_` tests in `w3c.rs`, `tests/integration/query_cursor.rs`,
   and `src/sparql` optimizer/filter tests compare against the literal algebra reference
   evaluator in `crates/sparkles-core/tests/support/reference` (`w3c-reference-known.txt`
   is empty). `check.rs` validates open columns by position, computed numbers by datatype

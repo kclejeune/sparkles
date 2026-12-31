@@ -1128,7 +1128,7 @@ fn compact_positive_proofs_keep_minimum_depth_and_multiple_top_rules() {
 [r-long1: (?s ex:p ?o) -> (?s ex:x ?o)]
 [r-long2: (?s ex:x ?o) -> (?s ex:q ?o)]
 [r-short: (?s ex:p ?o) -> (?s ex:q ?o)]",
-        include_str!("../rules/owl-rl.rules")
+        include_str!("../../rules/owl-rl.rules")
     ));
     let s = store("ex:s ex:p ex:o . rdf:type rdfs:subPropertyOf rdf:type .");
     let target = [ex("s"), ex("q"), ex("o")];
@@ -1171,7 +1171,7 @@ fn compact_positive_proofs_keep_minimum_depth_and_multiple_top_rules() {
 fn compact_root_exclusion_keeps_late_independent_alternative() {
     let profile = Profile::Rules(format!(
         "{}\n@prefix ex: <http://ex.org/> .\n[r-short: (?s ex:p ?o) -> (?s ex:q ?o)]\n[early: (?s ex:q ?o) -> (?s ex:x ?o)]\n[late1: (?s ex:p ?o) -> (?s ex:u ?o)]\n[late2: (?s ex:u ?o) -> (?s ex:v ?o)]\n[late3: (?s ex:v ?o) -> (?s ex:x ?o)]\n[alt: (?s ex:x ?o) -> (?s ex:q ?o)]",
-        include_str!("../rules/owl-rl.rules")
+        include_str!("../../rules/owl-rl.rules")
     ));
     let s = store("ex:s ex:p ex:o . rdf:type rdfs:subPropertyOf rdf:type .");
     let target = [ex("s"), ex("q"), ex("o")];
@@ -1211,7 +1211,7 @@ fn compact_root_exclusion_keeps_late_independent_alternative() {
 fn compact_root_cycles_do_not_advertise_an_independent_alternative() {
     let profile = Profile::Rules(format!(
         "{}\n@prefix ex: <http://ex.org/> .\n[r-short: (?s ex:p ?o) -> (?s ex:q ?o)]\n[cycle1: (?s ex:q ?o) -> (?s ex:x ?o)]\n[cycle2: (?s ex:x ?o) -> (?s ex:q ?o)]",
-        include_str!("../rules/owl-rl.rules")
+        include_str!("../../rules/owl-rl.rules")
     ));
     let s = store("ex:s ex:p ex:o . rdf:type rdfs:subPropertyOf rdf:type .");
     let target = [ex("s"), ex("q"), ex("o")];
@@ -1233,7 +1233,7 @@ fn compact_root_cycles_do_not_advertise_an_independent_alternative() {
 fn compact_first_round_alternatives_keep_more_metadata() {
     let profile = Profile::Rules(format!(
         "{}\n@prefix ex: <http://ex.org/> .\n[first: (?s ex:p ?o) -> (?s ex:q ?o)]\n[second: (?s ex:p ?o) -> (?s ex:q ?o)]",
-        include_str!("../rules/owl-rl.rules")
+        include_str!("../../rules/owl-rl.rules")
     ));
     let s = store("ex:s ex:p ex:o . rdf:type rdfs:subPropertyOf rdf:type .");
     let target = [ex("s"), ex("q"), ex("o")];
@@ -1272,7 +1272,7 @@ fn compact_first_round_alternatives_keep_more_metadata() {
 fn compact_same_rule_distinct_supports_count_as_distinct_instances() {
     let profile = Profile::Rules(format!(
         "{}\n@prefix ex: <http://ex.org/> .\n[choose: (?s ex:edge ?m), (?m ex:edge ?o) -> (?s ex:q ?o)]",
-        include_str!("../rules/owl-rl.rules")
+        include_str!("../../rules/owl-rl.rules")
     ));
     let s = store(
         "ex:s ex:edge ex:a . ex:a ex:edge ex:o . ex:s ex:edge ex:b . ex:b ex:edge ex:o . rdf:type rdfs:subPropertyOf rdf:type .",
