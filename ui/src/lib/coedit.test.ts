@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'svelte/server';
 import { ApiError } from './api';
 import AnnotationRows from './components/AnnotationRows.svelte';
@@ -586,7 +586,7 @@ describe('nextCoeditAction and coeditStreamErrorAction', () => {
     ).toEqual({ kind: 'presence', editors, reload: false });
   });
 
-  it('takes the opening snapshot for no news while the first head is being read', () => {
+  it('defers the opening snapshot while the first head is being read', () => {
     expect(
       nextCoeditAction(
         { type: 'presence', action: 'snapshot', headCommit: 7, editors },
@@ -999,6 +999,116 @@ describe('startCoeditRoom (presence ownership and delayed leave fencing)', () =>
     ]);
 
     await room.stop();
+  });
+});
+
+describe('an opening snapshot that arrives before the first read settles', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const snapshot = (headCommit: number): CoeditEvent => ({
+    type: 'presence',
+    action: 'snapshot',
+    headCommit,
+    editors: [],
+  });
+
+  function open() {
+    const page = { frameCommit: null as number | null, headCommit: null as number | null };
+    let failed = false;
+    let send!: (ev: CoeditEvent) => void;
+    const onReload = vi.fn();
+    const room = startCoeditRoom(
+      {
+        target: 'uni',
+        entity: 'urn:item',
+        graph: null,
+        canEdit: false,
+        drafting: false,
+        getDisplayName: () => undefined,
+        getFrameCommit: () => coeditBaseCommit({ ...page, failed }),
+        ownCommits: new Set(),
+        onEditors: () => {},
+        onStatus: () => {},
+        onReload,
+      },
+      {
+        join: async () => ({
+          dataset: 'uni',
+          branch: 'main',
+          graph: null,
+          entity: 'urn:item',
+          ttlSeconds: 45,
+          editors: [],
+        }),
+        leave: async () => {},
+        stream: (_, _opts, emit, signal) => {
+          send = emit;
+          return new Promise<void>((resolve) =>
+            signal.addEventListener('abort', () => resolve(), { once: true }),
+          );
+        },
+      },
+    );
+    return {
+      room,
+      onReload,
+      send: (ev: CoeditEvent) => send(ev),
+      /** Settles a read of the head at `commit`, or as a failure. */
+      settle: (commit: number | null) => {
+        if (commit !== null) page.headCommit = commit;
+        failed = commit === null;
+        room.reconcileHead();
+      },
+    };
+  }
+
+  it.each([
+    ['an older commit', 7, 1],
+    ['the same commit', 8, 0],
+    ['a newer commit', 9, 0],
+    ['a failure', null, 1],
+  ] as const)('after a read that settles on %s', async (_, commit, reloads) => {
+    const r = open();
+    try {
+      r.send(snapshot(8));
+      // the page says so whenever its state changes, also while the read is in flight
+      r.room.reconcileHead();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(r.onReload).not.toHaveBeenCalled();
+      r.settle(commit);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(r.onReload).toHaveBeenCalledTimes(reloads);
+      // the snapshot is compared once, so a read that fails again is not repeated for it
+      r.settle(null);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(r.onReload).toHaveBeenCalledTimes(reloads);
+    } finally {
+      await r.room.stop();
+    }
+  });
+
+  it('uses the newest snapshot and forgets it when the room stops', async () => {
+    const r = open();
+    try {
+      r.send(snapshot(8));
+      r.send(snapshot(9));
+      r.settle(8);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(r.onReload).toHaveBeenCalledTimes(1);
+    } finally {
+      await r.room.stop();
+    }
+    const stopped = open();
+    stopped.send(snapshot(8));
+    await stopped.room.stop();
+    stopped.settle(7);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(stopped.onReload).not.toHaveBeenCalled();
   });
 });
 

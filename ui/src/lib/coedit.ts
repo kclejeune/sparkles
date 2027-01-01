@@ -142,6 +142,12 @@ export interface CoeditRoomHandle {
   readonly sessionId: string;
   setCanEdit(canEdit: boolean): void;
   setDrafting(drafting: boolean): void;
+  /**
+   * Compare the head that an opening snapshot named while the page's first read was in
+   * flight with what that read settled on. Call it whenever a read of the head settles,
+   * whether it succeeds or fails.
+   */
+  reconcileHead(): void;
   stop(): Promise<void>;
 }
 
@@ -396,8 +402,9 @@ export function coeditBaseCommit(state: {
  * Decide the UI action for one co-editing SSE event, including snapshot catch-up across
  * disconnects or rotations, resync reloads, truncated/content-free deltas and
  * `access-changed` revocation stops. A `null` `frameCommit` is a page that is still reading
- * its first head: the snapshot that opens the stream says nothing new to it, while a delta
- * names a commit that the read in flight may have missed.
+ * its first head. A snapshot cannot be compared with it yet, so the room keeps the head it
+ * names until that read settles (`CoeditRoomHandle.reconcileHead`). A delta reads again at
+ * once, since the read in flight may have missed the commit it names.
  */
 export function nextCoeditAction(
   ev: CoeditEvent,
@@ -724,6 +731,8 @@ export function startCoeditRoom(
   // An answer that comes after the one to a later heartbeat is out of date.
   let sent = 0;
   let answered = 0;
+  // The head of a snapshot that came before the page knew the head it shows.
+  let unreconciledHead: number | null = null;
 
   function disconnect() {
     connection?.abort();
@@ -757,6 +766,15 @@ export function startCoeditRoom(
       if (ctl.signal.aborted) return;
       opts.onReload();
     }, reloadDebounceMs);
+  };
+
+  const reconcileHead = () => {
+    if (unreconciledHead === null || ctl.signal.aborted) return;
+    const shown = opts.getFrameCommit();
+    if (shown === null) return;
+    const stale = unreconciledHead > shown;
+    unreconciledHead = null;
+    if (stale) scheduleReload();
   };
 
   // Both the interval and the reconnect loop repeat requests for this room.
@@ -829,8 +847,11 @@ export function startCoeditRoom(
                 sendHeartbeat();
               }
             }
+            const frameCommit = opts.getFrameCommit();
+            if (ev.type === 'presence' && ev.action === 'snapshot')
+              unreconciledHead = frameCommit === null ? (ev.headCommit ?? null) : null;
             const act = nextCoeditAction(ev, {
-              frameCommit: opts.getFrameCommit(),
+              frameCommit,
               ownCommits: opts.ownCommits,
             });
             if (act.kind === 'presence') {
@@ -870,6 +891,7 @@ export function startCoeditRoom(
       drafting = next;
       sendHeartbeat();
     },
+    reconcileHead,
     stop,
   };
 }

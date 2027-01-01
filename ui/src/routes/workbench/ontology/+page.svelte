@@ -1823,6 +1823,15 @@
     };
   });
 
+  // The room keeps the head of a snapshot that arrives before the page's first read settles.
+  // A read that fails settles too, and leaves `summary` as it was.
+  $effect(() => {
+    void summary?.commit;
+    void loadError;
+    void loading;
+    untrack(() => coeditRoom?.reconcileHead());
+  });
+
   // --- live refresh ---------------------------------------------------------------------------
   /** Bumped to follow the change feed again after it stopped. */
   let followRun = $state(0);
