@@ -734,14 +734,23 @@ query that cannot spill now joins two inputs of more than 4,096 estimated rows o
 bound variable with `JoinAlgo::Ripple`, which reads both a few rows at a time, for one row
 and for a `LIMIT` and `OFFSET` of up to 4,096 rows together. For more than one row the
 planner requires that prefixes of `√(want / est)` of both inputs, at four build rows for
-each row read, cost less than the hash join's build input. The factor of four is a choice
-and has not been measured. The join holds at most half the smaller input's estimated rows
-of the larger input while the smaller one has rows left, so a wrong estimate costs a
+each row read, cost less than the hash join's build input. For equal inputs the
+factor of four admits an estimated prefix of at most one eighth of each input.
+The join holds at most half the smaller input's estimated rows of the larger
+input while the smaller one has rows left, so a wrong estimate costs a
 bounded prefix beyond the build input. For more than one row the planner
 keeps the hash join when the query's remaining memory is less than twice what the
 symmetric join may reserve by these estimates. One row takes the symmetric join under any
-budget, since an early match answers where the hash join's index does not fit. The timing
-and memory comparison is [item 947](../../ROADMAP-DETAILS.md#numbered-phases-of-items-453-455-and-456).
+budget, since an early match answers where the hash join's index does not fit.
+
+The [Intel comparison for item 947](../../benchmarks/engine/runs/2027-01-01-x14-5ffac993/README.md#inner-joins-with-limited-demand)
+on `5ffac9936` used 393,216 rows per side. With a demand of 4,096 rows and
+matches starting one eighth of the way through both inputs, the symmetric join
+took 0.4074 times the hash join's time. At one quarter it took 1.0521 times as
+long. The planner estimated the same output for both. Early matches cut peak
+charges from 26.56 to 1.80 MB at that demand. Late and missing matches raised
+them to 87.90 MB. ASK ran faster in all three cases, while late and missing
+LIMIT queries took 1.24 to 3.37 times as long. The cost factor remains four.
 
 A lane A/B on `atlas`, the benchmark host's hardware, timed a release loop of 15 ASK and
 LIMIT queries and three filtered products over generated people datasets of 300 and
@@ -1379,8 +1388,23 @@ with `KeyMembers`, the set of the bound build keys and one flag for build rows t
 the key unbound, for these modes in both executors and in each partition of a spilled
 join. It takes 9 bytes per bucket where the index takes 17 per bucket and 4 per row. Joins
 on several shared variables keep the index, since the kernel compares the other columns
-of each candidate row. The time on Intel hardware is not yet measured. The
-measurement of item 570's conditional OPTIONAL in both modes on the benchmark worker,
+of each candidate row.
+
+The [Intel measurements for item 852](../../benchmarks/engine/runs/2027-01-01-x14-5ffac993/README.md#filter-only-joins)
+on `5ffac9936` found that the default `minus` count used a merge and
+`exists-join` used the separate count key set. With both shortcuts disabled in
+both arms, `keyset_filter` cut the time to 0.5122 and 0.6710 times the indexed
+join respectively. The peak charge fell from 26.97 to 16.74 MB for `minus`
+and stayed at 14.41 MB for `exists-join`.
+
+The [item 855 comparisons](../../benchmarks/engine/runs/2027-01-01-x14-5ffac993/README.md#filter-comparisons)
+on the same build measured mixed FILTER conjunctions over 393,216 rows.
+Deciding the IRI comparison before the substring check cut execution time
+from 12.48 to 1.68 ms when 3,933 rows passed. When 389,283 passed, time rose
+from 12.56 to 12.99 ms. The repeat measured a 4.17% increase for that case.
+IRI equality alone cost an extra 9 to 12 µs across the two runs.
+
+The measurement of item 570's conditional OPTIONAL in both modes on the benchmark worker,
 which the plan asks of this phase, was taken after the cursor gained a conditional
 merge, and the
 [X05 outcome](../X05-streaming-query-execution.md#the-cursors-conditional-merge-optional-2026-11-19)
@@ -1470,7 +1494,14 @@ are evaluated once per batch through `compute_column`, which reuses one value pe
 distinct input in both modes. An eager grouping of a query that may spill charges its
 groups, and when they do not fit, it runs again as the cursor's grouping over its input
 table and its plan notes `[groups did not fit: partitioned to disk]`. An eager grouping
-of a query that cannot spill charges nothing, as before. The `incremental_group` switch stays as a diagnostic that sends every aggregate through `Rows`, so the optimization tests keep an independent check of the running states until item 512's reference evaluator replaces it, and the merge phase retires it. Eager hashable groupings with at least `PAR_GROUP_THRESHOLD` and at most `u32::MAX` rows on multi-threaded pools now dispatch to `par::whole_parallel`, except ungrouped pure-count plans that take the constant-time row-count shortcut. `whole_parallel` runs contiguous range-split folding with `Accumulator::merge` for ungrouped and low-cardinality mergeable groupings and key-hash partitioning for higher-cardinality groupings and for grouped non-mergeable running aggregates that sample more than one distinct key. Ungrouped non-mergeable plans go straight to sequential grouping, and grouped non-mergeable plans with at most one sampled distinct key also bypass hash partitioning and run sequentially. `AggState::can_merge` and `Running::merge` check exactness against single-pass semantics for `SUM`, `AVG`, `MIN` and `MAX`, re-folding only refused aggregates sequentially over the built global group index, and falling back to key-hash partitioning on high cardinality or to sequential execution under tight memory pressure without latching sticky memory failures. The 12-thread benchmark cells on `forge` remain open under roadmap item 1066 to decide where parallel dispatch stays enabled. A DISTINCT accumulator charges the slots and values it passes to the aggregate underneath while that aggregate reads them.
+of a query that cannot spill charges nothing, as before. The `incremental_group` switch stays as a diagnostic that sends every aggregate through `Rows`, so the optimization tests keep an independent check of the running states until item 512's reference evaluator replaces it, and the merge phase retires it. Eager hashable groupings with at least `PAR_GROUP_THRESHOLD` and at most `u32::MAX` rows on multi-threaded pools now dispatch to `par::whole_parallel`, except ungrouped pure-count plans that take the constant-time row-count shortcut. `whole_parallel` runs contiguous range-split folding with `Accumulator::merge` for ungrouped and low-cardinality mergeable groupings and key-hash partitioning for higher-cardinality groupings and for grouped non-mergeable running aggregates that sample more than one distinct key. Ungrouped non-mergeable plans go straight to sequential grouping, and grouped non-mergeable plans with at most one sampled distinct key also bypass hash partitioning and run sequentially. `AggState::can_merge` and `Running::merge` check exactness against single-pass semantics for `SUM`, `AVG`, `MIN` and `MAX`, re-folding only refused aggregates sequentially over the built global group index, and falling back to key-hash partitioning on high cardinality or to sequential execution under tight memory pressure without latching sticky memory failures. A DISTINCT accumulator charges the slots and values it passes to the aggregate underneath while that aggregate reads them.
+
+The [Intel comparison for item 1066](../../benchmarks/engine/runs/2027-01-01-x14-5ffac993/README.md#eager-grouping)
+on `5ffac9936` counted 393,216 rows per query. At four and twelve threads,
+range splitting took 0.7545 and 0.8098 times sequential execution for 16
+uniform keys and 0.6585 and 0.6685 times for 16 skewed keys. Hash partitioning
+took 0.8498 and 0.8182 times sequential execution for 65,536 keys. All six
+cases used more peak process memory. Both one-thread arms ran sequentially.
 
 Tests compare mixed aggregates with HAVING between eager execution and the cursor at
 batches of one row and 4,096 rows, with and without the memory to hold the groups, and
