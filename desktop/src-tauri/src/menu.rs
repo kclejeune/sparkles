@@ -61,9 +61,23 @@ pub fn refresh(app: &AppHandle) -> Result<()> {
             "CmdOrCtrl+Shift+I",
         )?)
         .build()?;
-    let help = SubmenuBuilder::new(app, "Help")
-        .text("docs", "Sparkles Documentation")
-        .build()?;
+    let help = SubmenuBuilder::new(app, "Help").text("docs", "Sparkles Documentation");
+    use crate::updates::Menu;
+    let help = match crate::updates::options(app) {
+        Menu::Hidden => help,
+        Menu::Notice(command) => help.item(&MenuItem::with_id(
+            app,
+            "upgrade-command",
+            command,
+            false,
+            None::<&str>,
+        )?),
+        Menu::Checks(false) => help.text("updates-on", "Enable Update Checks at Startup"),
+        Menu::Checks(true) => help
+            .text("updates-now", "Check for Updates…")
+            .text("updates-off", "Disable Update Checks"),
+    }
+    .build()?;
     let menu = MenuBuilder::new(app);
     #[cfg(target_os = "macos")]
     let menu = menu.item(
@@ -103,6 +117,8 @@ fn open(app: &AppHandle, path: std::path::PathBuf) -> Result<()> {
 pub fn handle(app: &AppHandle, id: &str) -> Result<()> {
     match id {
         "quit" => crate::closing::request(app, None, 0),
+        "updates-on" | "updates-off" => crate::updates::set_enabled(app, id == "updates-on")?,
+        "updates-now" => crate::updates::check(app, true),
         "docs" => app
             .opener()
             .open_url("https://sparkles.kclj.io/", None::<&str>)?,

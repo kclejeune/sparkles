@@ -47,17 +47,19 @@ impl Guard {
         &self,
         shutdown: Option<Shutdown>,
         overdue: impl FnOnce(),
-        reply: impl FnOnce(bool),
+        before_exit: impl FnOnce() -> anyhow::Result<()>,
+        reply: impl FnOnce(Option<&anyhow::Result<()>>),
     ) -> anyhow::Result<()> {
         let Some(shutdown) = shutdown else {
             self.checking.store(false, Ordering::Release);
-            reply(false);
+            reply(None);
             return Ok(());
         };
         // Errors are reported only after *all* catalog locks have been released.
-        let result = shutdown.wait(overdue);
+        // Keep concurrent quits blocked until an installer has finished.
+        let result = shutdown.wait(overdue).and_then(|()| before_exit());
         self.approved.store(true, Ordering::Release);
-        reply(true);
+        reply(Some(&result));
         result
     }
 }
@@ -132,6 +134,15 @@ pub fn request_with_reply(
     label: Option<&str>,
     reply: impl FnOnce(bool) + Send + 'static,
 ) -> Decision {
+    request_with_action(app, label, || Ok(()), move |result| reply(result.is_some()))
+}
+
+pub fn request_with_action(
+    app: &AppHandle,
+    label: Option<&str>,
+    before_exit: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    reply: impl FnOnce(Option<&anyhow::Result<()>>) + Send + 'static,
+) -> Decision {
     // Startup can still be waiting for a layout choice.
     if app
         .try_state::<std::sync::Mutex<crate::Workspaces>>()
@@ -186,7 +197,7 @@ pub fn request_with_reply(
                 .message("Sparkles is still closing workspaces and will quit automatically when they finish.")
                 .title("Closing Sparkles")
                 .show(|_| {});
-        }, reply) {
+        }, before_exit, reply) {
             eprintln!("Sparkles shutdown: {e:#}");
         }
     });
@@ -229,11 +240,40 @@ mod tests {
         assert_eq!(guard.begin(), Decision::Later);
         assert_eq!(guard.begin(), Decision::Cancel);
         guard
-            .resolve_quit(None, || panic!(), |answer| replies.push(answer))
+            .resolve_quit(
+                None,
+                || panic!(),
+                || panic!(),
+                |answer| replies.push(answer.is_some()),
+            )
             .unwrap();
         assert_eq!(replies, [false]);
         assert!(!guard.approved());
         assert_eq!(guard.begin(), Decision::Later);
+    }
+
+    #[test]
+    fn installer_runs_after_drain_and_before_exit_is_allowed() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut work = crate::Workspaces::new(root.path().join("recent.json"))?;
+        let guard = Guard::default();
+        assert_eq!(guard.begin(), Decision::Later);
+        let mut installed = false;
+        guard.resolve_quit(
+            Some(work.begin_shutdown()),
+            || panic!(),
+            || {
+                assert_eq!(guard.begin(), Decision::Cancel);
+                installed = true;
+                Ok(())
+            },
+            |result| {
+                assert!(result.unwrap().is_ok());
+                assert!(guard.approved());
+            },
+        )?;
+        assert!(installed);
+        Ok(())
     }
 
     #[test]

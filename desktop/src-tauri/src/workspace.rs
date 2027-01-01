@@ -937,7 +937,8 @@ mod tests {
                 guard.resolve_quit(
                     Some(shutdown),
                     || notify.send(()).unwrap(),
-                    |approved| reply.send(approved).unwrap(),
+                    || panic!("a failed drain must not run the installer"),
+                    |result| reply.send(result.is_some()).unwrap(),
                 )
             });
             overdue.recv_timeout(SHUTDOWN_WAIT * 2)?;

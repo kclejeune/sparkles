@@ -14,12 +14,14 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
+base64 = "0.23"
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 sparkles-tls = { path = "../../crates/sparkles-tls" }
 getrandom = "0.4"
 http-body-util = "0.1"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "stream"] }
+minisign-verify = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "stream", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sparkles-client = { path = "../../crates/sparkles-client", default-features = false, features = ["native-credentials"] }
@@ -30,6 +32,8 @@ tauri = { version = "2", features = ["devtools"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
+# Share reqwest’s Rustls provider with the runtime. All payloads use Tauri v2.
+tauri-plugin-updater = { version = "2.14.1", default-features = false }
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }

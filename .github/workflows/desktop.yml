@@ -33,7 +33,7 @@ jobs:
   # is decoupled from Linux and Windows packaging. On release events, override
   # Tauri's version from the validated release tag so release candidates (such
   # as v0.1.0-rc.1) produce Sparkles_0.1.0-rc.1_aarch64.dmg while Windows keeps
-  # its MSI-compatible numeric version from tauri.conf.json.
+  # its MSI-compatible numeric version for release candidates.
   bundle-macos:
     runs-on: macos-latest
     timeout-minutes: 150
@@ -61,7 +61,7 @@ jobs:
           cache-links: false
       - run: pnpm -C ui install --frozen-lockfile
       - run: pnpm -C desktop install --frozen-lockfile
-      - run: node --test desktop/tests/initialize.test.mjs desktop/tests/initialize.property.test.mjs
+      - run: node --test desktop/tests/initialize.test.mjs desktop/tests/initialize.property.test.mjs desktop/tests/updater.test.mjs
       - name: Build the visual query builder and formatter
         # mise-action installs wasm-bindgen without activating it because it is
         # pinned on ui:wasm rather than in [tools].
@@ -71,6 +71,7 @@ jobs:
         shell: bash
         env:
           TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ github.event_name == 'release' && !github.event.release.prerelease && !contains(github.event.release.tag_name, '-') && vars.TAURI_SIGNING_PUBLIC_KEY || '' }}
         run: |
           set -euo pipefail
           if [[ -n "$TAG" ]]; then
@@ -95,7 +96,13 @@ jobs:
         run: mbx test --locked --profile "$TEST_PROFILE" --features tauri/custom-protocol
       - name: Archive the macOS application with its executable and symlinks
         working-directory: desktop/src-tauri/target/release/bundle/macos
-        run: ditto -c -k --keepParent Sparkles.app Sparkles.app.zip
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          ditto -c -k --keepParent Sparkles.app Sparkles.app.zip
+          if [[ -n "$TAG" && "$TAG" != *-* ]]; then
+            COPYFILE_DISABLE=1 tar -czf "Sparkles_${TAG#v}_aarch64.app.tar.gz" Sparkles.app
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sparkles-desktop-macos-latest
@@ -103,6 +110,7 @@ jobs:
           compression-level: 0
           path: |
             desktop/src-tauri/target/release/bundle/macos/*.app.zip
+            desktop/src-tauri/target/release/bundle/macos/*.app.tar.gz
             desktop/src-tauri/target/release/bundle/dmg/*.dmg
 
   bundle:
@@ -162,7 +170,7 @@ jobs:
           empty-volume-fallback: false
       - run: pnpm -C ui install --frozen-lockfile
       - run: pnpm -C desktop install --frozen-lockfile
-      - run: node --test desktop/tests/initialize.test.mjs desktop/tests/initialize.property.test.mjs
+      - run: node --test desktop/tests/initialize.test.mjs desktop/tests/initialize.property.test.mjs desktop/tests/updater.test.mjs
       - name: Build the visual query builder and formatter
         # mise-action installs wasm-bindgen without activating it because it is
         # pinned on ui:wasm rather than in [tools]. Git Bash runs the script on
@@ -172,7 +180,13 @@ jobs:
         run: mise exec github:wasm-bindgen/wasm-bindgen@0.2.130 -- bash scripts/build-fmt-wasm.sh
       - name: Build native packages
         shell: bash
+        env:
+          TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ github.event_name == 'release' && !github.event.release.prerelease && !contains(github.event.release.tag_name, '-') && vars.TAURI_SIGNING_PUBLIC_KEY || '' }}
         run: |
+          if [[ -n "$TAG" && "$TAG" != *-* ]]; then
+            node desktop/updater.mjs version
+          fi
           rm -rf desktop/src-tauri/target/release/bundle
           pnpm -C desktop build --runner mbx --ci -- --locked
       - name: Test the embedded runtime
@@ -423,3 +437,66 @@ jobs:
               gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber=false "$file"
             fi
           done
+
+  # Only the protected release job sees the private key. Publish the manifest
+  # last, after its installer URLs and detached signature are available.
+  publish-updater:
+    needs: [publish-macos, publish-desktop-assets]
+    if: >-
+      github.event_name == 'release' &&
+      !github.event.release.prerelease &&
+      !contains(github.event.release.tag_name, '-') &&
+      vars.TAURI_SIGNING_PUBLIC_KEY != ''
+    runs-on: ubuntu-24.04
+    environment: server-release
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - name: Check updater signing configuration
+        id: signing
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [[ -n "$TAURI_SIGNING_PRIVATE_KEY" ]]; then
+            echo enabled=true >> "$GITHUB_OUTPUT"
+          else
+            echo 'No updater signing key configured. Skipping update publication.'
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        if: steps.signing.outputs.enabled == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: steps.signing.outputs.enabled == 'true'
+        with:
+          pattern: sparkles-desktop-*
+          path: desktop-dist
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        if: steps.signing.outputs.enabled == 'true'
+        with:
+          install_args: node pnpm
+      - name: Install the locked signer and signature verifier
+        if: steps.signing.outputs.enabled == 'true'
+        run: |
+          pnpm -C desktop install --frozen-lockfile
+          sudo apt-get update
+          sudo apt-get install -y minisign
+      - name: Sign installers and update manifest
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          TAURI_SIGNING_PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node desktop/updater.mjs
+      - name: Attach the signed update to the release
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive="desktop-dist/sparkles-desktop-macos-latest/macos/Sparkles_${TAG#v}_aarch64.app.tar.gz"
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" "$archive" desktop-dist/latest.json.sig
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" desktop-dist/latest.json

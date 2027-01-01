@@ -5,6 +5,7 @@ mod closing;
 mod launch;
 mod reset;
 mod transport;
+mod updates;
 use sparkles_runtime::config::launch::{Launch, Target, ipc};
 mod download;
 #[cfg(target_os = "macos")]
@@ -437,7 +438,9 @@ fn open_files(app: &AppHandle, paths: Vec<PathBuf>) {
 fn launch(app: &AppHandle, request: Launch, pending: Option<ipc::Pending>) -> Result<()> {
     let layout = workspace::effective_layout(&request)?;
     reset::config::recover(&layout.config()?)?;
-    app.manage(Mutex::new(Workspaces::new(layout.desktop()?.history)?));
+    let history = layout.desktop()?.history;
+    updates::setup(app, &history);
+    app.manage(Mutex::new(Workspaces::new(history)?));
     if let Some(pending) = pending {
         launch::handoff(app, pending)?;
     } else {
@@ -445,6 +448,7 @@ fn launch(app: &AppHandle, request: Launch, pending: Option<ipc::Pending>) -> Re
     }
     let files = app.state::<Mutex<LaunchFiles>>().lock().unwrap().ready();
     open_files(app, files);
+    updates::check(app, false);
     // A second invocation can arrive between initial discovery and installing
     // Workspaces. Its callback then leaves the typed request for setup.
     if let Some(next) = ipc::receive()? {
@@ -555,6 +559,7 @@ fn main() -> Result<()> {
             report(app, result);
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_opener::Builder::new()
                 .open_js_links_on_click(false)

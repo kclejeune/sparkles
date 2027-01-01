@@ -10,6 +10,29 @@ passes a selection through a private channel and waits for the new window,
 including when Desktop is running. A single store opens as `main` in a temporary
 catalog and keeps its normal writer lock until shutdown.
 
+## Updates
+
+Update checks start off. In a standalone release with an update key, choose
+**Help → Enable Update Checks at Startup** to check GitHub now and on each
+launch. **Check for Updates** checks again. **Disable Update Checks** cancels
+an active check and removes the `update-checks-v1` consent file beside
+`recent.json` in the selected layout. Setting `SPARKLES_AIR_GAPPED=1` or
+`SPARKLES_DESKTOP_AIR_GAPPED=1` before launch suppresses all updater traffic
+even with saved consent. Unset the variable to restore the saved choice.
+
+Desktop verifies the signed release manifest before offering a newer version.
+**Install and Restart** downloads and verifies the package, checks each
+window for pending work, closes the workspaces and starts installation.
+**Later** leaves the installed version in place. Startup checks fail quietly
+when offline. A manual check reports connection and verification failures.
+
+Homebrew Cask and Debian installations show the upgrade command in **Help**
+and leave installation to the package manager. Homebrew detection checks
+the standard Caskroom directories and the `HOMEBREW_CASKROOM` and
+`HOMEBREW_PREFIX` overrides. A Sparkles cask receipt also protects an app
+moved to Applications. Nix store installations have no updater controls.
+None of these installations contact the update service.
+
 ## Remote instances
 
 The top bar lists configured instances. Selecting one opens a fresh window
@@ -153,13 +176,25 @@ mise run ui:wasm ui:build
 cd desktop/src-tauri
 mbx check --locked
 mbx test --locked
-node --test ../tests/initialize.test.mjs ../tests/initialize.property.test.mjs
+node --test ../tests/*.test.mjs
 ```
 
 The bundles appear in `desktop/src-tauri/target/release/bundle`. The desktop
 workflow uploads an app archive and DMG on macOS, AppImage and Debian package
-on Linux, and MSI and NSIS installers on Windows. It does not publish releases
-or configure signing or notarization. The icons come from
+on Linux, and MSI and NSIS installers on Windows. On publication of a stable
+release, the workflow embeds the repository variable `TAURI_SIGNING_PUBLIC_KEY`
+from the Tauri signer public key file. The protected `server-release` job
+uses the matching `TAURI_SIGNING_PRIVATE_KEY` secret and optional
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Without either key the workflow skips
+update publication and still distributes the ordinary installers.
+
+The signing job verifies each versioned signature against the public key.
+It publishes the macOS app as an additional `.app.tar.gz` for DMG installs
+and references the existing AppImage, MSI and NSIS assets. It attaches
+`latest.json.sig` before `latest.json`. These updater signatures are separate
+from Apple Developer ID signing and notarization.
+
+The icons come from
 [the workbench favicon](../ui/static/favicon.svg). Regenerate the icons with the
 following command. Keep the files listed in the bundle configuration and `icon.png`.
 

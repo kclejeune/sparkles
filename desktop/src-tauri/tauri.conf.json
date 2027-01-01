@@ -3,6 +3,7 @@
   "productName": "Sparkles",
   "version": "0.1.0",
   "identifier": "io.github.kclejeune.sparkles",
+  "plugins": { "updater": { "pubkey": "", "requireSignedVersion": true } },
   "build": {
     "beforeDevCommand": { "script": "pnpm -C ../ui build", "wait": true },
     "beforeBuildCommand": "pnpm -C ../ui build",
