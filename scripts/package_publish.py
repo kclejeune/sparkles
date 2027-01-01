@@ -14,7 +14,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 import zipfile
@@ -309,20 +309,45 @@ def missing(registry, dist, version):
     return pending
 
 
+def missing_from_simple(dist):
+    # pip's Simple index can lag the release API even after every upload succeeded.
+    request = Request(
+        "https://pypi.org/simple/sparkles-db/",
+        headers={"Accept": "application/vnd.pypi.simple.v1+json"},
+    )
+    index = remote(request)
+    files = {p.name: p for p in dist.iterdir() if p.name != "SHA256SUMS"}
+    listed = set()
+    for entry in index["files"] if index is not None else []:
+        name = entry["filename"]
+        if name not in files:
+            continue
+        require(not entry.get("yanked"), f"PyPI Simple file is yanked: {name}")
+        hashes = entry.get("hashes", {})
+        require(
+            isinstance(hashes, dict)
+            and ("sha256" not in hashes or hashes["sha256"] == digest(files[name]).hexdigest()),
+            f"PyPI Simple checksum conflict for {name}",
+        )
+        listed.add(name)
+    return [path for name, path in files.items() if name not in listed]
+
+
 def verify(registry, dist, version):
-    for attempt in range(13):
+    attempts = 13
+    for attempt in range(attempts):
         if attempt:
             time.sleep(10)
-        pending = missing(registry, dist, version)
-        if registry == "pypi" and not pending:
-            # pip's Simple index can lag the release API even after every upload succeeded.
-            request = Request(
-                "https://pypi.org/simple/sparkles-db/",
-                headers={"Accept": "application/vnd.pypi.simple.v1+json"},
-            )
-            index = remote(request)
-            listed = {entry["filename"] for entry in index["files"]} if index is not None else set()
-            pending = [p for p in dist.iterdir() if p.name != "SHA256SUMS" and p.name not in listed]
+        try:
+            pending = missing(registry, dist, version)
+            if registry == "pypi" and not pending:
+                pending = missing_from_simple(dist)
+        except (URLError, TimeoutError) as error:
+            if isinstance(error, HTTPError) and not 500 <= error.code < 600:
+                raise
+            if attempt == attempts - 1:
+                raise
+            continue
         if not pending:
             return
     raise ValueError(f"missing packages {pending}")

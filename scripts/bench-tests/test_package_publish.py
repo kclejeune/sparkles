@@ -15,7 +15,7 @@ import tempfile
 import textwrap
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -184,7 +184,7 @@ class Packages(unittest.TestCase):
             self.assertEqual(request.get_header("Accept"), "application/vnd.pypi.simple.v1+json")
             omitted = next(omissions)
             files = [{"filename": e["filename"]} for e in entries if e["filename"] != omitted]
-            files.append({"filename": "sparkles_db-0.0.0.tar.gz"})
+            files.append({"filename": "sparkles_db-0.0.0.tar.gz", "yanked": True})
             return io.BytesIO(json.dumps({"files": files}).encode())
 
         with (
@@ -199,6 +199,54 @@ class Packages(unittest.TestCase):
         self.assertEqual(sleep.call_count, 2)
         self.assertEqual(list(omissions), [])
 
+    def test_pypi_verify_rejects_simple_conflicts_immediately(self):
+        entries = self.pypi_release()
+        files = [{"filename": e["filename"], "hashes": e["digests"]} for e in entries]
+        for change in ({"yanked": True}, {"yanked": "withdrawn"}, {"hashes": {"sha256": "0" * 64}}):
+            index = {"files": [files[0] | change, *files[1:]]}
+            with (
+                self.subTest(change=change),
+                patch.object(pub, "remote", side_effect=[{"urls": entries}, index]),
+                patch.object(pub.time, "sleep") as sleep,
+            ):
+                with self.assertRaisesRegex(ValueError, "Simple") as error:
+                    pub.verify("pypi", self.dist, VERSION)
+                self.assertIn(files[0]["filename"], str(error.exception))
+                sleep.assert_not_called()
+
+    def test_pypi_verify_recovers_from_transient_release_and_simple_errors(self):
+        entries = self.pypi_release()
+        release = json.dumps({"urls": entries}).encode()
+        index = {"files": [{"filename": e["filename"], "hashes": e["digests"]} for e in entries]}
+        responses = [
+            URLError("unreachable"),
+            io.BytesIO(release), HTTPError("url", 503, "unavailable", {}, None),
+            io.BytesIO(release), TimeoutError(),
+            io.BytesIO(release), io.BytesIO(json.dumps(index).encode()),
+        ]
+        with (
+            patch.object(pub, "urlopen", side_effect=responses) as remote,
+            patch.object(pub.time, "sleep") as sleep,
+        ):
+            pub.verify("pypi", self.dist, VERSION)
+        self.assertEqual(remote.call_count, len(responses))
+        self.assertEqual(sleep.call_count, 3)
+
+    def test_pypi_verify_bounds_transient_retries_and_fails_fast_on_forbidden(self):
+        self.pypi_release()
+        for code, attempts in ((502, 13), (403, 1)):
+            error = HTTPError("url", code, "error", {}, None)
+            with (
+                self.subTest(code=code),
+                patch.object(pub, "urlopen", side_effect=error) as remote,
+                patch.object(pub.time, "sleep") as sleep,
+            ):
+                with self.assertRaises(HTTPError) as raised:
+                    pub.verify("pypi", self.dist, VERSION)
+                self.assertEqual(raised.exception.code, code)
+                self.assertEqual(remote.call_count, attempts)
+                self.assertEqual(sleep.call_count, attempts - 1)
+
     def test_pypi_verify_fails_if_simple_keeps_returning_404(self):
         entries = self.pypi_release()
         with (
@@ -208,6 +256,19 @@ class Packages(unittest.TestCase):
         ):
             pub.verify("pypi", self.dist, VERSION)
         self.assertEqual(sleep.call_count, 12)
+
+    def test_pypi_publish_does_not_retry_or_treat_transient_errors_as_absence(self):
+        self.pypi_release()
+        for error in (HTTPError("url", 503, "unavailable", {}, None), URLError("unreachable"), TimeoutError()):
+            with (
+                self.subTest(error=error),
+                patch.object(pub, "urlopen", side_effect=error) as remote,
+                patch.object(pub.time, "sleep") as sleep,
+            ):
+                with self.assertRaises(type(error)):
+                    pub.missing("pypi", self.dist, VERSION)
+                remote.assert_called_once()
+                sleep.assert_not_called()
 
     def test_pypi_publish_skips_uploaded_files_without_checking_simple(self):
         entries = self.pypi_release()
