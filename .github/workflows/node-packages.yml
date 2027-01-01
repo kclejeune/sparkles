@@ -1,12 +1,14 @@
 # Tag and manual runs build all native targets unless a dispatch reuses release candidates.
 name: Node packages
+# release.yml finds the runs it dispatched by this title. Other runs keep the default.
+run-name: ${{ inputs.publish_from_run_id && format('Publish packages from run {0}', inputs.publish_from_run_id) || '' }}
 # Pushes to main and pull requests run when the Node packages or a crate the addon builds
 # on changes, or when the server used by the remote client tests changes. Tests, benches
 # and examples of those crates do not change the builds.
 on:
   push:
     branches: [main]
-    tags: ['v*', 'node-v*']
+    tags: ['node-v*']
     paths: &paths
       - '.github/workflows/release-tag.yml'
       - 'scripts/ci-rust-volume.sh'
@@ -78,6 +80,13 @@ on:
       - '.github/workflows/node-packages.yml'
   pull_request:
     paths: *paths
+  # release.yml calls this workflow for 'v*' tags.
+  workflow_call:
+    inputs:
+      github-hosted:
+        description: Force GitHub runners even when a Windows runner is selected
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       use_namespace_runners:
@@ -433,8 +442,9 @@ jobs:
         with: {name: npm-candidates, path: dist, if-no-files-found: error}
 
   # A package is published only after a clean scan of the commit's dependencies.
+  # release.yml scans the commit itself before it dispatches publish-from-run.
   advisories:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && contains(github.workflow_ref, '/node-packages.yml@')
     permissions: {contents: read, actions: read}
     uses: ./.github/workflows/advisories.yml
     with:
@@ -442,7 +452,7 @@ jobs:
 
   publish:
     needs: [collect, advisories]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.NPM_PUBLISH == 'true'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && contains(github.workflow_ref, '/node-packages.yml@') && vars.NPM_PUBLISH == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: npm
@@ -464,13 +474,17 @@ jobs:
         run: |
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
           python3 scripts/package_publish.py npm check >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - &candidates
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: {name: npm-candidates, path: dist}
-      - run: (cd dist && sha256sum --check --strict SHA256SUMS)
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      - &checksums
+        run: (cd dist && sha256sum --check --strict SHA256SUMS)
+      - &provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         id: provenance
         with: {subject-path: 'dist/*'}
-      - name: Verify the source of every candidate
+      - &verify-source
+        name: Verify the source of every candidate
         env:
           GH_TOKEN: ${{ github.token }}
           BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
@@ -480,7 +494,8 @@ jobs:
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/node-packages.yml" --bundle "$BUNDLE"
           done
           cp "$BUNDLE" SHA256SUMS.sigstore.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - &retain-provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: npm-provenance-${{ github.run_attempt }}
           path: |
@@ -495,10 +510,31 @@ jobs:
         run: python3 scripts/package_publish.py npm publish
       - run: python3 scripts/package_publish.py npm verify
 
+  # A called run attests its candidates here, since the attestation names this file as
+  # the signer. It stops there. PyPI and npm match a trusted publisher against the
+  # top-level workflow, so release.yml dispatches publish-from-run at the tag instead.
+  attest:
+    needs: collect
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.workflow_ref, '/node-packages.yml@')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - *candidates
+      - *checksums
+      - *provenance
+      - *verify-source
+      - *retain-provenance
+
+  # release.yml dispatches this job at the tag. A retry from main uses the publisher on main.
   publish-from-run:
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.publish_from_run_id != '' &&
-      github.ref == 'refs/heads/main' && vars.NPM_PUBLISH == 'true'
+      (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && vars.NPM_PUBLISH == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: npm
@@ -516,7 +552,7 @@ jobs:
       version: ${{ steps.check.outputs.version }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with: {ref: main, fetch-depth: 0, persist-credentials: false}
+        with: {fetch-depth: 0, persist-credentials: false}
       - name: Validate the original release run
         env:
           GH_TOKEN: ${{ github.token }}
@@ -534,23 +570,32 @@ jobs:
           endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
           run = json.loads(subprocess.check_output(["gh", "api", endpoint]))
           tag, sha = run["head_branch"], run["head_sha"]
-          if (run["path"] != ".github/workflows/node-packages.yml" or run["event"] != "push"
-                  or run["status"] != "completed" or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?", tag)):
-              raise SystemExit("Expected a completed Node release tag push")
+          # release.yml dispatches this job while its own run is still in progress.
+          # Older releases built their candidates in a tag run of this workflow.
+          prefix, statuses = {
+              ".github/workflows/release.yml": ("node-packages / ", ("in_progress", "completed")),
+              ".github/workflows/node-packages.yml": ("", ("completed",)),
+          }.get(run["path"], ("", ()))
+          if (run["event"] != "push" or run["status"] not in statuses
+                  or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?", tag)):
+              raise SystemExit("Expected a Node release tag push")
+          if os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != tag:
+              raise SystemExit("Release run belongs to a different tag")
           commit = subprocess.check_output(["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"], text=True)
           if commit.strip() != sha:
               raise SystemExit("Release tag differs from the source run")
           subprocess.run(["git", "merge-base", "--is-ancestor", sha, "refs/remotes/origin/main"], check=True)
 
           # Collection can finish even when the parallel dependency scan fails.
-          jobs = json.loads(subprocess.check_output(["gh", "api", endpoint + "/jobs?per_page=100"]))
-          passed = {job["name"] for job in jobs["jobs"] if job["conclusion"] == "success"}
-          if not {"collect", "advisories / Scan shipped dependencies"} <= passed:
+          pages = json.loads(subprocess.check_output(
+              ["gh", "api", "--paginate", "--slurp", endpoint + "/jobs?per_page=100"]))
+          passed = {job["name"] for page in pages for job in page["jobs"] if job["conclusion"] == "success"}
+          if not {prefix + "collect", "advisories / Scan shipped dependencies"} <= passed:
               raise SystemExit("Release collection and dependency scan must have passed")
           with open(os.environ["GITHUB_ENV"], "a") as env:
               print(f"RELEASE_TAG={tag}", file=env)
               print(f"SOURCE_SHA={sha}", file=env)
-      - name: Check the tagged versions with the publisher from main
+      - name: Check the tagged versions with the dispatched publisher
         id: check
         run: |
           git restore --source="refs/tags/$RELEASE_TAG" -- Cargo.toml CHANGELOG.md deploy/helm/sparkles/Chart.yaml \

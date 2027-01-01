@@ -13,8 +13,13 @@ on:
         description: Force GitHub runners even when Namespace or a Windows runner is selected
         type: boolean
         default: false
-  push:
-    tags: ['v*']
+  # release.yml calls this workflow for 'v*' tags.
+  workflow_call:
+    inputs:
+      github-hosted:
+        description: Force GitHub runners even when Namespace or a Windows runner is selected
+        type: boolean
+        default: false
   pull_request:
     paths:
       - 'desktop/**'

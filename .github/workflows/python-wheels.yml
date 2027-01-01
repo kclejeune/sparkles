@@ -1,5 +1,7 @@
-# Tag and manual runs build all native targets. Only stable release pushes can publish.
+# Tag and manual runs build all native targets unless a dispatch publishes release candidates.
 name: Python wheels
+# release.yml finds the runs it dispatched by this title. Other runs keep the default.
+run-name: ${{ inputs.publish_from_run_id && format('Publish packages from run {0}', inputs.publish_from_run_id) || '' }}
 
 # Pushes to main and pull requests run when the Python bindings or a crate they build on
 # changes. Shared patch fixtures also run the wheel tests that read them. Other crates'
@@ -7,7 +9,7 @@ name: Python wheels
 on:
   push:
     branches: [main]
-    tags: ['v*', "py-v*"]
+    tags: ["py-v*"]
     paths: &paths
       - '.github/workflows/release-tag.yml'
       - 'scripts/ci-rust-volume.sh'
@@ -57,6 +59,13 @@ on:
       - ".github/workflows/python-wheels.yml"
   pull_request:
     paths: *paths
+  # release.yml calls this workflow for 'v*' tags.
+  workflow_call:
+    inputs:
+      github-hosted:
+        description: Force GitHub runners even when a Windows runner is selected
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       use_namespace_runners:
@@ -67,6 +76,10 @@ on:
         description: Force GitHub runners even when Namespace or a Windows runner is selected
         type: boolean
         default: false
+      publish_from_run_id:
+        description: Release run ID whose pypi-candidates artifact to publish from its tag without rebuilding
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -95,7 +108,7 @@ jobs:
 
   linux:
     needs: release-tag
-    if: ${{ !cancelled() && needs.release-tag.outputs.tagged != 'true' }}
+    if: ${{ !cancelled() && needs.release-tag.outputs.tagged != 'true' && inputs.publish_from_run_id == '' }}
     timeout-minutes: 150
     name: Linux ${{ matrix.libc }} ${{ matrix.target }}
     # arm64 builds and tests natively on arm64 runners
@@ -230,7 +243,7 @@ jobs:
 
   desktop:
     timeout-minutes: 150
-    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    if: (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && inputs.publish_from_run_id == ''
     strategy:
       fail-fast: false
       matrix:
@@ -266,7 +279,7 @@ jobs:
     timeout-minutes: 150
     name: Source distribution
     # tags and manual runs only
-    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    if: (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && inputs.publish_from_run_id == ''
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -317,7 +330,7 @@ jobs:
 
   collect:
     needs: [linux, desktop, sdist]
-    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    if: (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && inputs.publish_from_run_id == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -330,8 +343,9 @@ jobs:
         with: {name: pypi-candidates, path: dist, if-no-files-found: error}
 
   # A package is published only after a clean scan of the commit's dependencies.
+  # release.yml scans the commit itself before it dispatches publish-from-run.
   advisories:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && contains(github.workflow_ref, '/python-wheels.yml@')
     permissions: {contents: read, actions: read}
     uses: ./.github/workflows/advisories.yml
     with:
@@ -339,7 +353,7 @@ jobs:
 
   publish:
     needs: [collect, advisories]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.PYPI_PUBLISH == 'true'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && contains(github.workflow_ref, '/python-wheels.yml@') && vars.PYPI_PUBLISH == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: pypi
@@ -357,17 +371,22 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {fetch-depth: 0, persist-credentials: false}
-      - id: check
+      - &check
+        id: check
         run: |
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
           python3 scripts/package_publish.py pypi check >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - &candidates
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: {name: pypi-candidates, path: dist}
-      - run: (cd dist && sha256sum --check --strict SHA256SUMS)
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      - &checksums
+        run: (cd dist && sha256sum --check --strict SHA256SUMS)
+      - &provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         id: provenance
         with: {subject-path: 'dist/*'}
-      - name: Verify the source of every candidate
+      - &verify-source
+        name: Verify the source of every candidate
         env:
           GH_TOKEN: ${{ github.token }}
           BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
@@ -377,28 +396,108 @@ jobs:
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/python-wheels.yml" --bundle "$BUNDLE"
           done
           cp "$BUNDLE" SHA256SUMS.sigstore.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - &retain-provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: pypi-provenance-${{ github.run_attempt }}
           path: |
             dist/SHA256SUMS
             SHA256SUMS.sigstore.json
-      - id: plan
+      - &plan
+        id: plan
         run: python3 scripts/package_publish.py pypi publish
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+      - &upload
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         if: steps.plan.outputs.pending != '0'
         with:
           packages-dir: upload/
           attestations: true
-      - run: python3 scripts/package_publish.py pypi verify
+      - &verify
+        run: python3 scripts/package_publish.py pypi verify
+
+  # A called run attests its candidates here, since the attestation names this file as
+  # the signer. It stops there. PyPI and npm match a trusted publisher against the
+  # top-level workflow, so release.yml dispatches publish-from-run at the tag instead.
+  attest:
+    needs: collect
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.workflow_ref, '/python-wheels.yml@')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - *candidates
+      - *checksums
+      - *provenance
+      - *verify-source
+      - *retain-provenance
+
+  publish-from-run:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.publish_from_run_id != '' &&
+      github.ref_type == 'tag' && vars.PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: pypi
+    concurrency:
+      group: publish-pypi
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: {fetch-depth: 0, persist-credentials: false}
+      - name: Validate the release run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.publish_from_run_id }}
+        run: |
+          [[ $RUN_ID =~ ^[0-9]+$ ]]
+          endpoint="repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          gh api "$endpoint" > run.json
+          jq -e '.path == ".github/workflows/release.yml" and .event == "push" and
+            .head_branch == env.GITHUB_REF_NAME and .head_sha == env.GITHUB_SHA' run.json
+          gh api --paginate "$endpoint/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "success") | .name' > passed.txt
+          grep -Fx 'python-wheels / collect' passed.txt
+          grep -Fx 'advisories / Scan shipped dependencies' passed.txt
+      - *check
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pypi-candidates
+          run-id: ${{ inputs.publish_from_run_id }}
+          github-token: ${{ github.token }}
+          path: dist
+      - name: Verify every candidate against the release attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for file in dist/*; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/python-wheels.yml" --source-ref "$GITHUB_REF"
+          done
+      - *checksums
+      - *plan
+      - *upload
+      - *verify
 
   installed:
-    needs: publish
+    needs: [publish, publish-from-run]
+    if: ${{ !cancelled() && (needs.publish.result == 'success' || needs.publish-from-run.result == 'success') }}
     permissions: {contents: read, attestations: read}
     uses: ./.github/workflows/package-smoke.yml
     with:
       registry: pypi
-      version: ${{ needs.publish.outputs.version }}
+      version: ${{ needs.publish.outputs.version || needs.publish-from-run.outputs.version }}
 
   # Each push to main saves new caches under keys that end in the commit's SHA or a lock
   # hash, and the earlier entries would stay until GitHub's 10 GB repository limit evicts

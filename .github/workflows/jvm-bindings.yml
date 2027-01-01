@@ -6,7 +6,7 @@ name: JVM bindings
 on:
   push:
     branches: [main]
-    tags: ['v*', "jvm-v*"]
+    tags: ["jvm-v*"]
     paths: &paths
       - '.github/workflows/release-tag.yml'
       - 'scripts/ci-rust-volume.sh'
@@ -63,6 +63,23 @@ on:
       - ".github/workflows/jvm-bindings.yml"
   pull_request:
     paths: *paths
+  # release.yml calls this workflow for 'v*' tags.
+  workflow_call:
+    inputs:
+      github-hosted:
+        description: Force GitHub runners even when a Windows runner is selected
+        type: boolean
+        default: false
+      dependencies-scanned:
+        description: The caller already passed the advisory scan of this commit
+        type: boolean
+        default: false
+    # The maven environment holds the values. A called workflow receives only named secrets.
+    secrets:
+      MAVEN_USERNAME: {required: true}
+      MAVEN_PASSWORD: {required: true}
+      MAVEN_SIGNING_KEY: {required: true}
+      MAVEN_SIGNING_PASSWORD: {required: true}
   workflow_dispatch:
     inputs:
       use_namespace_runners:
@@ -322,7 +339,7 @@ jobs:
 
   # A package is published only after a clean scan of the commit's dependencies.
   advisories:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !inputs.dependencies-scanned
     permissions: {contents: read, actions: read}
     uses: ./.github/workflows/advisories.yml
     with:
@@ -330,7 +347,7 @@ jobs:
 
   publish:
     needs: [staged, compatibility, advisories]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && vars.MAVEN_PUBLISH == 'true'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !inputs.dependencies-scanned && vars.MAVEN_PUBLISH == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: maven
@@ -338,14 +355,14 @@ jobs:
       group: publish-maven
       cancel-in-progress: false
       queue: max
-    permissions:
+    permissions: &publish-permissions
       contents: read
       id-token: write
       attestations: write
       artifact-metadata: write
     outputs:
       version: ${{ steps.check.outputs.version }}
-    steps:
+    steps: &publish-steps
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {fetch-depth: 0, persist-credentials: false}
       - id: check
@@ -391,6 +408,21 @@ jobs:
         with:
           name: central-deployment-${{ github.run_attempt }}
           path: deployment.txt
+
+  # A skipped scan would also skip publish, so a caller that scanned the commit uses this
+  # job. Central has no trusted publisher, and reruns find the receipts in the caller's run.
+  publish-release:
+    needs: [staged, compatibility]
+    if: inputs.dependencies-scanned && github.event_name == 'push' && github.ref_type == 'tag' && vars.MAVEN_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: maven
+    concurrency:
+      group: publish-maven
+      cancel-in-progress: false
+      queue: max
+    permissions: *publish-permissions
+    steps: *publish-steps
 
   # Each push to main saves new caches under keys that end in the commit's SHA or a lock
   # hash, and the earlier entries would stay until GitHub's 10 GB repository limit evicts

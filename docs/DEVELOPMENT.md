@@ -722,9 +722,10 @@ root lock with `mise run py:lock` when shared library dependencies change.
 #### Release workflow
 
 `.github/workflows/python-wheels.yml` runs on `main` pushes and PRs touching the binding
-or its crates (building the x86_64 manylinux dev wheel), and on `v*` / `py-v*` tags or
-manual dispatches. Release builds produce an sdist and abi3 wheels for manylinux 2.28,
-musllinux 1.2 and Windows on x64 and arm64, plus Apple Silicon macOS.
+or its crates (building the x86_64 manylinux dev wheel), on `py-v*` tags and on manual
+dispatches. The server release calls it for `v*` tags. Release builds produce an sdist
+and abi3 wheels for manylinux 2.28, musllinux 1.2 and Windows on x64 and arm64, plus
+Apple Silicon macOS.
 Each job tests installed wheels on CPython 3.10 and 3.14 (Alpine for musl;
 wheel-from-sdist for sdist) before publishing
 ([Releases](#releases)). Reproduce x86_64 Linux wheels locally with Docker
@@ -1243,8 +1244,9 @@ output as artifacts for 90 days.
 
 The server release scans both image architectures alongside the candidate builds.
 Publishing images requires a clean scan of the images and dependencies. Each Python,
-JVM and Node.js workflow runs its own Cargo and npm scan with `--dependencies-only`
-alongside the package builds. A failed scan blocks publication to that registry.
+JVM and Node.js retry tag runs its own Cargo and npm scan with `--dependencies-only`
+alongside the package builds. A failed scan blocks publication to that registry. On a
+`vX.Y.Z` tag, the scan of the server release covers the packages too.
 
 The `owner` in `.github/advisory-exceptions.toml` (`[policy]`) triages failed scans by
 updating dependencies across all affected lockfiles first.
@@ -1503,12 +1505,31 @@ server candidates and scans advisories. The corresponding `main` workflows skip
 duplicate work only when the release for that tag and commit has succeeded or
 is running with a successful preflight.
 
-The Server release workflow checks the Desktop, Python wheels, Node packages
-and JVM bindings runs for the same tag push and commit. Their links and results
-appear in the `companions` job summary. All four must succeed before the server
-draft can be created. Each workflow keeps its own registry credentials and
-attestation identity. If a run fails, rerun its failed jobs first, then rerun
-the failed jobs in Server release. A maintainer still publishes the draft.
+The Server release workflow calls the Desktop, Python wheels, Node packages and JVM
+bindings workflows, so one run builds and tests every candidate for the tag. Each
+called workflow also keeps its own pull request and manual runs, and the language
+packages keep their `main` runs and retry tags.
+
+| Stage of the tag run | Jobs |
+|---|---|
+| Check the tag and its commit | `preflight` |
+| Build and test the candidates | `advisories`, `candidates`, `desktop`, `python-wheels`, `node-packages`, `jvm-bindings` |
+| Publish the images and test the chart with them in kind | `images`, `chart` |
+| Upload to PyPI and npm | `packages` |
+| Create the draft | `draft` |
+
+The `jvm-bindings` job waits for the advisory scan, because it also stages the Maven
+deployments. PyPI and npm accept a trusted publisher only from the workflow file that
+started the run. The `packages` job therefore dispatches Python wheels and Node packages
+at the tag after every build has succeeded. Each dispatched run verifies the
+attestations of this run's candidates and uploads them without rebuilding. The job
+summary links both runs, and the draft waits for them.
+
+If a build fails, rerun the failed jobs in Server release. If a dispatched upload fails,
+rerun its failed jobs first, then rerun the failed jobs in Server release, which joins
+the dispatched runs instead of starting new ones. A maintainer still publishes the draft.
+Publication starts the Desktop workflow again to attach the installers and the signed
+update manifest.
 
 A tag pushed before `main` can fail the ancestry check. The `main` builds run as
 usual if the release failed, has not passed preflight or cannot be verified.
@@ -1518,21 +1539,25 @@ longer. Nix still warms the cache on matching pushes to `main`.
 
 ### Language packages
 
-A stable `vX.Y.Z` tag starts the Python, JVM and Node.js workflows alongside the
-server release. A manual run builds and tests candidates without publishing.
+A `vX.Y.Z` tag builds the Python, JVM and Node.js packages in the server release run.
+A manual run builds and tests candidates without publishing, unless it names a release
+run to publish from.
 Publication requires a tag push on the history of `main`, matching workspace,
 chart and package versions, and one changelog entry with Format and Compatibility
 sections. The `py-vX.Y.Z`, `jvm-vX.Y.Z` and `node-vX.Y.Z` tags can retry one
 registry at the same commit as the canonical tag. Prefer rerunning failed jobs
-so the original tested archives remain available.
+so the original tested archives remain available. The `publish_from_run_id` input of
+`python-wheels.yml` and `node-packages.yml` publishes the candidates of a Server release
+run. Select the release tag as the ref of that dispatch. The Node.js workflow also
+accepts `main`, which publishes with the current publisher scripts.
 
 Each registry has a separate GitHub environment and publication queue.
 One publication runs at a time per registry and up to 100 can wait in its queue.
 Restrict its deployment tags and configure required reviewers before enabling the
 corresponding repository variable.
 The publish job starts only after a clean [advisory scan](#dependency-advisories) of the
-tagged commit. The publisher checks the SHA-256 manifest, creates GitHub attestations tied to
-the source commit and workflow, and verifies them before upload. It retains the
+tagged commit. Each workflow checks the SHA-256 manifest, creates GitHub attestations tied to
+the source commit and its own file, and verifies them before upload. It retains the
 manifest and Sigstore bundle. It checks the
 whole registry version before writing. Matching files are skipped and a conflict
 stops the release. A rebuilt archive with different bytes needs investigation.

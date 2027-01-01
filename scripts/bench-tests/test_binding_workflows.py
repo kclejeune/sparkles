@@ -154,7 +154,8 @@ class NpmPublishFromRun(unittest.TestCase):
             self.assertIn("if: github.event_name == 'push' && github.ref_type == 'tag'", self.jobs[job])
         self.assertNotIn("needs:", self.retry)
         self.assertIn("github.event_name == 'workflow_dispatch' && inputs.publish_from_run_id != ''", self.retry)
-        self.assertIn("github.ref == 'refs/heads/main' && vars.NPM_PUBLISH == 'true'", self.retry)
+        self.assertIn("(github.ref_type == 'tag' || github.ref == 'refs/heads/main') && vars.NPM_PUBLISH == 'true'",
+                      self.retry)
         self.assertIn("environment: npm", self.retry)
         self.assertIn("group: publish-npm\n      cancel-in-progress: false\n      queue: max", self.retry)
         for permission in ("contents: read", "actions: read", "id-token: write",
@@ -168,17 +169,22 @@ class NpmPublishFromRun(unittest.TestCase):
                    conclusion="failure", head_branch="v0.1.0", head_sha=sha)
         jobs = [{"name": name, "conclusion": "success"}
                 for name in ("collect", "advisories / Scan shipped dependencies")]
+        unified = dict(path=".github/workflows/release.yml", status="in_progress", conclusion=None)
+        unified_jobs = [dict(jobs[0], name="node-packages / collect"), jobs[1]]
         endpoint = "repos/owner/repo/actions/runs/53035661987"
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory, "source.py")
             source.write_text(script)
             env = Path(directory, "env")
 
-            def validate(run_id="53035661987", *, ancestor=True, source_jobs=jobs, **overrides):
+            def validate(run_id="53035661987", *, ancestor=True, source_jobs=jobs,
+                         ref=("branch", "main"), **overrides):
                 env.unlink(missing_ok=True)
                 responses = [json.dumps(dict(run, **overrides)), sha + "\n",
-                             json.dumps({"jobs": source_jobs})]
-                with (mock.patch.dict(os.environ, RUN_ID=run_id, GITHUB_REPOSITORY="owner/repo", GITHUB_ENV=str(env)),
+                             # The required jobs can be on different pages.
+                             json.dumps([{"jobs": [job]} for job in source_jobs])]
+                with (mock.patch.dict(os.environ, RUN_ID=run_id, GITHUB_REPOSITORY="owner/repo", GITHUB_ENV=str(env),
+                                      GITHUB_REF_TYPE=ref[0], GITHUB_REF_NAME=ref[1]),
                       mock.patch("subprocess.check_output", side_effect=responses) as query,
                       mock.patch("subprocess.run") as git):
                     if not ancestor:
@@ -187,13 +193,24 @@ class NpmPublishFromRun(unittest.TestCase):
                     self.assertEqual(query.call_args_list, [
                         mock.call(["gh", "api", endpoint]),
                         mock.call(["git", "rev-parse", "--verify", "refs/tags/v0.1.0^{commit}"], text=True),
-                        mock.call(["gh", "api", endpoint + "/jobs?per_page=100"]),
+                        mock.call(["gh", "api", "--paginate", "--slurp", endpoint + "/jobs?per_page=100"]),
                     ])
                     git.assert_called_once_with(["git", "merge-base", "--is-ancestor", sha,
                                                  "refs/remotes/origin/main"], check=True)
                 self.assertEqual(env.read_text(), f"RELEASE_TAG=v0.1.0\nSOURCE_SHA={sha}\n")
 
             validate()
+            for status in ("in_progress", "completed"):
+                for ref in (("tag", "v0.1.0"), ("branch", "main")):
+                    validate(source_jobs=unified_jobs, ref=ref, **dict(unified, status=status))
+            with self.assertRaisesRegex(SystemExit, "different tag"):
+                validate(source_jobs=unified_jobs, ref=("tag", "v0.1.1"), **unified)
+            # The job of another called workflow does not stand in for Node's own.
+            for source_jobs in (jobs, [dict(jobs[0], name="python-wheels / collect"), jobs[1]], unified_jobs[:1]):
+                with self.assertRaisesRegex(SystemExit, "collection and dependency scan"):
+                    validate(source_jobs=source_jobs, **unified)
+            with self.assertRaises(SystemExit):
+                validate(source_jobs=unified_jobs, **dict(unified, status="queued"))
             for run_id in ("", "42/jobs", "-1", "123\n", "１２"):
                 with self.subTest(run_id=run_id), self.assertRaisesRegex(SystemExit, "numeric"):
                     validate(run_id)
@@ -218,7 +235,7 @@ class NpmPublishFromRun(unittest.TestCase):
     def test_check_download_publish_and_verify_use_the_release_tag(self):
         publisher = 'GITHUB_REF_NAME="$RELEASE_TAG" python3 scripts/package_publish.py npm '
         steps = [
-            "ref: main, fetch-depth: 0, persist-credentials: false",
+            "fetch-depth: 0, persist-credentials: false",
             "RUN_ID: ${{ inputs.publish_from_run_id }}",
             'git restore --source="refs/tags/$RELEASE_TAG" -- Cargo.toml CHANGELOG.md',
             publisher + 'check >> "$GITHUB_OUTPUT"',
@@ -271,6 +288,67 @@ class NpmPublishFromRun(unittest.TestCase):
         self.assertIn("uses: ./.github/workflows/package-smoke.yml", installed)
         self.assertIn("registry: npm", installed)
         self.assertIn("version: ${{ needs.publish.outputs.version || needs.publish-from-run.outputs.version }}", installed)
+
+
+class PypiPublishFromRun(unittest.TestCase):
+    jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  \S|\Z)", PYTHON.split("\njobs:\n")[1]))
+    release = jobs["publish-from-run"]
+
+    def test_dispatch_at_the_tag_reuses_candidates_without_builds(self):
+        self.assertRegex(PYTHON, r"publish_from_run_id:\n        description: .*\n        type: string\n        default: ''")
+        for job in ("linux", "desktop", "sdist", "collect"):
+            self.assertRegex(self.jobs[job], r"(?m)^    if: .*&& inputs.publish_from_run_id == ''")
+        self.assertNotIn("needs:", self.release)
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.publish_from_run_id != ''", self.release)
+        self.assertIn("github.ref_type == 'tag' && vars.PYPI_PUBLISH == 'true'", self.release)
+        self.assertIn("environment: pypi", self.release)
+        self.assertIn("group: publish-pypi\n      cancel-in-progress: false\n      queue: max", self.release)
+        steps = ["Validate the release run", "- *check\n", "name: pypi-candidates",
+                 "run-id: ${{ inputs.publish_from_run_id }}", 'gh attestation verify "$file"',
+                 "- *checksums\n", "- *plan\n", "- *upload\n", "- *verify\n"]
+        positions = [self.release.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        for publisher in ("publish", "publish-from-run"):
+            self.assertIn("outputs:\n      version: ${{ steps.check.outputs.version }}", self.jobs[publisher])
+        installed = self.jobs["installed"]
+        self.assertIn("needs: [publish, publish-from-run]", installed)
+        self.assertIn("if: ${{ !cancelled() && (needs.publish.result == 'success' || "
+                      "needs.publish-from-run.result == 'success') }}", installed)
+        self.assertIn("version: ${{ needs.publish.outputs.version || needs.publish-from-run.outputs.version }}", installed)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
+    def test_source_must_be_the_release_run_of_this_tag(self):
+        step, = [step for step in self.release.split("\n      - ") if "Validate the release run" in step]
+        script = textwrap.dedent(step.split("run: |\n")[1])
+        run = dict(path=".github/workflows/release.yml", event="push", head_branch="v0.1.0", head_sha="a" * 40)
+        names = ["python-wheels / collect", "advisories / Scan shipped dependencies"]
+        # Apply the workflow's own --jq filter to one job list per page.
+        stub = """gh() {
+          if [[ $2 != --paginate ]]; then cat api.json; return; fi
+          [[ $3 == repos/owner/repo/actions/runs/42/jobs* && $4 == --jq ]] && jq -r "$5" pages.json
+        }
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def status(run_id="42", passed=names, conclusion="success", **overrides):
+                (root / "api.json").write_text(json.dumps(dict(run, **overrides)))
+                (root / "pages.json").write_text("\n".join(
+                    json.dumps({"jobs": [{"name": name, "conclusion": conclusion}]}) for name in passed))
+                env = dict(os.environ, GITHUB_REPOSITORY="owner/repo", GITHUB_REF_NAME="v0.1.0",
+                           GITHUB_SHA="a" * 40, RUN_ID=run_id)
+                return subprocess.run(["bash", "-e", "-c", textwrap.dedent(stub) + script], cwd=root, env=env,
+                                      capture_output=True, text=True).returncode
+
+            self.assertEqual(status(), 0)
+            for run_id in ("", "42/jobs", "-1"):
+                self.assertNotEqual(status(run_id), 0, run_id)
+            for override in (dict(path=".github/workflows/python-wheels.yml"), dict(event="workflow_dispatch"),
+                             dict(head_branch="v0.1.1"), dict(head_sha="b" * 40)):
+                self.assertNotEqual(status(**override), 0, override)
+            for passed in ([], names[:1], names[1:], ["node-packages / collect", names[1]]):
+                self.assertNotEqual(status(passed=passed), 0, passed)
+            self.assertNotEqual(status(conclusion="failure"), 0)
 
 
 class BindingWorkflows(unittest.TestCase):
