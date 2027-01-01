@@ -1481,7 +1481,8 @@ pull requests and pushes that change release inputs. A tag push also checks
 ancestry on `main`, agreement with the tag and nonempty release notes. A manual
 guard or [release](../.github/workflows/release.yml) run accepts an expected
 tag to check against the selected revision. The input neither creates a tag nor
-changes the revision. A manual release builds server candidates only.
+changes the revision. A manual server release defaults to a dry run. Clearing
+`dry-run` on `main` allows it to publish only commit-tagged test images.
 
 Commit the reviewed changes and sign the tag locally with the configured SSH key.
 

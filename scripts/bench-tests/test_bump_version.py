@@ -11,6 +11,10 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import package_publish
+sys.path.pop(0)
+
 SCRIPT = Path("scripts/bump-version.py")
 PLAN = runpy.run_path(str(ROOT / SCRIPT))["plan"]
 
@@ -30,6 +34,17 @@ class BumpVersion(unittest.TestCase):
         for path in self.files:
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / path, self.root / path)
+        self.log = self.root / "CHANGELOG.md"
+        self.history = (f"## [{self.old}] - 2026-01-01\n\n### Format\n\nUnchanged.\n\n"
+                        "### Compatibility\n\nCompatible.\n")
+        self.write_changelog()
+        self.api = self.root / "docs/api-breaks.toml"
+        baseline = tomllib.loads((self.root / "docs/api-compatibility.toml").read_text())["baseline"]["id"]
+        self.api.write_text(f'schema_version = 1\n\n[[entry]]\nbaseline = "{baseline}"\n'
+                            f'target = "{self.old}"\nchangelog = "{self.old}-compatibility"\n')
+
+    def write_changelog(self, notes=""):
+        self.log.write_text(f"# Changelog\n\n## Unreleased\n\n{notes}{self.history}")
 
     def command(self, *args, ok=True):
         result = subprocess.run([sys.executable, SCRIPT, *args], cwd=self.root, text=True, capture_output=True)
@@ -39,6 +54,12 @@ class BumpVersion(unittest.TestCase):
 
     def snapshot(self):
         return {p: (self.root / p).read_bytes() for p in self.files}
+
+    def assert_refused(self, path):
+        before = self.snapshot()
+        self.assertIn(str(path.relative_to(self.root)), self.command("--check", ok=False))
+        self.command("91.2.3", ok=False)
+        self.assertEqual(before, self.snapshot())
 
     def test_check_tag_dry_run_and_idempotent_bump(self):
         before = self.snapshot()
@@ -53,21 +74,21 @@ class BumpVersion(unittest.TestCase):
         self.assertGreaterEqual(len(changed), 28)
         self.assertEqual(set(preview.splitlines()[:-1]), changed)
         self.command("--check")
+        self.assertIn("### Format\n\n### Compatibility\n\n" + self.history, self.log.read_text())
         self.assertIn("empty Format", self.command("--check", "--tag", "v91.2.3", ok=False))
         self.assertEqual(self.command("91.2.3"), "")
         self.assertEqual(after, self.snapshot())
 
     def test_release_candidate_then_stable(self):
-        log = self.root / "CHANGELOG.md"
-        history = log.read_text().split("\n## [", 1)[1]
         for version in ("91.2.3-rc.1", "91.2.3-rc.2", "91.2.3"):
             notes = f"Notes for {version}\n\n### Format\n\nUnchanged.\n\n### Compatibility\n\nCompatible."
-            log.write_text(log.read_text().replace("## Unreleased\n", f"## Unreleased\n\n{notes}\n", 1))
+            self.write_changelog(notes + "\n\n")
             self.command(version)
             self.command("--check", "--tag", "v" + version)
-            self.assertIn(f"## [{version}] - ", log.read_text())
-            self.assertEqual(log.read_text().count(notes), 1)
-            self.assertTrue(log.read_text().endswith(history))
+            log = self.log.read_text()
+            self.assertIn(f"## Unreleased\n\n## [{version}] - ", log)
+            self.assertTrue(log.endswith(f"\n\n{notes}\n\n{self.history}"))
+            self.history = log.split("## Unreleased\n\n", 1)[1]
             for path in ("desktop/package.json", "desktop/src-tauri/tauri.conf.json"):
                 self.assertEqual(json.loads((self.root / path).read_text())["version"], "91.2.3")
             for path in ("js/client/package.json", "js/engine/npm/darwin-arm64/package.json"):
@@ -79,6 +100,54 @@ class BumpVersion(unittest.TestCase):
                 self.assertEqual(entry["target"], version)
                 self.assertEqual(entry["changelog"], version + "-compatibility")
         self.command("91.2.3-rc.2", ok=False)
+
+    def test_unreleased_compatibility_requires_heading_and_moves_with_notes(self):
+        original = self.api.read_text()
+        entry = original[original.index("[[entry]]"):]
+        self.api.write_text(original + entry.replace(f"{self.old}-compatibility", "unreleased-compatibility"))
+        self.assert_refused(self.log)
+        self.write_changelog("### Compatibility\n\nNew API notes.\n\n")
+        before = self.snapshot()
+        self.command("--check")
+        self.assertEqual(self.command(self.old), "")
+        self.command("--dry-run", "91.2.3")
+        self.assertEqual(before, self.snapshot())
+        self.command("91.2.3")
+        self.command("--check")
+        entries = tomllib.loads(self.api.read_text())["entry"]
+        self.assertEqual([e["target"] for e in entries], ["91.2.3"] * 2)
+        self.assertEqual([e["changelog"] for e in entries], ["91.2.3-compatibility"] * 2)
+        self.assertIn("### Compatibility\n\nNew API notes.\n\n### Format", self.log.read_text())
+
+    def test_npm_platforms_match_publisher_after_bump(self):
+        self.command("91.2.3-rc.1")
+        engine = json.loads((self.root / "js/engine/package.json").read_text())
+        self.assertEqual(engine["optionalDependencies"],
+                         {f"@sparkles-db/engine-{p}": "workspace:*" for p in package_publish.PLATFORMS})
+
+    def test_npm_workspace_dependencies_required_before_any_write(self):
+        for package, section, name in (
+            ("client", "dependencies", "@sparkles-db/common"),
+            ("engine", "dependencies", "@sparkles-db/common"),
+            ("engine", "optionalDependencies", "@sparkles-db/engine-linux-x64-gnu"),
+        ):
+            path = self.root / f"js/{package}/package.json"
+            original = path.read_text()
+            for specifier in (None, "7.7.7", "workspace:^"):
+                with self.subTest(package=package, name=name, specifier=specifier):
+                    manifest = json.loads(original)
+                    if specifier is None:
+                        del manifest[section][name]
+                    else:
+                        manifest[section][name] = specifier
+                    path.write_text(json.dumps(manifest, indent=2))
+                    self.assert_refused(path)
+                    path.write_text(original)
+            manifest = json.loads(original)
+            manifest[section] = None
+            path.write_text(json.dumps(manifest, indent=2))
+            self.assert_refused(path)
+            path.write_text(original)
 
     def test_lock_updates_only_local_release_packages(self):
         locks = [p for p in self.files if p.name == "Cargo.lock"]

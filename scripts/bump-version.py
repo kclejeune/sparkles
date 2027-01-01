@@ -11,6 +11,10 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-rc\.[1-9][0-9]*)?"
 BINDINGS = ("sparkles-ffi", "sparkles-node", "sparkles-py")
+NPM_PLATFORMS = (
+    "linux-x64-gnu", "linux-arm64-gnu", "linux-x64-musl", "linux-arm64-musl",
+    "darwin-arm64", "win32-x64-msvc", "win32-arm64-msvc",
+)
 DESKTOP = "desktop/src-tauri"
 STATUS = (
     "README.md", "docs/README.md", "docs/CAPABILITIES.md", "docs/DEVELOPMENT.md",
@@ -59,7 +63,7 @@ def lockfile(text, old, new, required):
     return "[[package]]".join(parts)
 
 
-def changelog(text, old, new, ready):
+def changelog(text, old, new, ready, unreleased_anchor):
     def heading(version):
         v = re.escape(version)
         return rf"^## (?:\[{v}\]|{v})(?: - \d{{4}}-\d{{2}}-\d{{2}})?$"
@@ -69,6 +73,11 @@ def changelog(text, old, new, ready):
     prefix = text[:matches[0].start()]
     require(re.findall("^## (.*)$", prefix, re.M) == ["Unreleased"],
             f"expected {old} immediately after Unreleased")
+    intro, notes = re.split("^## Unreleased$", prefix, flags=re.M)
+    if unreleased_anchor:
+        require(len(re.findall("^## Unreleased$", text, re.M)) == 1
+                and len(re.findall("^### Compatibility$", notes, re.M)) == 1,
+                "expected one Unreleased Compatibility heading")
     body = re.split("^## ", text[matches[0].end():], maxsplit=1, flags=re.M)[0]
     for section in ("Format", "Compatibility"):
         chunks = re.split(rf"^### {section}$", body, flags=re.M)
@@ -79,7 +88,6 @@ def changelog(text, old, new, ready):
     if old == new:
         return text
     require(not re.search(heading(new), text, re.M), f"entry for {new} already exists")
-    intro, notes = re.split("^## Unreleased$", prefix, flags=re.M)
     history = text[matches[0].start():]
     notes = notes.strip()
     for section in ("Format", "Compatibility"):
@@ -133,21 +141,28 @@ def plan(root, version=None, tag=None):
     update(f"{DESKTOP}/Cargo.toml", lambda text: manifest(text, numeric))
     update(f"{DESKTOP}/Cargo.lock", lambda text: lockfile(text, old, new, {"sparkles-desktop", "sparkles"}))
 
-    def json_version(text, versions):
-        require(json.loads(text)["version"] == versions[0], f"expected version {versions[0]}")
+    def json_version(text, versions, path=None):
+        data = json.loads(text)
+        require(data["version"] == versions[0], f"expected version {versions[0]}")
+        # pnpm pack resolves workspace:* to the exact version required by package_publish.py.
+        if path in ("js/client/package.json", "js/engine/package.json"):
+            deps = data.get("dependencies")
+            require(isinstance(deps, dict) and deps.get("@sparkles-db/common") == "workspace:*",
+                    "expected @sparkles-db/common at workspace:*")
+        if path == "js/engine/package.json":
+            optional = {f"@sparkles-db/engine-{platform}": "workspace:*" for platform in NPM_PLATFORMS}
+            require(data.get("optionalDependencies") == optional,
+                    "expected all platform optionalDependencies at workspace:*")
         return replace(text, r'^  "version": "([^"]+)"', *versions)
 
     for path in ("desktop/package.json", f"{DESKTOP}/tauri.conf.json"):
         update(path, lambda text: json_version(text, numeric))
     packages = {"js/client/package.json", "js/common/package.json", "js/engine/package.json"}
-    engine = json.loads((root / "js/engine/package.json").read_text())
-    for name in engine["optionalDependencies"]:
-        if name.startswith("@sparkles-db/engine-"):
-            packages.add(f"js/engine/npm/{name.removeprefix('@sparkles-db/engine-')}/package.json")
+    packages.update(f"js/engine/npm/{platform}/package.json" for platform in NPM_PLATFORMS)
     for pattern in ("*/package.json", "engine/npm/*/package.json"):
         packages.update(str(p.relative_to(root)) for p in (root / "js").glob(pattern))
     for path in sorted(packages):
-        update(path, lambda text: json_version(text, (old, new)))
+        update(path, lambda text: json_version(text, (old, new), path))
     field("jvm/gradle.properties", r"^version=(.*)$")
 
     chart = "deploy/helm/sparkles/Chart.yaml"
@@ -172,7 +187,6 @@ def plan(root, version=None, tag=None):
     field("docs/DEVELOPMENT.md", r"sparkles-(\S+)-x86_64-unknown-linux-gnu\.tar\.gz", 2)
     field("docs/DEVELOPMENT.md", r"SHA256SUMS (\S+) rocky8")
     field("docs/DEVELOPMENT.md", r"oci://ghcr\.io/kclejeune/sparkles:(\S+)")
-    update("CHANGELOG.md", lambda text: changelog(text, old, new, tag is not None))
     api = "docs/api-breaks.toml"
     breaks = tomllib.loads((root / api).read_text())
     entries = breaks.get("entry", [])
@@ -180,12 +194,18 @@ def plan(root, version=None, tag=None):
             and set(breaks) <= {"schema_version", "entry"} and isinstance(entries, list),
             f"{api} has an unsupported schema")
     baseline = tomllib.loads((root / "docs/api-compatibility.toml").read_text())["baseline"]["id"]
+    anchors = {f"{old}-compatibility": 0, "unreleased-compatibility": 0}
     for entry in entries:
         require(isinstance(entry, dict) and entry.get("baseline") == baseline
-                and entry.get("target") == old and entry.get("changelog") == f"{old}-compatibility",
-                f"{api} expected baseline {baseline}, target {old} and anchor {old}-compatibility")
+                and entry.get("target") == old and entry.get("changelog") in anchors,
+                f"{api} expected baseline {baseline}, target {old} and a current or Unreleased anchor")
+        anchors[entry["changelog"]] += 1
+    update("CHANGELOG.md", lambda text: changelog(text, old, new, tag is not None,
+                                                  anchors["unreleased-compatibility"]))
     field(api, r'^target = "(.*)"$', len(entries))
-    field(api, r'^changelog = "(.*)-compatibility"$', len(entries))
+    for anchor, count in anchors.items():
+        target = anchor if old == new else f"{new}-compatibility"
+        update(api, lambda text: replace(text, rf'^changelog = "({re.escape(anchor)})"$', anchor, target, count))
     return old, changes
 
 
