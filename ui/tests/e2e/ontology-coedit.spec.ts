@@ -1,14 +1,11 @@
 // The ontology editor's live co-editing against a real server, as it connects. The stream
-// opens with a presence snapshot that names the head. A page that has not read the entity's
-// frame by then takes that head for news and reads the same commit again, a known defect.
-// The first test orders the two so that the defect always shows, and fails once it is fixed.
-// The second checks that coeditAfterFrame, which the other ontology tests use, leaves
-// co-editing on and avoids only that read.
+// opens with a presence snapshot that names the head. The page reads that head once, whether
+// the snapshot arrives before or after the entity's frame, and it still reads again when
+// another writer commits while the frame is being read.
 
-import { setTimeout as delay } from 'node:timers/promises';
 import type { Page, Request } from '@playwright/test';
 import { expect, open } from './fixtures';
-import { coeditAfterFrame, ontologyUrl } from '../helpers/workbench';
+import { ontologyUrl } from '../helpers/workbench';
 
 open.describe.configure({ mode: 'serial' });
 
@@ -61,37 +58,55 @@ const holdFrame = (page: Page, until: () => Promise<unknown>) =>
 
 const frame = (page: Page) => page.locator(`.frame[data-iri="${COURSE}"]`);
 
-open('a snapshot that arrives before the frame reads the same head again', async ({ page }) => {
-  const heads = headRequests(page);
-  const joined = snapshotHandled(page);
-  await holdFrame(page, () => joined);
-  await page.goto(ontologyUrl({ ds: DS, iri: COURSE }));
-  expect((await joined).status()).toBe(200);
-  await expect
-    .poll(() => heads.length, {
-      message:
-        'the head is read twice; if the page now reads it once, delete this test and coeditAfterFrame',
-    })
-    .toBe(2);
-  await expect(frame(page)).toContainText('Course');
-  expect(heads).toHaveLength(2);
-  const [first, second] = await Promise.all(heads.map(commitRead));
-  expect(first).toEqual(expect.any(Number));
-  expect(second).toBe(first);
-});
+/** Passes the page's 150 ms delay before a second read, then completes a later request. */
+async function settle(page: Page) {
+  await page.clock.runFor(1_000);
+  await page.evaluate((url) => fetch(url).then((r) => r.text()), `/api/v1/datasets/${DS}`);
+}
 
-open('a snapshot that arrives after the frame reads nothing again', async ({ page }) => {
+open('a snapshot that arrives before the frame reads the head once', async ({ page }) => {
   const heads = headRequests(page);
   const joined = snapshotHandled(page);
   await page.clock.install();
-  await coeditAfterFrame(page);
-  // without the helper the snapshot wins this race, and the page reads the head again
-  await holdFrame(page, () => Promise.race([joined, delay(1_000)]));
+  await holdFrame(page, () => joined);
   await page.goto(ontologyUrl({ ds: DS, iri: COURSE }));
-  await expect(frame(page)).toContainText('Course');
   expect((await joined).status()).toBe(200);
-  // pass the page's 150 ms delay before a second read, then complete a later request
-  await page.clock.runFor(1_000);
-  await page.evaluate((url) => fetch(url).then((r) => r.text()), `/api/v1/datasets/${DS}`);
+  await expect(frame(page)).toContainText('Course');
+  await settle(page);
   expect(heads).toHaveLength(1);
+});
+
+open('a snapshot that arrives after the frame reads the head once', async ({ page }) => {
+  const heads = headRequests(page);
+  const joined = snapshotHandled(page);
+  await page.clock.install();
+  await page.route(/\/ontology\/coedit\/stream\?/, async (route) => {
+    await expect(frame(page)).toContainText('Course');
+    await route.continue();
+  });
+  await page.goto(ontologyUrl({ ds: DS, iri: COURSE }));
+  expect((await joined).status()).toBe(200);
+  await settle(page);
+  expect(heads).toHaveLength(1);
+});
+
+open('a commit made while the frame is being read is shown', async ({ page, request }) => {
+  const heads = headRequests(page);
+  const joined = snapshotHandled(page);
+  let committed: Promise<number> | undefined;
+  const commit = async () => {
+    await joined;
+    const r = await request.post(`/${DS}/data`, {
+      headers: { 'Content-Type': 'text/turtle' },
+      data: `<${COURSE}> <http://www.w3.org/2000/01/rdf-schema#comment> "A unit of study"@en .`,
+    });
+    expect(r.ok(), await r.text()).toBe(true);
+    return Number(r.headers()['sparkles-commit']);
+  };
+  // the page reads the frame again at the new commit, which is not to commit again
+  await holdFrame(page, () => (committed ??= commit()));
+  await page.goto(ontologyUrl({ ds: DS, iri: COURSE }));
+  await expect(frame(page)).toContainText('A unit of study');
+  expect(await commitRead(heads[0])).toBeLessThan(await committed!);
+  expect(await commitRead(heads.at(-1)!)).toBe(await committed!);
 });

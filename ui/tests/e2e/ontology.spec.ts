@@ -8,7 +8,6 @@ import type { APIRequestContext, Page } from '@playwright/test';
 import { expect, open } from './fixtures';
 import {
   classesTree as tree,
-  coeditAfterFrame,
   commitPreview,
   expandTreeItem,
   expectHeadShown,
@@ -53,8 +52,6 @@ async function count(request: APIRequestContext, target: string, pattern: string
 }
 
 const expand = (page: Page, name: string) => expandTreeItem(tree(page), name);
-
-open.beforeEach(({ page }) => coeditAfterFrame(page));
 
 open.beforeAll(async ({ request }) => {
   const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
@@ -212,6 +209,8 @@ open(
     await expand(page, 'Agent');
     await expand(page, 'Person');
     await tree(page).getByRole('button', { name: 'Employee', exact: true }).click();
+    // New takes the selected class as the parent only once its frame is read
+    await expect(page.locator(`.frame[data-iri="${UNI}Employee"]`)).toBeVisible();
     await page.getByRole('button', { name: 'New', exact: true }).click();
     const create = page.getByRole('dialog', { name: 'New class' });
     await create.getByRole('textbox', { name: 'Label', exact: true }).fill('teaching assistant');

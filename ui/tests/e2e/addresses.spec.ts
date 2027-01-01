@@ -1,41 +1,64 @@
-// Requests the UI makes that the server's operation catalog refuses, a known defect: a page
-// whose address names a past state or a branch, asked for as a reload or a shared link does,
-// and the Classify buttons, which name the commit on screen. Each test asserts the refusal
-// that the server gives now, so it fails both when the server answers the request and when it
-// fails in another way. fixtures.ts holds the matching workarounds. Once the server answers,
-// assert that here instead (200 for a page, 404 for the classifier of a missing dataset) and
-// delete the workaround.
+// Selectors in the addresses that the UI makes: a page that names a past state or a branch,
+// asked for as a reload or a shared link does, and the classifier at the commit on screen,
+// which the Classify buttons send.
 
-import type { APIResponse } from '@playwright/test';
 import { expect, open } from './fixtures';
 
-const AT = { error: 'this operation does not take at' };
-const BRANCH = {
-  error: 'this operation does not take a branch',
-  code: 'invalid-branch',
-};
+const DS = 'addresses-e2e';
+const NS = 'http://example.org/addresses#';
 
-async function expectRefused(r: APIResponse, refusal: { error: string; code?: string }) {
-  expect(r.status(), await r.text()).toBe(400);
-  expect(await r.json()).toEqual({ ...refusal, requestId: expect.any(String) });
-}
-
-for (const [query, refusal] of [
-  ['at=', AT],
-  ['at=commit%3A1', AT],
-  ['branch=draft', BRANCH],
-] as const)
-  open(`the server refuses a page address with ${query}`, async ({ request }) => {
+for (const query of ['at=', 'at=commit%3A1', 'branch=draft', 'branch=draft&at=commit%3A1'])
+  open(`the server answers a page address with ${query}`, async ({ request }) => {
     const page = '/ui/query?ds=addresses';
-    await expectRefused(await request.get(`${page}&${query}`), refusal);
-    // the selector alone is refused
-    expect((await request.get(page)).status()).toBe(200);
+    const plain = await request.get(page);
+    expect(plain.status()).toBe(200);
+    const r = await request.get(`${page}&${query}`);
+    expect(r.status(), await r.text()).toBe(200);
+    expect(r.headers()['content-type']).toContain('text/html');
+    expect(await r.text()).toBe(await plain.text());
   });
 
-open('the server refuses a commit on the classifier', async ({ request }) => {
-  const classify = '/api/v1/datasets/addresses/ontology/classify';
-  await expectRefused(await request.post(`${classify}?at=commit%3A1`), AT);
-  // without the selector the request reaches the lookup of the dataset, which does not exist
-  const r = await request.post(classify);
-  expect(r.status(), await r.text()).toBe(404);
+open('the classifier answers at the commit that a request names', async ({ request }) => {
+  const r = await request.post('/api/v1/datasets', {
+    data: { dbName: DS, dbType: 'persistent' },
+  });
+  expect(r.ok(), await r.text()).toBe(true);
+  const load = async (name: string) => {
+    const loaded = await request.post(`/${DS}/data`, {
+      headers: { 'Content-Type': 'text/turtle' },
+      data: `<${NS}${name}> a <http://www.w3.org/2002/07/owl#Class> .`,
+    });
+    expect(loaded.ok(), await loaded.text()).toBe(true);
+    return Number(loaded.headers()['sparkles-commit']);
+  };
+  const first = await load('First');
+  const second = await load('Second');
+  expect(second).toBeGreaterThan(first);
+
+  const classify = `/api/v1/datasets/${DS}/ontology/classify`;
+  const classes = async (query: string) => {
+    const answer = await request.post(`${classify}${query}`, {
+      data: { nodes: true },
+    });
+    expect(answer.status(), await answer.text()).toBe(200);
+    const body: { commit: number; nodes: { classes: string[] }[] } = await answer.json();
+    return {
+      commit: body.commit,
+      classes: body.nodes.flatMap((n) => n.classes),
+    };
+  };
+  const past = await classes(`?at=commit%3A${first}`);
+  expect(past.commit).toBe(first);
+  expect(past.classes).toContain(`${NS}First`);
+  expect(past.classes).not.toContain(`${NS}Second`);
+  const head = await classes('');
+  expect(head.commit).toBe(second);
+  expect(head.classes).toContain(`${NS}Second`);
+
+  // a taxonomy is written to the head only
+  const write = await request.post(`${classify}?at=commit%3A${first}`, {
+    data: { target: 'urn:addresses:taxonomy' },
+  });
+  expect(write.status(), await write.text()).toBe(400);
+  expect((await write.json()).code).toBe('at-on-write');
 });

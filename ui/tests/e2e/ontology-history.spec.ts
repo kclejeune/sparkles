@@ -7,7 +7,6 @@
 import type { APIRequestContext, Page } from '@playwright/test';
 import { expect, open } from './fixtures';
 import {
-  coeditAfterFrame,
   commitPreview,
   entityHistoryList as historyOf,
   openEntityHistory,
@@ -51,8 +50,6 @@ async function count(request: APIRequestContext, target: string, pattern: string
 
 const openHistory = (page: Page, iri: string) =>
   openEntityHistory(page, { ds: DS, branch: BRANCH, iri });
-
-open.beforeEach(({ page }) => coeditAfterFrame(page));
 
 open.beforeAll(async ({ request }) => {
   const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });

@@ -13,6 +13,7 @@ import {
   editorInitials,
   frameMountKey,
   hasAssertionDraft,
+  coeditBaseCommit,
   nextCoeditAction,
   nextRetainedMissingSlots,
   otherEditors,
@@ -583,6 +584,49 @@ describe('nextCoeditAction and coeditStreamErrorAction', () => {
         { frameCommit: 5, ownCommits: new Set() },
       ),
     ).toEqual({ kind: 'presence', editors, reload: false });
+  });
+
+  it('takes the opening snapshot for no news while the first head is being read', () => {
+    expect(
+      nextCoeditAction(
+        { type: 'presence', action: 'snapshot', headCommit: 7, editors },
+        { frameCommit: null, ownCommits: new Set() },
+      ),
+    ).toEqual({ kind: 'presence', editors, reload: false });
+    // a delta after it names a commit that the read in flight may have missed
+    expect(
+      nextCoeditAction(
+        {
+          type: 'delta',
+          commit: 8,
+          parentCommit: 7,
+          graph: null,
+          entity: 'http://ex.org/Professor',
+          added: [{ axiom: {}, ofn: 'SubClassOf(:A :B)' }],
+          removed: [],
+          truncated: false,
+        },
+        { frameCommit: null, ownCommits: new Set() },
+      ),
+    ).toEqual({ kind: 'reload' });
+  });
+
+  it('compares a snapshot with the head a frame is read at, and reads again after a failure', () => {
+    const reloads = (base: Parameters<typeof coeditBaseCommit>[0], headCommit: number) => {
+      const act = nextCoeditAction(
+        { type: 'presence', action: 'snapshot', headCommit, editors },
+        { frameCommit: coeditBaseCommit(base), ownCommits: new Set() },
+      );
+      return act.kind === 'presence' && act.reload;
+    };
+    const reading = { frameCommit: null, headCommit: 7, failed: false };
+    expect(reloads(reading, 7)).toBe(false);
+    expect(reloads(reading, 8)).toBe(true);
+    expect(reloads({ ...reading, headCommit: null }, 7)).toBe(false);
+    expect(reloads({ ...reading, failed: true }, 7)).toBe(true);
+    expect(reloads({ frameCommit: null, headCommit: null, failed: true }, 0)).toBe(true);
+    // the frame on screen stays the base while a newer head is read
+    expect(reloads({ frameCommit: 6, headCommit: 7, failed: false }, 7)).toBe(true);
   });
 
   it('reloads on resync and on truncated or content-free deltas', () => {

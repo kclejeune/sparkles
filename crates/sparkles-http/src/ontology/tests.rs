@@ -1355,6 +1355,63 @@ async fn kept_classification_http_branch_and_retained_history_are_exact() {
     assert_eq!(axioms.json()["result"], j["result"]);
 }
 
+/// `at` classifies the state that the UI's Classify actions pin, without replacing the
+/// result kept for the head, and a taxonomy cannot be written from a past state.
+#[tokio::test]
+async fn classifies_a_past_commit_and_refuses_to_write_from_one() {
+    let s = persistent();
+    let store = &s._state.get("h").unwrap().store;
+    let past = store.head_commit().seq;
+    let edit = post(
+        &s.app,
+        "/api/v1/datasets/h/ontology/axioms",
+        json!({"add":[sub("http://ex.org/Lecturer", json!("http://ex.org/Person"))]}),
+    )
+    .await;
+    assert_eq!(edit.status, StatusCode::OK, "{}", edit.text());
+    let head = store.head_commit().seq;
+    assert!(head > past);
+    let classify = "/api/v1/datasets/h/ontology/classify";
+    let nodes = json!({"assertions": false, "nodes": true});
+    let now = post(&s.app, classify, nodes.clone()).await;
+    assert_eq!(now.status, StatusCode::OK, "{}", now.text());
+    assert_eq!(now.json()["commit"], head);
+    assert!(now.text().contains("Lecturer"), "{}", now.text());
+
+    let pinned = format!("{classify}?at=commit:{past}");
+    let then = post(&s.app, &pinned, nodes).await;
+    assert_eq!(then.status, StatusCode::OK, "{}", then.text());
+    assert_eq!(then.json()["commit"], past);
+    assert_eq!(then.headers["sparkles-commit"], past.to_string().as_str());
+    assert!(then.text().contains("Professor"), "{}", then.text());
+    assert!(!then.text().contains("Lecturer"), "{}", then.text());
+    let frame = post(
+        &s.app,
+        &pinned,
+        json!({"projection": "frame", "about": "http://ex.org/Professor", "assertions": false}),
+    )
+    .await;
+    assert_eq!(frame.status, StatusCode::OK, "{}", frame.text());
+    assert_eq!(frame.json()["commit"], past);
+    let kept = get(&s.app, "/api/v1/datasets/h/ontology/classification")
+        .await
+        .json();
+    assert_eq!(kept["status"], "available", "{kept}");
+    assert_eq!(kept["commit"], head, "{kept}");
+
+    for query in ["", "&dryRun=true"] {
+        let r = post(
+            &s.app,
+            &format!("{pinned}{query}"),
+            json!({"target": "http://ex.org/taxonomy"}),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+        assert_eq!(r.json()["code"], "at-on-write");
+    }
+    assert_eq!(store.head_commit().seq, head);
+}
+
 /// Item 603's cases in Turtle, as the `sparkles` crate's tests write them: a classification
 /// that the disjunctive rules take, long enough that a deadline stops it part way.
 fn cases(n: usize, inconsistent: bool) -> String {

@@ -2495,7 +2495,9 @@ mod tests;
 /// `about`, `nodes`,
 /// `limit`, `offset`, `threads`, `partial` and `expansion`. `target` writes the taxonomy
 /// to that named graph in one commit, as an edit does, with `message`, a dry run and
-/// `If-Match`. `format=ofn` answers the taxonomy as a functional-style document.
+/// `If-Match`. `format=ofn` answers the taxonomy as a functional-style document. `at`
+/// classifies a past state without replacing the head's kept result, and is refused
+/// with `target`, since a write applies to the head.
 pub(super) async fn classify(
     State(st): St,
     Path(name): Path<String>,
@@ -2768,6 +2770,7 @@ pub(super) async fn classify(
     }
     // body_write_options checks read-only mode after parsing the preview.
     if writes {
+        history::reject_at(&params)?;
         if let Some(fenced) = sparkles_runtime::replication::admin::check_write_fenced(&st, &name) {
             return Ok(fenced);
         }

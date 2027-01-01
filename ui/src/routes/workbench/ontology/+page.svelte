@@ -141,6 +141,7 @@
   import {
     canEditFrame,
     frameMountKey,
+    coeditBaseCommit,
     startCoeditRoom,
     type CoeditEditor,
     type CoeditMergeTarget,
@@ -1784,7 +1785,14 @@
         canEdit: !readonly,
         drafting: coeditDrafting,
         getDisplayName: () => untrack(() => auth.who?.principal?.name ?? undefined),
-        getFrameCommit: () => untrack(() => frameCommit),
+        getFrameCommit: () =>
+          untrack(() =>
+            coeditBaseCommit({
+              frameCommit,
+              headCommit: summary?.commit ?? null,
+              failed: summary ? !!frameError && !framePending : !!loadError && !loading,
+            }),
+          ),
         ownCommits: session.own,
         onEditors: (editors) => {
           current.presence.editors = editors;

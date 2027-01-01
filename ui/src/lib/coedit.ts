@@ -379,9 +379,25 @@ export function writeCoeditOpts(
 }
 
 /**
+ * The commit that the co-editing stream compares its events with: the commit of the frame
+ * on screen, or while the frame is being read, the commit of the head it is read at. It is
+ * `null` until the head is known. After a failed read it is older than every commit, so
+ * that the snapshot of the next connection reads again.
+ */
+export function coeditBaseCommit(state: {
+  frameCommit: number | null;
+  headCommit: number | null;
+  failed: boolean;
+}): number | null {
+  return state.frameCommit ?? (state.failed ? -1 : state.headCommit);
+}
+
+/**
  * Decide the UI action for one co-editing SSE event, including snapshot catch-up across
  * disconnects or rotations, resync reloads, truncated/content-free deltas and
- * `access-changed` revocation stops.
+ * `access-changed` revocation stops. A `null` `frameCommit` is a page that is still reading
+ * its first head: the snapshot that opens the stream says nothing new to it, while a delta
+ * names a commit that the read in flight may have missed.
  */
 export function nextCoeditAction(
   ev: CoeditEvent,
@@ -389,7 +405,10 @@ export function nextCoeditAction(
 ): CoeditStreamAction {
   if (ev.type === 'presence') {
     const reload =
-      ev.action === 'snapshot' && ev.headCommit != null && ev.headCommit > (ctx.frameCommit ?? -1);
+      ev.action === 'snapshot' &&
+      ev.headCommit != null &&
+      ctx.frameCommit != null &&
+      ev.headCommit > ctx.frameCommit;
     return { kind: 'presence', editors: ev.editors, reload };
   }
   if (ev.type === 'resync') {

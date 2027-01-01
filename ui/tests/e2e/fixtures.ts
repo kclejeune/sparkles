@@ -10,32 +10,6 @@ import { test as plain, expect } from '@playwright/test';
 export { expect };
 
 const base = plain.extend<{ cspViolations: string[] }>({
-  // The server's operation catalog gives its UI routes no `at` and no `branch`, so it
-  // answers 400 when a browser loads or reloads a page whose address has one.
-  // addresses.spec.ts asserts that answer. Once it fails because the server serves the page,
-  // delete this override, which asks for the same page without the query and leaves the
-  // page's address as it is.
-  context: async ({ context }, use) => {
-    await context.route(
-      (url) =>
-        url.pathname.startsWith('/ui/') &&
-        (url.searchParams.has('at') || url.searchParams.has('branch')),
-      async (route) => {
-        if (route.request().resourceType() !== 'document') return route.fallback();
-        const url = new URL(route.request().url());
-        url.search = '';
-        await route.fulfill({ response: await route.fetch({ url: url.href }) });
-      },
-    );
-    // The catalog gives the classifier no `at` either, and the Classify buttons send the
-    // commit they show, which is the head in these tests. Delete this with the one above.
-    await context.route(/\/ontology\/classify\?/, (route) => {
-      const url = new URL(route.request().url());
-      url.searchParams.delete('at');
-      return route.continue({ url: url.href });
-    });
-    await use(context);
-  },
   // The servers outlive an attempt, and most tests create a dataset under a fixed name.
   request: async ({ request }, use, testInfo) => {
     if (testInfo.retry > 0) {
