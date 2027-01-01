@@ -451,13 +451,14 @@ test('a slow consumer does not run out a streaming timeout', { timeout: 30000 },
     await ds.load(data, { format: 'ttl' });
     const result = await ds.select('SELECT ?s ?o WHERE { ?s <urn:p> ?o }', {
       execution: 'streaming',
-      timeout: 200,
+      timeout: 3000,
       batchSize: 10,
     });
     assert.ok(await result.next());
     // The query computes batches for far less than its timeout, but the caller takes
-    // longer than the timeout to ask for the rest.
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    // longer than the timeout to ask for the rest. The timeout leaves a loaded CI runner
+    // seconds for the batches, so only the caller's wait can run it out.
+    await new Promise((resolve) => setTimeout(resolve, 3500));
     assert.equal((await result.toArray()).length, 199);
   } finally {
     await ds.close();
@@ -474,12 +475,12 @@ test(
       await ds.load(data, { format: 'ttl' });
       const result = await ds.select('SELECT ?s ?o WHERE { ?s <urn:p> ?o }', {
         execution: 'streaming',
-        timeout: 200,
+        timeout: 3000,
         batchSize: 10,
       });
       // The caller opens the result and does other work for longer than the timeout
-      // before it reads the first row.
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      // before it reads the first row. The timeout is long for the reason given above.
+      await new Promise((resolve) => setTimeout(resolve, 3500));
       assert.equal((await result.toArray()).length, 200);
     } finally {
       await ds.close();

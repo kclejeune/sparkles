@@ -427,6 +427,19 @@ describe("benchmark-charts extraction", () => {
         ["LUBM(10)", "LUBM(100)", "OWL2Bench(1)", "OWL2Bench(5)"].map((input) => `${input} · ${profile}`),
       );
     }
+    // The Nemo run of OWL2Bench(5) used another host, so its time is missing and no badge compares it.
+    const o2b5 = reasoningTabs.flatMap((t) => t.charts).find((c) => c.id === "reas-nemo-o2b5-rl")!;
+    assert.equal(o2b5.headline, "30.3 s");
+    assert.equal(o2b5.badge, undefined);
+    assert.deepEqual(
+      o2b5.bars.map((b) => [b.label, b.value, b.missing ?? false]),
+      [
+        ["Sparkles (1T)", 29.89, false],
+        ["Sparkles (20T)", 30.33, false],
+        ["Nemo 0.10.1", 0, true],
+      ],
+    );
+
     const qlTab = reasoningTabs.find((t) => t.label === "OWL 2 QL vs Ontop")!;
     assert.ok(qlTab, "expected OWL 2 QL vs Ontop tab on benchmarks/owl-rl-ql");
     const qlNpd = qlTab.charts.find((c) => c.id === "reas-ql-npd")!;

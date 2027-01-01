@@ -2623,24 +2623,30 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
       (r) => r[0] === input && r[nemoProfileCol]?.toLowerCase() === profile.toLowerCase(),
       `${input} ${profile}`,
     );
-    const nemo = parsePositivePlainDecimal(cell(row, colIndex(nemoTable, /^Nemo$/)));
+    // The table leaves Nemo out of a row whose Nemo run used another host.
+    const nemoCell = cell(row, colIndex(nemoTable, /^Nemo$/));
+    const nemoBar: BenchmarkBar = { label: "Nemo 0.10.1", value: 0, display: "", note: "1T" };
+    const nemo = isMissingCell(nemoCell) ? undefined : parsePositivePlainDecimal(nemoCell);
     const sp1 = parsePositivePlainDecimal(cell(row, colIndex(nemoTable, /Sparkles, 1 thread/i)));
     const sp20 = parsePositivePlainDecimal(cell(row, colIndex(nemoTable, /Sparkles, 20 threads/i)));
     const bars = sortBars(
       [
         { label: "Sparkles (20T)", value: sp20, display: fmtSec(sp20), highlight: true },
         { label: "Sparkles (1T)", value: sp1, display: fmtSec(sp1), highlight: true },
-        { label: "Nemo 0.10.1", value: nemo, display: fmtSec(nemo), note: "1T" },
+        nemo === undefined
+          ? { ...nemoBar, display: formatMissingCell(nemoCell), missing: true }
+          : { ...nemoBar, value: nemo, display: fmtSec(nemo) },
       ],
       "lower",
     );
+    const badge = peerBadge(bars, "lower", { featuredValue: sp20 });
     return {
       id,
       title,
       subtitle: `Lower is better · ${derivedLabel}`,
       direction: "lower",
       headline: fmtSec(sp20),
-      badge: peerBadge(bars, "lower", { featuredValue: sp20 }),
+      ...(badge ? { badge } : {}),
       bars,
     };
   };
@@ -2923,7 +2929,7 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
         label: "OWL 2 RL Materialization",
         charts: [
           makeNemo("reas-nemo-lubm100-rl", "LUBM(100)", "owl-rl", "LUBM(100) · OWL 2 RL", "10.9M derived triples · quiet forge"),
-          makeNemo("reas-nemo-o2b5-rl", "OWL2Bench(5)", "owl-rl", "OWL2Bench(5) · OWL 2 RL", "53.0M derived triples · Atlas (15,620 MiB RAM, 13 GiB cap)"),
+          makeNemo("reas-nemo-o2b5-rl", "OWL2Bench(5)", "owl-rl", "OWL2Bench(5) · OWL 2 RL", "53.0M derived triples · reference i5-13500, 13 GiB cap · no Nemo run on this host"),
           makeNemo("reas-nemo-lubm10-rl", "LUBM(10)", "owl-rl", "LUBM(10) · OWL 2 RL", "1.04M derived triples · quiet forge"),
           makeNemo("reas-nemo-o2b1-rl", "OWL2Bench(1)", "owl-rl", "OWL2Bench(1) · OWL 2 RL", "1.4M derived triples · quiet forge"),
         ],
@@ -2956,7 +2962,7 @@ function buildOwlRlQlCharts(docsDir: string): BenchmarkChartSection {
           makeNemoRss("reas-rss-lubm100-rl", "LUBM(100)", "owl-rl", "LUBM(100) OWL 2 RL · peak RSS", "quiet forge · Sparkles uses 27% less RAM"),
           makeNemoRss("reas-rss-lubm10-rl", "LUBM(10)", "owl-rl", "LUBM(10) OWL 2 RL · peak RSS (tradeoff)", "quiet forge"),
           makeNemoRss("reas-rss-o2b1-rl", "OWL2Bench(1)", "owl-rl", "OWL2Bench(1) OWL 2 RL · peak RSS (tradeoff)", "quiet forge"),
-          makeNemoRss("reas-rss-o2b5-rl", "OWL2Bench(5)", "owl-rl", "OWL2Bench(5) OWL 2 RL · peak RSS (tradeoff)", "Atlas · 13 GiB cap"),
+          makeNemoRss("reas-rss-o2b5-rl", "OWL2Bench(5)", "owl-rl", "OWL2Bench(5) OWL 2 RL · peak RSS", "13 GiB cap · archived Nemo run from a separate i5-13500 host"),
         ],
       },
       {

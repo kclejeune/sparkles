@@ -246,6 +246,7 @@ let
     "sparkles-shaclc"
     "sparkles-ontology"
     "sparkles-io"
+    "sparkles-otel"
     "sparkles-evidence"
     "sparkles-owl"
     "sparkles-geometry"

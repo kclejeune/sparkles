@@ -136,6 +136,24 @@ impl Row {
         )
     }
 
+    /// The targets of a dashboard's panels: each query, the stored query and the view.
+    fn dashboard_targets(mut self, queries: &[&str]) -> Row {
+        let named = |kind: &str, name: &str| json!({"refId": "A", "kind": kind, "name": name});
+        let mut targets = vec![named("storedQuery", "q1"), named("view", "v1")];
+        targets.extend(
+            queries
+                .iter()
+                .map(|q| json!({"refId": "A", "kind": "sparql", "query": q})),
+        );
+        for target in targets {
+            self = self.json(
+                "/api/v1/datasets/canary/dashboard-query",
+                json!({"target": target}),
+            );
+        }
+        self
+    }
+
     /// A `POST` over the default graph, the union of the named graphs and the hidden graph.
     fn over_graphs(self, uri: &str, body: J) -> Row {
         self.json(uri, body.clone())
@@ -292,6 +310,42 @@ fn explained(source: &str) -> J {
     })
 }
 
+/// A dashboard with one panel, whose text names no graph.
+pub(super) fn dashboard(id: &str, scope: &str, visibility: &str) -> J {
+    let mut board = json!({
+        "version": 1, "id": id, "title": id, "scope": scope, "visibility": visibility,
+        "panels": [{
+            "id": "text", "title": "Notes", "kind": "text",
+            "grid": { "x": 0, "y": 0, "w": 12, "h": 4 }, "options": { "content": "notes" },
+        }],
+    });
+    if scope == "dataset" {
+        board["defaultDataset"] = "canary".into();
+    }
+    board
+}
+
+/// The rows of the dashboards under `base`. Everyone who reads the list saves and deletes
+/// their own private dashboards, and a shared one needs `write`, so the probes try both.
+fn dashboards(routes: [&'static str; 3], base: &str, scope: &str) -> [Row; 4] {
+    let [list, one, versions] = routes;
+    let change = |row: Row, id: &str, visibility: &str| {
+        let body = dashboard(id, scope, visibility).to_string();
+        let uri = format!("{base}/{id}");
+        row.send("PUT", &uri, JSON, &body)
+            .send("DELETE", &uri, "", "")
+    };
+    let changes = on(one, "PUT DELETE", Acl::Plain);
+    let changes = change(changes, "board1", scope);
+    [
+        on(list, "GET", Acl::Plain).get([base]),
+        // the administrator of the server sees where the alerts go
+        on(one, "GET", Acl::View).get([format!("{base}/board1")]),
+        on(versions, "GET", Acl::Plain).get([format!("{base}/board1/versions")]),
+        change(changes, "own", "private"),
+    ]
+}
+
 /// The rows cover [`ROUTES`]. A route whose methods differ in access has a row
 /// for each class.
 pub(super) fn matrix() -> Vec<Row> {
@@ -309,7 +363,7 @@ pub(super) fn matrix() -> Vec<Row> {
     });
     let projection = json!({"projection": {"predicates": [knows]}});
     let wcc = json!({"algorithm": "wcc", "projection": {"predicates": [knows]}});
-    vec![
+    let mut rows = vec![
         on("/", "GET", Elsewhere),
         on("/ui", "GET", Elsewhere),
         on("/ui/", "GET", Elsewhere),
@@ -1007,6 +1061,24 @@ pub(super) fn matrix() -> Vec<Row> {
             .get(["/api/v1/datasets/canary/views/v1"])
             .publishes(DEFINITION),
         on("/api/v1/datasets/{ds}/views/{name}", "PUT DELETE", Above),
+        on("/api/v1/datasets/{ds}/view-explain", "POST", Plain)
+            .json(
+                "/api/v1/datasets/canary/view-explain",
+                json!({"query": QUERIES[1]}),
+            )
+            .json(
+                "/api/v1/datasets/canary/view-explain",
+                json!({"query": QUERIES[7]}),
+            )
+            .json(
+                "/api/v1/datasets/canary/view-explain",
+                json!({"storedQuery": "q1"}),
+            ),
+        on("/api/v1/datasets/{ds}/dashboard-query", "POST", View).dashboard_targets(&QUERIES[..4]),
+        on("/api/v1/dashboards/validate", "POST", Plain).json(
+            "/api/v1/dashboards/validate",
+            dashboard("board1", "server", "server"),
+        ),
         on("/api/v1/datasets/{ds}/views/{name}/rebuild", "POST", Above),
         on("/api/v1/datasets/{ds}/view-graphs", "GET", Above),
         on(
@@ -1504,7 +1576,26 @@ pub(super) fn matrix() -> Vec<Row> {
         on("/{ds}/{*graph}", "GET", Unmet).get(["/canary/urn:secret:graph"]),
         on("/{ds}/{*graph}", "HEAD", Unmet),
         on("/{ds}/{*graph}", "POST PUT DELETE", Write),
-    ]
+    ];
+    rows.extend(dashboards(
+        [
+            "/api/v1/dashboards",
+            "/api/v1/dashboards/{id}",
+            "/api/v1/dashboards/{id}/versions",
+        ],
+        "/api/v1/dashboards",
+        "server",
+    ));
+    rows.extend(dashboards(
+        [
+            "/api/v1/datasets/{ds}/dashboards",
+            "/api/v1/datasets/{ds}/dashboards/{id}",
+            "/api/v1/datasets/{ds}/dashboards/{id}/versions",
+        ],
+        "/api/v1/datasets/canary/dashboards",
+        "dataset",
+    ));
+    rows
 }
 
 /// These read-only previews now share a POST binding with the write. Check their

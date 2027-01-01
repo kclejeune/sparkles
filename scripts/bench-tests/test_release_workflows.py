@@ -133,6 +133,15 @@ class ReleaseWorkflows(unittest.TestCase):
                 positions = [publisher.index(step) for step in steps]
                 self.assertEqual(positions, sorted(positions))
         self.assertIn("pypa/gh-action-pypi-publish@", job(RELEASE, "pypi"))
+        # npm reads the token through the registry setup, and only the publish step may see it.
+        npm = job(RELEASE, "npm")
+        steps = ["node-version: '24', registry-url: 'https://registry.npmjs.org'", "npm install --global npm@11.6.2",
+                 "        env:\n          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}\n"
+                 "        run: python3 scripts/package_publish.py npm publish\n"]
+        positions = [npm.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(RELEASE.count("NODE_AUTH_TOKEN"), 1)
+        self.assertEqual(RELEASE.count("secrets.NPM_TOKEN"), 1)
         for registry in ("pypi", "npm"):
             installed = job(RELEASE, f"{registry}-installed")
             self.assertIn(f"needs: [preflight, {registry}]\n"

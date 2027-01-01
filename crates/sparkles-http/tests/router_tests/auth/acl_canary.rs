@@ -355,6 +355,13 @@ async fn server(h: Hidden) -> AuthServer {
             { "graph": PUBLIC, "sources": [{ "resource": "pubsrc", "version": "1" }] },
             { "graph": g, "sources": [{ "resource": hidden_source, "version": "1" }] },
         ] }] });
+    // only administrators of the server read where an alert is sent
+    let dashboard = |scope: &str| {
+        let mut board = matrix::dashboard("board1", scope, scope);
+        board["panels"][0]["alerts"] =
+            json!({ "notificationRoute": format!("route-{}", h.triple_mark) });
+        board
+    };
     let view = format!("SELECT ?s ?o WHERE {{ GRAPH <{g}> {{ ?s <{NS}knows> ?o }} }}");
     for (method, uri, body) in [
         ("PUT", "/api/v1/datasets/canary/indexes/text", json!({})),
@@ -374,6 +381,12 @@ async fn server(h: Hidden) -> AuthServer {
             "PUT",
             "/api/v1/datasets/canary/stored-queries/q1",
             json!({ "query": "SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }" }),
+        ),
+        ("PUT", "/api/v1/dashboards/board1", dashboard("server")),
+        (
+            "PUT",
+            "/api/v1/datasets/canary/dashboards/board1",
+            dashboard("dataset"),
         ),
         (
             "PUT",
@@ -448,7 +461,7 @@ fn normalized(r: &R, published: &[(&str, &str)]) -> String {
             r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
             "UUID",
         ),
-        (r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z", "TIME"),
+        (r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|\+00:00)", "TIME"),
         (
             r#""([A-Za-z]*(Ms|Millis|Seconds|Secs|ms|Nanos|Us))":\s*[0-9.e-]+"#,
             r#""$1":0"#,

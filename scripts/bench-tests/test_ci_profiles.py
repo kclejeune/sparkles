@@ -356,6 +356,23 @@ class BrowserE2E(unittest.TestCase):
                 self.assertNotEqual(new, last, path)
                 last = new
 
+    def test_cargo_steps_run_before_mise_wraps_cargo(self):
+        # mise-action puts the cargo wrapper of mise.toml on the PATH. It runs mbx, which a
+        # later step installs, so an earlier cargo call fails.
+        self.assertIn('[wrappers.cargo]\ncommand = "mbx"\n', (ROOT / "mise.toml").read_text())
+        checked = []
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            jobs = re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  \S|\Z)", path.read_text().split("\njobs:\n")[-1])
+            for name, text in jobs:
+                steps = re.findall(r"uses: (?:jdx|actions-rust-lang|Swatinem)/([\w-]+)@", text)
+                if "mise-action" not in steps or "setup-rust-toolchain" not in steps:
+                    continue
+                checked.append(f"{path.stem}/{name}")
+                with self.subTest(workflow=path.stem, job=name):
+                    after = steps[steps.index("mise-action"):]
+                    self.assertFalse({"setup-rust-toolchain", "rust-cache"} & set(after), steps)
+        self.assertIn("browser-e2e/e2e", checked)
+
     def test_it_saves_the_server_on_main_before_the_tests_and_prunes_it(self):
         save = self.e2e.index("actions/cache/save@")
         self.assertLess(save, self.e2e.index("pnpm --dir ui e2e"))
