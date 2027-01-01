@@ -2,7 +2,8 @@
 // `anonymous` starts without cookies. Both point at the server with auth that
 // global-setup started; `open` points at the one without auth. Every test fails on a
 // Content Security Policy violation of the page. A retry deletes a dataset that the failed
-// attempt left behind before it creates the dataset again.
+// attempt left behind before it creates the dataset again, and `attemptName` keeps the
+// server's other state, such as backup repositories and policies, apart between attempts.
 
 import { test as plain, expect } from '@playwright/test';
 
@@ -11,8 +12,9 @@ export { expect };
 const base = plain.extend<{ cspViolations: string[] }>({
   // The server's operation catalog gives its UI routes no `at` and no `branch`, so it
   // answers 400 when a browser loads or reloads a page whose address has one.
-  // addresses.spec.ts expects that failure. Once it passes, delete this override, which
-  // asks for the same page without the query and leaves the page's address as it is.
+  // addresses.spec.ts asserts that answer. Once it fails because the server serves the page,
+  // delete this override, which asks for the same page without the query and leaves the
+  // page's address as it is.
   context: async ({ context }, use) => {
     await context.route(
       (url) =>
@@ -89,6 +91,17 @@ export const server = {
     return env('SPARKLES_E2E_REPOS');
   },
 };
+
+/**
+ * `name` in the first attempt at a test and a name of its own in each retry, for state that a
+ * failed attempt may leave on the server and that deleting its datasets does not remove. The
+ * attempt comes first, so that a pattern such as `backed*` of one attempt does not match the
+ * names of another.
+ */
+export function attemptName(name: string) {
+  const { retry } = plain.info();
+  return retry > 0 ? `retry${retry}-${name}` : name;
+}
 
 export const anonymous = base.extend({
   baseURL: async ({}, use) => use(server.url),

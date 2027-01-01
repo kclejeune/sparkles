@@ -6,7 +6,7 @@
 
 import type { Page, Request } from '@playwright/test';
 import { expect, open } from './fixtures';
-import { withoutCoediting } from '../helpers/workbench';
+import { coeditAfterFrame } from '../helpers/workbench';
 
 open.describe.configure({ mode: 'serial', timeout: 120_000 });
 
@@ -66,7 +66,7 @@ const wholeLabelQuery = (s: Seen) =>
 
 const tree = (page: Page) => page.getByRole('tree', { name: 'Classes (asserted)' });
 
-open.beforeEach(({ page }) => withoutCoediting(page));
+open.beforeEach(({ page }) => coeditAfterFrame(page));
 
 open.beforeAll(async ({ request }) => {
   const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });

@@ -213,7 +213,7 @@ class Selection(unittest.TestCase):
         self.assertNotIn("ui:test", self.ci(["crates/sparkles-server/src/main.rs"], ["sparkles-server"]))
 
     def test_build_configuration_and_ci_scripts_run_everything(self):
-        for f in ["Cargo.toml", "rust-toolchain.toml", ".config/nextest.toml",
+        for f in ["Cargo.toml", "rust-toolchain.toml", ".cargo/config.toml", ".config/nextest.toml",
                   "scripts/ci.sh", "scripts/gate/gate.sh", "scripts/changed-crates.py", "vendor/spargebra/src/x.rs"]:
             s = self.sel(["docs/x.md", f])
             self.assertEqual(s["ci"], "all", f)
@@ -261,7 +261,8 @@ class Selection(unittest.TestCase):
                                    "scripts/gate/gate.sh", "crates/sparkles-py/src/lib.rs"])["screen"][0], False)
         for f in ["crates/sparkles-core/src/sparql/plan.rs", "crates/sparkles-server/src/http.rs",
                   "crates/sparkles/src/lib.rs", "crates/sparkles-reasoner/src/lib.rs", "Cargo.lock",
-                  "Cargo.toml", "rust-toolchain.toml", "mise.toml", "scripts/bench.sh", "scripts/bench-remote.sh",
+                  "Cargo.toml", "rust-toolchain.toml", "mise.toml", ".cargo/config.toml", "vendor/spargebra/src/x.rs",
+                  "scripts/bench.sh", "scripts/bench-remote.sh",
                   "scripts/boat/controller.py", "docs/openapi.json", "ui/src/x.svelte", "examples/new.rs",
                   "crates/sparkles-new/src/lib.rs"]:
             run, why = self.sel(BATCH_31 + [f])["screen"]

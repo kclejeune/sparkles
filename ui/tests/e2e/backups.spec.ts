@@ -1,19 +1,27 @@
 // Backups against the real server without auth (every caller is the local server
 // admin): an `fs` repository under the directory the server's backup config allows, a
 // backup made on the dataset page, its restore into a new dataset, and the policy
-// editor's preview. The tests build on each other, so they run in order.
+// editor's preview. The tests build on each other, so they run in order, and a retry runs
+// them all again. The repository's contents, a running task and the policy outlive the failed
+// attempt, so each attempt has names of its own.
 
-import { expect, open, server } from './fixtures';
+import { attemptName, expect, open, server } from './fixtures';
 import { openAddRepositoryDialog, startDatasetBackup } from '../helpers/datasets';
 
 open.describe.configure({ mode: 'serial' });
 
-const DS = 'backed';
-const REPO = 'e2e-local';
+const names = () => ({
+  DS: attemptName('backed'),
+  COPY: `${attemptName('backed')}-copy`,
+  REPO: attemptName('e2e-local'),
+  REPO_PATH: `${server.repos}/${attemptName('local')}`,
+  POLICY: attemptName('e2e-weekly'),
+});
 
 open(
   'the API registers fs repositories only where the backup config allows',
   async ({ request }) => {
+    const { DS } = names();
     // the dataset the next tests back up and restore
     let r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
     expect(r.ok()).toBeTruthy();
@@ -45,19 +53,21 @@ open(
 );
 
 open('adding an fs repository tests the connection', async ({ page }) => {
+  const { REPO, REPO_PATH } = names();
   const dialog = await openAddRepositoryDialog(page);
   await dialog.getByRole('textbox', { name: 'Name' }).fill(REPO);
-  await dialog.getByRole('textbox', { name: 'Path' }).fill(`${server.repos}/local`);
+  await dialog.getByRole('textbox', { name: 'Path' }).fill(REPO_PATH);
   await dialog.getByRole('button', { name: 'Add and test' }).click();
 
   const added = page.getByRole('dialog', { name: `Added ${REPO}` });
   await expect(added).toContainText('Connection works');
   await expect(added).toContainText('conditional writes');
   await added.getByRole('button', { name: 'Done' }).click();
-  await expect(page.getByRole('article', { name: REPO })).toContainText(`${server.repos}/local`);
+  await expect(page.getByRole('article', { name: REPO })).toContainText(REPO_PATH);
 });
 
 open('a backup made on the dataset page restores into a new dataset', async ({ page, request }) => {
+  const { DS, COPY, REPO } = names();
   const panel = await startDatasetBackup(page, DS, {
     repository: REPO,
     name: 'e2e-b1',
@@ -74,27 +84,28 @@ open('a backup made on the dataset page restores into a new dataset', async ({ p
   await row.getByRole('button', { name: 'Restore…' }).click();
   const restore = page.getByRole('dialog', { name: `Restore ${DS}` });
   await expect(restore).toContainText('e2e-b1');
-  await restore.getByRole('textbox', { name: 'Name' }).fill(`${DS}-copy`);
+  await restore.getByRole('textbox', { name: 'Name' }).fill(COPY);
   // the collapsed id and check settings name what this restore does
   await expect(restore.locator('summary')).toContainText('automatic, a new id');
   await restore.getByRole('button', { name: 'Restore', exact: true }).click();
-  await expect(restore).toContainText(`/${DS}-copy is ready`, { timeout: 15_000 });
+  await expect(restore).toContainText(`/${COPY} is ready`, { timeout: 15_000 });
   await restore.getByRole('link', { name: 'Open' }).click();
-  await expect(page).toHaveURL(new RegExp(`/ui/datasets/${DS}-copy$`));
+  await expect(page).toHaveURL(new RegExp(`/ui/datasets/${COPY}$`));
 
-  const info = await (await request.get(`/api/v1/datasets/${DS}-copy`)).json();
+  const info = await (await request.get(`/api/v1/datasets/${COPY}`)).json();
   expect(info.restoredFrom).toMatchObject({ repository: REPO, backup: 'e2e-b1' });
   expect(info.forkedFrom.id).toBe(backup.dataset.id);
   expect(info.quads).toBe(2);
 });
 
 open('the policy editor previews runs from the server', async ({ page }) => {
+  const { DS, COPY, POLICY } = names();
   await page.goto('/ui/admin/backups?tab=policies');
   await page.getByRole('button', { name: 'New policy' }).click();
   const dialog = page.getByRole('dialog', { name: 'New backup policy' });
-  await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill('e2e-weekly');
+  await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill(POLICY);
   await dialog.getByRole('textbox', { name: /Name patterns/ }).fill(`${DS}*`);
-  await expect(dialog).toContainText(`Matches now: ${DS}, ${DS}-copy`);
+  await expect(dialog).toContainText(`Matches now: ${DS}, ${COPY}`);
   await dialog.getByRole('radio', { name: 'Weekly' }).check();
   await dialog.getByRole('combobox', { name: 'Time zone' }).selectOption('UTC');
 
@@ -102,7 +113,7 @@ open('the policy editor previews runs from the server', async ({ page }) => {
   await expect(dialog).toContainText('Every Sunday at 02:30 (UTC)');
   const runs = dialog.getByRole('list', { name: 'Next runs' }).getByRole('listitem');
   await expect(runs).toHaveCount(5);
-  await expect(dialog).toContainText(new RegExp(`Next: e2e-weekly-${DS}-\\d{8}t023000z`));
+  await expect(dialog).toContainText(new RegExp(`Next: ${POLICY}-${DS}-\\d{8}t023000z`));
 
   await dialog.getByRole('radio', { name: 'Custom' }).check();
   await dialog.getByRole('textbox', { name: 'Cron or interval' }).fill('61 * * * *');
@@ -111,7 +122,6 @@ open('the policy editor previews runs from the server', async ({ page }) => {
   await expect(dialog).toContainText('Every 12 hours, counted from 00:00 UTC');
 
   await dialog.getByRole('button', { name: 'Create policy' }).click();
-  await expect(page.getByRole('row', { name: /e2e-weekly/ })).toContainText('every 12h', {
-    timeout: 15_000,
-  });
+  const row = page.getByRole('row', { name: new RegExp(`^${POLICY} `) });
+  await expect(row).toContainText('every 12h', { timeout: 15_000 });
 });

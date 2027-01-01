@@ -23,9 +23,13 @@ on:
     paths:
       - '.github/workflows/browser-e2e.yml'
       - '.github/actions/binding-tools/**'
+      # the tools, the build configuration and the dependencies of the server and the UI
+      - 'mise.toml'
       - 'rust-toolchain.toml'
+      - '.cargo/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'vendor/**'
       - 'ui/**'
       - '!ui/README.md'
       - '!ui/src/**/*.test.ts'

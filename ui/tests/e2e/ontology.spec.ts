@@ -8,11 +8,11 @@ import type { APIRequestContext, Page } from '@playwright/test';
 import { expect, open } from './fixtures';
 import {
   classesTree as tree,
+  coeditAfterFrame,
   commitPreview,
   expandTreeItem,
   expectHeadShown,
   previewDialog as preview,
-  withoutCoediting,
 } from '../helpers/workbench';
 
 open.describe.configure({ mode: 'serial', timeout: 120_000 });
@@ -54,7 +54,7 @@ async function count(request: APIRequestContext, target: string, pattern: string
 
 const expand = (page: Page, name: string) => expandTreeItem(tree(page), name);
 
-open.beforeEach(({ page }) => withoutCoediting(page));
+open.beforeEach(({ page }) => coeditAfterFrame(page));
 
 open.beforeAll(async ({ request }) => {
   const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });

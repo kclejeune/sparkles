@@ -635,7 +635,8 @@ flake `ui-e2e` check.
 
 With `CI` set, the suite uses two workers and longer timeouts, retries a failed test once
 and stops after 20 failures. A retry first deletes the datasets that the failed attempt
-created. `SPARKLES_E2E_LOGS=DIR` writes the logs of both servers to `DIR`.
+created, and the backup tests give each attempt its own repository, restored dataset and
+policy. `SPARKLES_E2E_LOGS=DIR` writes the logs of both servers to `DIR`.
 
 `mise run ui:e2e:mock` builds `ui:wasm` and runs `ui/tests/mock` sequentially (~11 min)
 against the stateful mock server in `ui/mock` (not in `mise run ci`). Tests requiring a
@@ -1199,7 +1200,7 @@ the build set.
 
 | Event | When the suite runs |
 |---|---|
-| Pull request | The change reaches the UI, its browser tests, the formatter, the Cargo manifests or the HTTP, runtime, CLI or OpenAPI crates. |
+| Pull request | The change reaches the UI, its browser tests, the formatter, the Cargo or mise configuration, the vendored crates or the HTTP, runtime, CLI or OpenAPI crates. |
 | Push to `main` | The change includes a file outside the documentation, website, desktop, deployment, Nix, JavaScript and JVM paths, so engine changes run it too. A matching release tag replaces this run. |
 | `v*` tag or manual dispatch | Always. |
 

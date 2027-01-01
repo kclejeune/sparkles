@@ -37,14 +37,26 @@ export async function commitPreview(
 }
 
 /**
- * Opens the editor without live co-editing. The co-editing stream names the head as it
- * connects, and the page reads everything again when its frame has not loaded by then. That
- * second read closes an open commit, drops an inferred tree and adds to the counted reads.
+ * Opens an entity's co-editing stream only once the editor has read the entity. The stream
+ * names the head as it connects, and a page whose frame has not loaded by then takes that
+ * head for news and reads everything again, which closes an open commit, drops an inferred
+ * tree and adds to the counted reads. Presence and the events of a connected stream stay as
+ * they are. ontology-coedit.spec.ts asserts the second read, so it fails once the page no
+ * longer makes it. Delete this helper then.
  */
-export const withoutCoediting = (page: Page) =>
-  page.route(/\/ontology\/coedit\//, (route) =>
-    route.fulfill({ status: 404, json: { error: 'co-editing is off in this test' } }),
-  );
+export const coeditAfterFrame = (page: Page) =>
+  page.route(/\/ontology\/coedit\/stream\?/, async (route) => {
+    // the toggle counts the axioms of the frame, in every view, once the frame is read
+    const read = page
+      .getByRole('group', { name: 'Entity views' })
+      .getByRole('button', { name: /^Usage \d/ });
+    try {
+      await read.waitFor();
+      await route.continue();
+    } catch {
+      // the page closed, or the entity has no axioms and so no frame to protect
+    }
+  });
 
 /**
  * Waits until the editor's header shows the head of `target`, a dataset or `dataset@branch`.

@@ -277,13 +277,14 @@ class BrowserE2E(unittest.TestCase):
                      "ui/tests/helpers/query.ts", "ui/playwright.config.ts", "ui/pnpm-lock.yaml",
                      "crates/sparkles-http/src/graph.rs", "crates/sparkles-server/src/ui.rs",
                      "crates/sparkles-runtime/src/auth/api.rs", "crates/sparkles-fmt-wasm/src/lib.rs",
-                     "scripts/build-fmt-wasm.sh", "Cargo.lock", ".github/workflows/browser-e2e.yml"):
+                     "scripts/build-fmt-wasm.sh", "Cargo.lock", ".github/workflows/browser-e2e.yml",
+                     "mise.toml", ".cargo/config.toml", "vendor/spargebra/src/lib.rs", "vendor/oxrdfxml/Cargo.toml"):
             self.assertTrue(self.gs.workflow_selects(path, paths), path)
         for path in ("README.md", "ui/README.md", "ui/src/lib/api.test.ts", "ui/mock/server.mjs",
                      "ui/tests/mock/models.spec.ts", "ui/tests/perf/map.spec.ts", "docs/FEATURES.md",
                      "crates/sparkles-core/src/lib.rs", "crates/sparkles-http/tests/it/main.rs",
                      "crates/sparkles-py/src/lib.rs", "js/client/src/index.ts", "scripts/bench.sh",
-                     ".github/workflows/ci.yml"):
+                     ".github/workflows/ci.yml", "website/mise.toml"):
             self.assertFalse(self.gs.workflow_selects(path, paths), path)
 
     def test_main_runs_it_for_engine_changes_and_every_release_tag(self):
@@ -291,7 +292,8 @@ class BrowserE2E(unittest.TestCase):
         self.assertIn("    branches: [main]\n", push)
         self.assertIn("    tags: ['v*']\n", push)
         ignored = self.patterns("push", "paths-ignore")
-        for path in ("crates/sparkles-core/src/lib.rs", "ui/src/app.css", "Cargo.lock", "vendor/spargebra/src/lib.rs"):
+        for path in ("crates/sparkles-core/src/lib.rs", "ui/src/app.css", "Cargo.lock", "vendor/spargebra/src/lib.rs",
+                     "mise.toml", ".cargo/config.toml"):
             self.assertFalse(self.gs.workflow_selects(path, ignored), path)
         for path in ("README.md", "docs/specs/X01.md", "ui/README.md", "website/astro.config.ts", "js/client/src/index.ts"):
             self.assertTrue(self.gs.workflow_selects(path, ignored), path)
@@ -347,7 +349,8 @@ class BrowserE2E(unittest.TestCase):
                          ".github/workflows/ci.yml"):
                 self.assertEqual(digest(path), last, path)
             for path in ("crates/sparkles-core/src/lib.rs", "Cargo.lock", "vendor/a.rs", "testsuite/a.json",
-                         "rust-toolchain.toml", "docs/openapi.json", "scripts/build-fmt-wasm.sh",
+                         "rust-toolchain.toml", "mise.toml", ".cargo/config.toml", "docs/openapi.json",
+                         "scripts/build-fmt-wasm.sh",
                          ".github/workflows/browser-e2e.yml"):
                 new = digest(path)
                 self.assertNotEqual(new, last, path)
