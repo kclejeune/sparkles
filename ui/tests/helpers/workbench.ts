@@ -2,7 +2,7 @@
 // edits, discussions, DL Query, entity history, imports), Thesaurus workbench, Ontology
 // browser (read and edit mode), SHACL shape editor, and Watches.
 
-import { expect, type Locator, type Page } from '@playwright/test';
+import { expect, type APIRequestContext, type Locator, type Page } from '@playwright/test';
 
 export type QueryParamMap = Record<string, string | null | undefined>;
 
@@ -34,6 +34,27 @@ export async function commitPreview(
     .getByRole('button', { name: 'Commit', ...(exact !== undefined ? { exact } : {}) })
     .click();
   await expect(d).toBeHidden(wait);
+}
+
+/**
+ * Opens the editor without live co-editing. The co-editing stream names the head as it
+ * connects, and the page reads everything again when its frame has not loaded by then. That
+ * second read closes an open commit, drops an inferred tree and adds to the counted reads.
+ */
+export const withoutCoediting = (page: Page) =>
+  page.route(/\/ontology\/coedit\//, (route) =>
+    route.fulfill({ status: 404, json: { error: 'co-editing is off in this test' } }),
+  );
+
+/**
+ * Waits until the editor's header shows the head of `target`, a dataset or `dataset@branch`.
+ * An editor reads its data again after a commit, and the next edit or undo is made against
+ * the head it has read by then.
+ */
+export async function expectHeadShown(page: Page, request: APIRequestContext, target: string) {
+  const head = (await request.head(`/${target}/data?default`)).headers()['sparkles-commit'];
+  expect(head, `the head of ${target}`).toBeTruthy();
+  await expect(page.locator('main h1 + p')).toContainText(new RegExp(`· commit ${head}\\b`));
 }
 
 /** Locates an ontology tree by its accessible name (default: asserted classes). */

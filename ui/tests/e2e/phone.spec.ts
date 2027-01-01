@@ -38,7 +38,7 @@ test('the explorer, the datasets, the server and the tokens', async ({ page }) =
     await waitForSettled(page);
     await expectNoSidewaysScroll(page, url);
   }
-  await page.goto(`/ui/datasets/${DATASET}`);
+  await page.goto(`/ui/datasets/${DATASET}?tab=schema`);
   await page.getByRole('button', { name: 'ShEx', exact: true }).click();
   await expect(page.getByRole('textbox', { name: 'ShEx schema' })).toBeVisible();
   await expectNoSidewaysScroll(page, 'the ShEx tab');

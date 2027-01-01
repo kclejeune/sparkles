@@ -45,7 +45,7 @@ async function setSchema(page: Page, text: string) {
 }
 
 async function showShex(page: Page, name: string) {
-  await page.goto(`/ui/datasets/${name}`);
+  await page.goto(`/ui/datasets/${name}?tab=schema`);
   await panel(page).getByRole('button', { name: 'ShEx', exact: true }).click();
   await expect(page.getByRole('textbox', { name: 'ShEx schema' })).toBeVisible();
 }

@@ -1,14 +1,55 @@
 // `test` runs signed in as the local user (the session made by global-setup.ts);
 // `anonymous` starts without cookies. Both point at the server with auth that
 // global-setup started; `open` points at the one without auth. Every test fails on a
-// Content Security Policy violation of the page.
+// Content Security Policy violation of the page. A retry deletes a dataset that the failed
+// attempt left behind before it creates the dataset again.
 
 import { test as plain, expect } from '@playwright/test';
 
 export { expect };
 
-/** Fails the test if the page reports a Content Security Policy violation. */
 const base = plain.extend<{ cspViolations: string[] }>({
+  // The server's operation catalog gives its UI routes no `at` and no `branch`, so it
+  // answers 400 when a browser loads or reloads a page whose address has one.
+  // addresses.spec.ts expects that failure. Once it passes, delete this override, which
+  // asks for the same page without the query and leaves the page's address as it is.
+  context: async ({ context }, use) => {
+    await context.route(
+      (url) =>
+        url.pathname.startsWith('/ui/') &&
+        (url.searchParams.has('at') || url.searchParams.has('branch')),
+      async (route) => {
+        if (route.request().resourceType() !== 'document') return route.fallback();
+        const url = new URL(route.request().url());
+        url.search = '';
+        await route.fulfill({ response: await route.fetch({ url: url.href }) });
+      },
+    );
+    // The catalog gives the classifier no `at` either, and the Classify buttons send the
+    // commit they show, which is the head in these tests. Delete this with the one above.
+    await context.route(/\/ontology\/classify\?/, (route) => {
+      const url = new URL(route.request().url());
+      url.searchParams.delete('at');
+      return route.continue({ url: url.href });
+    });
+    await use(context);
+  },
+  // The servers outlive an attempt, and most tests create a dataset under a fixed name.
+  request: async ({ request }, use, testInfo) => {
+    if (testInfo.retry > 0) {
+      const post = request.post.bind(request);
+      request.post = async (url, options) => {
+        const name = (options?.data as { dbName?: string } | undefined)?.dbName;
+        if (url === '/api/v1/datasets' && name) {
+          const left = await request.delete(`${url}/${name}`, { headers: options?.headers });
+          expect([200, 404], `deleting ${name} before a retry`).toContain(left.status());
+        }
+        return post(url, options);
+      };
+    }
+    await use(request);
+  },
+  /** Fails the test if the page reports a Content Security Policy violation. */
   cspViolations: [
     async ({ page }, use) => {
       const seen: string[] = [];

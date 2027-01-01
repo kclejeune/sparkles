@@ -50,7 +50,7 @@ async function makeIndexed(
     data: turtle(n),
   });
   expect(up.ok(), await up.text()).toBe(true);
-  const put = await request.put(`/api/v1/datasets/$vec/indexes/vector/vec`, {
+  const put = await request.put(`/api/v1/datasets/${name}/indexes/vector/vec`, {
     headers,
     data: { predicate: `${EX}vec`, dimension: DIM, metric: 'cosine' },
   });
@@ -58,7 +58,7 @@ async function makeIndexed(
   await expect
     .poll(
       async () => {
-        const r = await request.get(`/api/v1/datasets/$vec/indexes/vector/vec`, { headers });
+        const r = await request.get(`/api/v1/datasets/${name}/indexes/vector/vec`, { headers });
         return r.ok() ? (await r.json()).state : String(r.status());
       },
       { timeout: 60_000 },

@@ -102,7 +102,7 @@ test('text search ranks literals and opens the subject', async ({ page }) => {
 });
 
 test('the dataset page shows the commit history', async ({ page }) => {
-  await page.goto(`/ui/datasets/${DATASET}`);
+  await page.goto(`/ui/datasets/${DATASET}?tab=data`);
   const history = page.locator('section.panel').filter({
     has: page.getByRole('heading', { name: 'History', exact: true }),
   });

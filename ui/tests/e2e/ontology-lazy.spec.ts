@@ -6,6 +6,7 @@
 
 import type { Page, Request } from '@playwright/test';
 import { expect, open } from './fixtures';
+import { withoutCoediting } from '../helpers/workbench';
 
 open.describe.configure({ mode: 'serial', timeout: 120_000 });
 
@@ -64,6 +65,8 @@ const wholeLabelQuery = (s: Seen) =>
   s.path.endsWith('/sparql') && /\?s \?p \?l/.test(s.body) && !/VALUES \?s|\?s a \?t/.test(s.body);
 
 const tree = (page: Page) => page.getByRole('tree', { name: 'Classes (asserted)' });
+
+open.beforeEach(({ page }) => withoutCoediting(page));
 
 open.beforeAll(async ({ request }) => {
   const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });

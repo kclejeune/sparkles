@@ -43,7 +43,7 @@ open('A3 and A4: the timeline, its jump and the diff of a group', async ({ page,
   );
   const three = await write(request, name, 'INSERT DATA { ex:a ex:name "Ana" }');
 
-  await page.goto(`/ui/datasets/${name}`);
+  await page.goto(`/ui/datasets/${name}?tab=schema`);
   const card = qualityCard(page);
   const plot = card.getByRole('slider', { name: 'Commit' });
   await plot.focus();
@@ -94,7 +94,7 @@ open('A6 and A7: older commits are found and backfilled', async ({ page, request
   await write(request, name, 'INSERT DATA { ex:x a ex:Person ; ex:name "X" }');
   const since = await write(request, name, 'INSERT DATA { ex:a a ex:Person }');
   await write(request, name, 'INSERT DATA { ex:y a ex:Person ; ex:name "Y" }');
-  await page.goto(`/ui/datasets/${name}`);
+  await page.goto(`/ui/datasets/${name}?tab=schema`);
   await expect(writeValidationPanel(page)).toContainText('Writes are not validated.');
   await expect(qualityCard(page)).toHaveCount(0);
   await guard(request, name);
@@ -115,7 +115,7 @@ open('setup offers to validate past commits', async ({ page, request }) => {
   await create(request, name);
   await write(request, name, 'INSERT DATA { ex:a a ex:Person }');
   await write(request, name, 'INSERT DATA { ex:b a ex:Person }');
-  await page.goto(`/ui/datasets/${name}`);
+  await page.goto(`/ui/datasets/${name}?tab=schema`);
   const panel = writeValidationPanel(page);
   await panel.getByRole('button', { name: 'Configure validation' }).click();
   await panel.getByRole('textbox', { name: 'Shapes', exact: true }).fill(SHAPES);

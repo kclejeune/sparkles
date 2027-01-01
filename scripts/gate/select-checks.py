@@ -199,7 +199,8 @@ RULES = [
 # GitHub. ci.yml runs the Rust tasks that changed-crates.py selects. server-artifacts.yml
 # builds the release server, which the nightly gate's server link check and gate.sh
 # --link-only cover rather than the batch selection. nix.yml warms the binary cache
-# outside the batch gate. None of the three has an entry.
+# outside the batch gate. None of the three has an entry. WORKFLOW_UNMAPPED lists these and
+# the other workflows without a local group.
 def load_workflow_push_paths(workflow_rel, root=ROOT):
     """Read the `paths: &paths` list under `push:` from WORKFLOW_REL."""
     path = os.path.join(root, workflow_rel)
@@ -250,6 +251,9 @@ WORKFLOW_UNMAPPED = {
     # Builds Tauri v2 desktop bundles on version tags, desktop PRs and manual dispatch;
     # the batch gate has no desktop check group.
     "desktop.yml",
+    # Runs the Playwright tests in ui/tests/e2e against a debug server on GitHub. The gate
+    # has no browser check, and github-runs.py reports this workflow after each push.
+    "browser-e2e.yml",
 }
 
 

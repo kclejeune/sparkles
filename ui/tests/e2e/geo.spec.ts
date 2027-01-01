@@ -103,7 +103,7 @@ open(
 
 open('the Spatial index panel enables, shows and rebuilds the index', async ({ page, request }) => {
   await dataset(request, 'geo-panel');
-  await page.goto('/ui/datasets/geo-panel');
+  await page.goto('/ui/datasets/geo-panel?tab=views');
   const panel = spatialIndexPanel(page);
   await expect(panel.locator('.panel-head .badge')).toHaveText('off');
   await panel.getByRole('button', { name: 'Enable…' }).click();

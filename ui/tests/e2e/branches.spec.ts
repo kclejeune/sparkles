@@ -35,7 +35,7 @@ open(
   'a branch made in the panel, changed in the query page and merged',
   async ({ page, request }) => {
     await dataset(request, 'branchy', '<urn:acct:1> <urn:balance> 100');
-    await page.goto('/ui/datasets/branchy');
+    await page.goto('/ui/datasets/branchy?tab=data');
     await expect(row(page, 'main')).toBeVisible();
     await panel(page).getByRole('button', { name: 'New branch' }).click();
     const form = panel(page).getByRole('form', { name: 'New branch' });
@@ -51,6 +51,8 @@ open(
     await page.goto('/ui/query');
     await page.getByRole('button', { name: /^Options/ }).click();
     await page.getByRole('combobox', { name: 'Branch', exact: true }).selectOption('feature');
+    // the open popover covers the editor
+    await page.keyboard.press('Escape');
     await setEditorText(page, 'INSERT DATA { <urn:acct:2> <urn:balance> 42 }');
     await page.getByRole('button', { name: 'Run update' }).click();
     const results = resultsRegion(page);
@@ -66,7 +68,7 @@ open(
     expect((await onMain.json()).boolean).toBe(false);
 
     // merge it into main with the Merge button
-    await page.goto('/ui/datasets/branchy');
+    await page.goto('/ui/datasets/branchy?tab=data');
     await expect(row(page, 'feature')).toContainText('1 ahead, 0 behind');
     await row(page, 'feature').getByRole('button', { name: 'Merge feature' }).click();
     const dialog = page.getByRole('dialog');
@@ -91,7 +93,7 @@ open(
 
     // the branch's own page lists the commits it shares with main
     await row(page, 'feature').getByRole('link', { name: 'feature' }).click();
-    await expect(page).toHaveURL(/\/ui\/datasets\/branchy\?branch=feature$/);
+    await expect(page).toHaveURL(/\/ui\/datasets\/branchy\?tab=data&branch=feature$/);
     await expect(page.locator('.meta')).toContainText('/branchy@feature/sparql');
     await expect(history(page).getByRole('link', { name: 'main' }).first()).toBeVisible();
   },
@@ -113,7 +115,7 @@ open(
       (await (await request.get('/api/v1/datasets/clashy/branches/main')).json()).head;
     const before = await head();
 
-    await page.goto('/ui/datasets/clashy');
+    await page.goto('/ui/datasets/clashy?tab=data');
     await row(page, 'clash').getByRole('button', { name: 'Merge clash' }).click();
     await expect(page).toHaveURL(/\/ui\/datasets\/clashy\/merge\?source=clash&target=main$/);
     const conflicts = page.getByRole('region', { name: 'Conflicts' });
@@ -143,6 +145,7 @@ open(
       { headers: { Accept: 'application/sparql-results+json' } },
     );
     expect((await balance.json()).boolean).toBe(true);
+    await page.goto('/ui/datasets/clashy?tab=data');
     await expect(history(page).getByRole('row').nth(1)).toContainText('merge');
   },
 );
@@ -163,13 +166,13 @@ open(
     expect(made.ok()).toBe(true);
     const id = (await made.json()).id;
     await update(request, 'branchy-memory@draft', 'INSERT DATA { <urn:memory-branch> <urn:p> 1 }');
-    await page.goto('/ui/datasets/branchy-memory?branch=draft');
+    await page.goto('/ui/datasets/branchy-memory?tab=data&branch=draft');
     await expect(page.getByRole('combobox', { name: 'Branch', exact: true })).toHaveValue('draft');
     await row(page, 'draft').getByRole('button', { name: 'Rename branch draft' }).click();
     const dialog = page.getByRole('dialog');
     await dialog.getByRole('textbox', { name: 'New name' }).fill('renamed');
     await dialog.getByRole('button', { name: 'Rename', exact: true }).click();
-    await expect(page).toHaveURL(/\?branch=renamed$/);
+    await expect(page).toHaveURL(/\?tab=data&branch=renamed$/);
     await expect(page.getByRole('combobox', { name: 'Branch', exact: true })).toHaveValue(
       'renamed',
     );

@@ -12,6 +12,7 @@ import {
   conceptNode as node,
   conceptsTree as tree,
   expandTreeItem,
+  expectHeadShown,
   previewDialog as preview,
   thesaurusLabels as labels,
 } from '../helpers/workbench';
@@ -100,6 +101,10 @@ open(
     await expect(page).toHaveURL(/branch=skos\./);
     const branch = new URL(page.url()).searchParams.get('branch')!;
     const on = `${DS}@${branch}`;
+    const commit = async () => {
+      await commitPreview(page);
+      await expectHeadShown(page, request, on);
+    };
     await expect(page.getByRole('heading', { name: 'Bats' })).toBeVisible();
 
     // a French preferred label, whose commit message is not ASCII
@@ -108,17 +113,17 @@ open(
     await add.getByRole('textbox', { name: 'Label' }).fill('Chauves-souris');
     await add.getByRole('combobox', { name: 'Language' }).fill('fr');
     await add.getByRole('button', { name: 'Add' }).click();
-    await commitPreview(page);
+    await commit();
     await expect(labels(page).locator('tr[data-lang="fr"]')).toContainText('Chauves-souris');
 
     // the XL label made plain, then undone
     await labels(page).getByRole('button', { name: 'Make Chiroptera a plain label' }).click();
-    await commitPreview(page);
+    await commit();
     await expect(labels(page).locator('tr[data-lang="la"] .badge')).toHaveCount(0);
     expect(await count(request, on, `<${TH}bats-xl> ?p ?o`)).toBe(0);
     await page.getByRole('button', { name: /^Undo/ }).click();
     await expect(preview(page)).toContainText('Undo:');
-    await commitPreview(page);
+    await commit();
     await expect(labels(page).locator('tr[data-lang="la"] .badge')).toHaveText('XL');
     expect(await count(request, on, `<${TH}bats-xl> ?p ?o`)).toBe(2);
 
@@ -126,7 +131,7 @@ open(
     await expect(tree(page).getByRole('button', { name: 'Collapse Mammals' })).toBeVisible();
     await node(page, 'Bats').dragTo(node(page, 'Flying animals'));
     await expect(preview(page)).toContainText('Move Bats under Flying animals');
-    await commitPreview(page);
+    await commit();
     expect(await count(request, on, `<${TH}bats> <${SKOS}broader> <${TH}flight>`)).toBe(1);
     expect(await count(request, on, `<${TH}flight> <${SKOS}narrower> <${TH}bats>`)).toBe(1);
     expect(await count(request, on, `<${TH}bats> <${SKOS}broader> <${TH}mammals>`)).toBe(0);
@@ -138,7 +143,7 @@ open(
     const picker = page.getByRole('group', { name: 'Related picker' });
     await picker.getByRole('searchbox').fill('bird');
     await picker.getByRole('button', { name: /Birds/ }).click();
-    await commitPreview(page);
+    await commit();
     expect(await count(request, on, `<${TH}birds> <${SKOS}related> <${TH}bats>`)).toBe(1);
 
     // a definition through the notes form of the built-in shapes
@@ -156,11 +161,12 @@ open(
     expect(await count(request, on, `<${TH}bats> <${SKOS}definition> "Mammals that fly."`)).toBe(1);
 
     // a new concept under Bats
-    await page.getByRole('button', { name: 'Concept', exact: true }).click();
+    await page.getByTestId('thesaurus-new-trigger').click();
+    await page.getByRole('menuitem', { name: 'Concept', exact: true }).click();
     const create = page.getByRole('dialog', { name: 'New concept' });
     await create.getByRole('textbox', { name: 'Preferred label' }).fill('Fruit bats');
     await create.getByRole('button', { name: 'Preview' }).click();
-    await commitPreview(page);
+    await commit();
     await expect(page.getByRole('heading', { name: 'Fruit bats' })).toBeVisible();
     expect(await count(request, on, `?c <${SKOS}broader> <${TH}bats>`)).toBe(1);
 

@@ -62,7 +62,7 @@ open.beforeEach(async ({ page }) => {
 open(
   'A11: Show on graph in the History panel draws the commit and nothing else',
   async ({ page }) => {
-    await page.goto('/ui/datasets/chronodiff');
+    await page.goto('/ui/datasets/chronodiff?tab=data');
     await page.getByRole('button', { name: `Show commit ${third} on the graph` }).click();
     await expect(page).toHaveURL(new RegExp(`diff=commit%3A${third}`));
     await expect.poll(async () => (await drawn(page)).edges.length).toBe(2);

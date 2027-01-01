@@ -171,6 +171,7 @@ open('the Models section edits providers, roles and keys', async ({ page, reques
         reasoningEffort: 'medium',
       },
     },
+    promptCaching: { enabled: true },
   });
 
   // turning certificate checks off needs the acknowledgement; Cancel sends nothing

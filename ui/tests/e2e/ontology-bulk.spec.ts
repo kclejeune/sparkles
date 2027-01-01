@@ -12,6 +12,7 @@ import { anonymous, expect, open, server } from './fixtures';
 import {
   bulkChanges as changes,
   commitPreview as commitPreviewDialog,
+  expectHeadShown,
   openBulkTab,
   pasteBulkEntities as pasteEntities,
   previewDialog as preview,
@@ -161,6 +162,7 @@ open('a move drops an annotated parent, and undo restores it', async ({ page, re
   expect(await count(request, target, reified)).toBe(0);
   expect(await count(request, target, inGraph(`<${UNI}Professor> <${RDFS}subClassOf> ?p`))).toBe(1);
 
+  await expectHeadShown(page, request, target);
   await page.getByRole('button', { name: /^Undo/ }).click();
   await commitPreview(page);
   await expect.poll(() => count(request, target, reified)).toBe(1);

@@ -10,7 +10,9 @@ import {
   classesTree as tree,
   commitPreview,
   expandTreeItem,
+  expectHeadShown,
   previewDialog as preview,
+  withoutCoediting,
 } from '../helpers/workbench';
 
 open.describe.configure({ mode: 'serial', timeout: 120_000 });
@@ -52,6 +54,8 @@ async function count(request: APIRequestContext, target: string, pattern: string
 
 const expand = (page: Page, name: string) => expandTreeItem(tree(page), name);
 
+open.beforeEach(({ page }) => withoutCoediting(page));
+
 open.beforeAll(async ({ request }) => {
   const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });
   expect(r.ok(), await r.text()).toBe(true);
@@ -89,18 +93,26 @@ open(
       if (r.method() === 'POST' && /\/classify(?:\?|$)/.test(r.url())) posts.push(r.url());
     });
     page.on('response', (r) => {
-      if (!/\/classification\?/.test(r.url())) return;
+      if (!/\/classification\?|[?&]classification=kept(?:&|$)/.test(r.url())) return;
       settled.push(
         (async () => {
-          const body = await r.body();
-          const value = JSON.parse(body.toString());
+          // a read still open when the test ends has no body
+          const body = await r.body().catch(() => null);
+          if (!body) return;
+          const json = JSON.parse(body.toString());
+          // the entity route nests the same reply
+          const value = json.classification ?? json;
+          const part = new URL(r.url()).searchParams.get('part') ?? 'entity';
           if (value.status === 'available')
             pages.push({
               url: r.url(),
               commit: value.commit,
               resultId: value.result.resultId,
-              part: new URL(r.url()).searchParams.get('part') ?? 'status',
-              rows: value.page?.items.length ?? 0,
+              part,
+              rows:
+                part === 'entity'
+                  ? Math.max(value.parents.items.length, value.equivalents.items.length)
+                  : (value.page?.items.length ?? 0),
               decodedBytes: body.length,
             });
         })(),
@@ -127,13 +139,15 @@ open(
     );
     await expect(region.getByRole('button', { name: 'Teacher', exact: true })).toBeVisible();
     expect(posts).toHaveLength(1);
+    // The frame reads the status and then one entity, which holds its first parents and
+    // equivalents. The adjacent hierarchy also reads kept roots, children and ancestor paths.
+    const reads = (part: string) => pages.filter((p) => p.part === part);
+    await expect.poll(() => reads('entity').length).toBe(1);
+    await expect.poll(() => reads('parents').length).toBeGreaterThan(0);
     await Promise.all(settled);
-    // The frame still reads its same three bounded parts. The adjacent hierarchy
-    // now also reads kept roots/children and bounded ancestor paths.
-    const framePages = pages.filter((p) => ['equivalents', 'parents', 'status'].includes(p.part));
-    expect(framePages.filter((p) => p.part === 'equivalents')).toHaveLength(1);
-    expect(framePages.filter((p) => p.part === 'status')).toHaveLength(1);
-    expect(framePages.some((p) => p.part === 'parents')).toBe(true);
+    expect(reads('status')).toHaveLength(1);
+    expect(reads('entity')).toHaveLength(1);
+    expect(reads('equivalents')).toHaveLength(0);
     for (const p of pages) {
       expect(p.commit).toBe(frame.result.classifiedCommit);
       expect(p.resultId).toBe(frame.result.resultId);
@@ -168,7 +182,9 @@ open('the trees, the frame and the inferred tree read the ontology', async ({ pa
   // the classifier puts Teacher under Person and Professor under Teacher as well as under
   // Employee, and the selection opens both of Professor's paths
   const inferred = page.getByRole('tree', { name: 'Classes (inferred)' });
-  const teacher = inferred.getByRole('treeitem', { name: 'Teacher', exact: true });
+  // EL uses one axiom only in part, so the tree marks the classes as open
+  const teacher = inferred.getByRole('treeitem', { name: 'Teacher, open', exact: true });
+  await expect(teacher).toBeVisible();
   // the rows are flat, so a child is the row after its parent, one level down
   const level = Number(await teacher.getAttribute('aria-level'));
   const below = teacher.locator('xpath=following-sibling::li[1]');
@@ -187,6 +203,10 @@ open(
     await page.getByRole('button', { name: 'Start session' }).click();
     await expect(page).toHaveURL(/branch=onto\./);
     const branch = new URL(page.url()).searchParams.get('branch')!;
+    const commit = async () => {
+      await commitPreview(page);
+      await expectHeadShown(page, request, `${DS}@${branch}`);
+    };
 
     // a new class under Employee
     await expand(page, 'Agent');
@@ -200,7 +220,7 @@ open(
     );
     await create.getByRole('button', { name: 'Preview' }).click();
     await expect(preview(page)).toContainText("'teaching assistant' SubClassOf Employee");
-    await commitPreview(page);
+    await commit();
     await expect(page).toHaveURL(/TeachingAssistant/);
     const ta = `<${UNI}TeachingAssistant> ?p ?o`;
     expect(await count(request, `${DS}@${branch}`, ta)).toBeGreaterThan(0);
@@ -214,19 +234,20 @@ open(
     await form.getByRole('textbox', { name: 'Language' }).fill('fr');
     await form.getByRole('button', { name: 'Preview' }).click();
     await expect(preview(page)).toContainText('"assistant d’enseignement"@fr');
-    await commitPreview(page);
+    await commit();
     await expect(frame).toContainText('assistant d’enseignement');
 
     // undo takes the label back
     await page.getByRole('button', { name: /^Undo/ }).click();
     await expect(preview(page)).toContainText('Undo:');
-    await commitPreview(page);
+    await commit();
     await expect(frame).not.toContainText('assistant d’enseignement');
 
     // delete removes the class with its axioms
-    await page.getByRole('button', { name: 'Delete' }).click();
+    await page.getByRole('button', { name: 'More entity actions' }).click();
+    await page.getByRole('menuitem', { name: 'Delete' }).click();
     await expect(preview(page)).toContainText('Removes the entity');
-    await commitPreview(page);
+    await commit();
     await expect(tree(page).getByRole('button', { name: 'teaching assistant' })).toHaveCount(0);
     expect(await count(request, `${DS}@${branch}`, ta)).toBe(0);
 

@@ -32,8 +32,9 @@ test.describe('at 1440 pixels', () => {
   });
 
   test('/ focuses the search and Escape gives the focus back', async ({ page }) => {
-    await visit(page, '/ui/admin/server');
-    const refresh = page.getByRole('button', { name: 'Refresh' });
+    // a page without a search field of its own, which would take the key
+    await visit(page, '/ui/datasets');
+    const refresh = page.locator('.page-head').getByRole('button', { name: 'Refresh' });
     await refresh.focus();
     await page.keyboard.press('/');
     await expect(search(page)).toBeFocused();

@@ -1,0 +1,187 @@
+# The Playwright tests of ui/tests/e2e against real `sparkles serve` processes, in headless
+# Chromium. Pull requests run them when they change the UI or the server's HTTP surface.
+# Pushes to main run them unless they change only files that cannot reach the server or its
+# UI, and every release tag and manual run runs them.
+name: Browser E2E
+
+on:
+  push:
+    branches: [main]
+    # GitHub applies path filters to branch pushes only, so a tag always runs.
+    tags: ['v*']
+    paths-ignore:
+      - '**.md'
+      - 'docs/benchmarks/**'
+      - 'docs/images/**'
+      - 'website/**'
+      - 'desktop/**'
+      - 'deploy/**'
+      - 'js/**'
+      - 'jvm/**'
+      - 'nix/**'
+  pull_request:
+    paths:
+      - '.github/workflows/browser-e2e.yml'
+      - '.github/actions/binding-tools/**'
+      - 'rust-toolchain.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'ui/**'
+      - '!ui/README.md'
+      - '!ui/src/**/*.test.ts'
+      - '!ui/mock/**'
+      - '!ui/tests/design/**'
+      - '!ui/tests/mock/**'
+      - '!ui/tests/perf/**'
+      - '!ui/tests/screenshots/**'
+      - '!ui/tests/screenshots-mock/**'
+      # the HTTP surface: routes, the CLI that configures them, and the auth, settings,
+      # model and backup handlers
+      - 'crates/sparkles-cli/**'
+      - 'crates/sparkles-http/**'
+      - 'crates/sparkles-openapi/**'
+      - 'crates/sparkles-runtime/**'
+      - 'crates/sparkles-server/**'
+      # the formatter, which the server and the browser module share
+      - 'crates/sparkles-fmt/**'
+      - 'crates/sparkles-fmt-wasm/**'
+      - 'scripts/build-fmt-wasm.sh'
+      - '!crates/*/tests/**'
+      - '!crates/*/benches/**'
+      - '!crates/*/examples/**'
+      - 'docs/openapi.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# On main a running suite finishes and only the newest push waits behind it. Tags and manual
+# runs each have a group of their own.
+concurrency:
+  group: browser-e2e-${{ github.ref }}-${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  release-tag:
+    permissions: {contents: read, actions: read}
+    uses: ./.github/workflows/release-tag.yml
+
+  e2e:
+    name: Chromium against a server
+    needs: release-tag
+    if: ${{ !cancelled() && needs.release-tag.outputs.tagged != 'true' }}
+    timeout-minutes: 75
+    runs-on: ubuntu-24.04
+    env:
+      # The CARGO and MBX variables match the client-server job of node-packages.yml, whose
+      # dependency cache this job restores. rust-cache hashes them into the key.
+      MBX_TARGET_VIEWS: "0"
+      MBX_BUILD_SCRIPT_EXECUTION: "0"
+      MBX_GC_MAX_SIZE: 2GiB
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      MISE_DISABLE_TOOLS: mr-boxington
+      SPARKLES_BIN: ${{ github.workspace }}/.artifacts/browser-e2e/sparkles
+      # The server is built before the UI, so it reads the UI from disk.
+      SPARKLES_UI_DIR: ${{ github.workspace }}/ui/build
+      SPARKLES_E2E_LOGS: ${{ github.workspace }}/.artifacts/browser-e2e/logs
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: {persist-credentials: false}
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          install_args: node pnpm github:wasm-bindgen/wasm-bindgen@0.2.130
+          cache_save: false
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with: {cache: false, rustflags: ""}
+      # A UI change alone leaves the digest as it is, so its run skips the Rust build.
+      - name: Identify the server and browser module inputs
+        id: inputs
+        run: |
+          digest=$(
+            {
+              git ls-tree HEAD | awk -F '\t' '$2 !~ /^(\.github|deploy|desktop|docs|js|jvm|nix|scripts|ui|website|[^\/]*\.md)$/'
+              git ls-tree HEAD -- docs/API.md docs/openapi.json docs/schemas scripts/build-fmt-wasm.sh .github/actions/binding-tools .github/workflows/browser-e2e.yml
+              rustc -vV
+              ldd --version
+              printf '%s\n' "${ImageOS:-}"
+            } | sha256sum
+          )
+          echo "digest=${digest%% *}" >> "$GITHUB_OUTPUT"
+      # scripts/gha-cache-prune.py prunes the node-client-server-default- keys, which end in
+      # a digest of a test server's inputs.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: server
+        with:
+          path: &server-files |
+            .artifacts/browser-e2e/sparkles
+            ui/src/lib/wasm
+          key: node-client-server-default-browser-e2e-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.digest }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.server.outputs.cache-hit != 'true'
+        with:
+          cache-bin: false
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST MBX
+          shared-key: node-client-server
+          save-if: false
+      - uses: ./.github/actions/binding-tools
+        if: steps.server.outputs.cache-hit != 'true'
+      - name: Build the server and the formatter's browser module
+        if: steps.server.outputs.cache-hit != 'true'
+        env:
+          # the cached binary serves later commits too
+          SPARKLES_BUILD_COMMIT: unknown
+        run: |
+          mbx build --locked -p sparkles-server --bin sparkles
+          install -D target/debug/sparkles "$SPARKLES_BIN"
+          mise exec github:wasm-bindgen/wasm-bindgen@0.2.130 -- bash scripts/build-fmt-wasm.sh
+      # Saved before the tests, so that a failing test does not cost the next run a build.
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.server.outputs.cache-hit != 'true'
+        with:
+          path: *server-files
+          key: ${{ steps.server.outputs.cache-primary-key }}
+      - name: Build the UI
+        run: |
+          pnpm --dir ui install --frozen-lockfile
+          pnpm --dir ui build
+      # @playwright/test is pinned to the flake's playwright-driver, so this is the Chromium
+      # of `nix develop` and of the flake's ui-e2e check.
+      - name: Install Chromium
+        timeout-minutes: 10
+        run: pnpm --dir ui exec playwright install --with-deps --no-shell chromium
+      - name: Run the browser tests
+        timeout-minutes: 40
+        run: pnpm --dir ui e2e
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ failure() }}
+        with:
+          name: browser-e2e-${{ github.run_attempt }}
+          path: |
+            ui/playwright-report
+            ui/test-results
+            .artifacts/browser-e2e/logs
+          # upload-artifact leaves out directories such as .artifacts by default
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: ignore
+
+  prune-caches:
+    name: Prune superseded caches
+    needs: e2e
+    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.e2e.result != 'skipped' }}
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/gha-cache-prune.py
+          sparse-checkout-cone-mode: false
+      - name: Delete superseded cache entries
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/gha-cache-prune.py node-client-server-default-browser-e2e-

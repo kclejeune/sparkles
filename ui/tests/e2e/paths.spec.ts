@@ -17,6 +17,10 @@ import {
 async function openAlice(page: Page, extra = '') {
   await openExplore(page, PATHS_DATASET, `${PATHS_EX}alice`, { extra });
   await expect(page.locator('.wrap[data-graph]')).toBeVisible({ timeout: 30_000 });
+  // the panel takes the name that the node has when it opens, and labels arrive after the graph
+  await expect
+    .poll(async () => (await drawnGraph(page)).nodes.some(([label]) => label === 'Alice'))
+    .toBe(true);
   await page.getByRole('button', { name: 'Paths', exact: true }).click();
   await expect(panel(page).locator('#path-from').locator('..')).toContainText('Alice');
 }

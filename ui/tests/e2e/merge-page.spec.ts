@@ -119,7 +119,7 @@ open('the History graph draws the branches, their forks and merges', async ({ pa
   const m = await request.post('/api/v1/datasets/woods/merge', { data: { source: 'dev' } });
   expect(m.ok(), await m.text()).toBe(true);
 
-  await page.goto('/ui/datasets/woods');
+  await page.goto('/ui/datasets/woods?tab=data');
   const panel = historyPanel(page);
   await panel.getByRole('button', { name: 'Graph', exact: true }).click();
   await expect(panel).toContainText('commits of 3 branches');

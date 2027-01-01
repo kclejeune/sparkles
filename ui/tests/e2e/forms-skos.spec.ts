@@ -102,12 +102,15 @@ open('SKOS-XL labels are nested forms saved atomically', async ({ page, request 
   await expect(labels.getByLabel('Literal form', { exact: true })).toHaveCount(2);
   await labels.getByRole('button', { name: 'Remove XL labels 1' }).click();
   await form.getByRole('button', { name: 'Save', exact: true }).click();
-  await expect(page.getByText(/Saved commit \d+ to main/).last()).toBeVisible();
   await expect(labels.getByLabel('Literal form', { exact: true })).toHaveCount(1);
-  const left =
-    Number(await ask(request, ds, '?l skosxl:literalForm "All animals"@en')) +
-    Number(await ask(request, ds, '?l skosxl:literalForm "Tiere"@de'));
-  expect(left).toBe(1);
+  // the message of the first save may still be on screen, so the data shows the second one
+  await expect
+    .poll(
+      async () =>
+        Number(await ask(request, ds, '?l skosxl:literalForm "All animals"@en')) +
+        Number(await ask(request, ds, '?l skosxl:literalForm "Tiere"@de')),
+    )
+    .toBe(1);
 });
 
 open('a collection reorders its member list and checks its options', async ({ page, request }) => {

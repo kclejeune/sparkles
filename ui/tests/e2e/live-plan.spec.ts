@@ -24,7 +24,9 @@ open(
     });
     expect(insert.ok(), await insert.text()).toBe(true);
 
-    await page.goto(`/ui/query?ds=${DS}&at=`);
+    // without `at=`, which would run the example query at once: its result would stay on
+    // screen while the slow query runs, in place of the live plan
+    await page.goto(`/ui/query?ds=${DS}`);
     await expect(page.getByRole('button', { name: new RegExp(DS) })).toBeVisible();
     await runQuery(page, SLOW, { clear: true });
     const live = results(page).getByRole('region', { name: 'Live plan' });

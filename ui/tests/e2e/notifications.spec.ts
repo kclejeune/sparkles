@@ -34,8 +34,10 @@ open.describe.configure({ mode: 'serial' });
 
 open(
   'the Notifications section adds, tests and removes a webhook channel',
-  async ({ page, request }) => {
-    // a clean runtime layer, also when the test is retried
+  async ({ page, request }, testInfo) => {
+    // a clean runtime layer, also when the test is retried, and a channel name of its own,
+    // since the server counts deliveries by name and keeps the counts of a removed channel
+    const name = `e2e-hook-${testInfo.retry}`;
     expect((await request.delete(URL)).ok()).toBe(true);
     const hook = await receiver();
     try {
@@ -52,27 +54,27 @@ open(
 
       await section.getByRole('button', { name: 'Add channel' }).click();
       const add = section.getByRole('form', { name: 'Add a channel' });
-      await add.getByLabel('Name', { exact: true }).fill('e2e-hook');
+      await add.getByLabel('Name', { exact: true }).fill(name);
       await add.getByLabel('URL', { exact: true }).fill(hook.url);
       await add.getByRole('button', { name: 'Add', exact: true }).click();
-      await expect(page.getByText('Added channel e2e-hook')).toBeVisible();
-      const row = channels.locator('[data-channel="e2e-hook"]');
+      await expect(page.getByText(`Added channel ${name}`)).toBeVisible();
+      const row = channels.locator(`[data-channel="${name}"]`);
       await expect(row).toContainText(hook.url);
       await expect(row).toContainText('webhook');
 
       await section.getByRole('button', { name: 'Add route' }).click();
       const route = section.getByRole('form', { name: 'Add a route' });
       await route.getByLabel('Event type').fill('backup.*');
-      await route.getByRole('checkbox', { name: 'e2e-hook' }).check();
+      await route.getByRole('checkbox', { name }).check();
       await route.getByRole('button', { name: 'Add', exact: true }).click();
       await expect(page.getByText('Added a route for backup.*')).toBeVisible();
-      await expect(routes.locator('[data-route="backup.*"]')).toContainText('e2e-hook');
+      await expect(routes.locator('[data-route="backup.*"]')).toContainText(name);
       // the route's channels are a field of the configuration panel, whose path escapes the
       // dot of the key, and CSS needs that backslash escaped again
       await expect(fieldRow('routes.backup\\\\.*')).toHaveAttribute('data-source', 'runtime');
 
       // a test reaches the receiver, though notifications are off
-      await section.getByRole('button', { name: 'Send a test to e2e-hook' }).click();
+      await section.getByRole('button', { name: `Send a test to ${name}` }).click();
       await expect(row.getByRole('status')).toContainText('Test: Delivered, 204');
       expect(hook.received).toHaveLength(1);
       expect(hook.received[0].body.type).toBe('notification.test');
@@ -81,20 +83,20 @@ open(
       await expect(row).toContainText('1 ok');
       const first = recent.locator('tbody tr').first();
       await expect(first).toContainText('notification.test');
-      await expect(first).toContainText('e2e-hook');
+      await expect(first).toContainText(name);
       await expect(first).toContainText('ok');
 
       // with the receiver gone, the test fails and the error stays on the row
       await new Promise<void>((resolve) => hook.server.close(() => resolve()));
-      await section.getByRole('button', { name: 'Send a test to e2e-hook' }).click();
-      await expect(page.getByText('The test to e2e-hook failed', { exact: true })).toBeVisible();
+      await section.getByRole('button', { name: `Send a test to ${name}` }).click();
+      await expect(page.getByText(`The test to ${name} failed`, { exact: true })).toBeVisible();
       await expect(row.getByRole('status')).not.toContainText('Delivered');
       await expect(row).toContainText('1 failed');
 
       // removing the channel takes it out of its route, which goes with it
-      await section.getByRole('button', { name: 'Remove channel e2e-hook' }).click();
+      await section.getByRole('button', { name: `Remove channel ${name}` }).click();
       await page.getByRole('dialog').getByRole('button', { name: 'Remove' }).click();
-      await expect(page.getByText('Removed channel e2e-hook')).toBeVisible();
+      await expect(page.getByText(`Removed channel ${name}`)).toBeVisible();
       await expect(row).toHaveCount(0);
       await expect(section.getByText('No routes, so events go nowhere')).toBeVisible();
       const kind = await (await request.get(URL)).json();

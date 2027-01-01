@@ -67,7 +67,7 @@ test('the Memory tab and the Memory page render for a dataset without memory', a
     'analytical engine',
   );
   await expect(memory.getByRole('list', { name: 'History' })).toHaveCount(0);
-  await expect(memory).toContainText('No superseded or retracted facts.');
+  await expect(memory).toContainText('No matching history was returned.');
 
   await page.goto(`/ui/memory?ds=${DATASET}`);
   await expect(page.getByRole('region', { name: 'Agents' })).toContainText(

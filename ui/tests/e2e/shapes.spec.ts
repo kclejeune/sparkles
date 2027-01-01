@@ -24,7 +24,7 @@ ex:PersonShape a sh:NodeShape ;
 `;
 
 test('the shapes editor feeds Validate and offers Format', async ({ page }) => {
-  await page.goto(`/ui/datasets/${DATASET}`);
+  await page.goto(`/ui/datasets/${DATASET}?tab=schema`);
   const panel = page.locator('section.panel').filter({
     has: page.getByRole('heading', { name: 'Validate', exact: true }),
   });
@@ -53,7 +53,7 @@ const textOf = async (page: Page) =>
 test('Format formats the shapes as Turtle, one undo restores them, a syntax error is shown', async ({
   page,
 }) => {
-  await page.goto(`/ui/datasets/${DATASET}`);
+  await page.goto(`/ui/datasets/${DATASET}?tab=schema`);
   const original = SHAPES('ex:age');
   await setText(page, original);
   await page.keyboard.press('Shift+Alt+F');
@@ -80,7 +80,7 @@ ex:PersonShape
 });
 
 test('Format formats SHACLC shapes when the syntax switch says SHACLC', async ({ page }) => {
-  await page.goto(`/ui/datasets/${DATASET}`);
+  await page.goto(`/ui/datasets/${DATASET}?tab=schema`);
   await page.getByLabel('Shapes syntax').selectOption('shaclc');
   const editor = page.getByRole('textbox', { name: 'Shapes graph (SHACLC)' });
   await editor.click();

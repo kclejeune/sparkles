@@ -154,7 +154,7 @@ open(
     const ds = INGEST_SETTINGS_DATASET;
     const created = await request.post('/api/v1/datasets', { data: { dbName: ds, dbType: 'mem' } });
     expect(created.ok()).toBe(true);
-    await page.goto(`/ui/datasets/${ds}`);
+    await page.goto(`/ui/datasets/${ds}?tab=data`);
     const panel = page.getByRole('region', { name: 'Ingest' });
     const status = panel.getByTestId('server-ingest-status');
     await status.getByRole('button', { name: 'Turn on server ingestion' }).click();
@@ -215,7 +215,7 @@ for (const [ds, field, reason] of [
         data: { dbName: ds, dbType: 'mem' },
       });
       expect(created.ok()).toBe(true);
-      await page.goto(`/ui/datasets/${ds}`);
+      await page.goto(`/ui/datasets/${ds}?tab=data`);
       const status = page
         .getByRole('region', { name: 'Ingest' })
         .getByTestId('server-ingest-status');

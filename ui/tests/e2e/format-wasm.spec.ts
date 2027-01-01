@@ -59,7 +59,7 @@ test('formats in the browser when the build has the module, loading it once', as
   await expect(page.locator('.cm-error-line')).toContainText('SELECT * WHERE { ?s ?p ?o ) }');
 
   // the shapes editor of the dataset page formats Turtle with it too
-  await page.goto(`/ui/datasets/${DATASET}`);
+  await page.goto(`/ui/datasets/${DATASET}?tab=schema`);
   const shapes = shapesEditor(page);
   await setText(page, shapes, `@prefix ex: <${EX}> .\nex:s   ex:p ex:o .`);
   await page.keyboard.press('Shift+Alt+F');
@@ -83,7 +83,7 @@ test('formats through the endpoint when the module does not load', async ({ page
   await expect(page.getByText('Cannot format: syntax error at line 2')).toBeVisible();
   expect(seen.endpoint).toBe(2);
 
-  await page.goto(`/ui/datasets/${DATASET}`);
+  await page.goto(`/ui/datasets/${DATASET}?tab=schema`);
   const shapes = shapesEditor(page);
   await setText(page, shapes, `@prefix ex: <${EX}> .\nex:s   ex:p ex:o .`);
   await page.keyboard.press('Shift+Alt+F');

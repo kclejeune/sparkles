@@ -1,5 +1,6 @@
 """Exercise local CI profile selection without building workspace crates."""
 import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
+import importlib.util
 import os
 import re
 from pathlib import Path
@@ -250,6 +251,134 @@ class HostedTooling(unittest.TestCase):
         self.assertEqual(guarded, ["Helm, Kustomize and Compose packaging",
                                    "Benchmark scripts and crash harness (mise run test:bench-scripts)"])
         self.assertIn("if: ${{ !cancelled() && steps.tooling.outputs.skip == 'true' }}", self.checks)
+
+
+class BrowserE2E(unittest.TestCase):
+    """The workflow that runs ui/tests/e2e against a real server."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("select_checks", ROOT / "scripts/gate/select-checks.py")
+        self.gs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.gs)
+        self.workflow = (ROOT / ".github/workflows/browser-e2e.yml").read_text()
+        self.triggers = self.workflow.split("\non:\n")[1].split("\npermissions:\n")[0]
+        self.e2e = self.workflow.split("\n  e2e:\n")[1].split("\n  prune-caches:\n")[0]
+
+    def patterns(self, event, key):
+        block = re.search(rf"^  {event}:\n((?:    .*\n)+)", self.triggers, re.M)[1]
+        listed = re.search(rf"^    {key}:\n((?:      .*\n?)+)", block, re.M)[1]
+        found = re.findall(r"^      - '([^']+)'$", listed, re.M)
+        self.assertEqual(len(found), len([x for x in listed.splitlines() if x.strip()[0] != "#"]))
+        return found
+
+    def test_pull_requests_run_it_for_the_ui_and_the_http_surface_only(self):
+        paths = self.patterns("pull_request", "paths")
+        for path in ("ui/src/routes/+layout.svelte", "ui/src/lib/api.ts", "ui/tests/e2e/forms.spec.ts",
+                     "ui/tests/helpers/query.ts", "ui/playwright.config.ts", "ui/pnpm-lock.yaml",
+                     "crates/sparkles-http/src/graph.rs", "crates/sparkles-server/src/ui.rs",
+                     "crates/sparkles-runtime/src/auth/api.rs", "crates/sparkles-fmt-wasm/src/lib.rs",
+                     "scripts/build-fmt-wasm.sh", "Cargo.lock", ".github/workflows/browser-e2e.yml"):
+            self.assertTrue(self.gs.workflow_selects(path, paths), path)
+        for path in ("README.md", "ui/README.md", "ui/src/lib/api.test.ts", "ui/mock/server.mjs",
+                     "ui/tests/mock/models.spec.ts", "ui/tests/perf/map.spec.ts", "docs/FEATURES.md",
+                     "crates/sparkles-core/src/lib.rs", "crates/sparkles-http/tests/it/main.rs",
+                     "crates/sparkles-py/src/lib.rs", "js/client/src/index.ts", "scripts/bench.sh",
+                     ".github/workflows/ci.yml"):
+            self.assertFalse(self.gs.workflow_selects(path, paths), path)
+
+    def test_main_runs_it_for_engine_changes_and_every_release_tag(self):
+        push = re.search(r"^  push:\n((?:    .*\n)+)", self.triggers, re.M)[1]
+        self.assertIn("    branches: [main]\n", push)
+        self.assertIn("    tags: ['v*']\n", push)
+        ignored = self.patterns("push", "paths-ignore")
+        for path in ("crates/sparkles-core/src/lib.rs", "ui/src/app.css", "Cargo.lock", "vendor/spargebra/src/lib.rs"):
+            self.assertFalse(self.gs.workflow_selects(path, ignored), path)
+        for path in ("README.md", "docs/specs/X01.md", "ui/README.md", "website/astro.config.ts", "js/client/src/index.ts"):
+            self.assertTrue(self.gs.workflow_selects(path, ignored), path)
+        # A pull request never runs for a path that a push to main would ignore.
+        self.assertFalse([p for p in self.patterns("pull_request", "paths")
+                          if p[0] != "!" and self.gs.workflow_selects(p.replace("**", "x"), ignored)])
+        self.assertIn("  workflow_dispatch:\n", self.triggers)
+
+    def test_it_restores_the_dependency_cache_of_the_node_client_server(self):
+        node = (ROOT / ".github/workflows/node-packages.yml").read_text()
+        job = node.split("\n  client-server:\n")[1].split("\n  musl:\n")[0]
+
+        def variables(text):
+            return dict(re.findall(r"^ +((?:CARGO|MBX)_\w+): (.+)$", text, re.M))
+
+        def setting(text, name):
+            return re.search(rf"^ +{name}: (.+)$", text, re.M)[1]
+
+        top = node.split("\nenv:\n")[1].split("\njobs:\n")[0]
+        self.assertEqual(variables(self.e2e), variables(top) | variables(job))
+        for name in ("shared-key", "env-vars"):
+            self.assertEqual(setting(self.e2e, name), setting(job, name))
+        for action in ("actions-rust-lang/setup-rust-toolchain@", "Swatinem/rust-cache@"):
+            self.assertEqual(re.search(action + r"\w+", self.e2e)[0], re.search(action + r"\w+", job)[0])
+        # Only the workflow that owns the cache saves it.
+        self.assertIn("save-if: false", self.e2e)
+
+    def test_the_server_digest_ignores_the_ui_and_follows_the_crates(self):
+        step = self.e2e.split("id: inputs\n")[1].split("\n      # scripts/gha-cache-prune.py", 1)[0]
+        command = textwrap.dedent(step.split("run: |\n")[1])
+        with tempfile.TemporaryDirectory(prefix="sparkles-e2e-digest-") as directory:
+            repo = Path(directory)
+            (repo / "bin").mkdir()
+            for tool in ("rustc", "ldd"):
+                (repo / "bin" / tool).write_text(f"#!/bin/sh\necho {tool} 1\n")
+                (repo / "bin" / tool).chmod(0o755)
+
+            def digest(path):
+                (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                (repo / path).write_text(path)
+                subprocess.run(["git", "add", path], cwd=repo, check=True)
+                subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                                "-c", "commit.gpgsign=false", "commit", "-qm", path], cwd=repo, check=True)
+                output = repo / "output"
+                output.write_text("")
+                subprocess.run(["bash", "-eo", "pipefail", "-c", command], cwd=repo, check=True, timeout=10,
+                               env=dict(os.environ, GITHUB_OUTPUT=str(output), PATH=f"{repo}/bin:{os.environ['PATH']}"))
+                return re.fullmatch(r"digest=([0-9a-f]{64})\n", output.read_text())[1]
+
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            last = digest("crates/sparkles-http/src/lib.rs")
+            for path in ("ui/src/app.css", "README.md", "docs/FEATURES.md", "js/a.ts", "scripts/bench.sh",
+                         ".github/workflows/ci.yml"):
+                self.assertEqual(digest(path), last, path)
+            for path in ("crates/sparkles-core/src/lib.rs", "Cargo.lock", "vendor/a.rs", "testsuite/a.json",
+                         "rust-toolchain.toml", "docs/openapi.json", "scripts/build-fmt-wasm.sh",
+                         ".github/workflows/browser-e2e.yml"):
+                new = digest(path)
+                self.assertNotEqual(new, last, path)
+                last = new
+
+    def test_it_saves_the_server_on_main_before_the_tests_and_prunes_it(self):
+        save = self.e2e.index("actions/cache/save@")
+        self.assertLess(save, self.e2e.index("pnpm --dir ui e2e"))
+        self.assertIn("if: github.event_name == 'push' && github.ref == 'refs/heads/main' && "
+                      "steps.server.outputs.cache-hit != 'true'", self.e2e[save:])
+        spec = importlib.util.spec_from_file_location("gha_cache_prune", ROOT / "scripts/gha-cache-prune.py")
+        prune = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(prune)
+        prefix = re.search(r"scripts/gha-cache-prune\.py (\S+)\n", self.workflow)[1]
+        key = re.search(r"^          key: (node-client-server\S+?)\$\{\{", self.e2e, re.M)[1] + "Linux-X64"
+        self.assertTrue(key.startswith(prefix))
+        self.assertEqual(prune.family(f"{key}-{'a' * 64}"), key)
+
+    def test_a_failure_uploads_the_report_and_the_server_logs(self):
+        upload = self.e2e.split("uses: actions/upload-artifact@")[1]
+        self.assertIn("if: ${{ failure() }}", upload)
+        for path in ("ui/playwright-report", "ui/test-results", ".artifacts/browser-e2e/logs"):
+            self.assertIn(f"            {path}\n", upload)
+        self.assertIn("include-hidden-files: true", upload)
+        self.assertIn("SPARKLES_E2E_LOGS: ${{ github.workspace }}/.artifacts/browser-e2e/logs", self.e2e)
+        self.assertIn("process.env.SPARKLES_E2E_LOGS", (ROOT / "ui/tests/e2e/global-setup.ts").read_text())
+        self.assertNotIn("continue-on-error", self.workflow)
+
+    def test_the_browser_tests_wait_for_conditions_and_not_for_a_time(self):
+        for path in sorted((ROOT / "ui/tests/e2e").glob("*.ts")):
+            self.assertNotIn("waitForTimeout", path.read_text(), path.name)
 
 
 class ManualPlatformShells(unittest.TestCase):

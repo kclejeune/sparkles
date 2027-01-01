@@ -10,6 +10,7 @@ import {
   commitPreview,
   entityHistoryList as historyOf,
   openEntityHistory,
+  withoutCoediting,
 } from '../helpers/workbench';
 
 open.describe.configure({ mode: 'serial', timeout: 120_000 });
@@ -50,6 +51,8 @@ async function count(request: APIRequestContext, target: string, pattern: string
 
 const openHistory = (page: Page, iri: string) =>
   openEntityHistory(page, { ds: DS, branch: BRANCH, iri });
+
+open.beforeEach(({ page }) => withoutCoediting(page));
 
 open.beforeAll(async ({ request }) => {
   const r = await request.post('/api/v1/datasets', { data: { dbName: DS, dbType: 'persistent' } });

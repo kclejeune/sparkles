@@ -3,7 +3,9 @@
 
 import { expect, open } from './fixtures';
 
-open('the UI of an open server creates a dataset and runs an update', async ({ page }) => {
+open('the UI of an open server creates a dataset and runs an update', async ({ page, request }) => {
+  // left behind when the test is retried
+  await request.delete('/api/v1/datasets/scratch');
   // the dataset the query page opens (another test adds one of its own)
   await page.addInitScript(() => localStorage.setItem('sparkles.dataset', 'scratch'));
   await page.goto('/ui/datasets');
@@ -30,6 +32,7 @@ open('the UI of an open server creates a dataset and runs an update', async ({ p
 });
 
 open('the new dataset dialog enables full-text search', async ({ page, request }) => {
+  await request.delete('/api/v1/datasets/searchable');
   await page.goto('/ui/datasets');
   await page.getByRole('button', { name: 'New dataset' }).click();
   await page.getByPlaceholder('my-dataset').fill('searchable');

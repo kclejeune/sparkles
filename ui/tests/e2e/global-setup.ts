@@ -12,6 +12,7 @@
 //
 // SPARKLES_BIN selects the binary (default: ../target/debug/sparkles, which serves ui/build
 // from disk); SPARKLES_E2E_KEEP=1 keeps the data directory and server log;
+// SPARKLES_E2E_LOGS=DIR writes the servers' logs to DIR, which the teardown leaves alone;
 // SPARKLES_E2E_PORT=N runs the servers on ports N and N + 1 instead of free ones;
 // SPARKLES_E2E_NO_WASM=1 runs against a debug server whose ui/build lacks the formatter's
 // browser module.
@@ -183,7 +184,9 @@ export default async function globalSetup(_config: FullConfig) {
   const bin = binary();
   checkModule(bin);
   const dir = mkdtempSync(join(tmpdir(), 'sparkles-e2e-'));
-  const log = join(dir, 'server.log');
+  const logs = process.env.SPARKLES_E2E_LOGS ? resolve(process.env.SPARKLES_E2E_LOGS) : dir;
+  mkdirSync(logs, { recursive: true });
+  const log = join(logs, 'server.log');
 
   // A static token (spk_ + 43 base64url characters), stored in the config as its sha256.
   const token = `spk_${randomBytes(32).toString('base64url')}`;
@@ -461,7 +464,7 @@ graphs = ["urn:x-arq:DefaultGraph"]
     const openServer = await serve(
       bin,
       join(dir, 'open-data'),
-      join(dir, 'open-server.log'),
+      join(logs, 'open-server.log'),
       [
         '--backup-config',
         backupConfig,

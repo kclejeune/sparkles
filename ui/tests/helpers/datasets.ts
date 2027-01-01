@@ -51,7 +51,7 @@ export async function startDatasetBackup(
   dataset: string,
   fields: { repository: string; name: string; note?: string },
 ) {
-  await page.goto(`/ui/datasets/${dataset}`);
+  await page.goto(`/ui/datasets/${dataset}?tab=ops`);
   const panel = backupsPanel(page);
   await panel.getByRole('button', { name: 'Back up now' }).click();
   const dialog = page.getByRole('dialog', { name: `Back up ${dataset}` });

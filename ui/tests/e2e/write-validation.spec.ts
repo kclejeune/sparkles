@@ -16,7 +16,7 @@ for (const dbType of ['mem', 'persistent'] as const) {
           data: 'INSERT DATA { <urn:focus> a <urn:Person>; <urn:name> "Alice" }',
         });
         expect(initial.ok()).toBe(true);
-        await page.goto(`/ui/datasets/${name}`);
+        await page.goto(`/ui/datasets/${name}?tab=schema`);
         const panel = writeValidationPanel(page);
         await panel.getByRole('button', { name: 'Configure validation', exact: true }).click();
         if (language === 'shex') {
@@ -83,7 +83,7 @@ for (const dbType of ['mem', 'persistent'] as const) {
           headers: { Accept: 'application/sparql-results+json' },
         });
         expect((await ask.json()).boolean).toBe(false);
-        await page.goto(`/ui/datasets/${name}`);
+        await page.goto(`/ui/datasets/${name}?tab=schema`);
         await panel.getByRole('button', { name: 'Disable', exact: true }).click();
         await expect(panel).toContainText('Writes are not validated.');
       },

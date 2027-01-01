@@ -130,7 +130,7 @@ class Selection(unittest.TestCase):
         self.assertIn("jvm:test", ci)
         # The other workflows and the documentation select no binding.
         for f in [".github/workflows/ci.yml", ".github/workflows/server-artifacts.yml",
-                  ".github/workflows/desktop.yml", "docs/FEATURES.md"]:
+                  ".github/workflows/desktop.yml", ".github/workflows/browser-e2e.yml", "docs/FEATURES.md"]:
             for t in ["py:test", "jvm:test", "node:test:client", "node:test:engine"]:
                 self.assertNotIn(t, self.ci([f]), f)
 

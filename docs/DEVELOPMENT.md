@@ -629,8 +629,13 @@ private outbound addresses), and runs Playwright (`ui/tests/e2e`) in headless Ch
 The Pattern pane, plan pattern, and **Apply to query** facets require the Wasm module
 (checked in `SPARKLES_UI_DIR` or `ui/build`; `SPARKLES_E2E_NO_WASM=1` skips the precheck).
 Use `nix develop -c mise run ui:e2e` for the pinned Chromium, `SPARKLES_BIN` to swap the
-server binary, or `-- -g Pattern` for Playwright filters (not in `mise run ci`; runs as
-the Linux flake `ui-e2e` check).
+server binary, or `-- -g Pattern` for Playwright filters. The suite is not in
+`mise run ci`. It runs in the [browser workflow](#browser-tests-in-ci) and as the Linux
+flake `ui-e2e` check.
+
+With `CI` set, the suite uses two workers and longer timeouts, retries a failed test once
+and stops after 20 failures. A retry first deletes the datasets that the failed attempt
+created. `SPARKLES_E2E_LOGS=DIR` writes the logs of both servers to `DIR`.
 
 `mise run ui:e2e:mock` builds `ui:wasm` and runs `ui/tests/mock` sequentially (~11 min)
 against the stateful mock server in `ui/mock` (not in `mise run ci`). Tests requiring a
@@ -1186,6 +1191,28 @@ build inputs. Manual dispatch runs the broader matrix. Pull requests do not star
 the workflow. The separate [server candidate workflow](#server-artifact-candidates)
 builds Nix packages and images only on request. The [Nix](#nix) section describes
 the build set.
+
+#### Browser tests in CI
+
+`.github/workflows/browser-e2e.yml` runs `ui/tests/e2e` in headless Chromium against real
+`sparkles serve` processes on a GitHub-hosted runner.
+
+| Event | When the suite runs |
+|---|---|
+| Pull request | The change reaches the UI, its browser tests, the formatter, the Cargo manifests or the HTTP, runtime, CLI or OpenAPI crates. |
+| Push to `main` | The change includes a file outside the documentation, website, desktop, deployment, Nix, JavaScript and JVM paths, so engine changes run it too. A matching release tag replaces this run. |
+| `v*` tag or manual dispatch | Always. |
+
+The job caches the debug server and the formatter's browser module under a digest of their
+inputs, so a change to the UI alone skips the Rust build. On a cache miss it restores the
+dependency cache that the Node remote-client job saves. Chromium comes from the
+`@playwright/test` pin, which matches the flake's `playwright-driver`.
+
+A failed run uploads the Playwright report, the traces and both server logs as the
+`browser-e2e-<attempt>` artifact for seven days. `pnpm exec playwright show-report DIR`
+opens the downloaded report. A test that passes only on its retry is annotated as flaky on
+the workflow run. The batch gate does not run the suite, and
+`scripts/gate/github-runs.py` reports the workflow's latest result on `main`.
 
 ### Dependency advisories
 
