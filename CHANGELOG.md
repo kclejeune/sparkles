@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Workbench and Desktop
+
+- Local Desktop workspaces include Ask, agent memory, GraphRAG, document ingestion, Cypher, backups, the EPSG registry, dictionary text analyzers and mappings that read SQLite and Parquet. Earlier builds reported Ask as built without the `mcp` feature.
+- Desktop loads the model providers, secrets and backup repositories saved in a workspace and runs its schedules while it is open. Saving them makes **Reset Config** and **Wipe Data** unavailable for that workspace.
+- The Homebrew cask removes the quarantine attribute from the installed app and declares its minimum macOS release in the form that Homebrew now expects.
+
 ## [0.1.1-rc.2] - 2027-01-01
 
 ### Fixes since 0.1.1-rc.1

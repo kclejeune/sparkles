@@ -135,7 +135,19 @@ class HomebrewTapTests(unittest.TestCase):
                 self.assertIn(f'url "https://github.com/kclejeune/sparkles/releases/download/{tag}/{dmg_name}"', cask)
                 self.assertIn(f'sha256 "{digests[dmg_name]}"', cask)
                 self.assertIn('app "Sparkles.app"', cask)
-                self.assertIn('depends_on macos: ">= :big_sur"', cask)
+                self.assertIn("  depends_on macos: :big_sur\n", cask)
+                self.assertNotIn(">=", cask)
+                self.assertIn(
+                    '  app "Sparkles.app"\n'
+                    "\n"
+                    "  postflight do\n"
+                    '    system_command "/usr/bin/xattr",\n'
+                    '                   args: ["-dr", "com.apple.quarantine", "#{appdir}/Sparkles.app"]\n'
+                    "  end\n"
+                    "\n"
+                    "  zap trash: [\n",
+                    cask,
+                )
                 self.assertIn("depends_on arch: :arm64", cask)
                 self.assertIn("zap trash: [", cask)
                 self.assertNotIn("Application Support", cask)

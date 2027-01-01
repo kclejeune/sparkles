@@ -39,8 +39,12 @@ prefixes, `~/homebrew`, the `HOMEBREW_PREFIX` and `HOMEBREW_CASKROOM`
 variables, and the prefix of any `bin/brew` path in the shell startup files
 under the home directory. A separate copy from the DMG keeps its own updates
 even when a cask is installed. If Desktop cannot read a Caskroom it finds,
-updates stay off. A cask in a custom prefix that no startup file names looks
-like a DMG copy once its quarantine attributes are removed from every file.
+updates stay off.
+
+The cask removes the quarantine attribute after installation, since macOS
+refuses to open a quarantined app that is not notarized. Detection of a new
+installation therefore rests on the Caskroom link. A cask in a custom prefix
+that no startup file names looks like a DMG copy.
 
 ## Remote instances
 
@@ -124,7 +128,9 @@ These actions require a writable managed workspace that Desktop created.
 Existing directories without an ownership record, registered directories,
 temporary stores and connections to another process have no recovery controls.
 Desktop refuses links, shared files, mounted datasets, overlapping paths and
-contents it cannot identify.
+contents it cannot identify. Model providers, secrets, backup repositories and
+other server settings saved in the workspace are such contents, so both actions
+are unavailable once a workspace holds them.
 
 **Reset Config** clears local preferences and recent history for the active
 layout and opens the local workspace chooser. It keeps datasets, logins,
@@ -198,7 +204,7 @@ WebKitGTK out of the headless workspace. To check the desktop crate alone,
 build the UI first so the Tauri asset compiler can embed it.
 
 ```sh
-mise run ui:wasm ui:build
+mise run ui:wasm ::: ui:build
 cd desktop/src-tauri
 mbx check --locked
 mbx test --locked
@@ -248,9 +254,53 @@ through `GET instances` and submits an instance name through `POST connect`.
 These routes exist only in Desktop.
 
 Desktop mode is for trusted, single-user data directories. It does not load a
-server deployment's access policy. The desktop build includes ontology editing,
-reasoning, SHACL, ShEx, text search, geography, formatting and GraphQL. Features
-such as MCP and local embedding models are outside this build.
+server deployment's access policy.
+
+## Included features
+
+Local workspaces run the features of `sparkles serve`, and every page of the
+workbench sidebar works in Desktop. The build includes the following parts.
+
+- **Query and modeling:** SPARQL, Cypher, GraphQL, ontology editing, reasoning,
+  SHACL, ShEx, text search with the `ja-dict`, `ko-dict` and `zh-dict`
+  analyzers, GeoSPARQL with the EPSG registry, formatting and mappings that
+  read SQLite and Parquet.
+- **Ask and memory:** Ask, agent memory, GraphRAG and the ingestion of text,
+  PDF and Office documents.
+- **Operations:** encrypted and unencrypted backups, backup policies, jobs,
+  watches, notifications, the source catalog and saved server settings.
+
+Ask and GraphRAG need a model provider. Add one under **Admin → Server**, and
+then enable the assistant in the settings of the dataset. Providers, their
+keys, backup repositories and policies are stored in the workspace as they are
+on a server, and the same directory can be opened with `sparkles serve`.
+While a workspace is open, Desktop runs the schedules stored in it, including
+backup policies and notifications. If Desktop cannot read the saved server
+settings, it opens the datasets and locks the configuration.
+
+Japanese, Korean and Chinese dictionaries come from the `text-dicts` directory
+of the first open workspace that has one, or from `SPARKLES_TEXT_DICTS`. The
+CLI [installs them](../docs/USAGE.md#build-and-inspect-search-indexes).
+
+Requests to model providers and other services follow the server's default
+outbound policy, which refuses private and loopback addresses. A model server
+on the same computer, such as Ollama, therefore needs `sparkles serve` with
+`--outbound-allow-private` and a [remote window](#remote-instances).
+
+All open workspaces share one process. When two of them define a model provider
+under the same name with different endpoints or keys, vector indexes that name
+it stop embedding until one workspace is closed or the provider is renamed.
+
+The build leaves out the following features on purpose.
+
+| Feature | Reason |
+|---|---|
+| Local embedding models (`embed-local`) | The inference runtime is large and depends on the processor. Vector indexes can use a remote provider. |
+| OCR of scanned PDF files (`pdf-ocr`) | It needs PDFium, ONNX Runtime and model files that the installers do not carry. |
+| The `/mcp` endpoint for external agents | The workspace port and token are private and change at each launch. `sparkles ai mcp` and `sparkles serve` provide it. |
+| Git sync | It needs a repository directory that the operator of a server assigns. |
+| Bolt, TLS, PKCS#11 and OpenTelemetry | They serve network deployments, and the workspace listens on loopback only. |
+| The mimalloc allocator | WebKit shares the process. |
 
 ## Linux graphics
 

@@ -258,10 +258,17 @@ def render_cask(
         f"  desc {ruby_string(metadata['desc'])}",
         f"  homepage {ruby_string(metadata['homepage'])}",
         "",
-        '  depends_on macos: ">= :big_sur"',
+        # A bare release is a minimum. Homebrew deprecates the comparison string.
+        "  depends_on macos: :big_sur",
         "  depends_on arch: :arm64",
         "",
         f"  app {ruby_string(app_bundle)}",
+        "",
+        # Gatekeeper refuses the quarantined bundle, which is not notarized.
+        "  postflight do",
+        '    system_command "/usr/bin/xattr",',
+        f'                   args: ["-dr", "com.apple.quarantine", "#{{appdir}}/{app_bundle}"]',
+        "  end",
         "",
         "  zap trash: [",
         *zap_lines,

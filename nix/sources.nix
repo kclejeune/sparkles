@@ -360,6 +360,9 @@ let
     "sparkles-graph"
     "sparkles-fmt"
     "sparkles-modelstore"
+    "sparkles-office"
+    "sparkles-memory-import"
+    "sparkles-backup"
     "sparkles-client"
     "sparkles-openapi"
     "sparkles-lsp"
@@ -368,12 +371,15 @@ let
     "sparkles-schema"
     "sparkles-incremental"
     "sparkles-graphql"
+    "sparkles-cypher"
     "sparkles-shacl"
     "sparkles-shex"
     "sparkles-reasoner"
     "sparkles"
     "sparkles-runtime"
     "sparkles-http"
+    "sparkles-mcp"
+    "sparkles-assist"
   ];
 
   # Declared build roots checked independently of the overlay lists above so removing a

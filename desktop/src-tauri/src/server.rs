@@ -1,4 +1,5 @@
 //! One independently drained Tokio runtime per open data directory.
+use crate::embedded;
 use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
@@ -246,17 +247,13 @@ impl Server {
                     Target::Catalog(p) => (p, None),
                     _ => unreachable!(),
                 };
-                let state = Arc::new(AppState::new(
-                    &path,
-                    Default::default(),
-                    Duration::from_secs(30),
-                )?);
+                let state = embedded::open(&path, Default::default())?;
                 if let Some(store) = store {
                     state.attach_existing("main", &store)?;
                 } else if state.datasets().is_empty() && state.unavailable_datasets().is_empty() {
                     state.create("main", DbType::Persistent)?;
                 }
-                let backend = sparkles_http::router(state.clone());
+                let backend = embedded::router(&state);
                 (Some(state), backend)
             }
         };
@@ -301,17 +298,19 @@ impl Server {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        let managed = if let Some(state) = &state {
+        let (managed, schedules) = if let Some(state) = &state {
             let _enter = runtime.enter();
-            Some(sparkles_runtime::lifecycle::Managed::start(
+            let schedules = embedded::Schedules::start(state)?;
+            let managed = sparkles_runtime::lifecycle::Managed::start(
                 state.clone(),
                 vec![],
                 Default::default(),
                 |_, _| Ok(()),
                 |e| eprintln!("Sparkles startup failed: {e:#}"),
-            )?)
+            )?;
+            (Some(managed), Some(schedules))
         } else {
-            None
+            (None, None)
         };
         let released = state
             .as_ref()
@@ -343,10 +342,10 @@ impl Server {
                 let workers = managed.map_or(Ok(()), |m| {
                     m.shutdown(std::time::Instant::now() + shutdown::CANCEL_WAIT)
                 });
-                if let Some(s) = &state {
-                    auth::flush(s);
+                if let Some((s, schedules)) = state.zip(schedules) {
+                    auth::flush(&s);
+                    schedules.close(s);
                 }
-                drop(state);
                 let _ = finished.send(
                     result
                         .context("Sparkles listener failed")

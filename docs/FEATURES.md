@@ -64,6 +64,7 @@ Follow the [Quick start](get-started/quick-start.md) for a first run, or read
 | Capability | Scope |
 |---|---|
 | [Embedded libraries and HTTP clients](reference/libraries/README.md) | In-process Rust, Python (`sparkles.aio`, Arrow), Node.js (RDF/JS), and JVM (Jena) bindings plus HTTP. |
+| [Desktop workspaces](../desktop/README.md#included-features) | Local workspaces run Ask, memory, ingestion, Cypher, mappings and backups in process. Local inference, OCR and network listeners are left out. |
 | [Desktop recovery](../desktop/README.md#local-recovery) | Native confirmation protects preference reset and data removal in workspaces that Desktop created and owns. |
 | [Desktop updates](../desktop/README.md#updates) | Opt-in checks verify signed releases before installation. Package manager installations show the upgrade command. |
 | [Workbench launch](USAGE.md#workbench-launch) | Desktop and the CLI share [saved logins](USAGE.md#saved-logins) and recognize [running local owners](USAGE.md#running-local-owners). |

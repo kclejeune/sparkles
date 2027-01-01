@@ -26,8 +26,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sparkles-client = { path = "../../crates/sparkles-client", default-features = false, features = ["native-credentials"] }
 sparkles-io = { path = "../../crates/sparkles-io", default-features = false }
+# The workbench expects the features of `sparkles serve`. Keep these lists in step with the
+# server's defaults. Left out on purpose, as the README explains: `embed-local` and `pdf-ocr`,
+# whose inference runtimes do not fit the installers, `bolt`, `tls`, `pkcs11` and `otel`, which
+# a private loopback listener does not use, and `mimalloc`, since WebKit shares the process.
+# The `memory` feature holds only the `sparkles memory` command. Memory itself is part of `mcp`.
+sparkles = { path = "../../crates/sparkles", default-features = false }
+sparkles-assist = { path = "../../crates/sparkles-assist", default-features = false, features = ["auth", "backup", "fmt", "geo", "graphql", "office", "ontology", "pdf", "shacl", "shex", "text"] }
 sparkles-runtime = { path = "../../crates/sparkles-runtime", default-features = false, features = ["auth"] }
-sparkles-http = { path = "../../crates/sparkles-http", default-features = false, features = ["auth", "ontology", "shacl", "shex", "text", "geo", "fmt", "graphql"] }
+sparkles-http = { path = "../../crates/sparkles-http", default-features = false, features = ["auth", "backup-encryption", "cypher", "fmt", "geo-epsg", "graphql", "mapping-parquet", "mapping-sqlite", "mcp", "ontology", "shacl", "shex", "text-cjk-dict"] }
 subtle = "2"
 tauri = { version = "2", features = ["devtools"] }
 tauri-plugin-dialog = "2"

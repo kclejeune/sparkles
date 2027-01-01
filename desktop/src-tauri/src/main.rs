@@ -11,6 +11,7 @@ use sparkles_runtime::config::{
     launch::{Launch, Target, ipc},
 };
 mod download;
+mod embedded;
 #[cfg(target_os = "macos")]
 mod macos;
 mod menu;
@@ -586,6 +587,7 @@ fn launch_args(
 }
 
 fn main() -> Result<()> {
+    embedded::convert_child(std::env::args_os().skip(1));
     let (config, pending) = launch_args(std::env::args_os().skip(1))?;
     // macOS delivers file associations in RunEvent::Opened.
     let pending = if cfg!(target_os = "macos") {
