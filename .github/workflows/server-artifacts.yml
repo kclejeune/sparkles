@@ -1,5 +1,6 @@
 # Unpublished server candidates. No registry/release/tag operations.
 #
+# Release tags use the configured Namespace builders, and manual runs can opt in.
 # Namespace builders use the attached volume. Hosted Linux builds cache
 # crate downloads and the ARM musl build also keeps Boxington objects.
 name: Server artifact candidates
@@ -7,11 +8,13 @@ name: Server artifact candidates
 on:
   schedule:
     - cron: '17 4 * * *'
+  # release.yml calls this workflow for 'v*' tags.
   workflow_call:
     inputs:
       github-hosted:
+        description: Force GitHub runners even when Namespace or a Windows runner is selected
         type: boolean
-        default: true
+        default: false
   push:
     branches: [main]
     # Only the files that decide how the server is packaged. Engine, UI and dependency
@@ -119,6 +122,7 @@ jobs:
           install_args: node pnpm
       # local mode: no remote cache and no link cache
       - &builder-boxington
+        id: boxington
         uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           backend: local
@@ -148,7 +152,7 @@ jobs:
 
   build:
     needs: production-ui
-    runs-on: &builder-runner ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    runs-on: &builder-runner ${{ !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     # A cold single-job release build can still be linking after 75 minutes.
     timeout-minutes: 120
     # On GitHub's runner the container is held to 4 CPUs and 14 GiB. Even with one
@@ -158,14 +162,14 @@ jobs:
       image: *builder-image
       env:
         NSC_GIT_MIRROR: ${{ env.NSC_GIT_MIRROR }}
-      options: ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048' || '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }} ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-') && '--volume /cache:/cache --volume /gitmirror:/gitmirror' || '' }}
+      options: ${{ !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048' || '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }} ${{ !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-') && '--volume /cache:/cache --volume /gitmirror:/gitmirror' || '' }}
     defaults: *builder-defaults
     env:
       # Keep mise tasks on the CI action version of Boxington.
       MISE_DISABLE_TOOLS: mr-boxington
       # The packaging script retains line tables for the server crate.
       CARGO_PROFILE_RELEASE_DEBUG: '0'
-      CARGO_BUILD_JOBS: ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}
+      CARGO_BUILD_JOBS: ${{ !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}
       SPARKLES_ARTIFACT_BUILDER_IMAGE: *builder-image
     steps:
       - name: Detect Namespace caches
@@ -188,6 +192,11 @@ jobs:
       - name: Configure Namespace Rust cache
         if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
         run: scripts/ci-rust-volume.sh server-gnu
+      # Boxington 2.5.1 runs Cargo without its cache when this is `default`.
+      - name: Give Cargo every CPU of the larger runner
+        if: env.CARGO_BUILD_JOBS == 'default'
+        shell: bash
+        run: echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
       - *builder-rust
       - *builder-mise
       - *builder-boxington
@@ -231,6 +240,12 @@ jobs:
           name: server-candidate-x86_64-unknown-linux-gnu
           path: .artifacts/server-candidate/*
           if-no-files-found: error
+      - name: Collect the Namespace mbx cache
+        if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
+        env:
+          MBX_GC_MAX_SIZE: 4GiB
+          MBX_GC_MAX_TOTAL_SIZE: 6GiB
+        run: mbx gc
 
   # Give each installed check and image build a single producer to wait for. The jobs that
   # wait for a skipped producer are skipped with it, and collect needs every target.
@@ -242,7 +257,7 @@ jobs:
       matrix:
         include:
           - {arch: aarch64, abi: gnu}
-    runs-on: &arm-builder-runner ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm' }}
+    runs-on: &arm-builder-runner ${{ !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm' }}
     timeout-minutes: 180
     steps: &linux-steps
       - name: Detect Namespace caches
@@ -295,7 +310,8 @@ jobs:
         include:
           - {arch: x86_64, abi: musl}
     runs-on: *builder-runner
-    timeout-minutes: 180
+    # A cold compile on GitHub's runner can take more than three hours.
+    timeout-minutes: 300
     steps: *linux-steps
 
   installed:
@@ -487,10 +503,11 @@ jobs:
           compression-level: 0
 
   # Keep each smoke test on the native GitHub runner. Only the remote
-  # builder jobs can request an OIDC token. Release calls select local builds.
+  # builder jobs can request an OIDC token. They run whenever the server builds
+  # select a Namespace profile, including on release tags.
   images:
     needs: build
-    if: &remote-images ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-') }}
+    if: &remote-images ${{ !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-') }}
     permissions: &builder-oidc
       contents: read
       id-token: write
@@ -567,7 +584,7 @@ jobs:
 
   images-local:
     needs: build
-    if: &local-images ${{ !(github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')) }}
+    if: &local-images ${{ !(!inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')) }}
     strategy: *images-amd64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30

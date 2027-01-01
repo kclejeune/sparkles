@@ -71,6 +71,7 @@ runs:
         SPARKLES_RELEASE_CACHE: ${{ steps.builder.outputs.directory }}
       run: |
         if [[ "$KIND-$ABI" == node-musl ]]; then
+          store=()
           if [[ -n ${SPARKLES_NVME:-} ]]; then
             if [[ $SPARKLES_NVME != /* || ! -d $SPARKLES_NVME || -L $SPARKLES_NVME ||
               $(realpath -e -- "$SPARKLES_NVME") != "$SPARKLES_NVME" ||
@@ -81,10 +82,12 @@ runs:
               echo "::error::Refusing redirected release cache $SPARKLES_RELEASE_CACHE" >&2
               exit 1
             fi
+            # The volume has room for the objects that a GitHub cache entry cannot hold.
+            store=(-e MBX_GC_MAX_SIZE=4GiB)
           fi
           docker run --rm -e CI=true -e NODE_PROFILE -e MBX_CACHE_LINKS=0 \
             -e GITHUB_ACTIONS -e GITHUB_EVENT_NAME -e GITHUB_REF -e GITHUB_REF_TYPE -e GITHUB_REF_PROTECTED \
-            -e MBX_CACHE_DIR=/cache/mbx -e MBX_SHIMS_DIR=/tmp/container-shims \
+            -e MBX_CACHE_DIR=/cache/mbx -e MBX_SHIMS_DIR=/tmp/container-shims "${store[@]}" \
             -v "$SPARKLES_RELEASE_CACHE:/cache" -v "$PWD:/work" -w /work "$IMAGE" \
             sh -ec 'apk add --no-cache bash; exec bash scripts/ci-node-musl.sh'
         else

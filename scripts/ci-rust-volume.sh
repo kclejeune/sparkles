@@ -36,7 +36,7 @@ report_usage() {
 # The seven-day window exceeds the longest of these jobs (three hours).
 prune_inactive() {
   local dir parent recent
-  for dir in "$prefix"-{jvm,node,node-musl,client-server,desktop,python-manylinux,python-musllinux,server-gnu,server-musl}; do
+  for dir in "$prefix"-{jvm,node,node-musl,client-server,desktop,python-manylinux,python-musllinux,sdist,server-gnu,server-musl}; do
     [[ -d $dir && ! -L $dir ]] || continue
     recent=$(find "$dir" -xdev -newermt '7 days ago' -print -quit) || continue
     [[ -z $recent ]] || continue
@@ -98,7 +98,7 @@ finish_ci() {
 scope=${1:?expected a build scope}
 case "$scope" in
   ci-cleanup) root=$prefix-ci ;;
-  ci | jvm | node | node-musl | client-server | desktop | python-manylinux | python-musllinux | server-gnu | server-musl)
+  ci | jvm | node | node-musl | client-server | desktop | python-manylinux | python-musllinux | sdist | server-gnu | server-musl)
     root=$prefix-$scope
     ;;
   *) exit 2 ;;
@@ -211,7 +211,7 @@ case "$scope" in
     echo "RUSTUP_HOME=$root/rustup" >> "$GITHUB_ENV"
     exit 0
     ;;
-  ci | jvm | node | client-server)
+  ci | jvm | node | client-server | sdist)
     bind_cache target target
     ;;
   desktop)

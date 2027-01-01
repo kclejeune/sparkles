@@ -1304,18 +1304,23 @@ fail the scan at any severity, so the owner reads them in the report before a re
 ### Larger runners
 
 The repository variable `SPARKLES_RUNNER_LARGE` selects the Linux x86_64
-runner for Rust tests in CI and for desktop bundles on tag pushes and
-published releases. `SPARKLES_RUNNER_ARM_LARGE` selects the Linux arm64
-runner for the optional `other-platforms` CI job.
+runner for Rust tests in CI. `SPARKLES_RUNNER_ARM_LARGE` selects the Linux
+arm64 runner for the optional `other-platforms` CI job.
 
-Linux server candidates and binding builds default to `ubuntu-24.04` and
-`ubuntu-24.04-arm`, including on binding release tags. Desktop pull requests
-use `ubuntu-24.04` for Linux. On a manual run of any of these workflows,
-**use_namespace_runners** selects the configured runners for each architecture.
-This includes the Node client's test server. The smaller JVM and Python
-packaging jobs use `SPARKLES_RUNNER` with the same opt-in. The server's
-production UI always builds on `ubuntu-24.04`. The **github-hosted** input
-takes precedence over **use_namespace_runners**.
+On release tags, both variables also select the runners for the Linux server
+candidates, desktop bundles and binding builds, including the Node client's
+test server. The smaller JVM and Python packaging jobs use `SPARKLES_RUNNER`
+in the same way. Published releases follow the same rule.
+
+Pull requests, pushes to `main` and scheduled runs of these workflows use
+`ubuntu-24.04` and `ubuntu-24.04-arm`. A manual run does too, unless
+**use_namespace_runners** selects the configured runners. The **github-hosted**
+input takes precedence over every other setting. A manual dry run of
+`release.yml` uses GitHub's Linux runners for its server candidates.
+
+The server's production UI always builds on `ubuntu-24.04`. Jobs that collect,
+attest or publish artifacts also run only on GitHub's runners, as do all jobs
+that request an OIDC token or receive a publishing secret.
 
 The following steps configure
 [Namespace for GitHub Actions](https://namespace.so/docs/solutions/github-actions).
@@ -1356,8 +1361,8 @@ requests.
 desktop bundles, Python wheels, Node addons, JVM natives and server candidate
 builds and validation. The default is `windows-2025`. Binding and desktop tags
 and published desktop releases use the configured label. Fork pull requests
-and dispatches with **github-hosted** use the default. The server release
-workflow always requests GitHub-hosted candidates. Windows ARM64 stays on
+and dispatches with **github-hosted** use the default. Server candidates on
+release tags use the configured label too. Windows ARM64 stays on
 `windows-11-arm`. Changes, Checks, the optional feature matrix, macOS builds,
 CI result, cache pruning, collection and publishing all use GitHub runners.
 
@@ -1378,6 +1383,9 @@ with `id-token: write`.
 The large GNU server builder allows 30 GiB of RAM and up to 4 GiB of swap in
 its container. Cargo uses the available CPUs. The default GitHub runner limits the
 container to four CPUs and 14 GiB of RAM and runs one Cargo job for ThinLTO.
+The server and desktop jobs turn `CARGO_BUILD_JOBS=default` into the CPU count
+before they build, because Boxington 2.5.1 runs Cargo without its cache when
+the variable holds `default`.
 The job logs its cgroup limits, memory peak and events around the build.
 The macOS server archive and Desktop builds each use two Cargo jobs to limit
 concurrent compiler memory use. The Windows server archive keeps one job for
@@ -1424,7 +1432,18 @@ The last CI job using the volume drops debug incremental data if the plain targe
 exceeds 24 GiB. If the target still exceeds that limit, CI clears its contents.
 CI also clears the Cargo registry and Git caches individually when either exceeds
 4 GiB. These limits govern what CI retains between runs. Builds can use more space
-while they run.
+while they run. The release builders limit each Boxington store to 4 GiB.
+
+All jobs on one profile share its volume. Each job starts from a private copy of
+the last saved volume, and the last job to finish replaces that volume for
+everyone. Parallel builds therefore do not combine their caches, and one release
+run can leave most builds cold for the next. A volume above the profile's
+configured size is not reused, and the next job starts with an empty one.
+
+A profile that saves volumes only from `main` does not save them from release
+tags. To warm a build before a release, dispatch its workflow on `main` with
+**use_namespace_runners**. The **Configure Namespace Rust cache** step prints the
+volume usage at the start of each job, which shows whether the volume was warm.
 
 Container builders pass the volume in with isolated targets per binding, image, and
 toolchain: GNU Node and JVM builders mount `/build/target` and extract source archives
@@ -1451,7 +1470,7 @@ GitHub entry in each family.
 On GitHub, JVM and Node development builds cache binding dependencies
 and Boxington objects by platform and profile. Linux wheels cache the
 object store. Linux release containers reuse Cargo downloads, and JVM
-and Node builders retain up to 512 MiB of Boxington objects each. The
+and Node builders retain up to 512 MiB of Boxington objects each there. The
 Alpine addon also retains Rustup and pnpm downloads. Maturin and napi
 use the Boxington shim for child Cargo commands.
 
@@ -1673,9 +1692,9 @@ Windows and collect the distributions.
   architectures, mismatched commits or lockfiles, and bad checksums. Release preflight
   starts advisory scans and candidate builds together; both must pass before publication.
 
-On a manual run of the server candidate workflow, **use_namespace_runners**
-also selects remote Docker builds when `SPARKLES_RUNNER_LARGE` names a
-[Namespace profile](#larger-runners). In the Namespace dashboard, open
+Release tags build the Docker images on remote builders when
+`SPARKLES_RUNNER_LARGE` names a [Namespace profile](#larger-runners). Manual runs
+of the server candidate workflow do the same with **use_namespace_runners**. In the Namespace dashboard, open
 [Federation](https://cloud.namespace.so/workspace/settings/federation).
 Under **Associated GitHub organizations**, choose **Connect Organization**,
 select the GitHub owner and grant the app access to this repository.
@@ -1693,8 +1712,8 @@ Linux platform explicitly. Skopeo imports the Debian 13 OCI archive into
 the local Docker daemon before `scripts/server_image.py` tests it.
 Buildx loads the Debian 12 image directly for the same checks.
 
-All other runs, including release builds and dispatches with **github-hosted**
-checked, use local Buildx. These jobs have read access to repository contents
+All other runs, including dispatches with **github-hosted** checked, use local
+Buildx. These jobs have read access to repository contents
 and use no Namespace credentials.
 
 On a manual dispatch, **nix-image** adds the Nix binaries and both Nix

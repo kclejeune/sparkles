@@ -60,7 +60,7 @@ on:
   workflow_call:
     inputs:
       github-hosted:
-        description: Force GitHub runners even when a Windows runner is selected
+        description: Force GitHub runners even when Namespace or a Windows runner is selected
         type: boolean
         default: false
   workflow_dispatch:
@@ -119,7 +119,7 @@ jobs:
       CARGO_HOME: ${{ github.workspace }}/.cache/cargo
       MBX_CACHE_DIR: ${{ github.workspace }}/.cache/mbx
       COMPAT: ${{ matrix.libc == 'manylinux' && '2_28' || 'musllinux_1_2' }}
-    runs-on: ${{ matrix.target == 'aarch64' && (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm') || github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.target == 'aarch64' && (!inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm') || !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     steps:
       - name: Detect Namespace caches
         id: namespace
@@ -273,7 +273,7 @@ jobs:
     name: Source distribution
     # tags and manual runs only
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
@@ -284,6 +284,9 @@ jobs:
         run: *detect-caches
       - *mirror-checkout
       - *github-checkout
+      - name: Configure Namespace Rust cache
+        if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER, 'namespace-profile-')
+        run: scripts/ci-rust-volume.sh sdist
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with: { cache: false, rustflags: "" }
       # local mode: no remote cache, and no link cache

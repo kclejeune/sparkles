@@ -229,5 +229,183 @@ class ReleaseWorkflows(unittest.TestCase):
         self.assertIn("CARGO_BUILD_JOBS: '2'", job((WORKFLOWS / "desktop.yml").read_text(), "bundle-macos"))
 
 
+# A `v*` push through release.yml. A called workflow sees the caller's `github`
+# context and only the inputs that its own `workflow_call` declares.
+TAG_PUSH = {"github.event_name": "push", "github.ref_type": "tag", "github.ref": "refs/tags/" + TAG}
+RUNNERS = {"vars.SPARKLES_RUNNER_LARGE": "namespace-profile-x64", "vars.SPARKLES_RUNNER_ARM_LARGE": "namespace-profile-arm",
+           "vars.SPARKLES_RUNNER": "namespace-profile-small", "vars.SPARKLES_RUNNER_WINDOWS": "windows-large"}
+LARGE, ARM, SMALL, WINDOWS = RUNNERS.values()
+X64_HOSTED, ARM_HOSTED, WINDOWS_HOSTED = "ubuntu-24.04", "ubuntu-24.04-arm", "windows-2025"
+# workflow, job, matrix values, configured runner, hosted default, cache scope
+BUILDS = [
+    ("server-artifacts", "build", {}, LARGE, X64_HOSTED, "server-gnu"),
+    ("server-artifacts", "linux", {}, ARM, ARM_HOSTED, "server-musl"),
+    ("server-artifacts", "linux-musl-arm", {}, ARM, ARM_HOSTED, "server-musl"),
+    ("server-artifacts", "linux-musl-x64", {}, LARGE, X64_HOSTED, "server-musl"),
+    ("desktop", "bundle", {"os": "ubuntu-24.04"}, LARGE, X64_HOSTED, "desktop"),
+    ("python-wheels", "linux", {"target": "x86_64"}, LARGE, X64_HOSTED, "python-${{ matrix.libc }}"),
+    ("python-wheels", "linux", {"target": "aarch64"}, ARM, ARM_HOSTED, "python-${{ matrix.libc }}"),
+    ("python-wheels", "sdist", {}, SMALL, X64_HOSTED, "sdist"),
+    ("node-packages", "native", {"platform": "linux-x64"}, LARGE, X64_HOSTED, "node"),
+    ("node-packages", "native", {"platform": "linux-arm64"}, ARM, ARM_HOSTED, "node"),
+    ("node-packages", "client-server", {}, LARGE, X64_HOSTED, "client-server"),
+    ("node-packages", "musl", {"arch": "x64"}, LARGE, X64_HOSTED, "node-musl"),
+    ("node-packages", "musl", {"arch": "arm64"}, ARM, ARM_HOSTED, "node-musl"),
+    ("jvm-bindings", "natives", {"platform": "linux-x86_64"}, LARGE, X64_HOSTED, "jvm"),
+    ("jvm-bindings", "natives", {"platform": "linux-aarch64"}, ARM, ARM_HOSTED, "jvm"),
+    # These two run Gradle on finished libraries and compile no Rust.
+    ("jvm-bindings", "jars", {}, SMALL, X64_HOSTED, None),
+    ("jvm-bindings", "compatibility", {}, SMALL, X64_HOSTED, None),
+]
+
+
+def render(text, context):
+    """Substitute the expressions of TEXT, where && and || return operands as they do in Python."""
+    def value(match):
+        code = re.sub(r"!(?!=)", " not ", match[1]).replace("&&", " and ").replace("||", " or ")
+        code = re.sub(r"\b(?:github|inputs|vars|matrix)(?:\.[\w-]+)+", lambda name: repr(context.get(name[0], "")), code)
+        return str(eval(code.strip(), {"__builtins__": {}, "startsWith": str.startswith}))
+    return re.sub(r"\$\{\{(.*?)\}\}", value, text)
+
+
+def setting(workflow, block, key):
+    """The value of KEY in a job, following a YAML alias to its anchor."""
+    found = re.search(rf"^ +{key}: (.*)$", block, re.M)[1]
+    if found.startswith("*"):
+        found = re.search(rf"&{found[1:]} (.*)$", workflow, re.M)[1]
+    return re.sub(r"^&[\w-]+ ", "", found)
+
+
+class ReleaseRunners(unittest.TestCase):
+    def events(self):
+        dispatch = {"github.event_name": "workflow_dispatch", "github.ref_type": "branch"}
+        return [
+            ("release tag", TAG_PUSH, True),
+            ("published release", {"github.event_name": "release", "github.ref_type": "tag"}, True),
+            ("manual opt-in", dispatch | {"inputs.use_namespace_runners": True}, True),
+            ("manual default", dispatch | {"inputs.use_namespace_runners": False}, False),
+            # A dry run of release.yml cannot pass an input that workflow_call does not declare.
+            ("release dry run", dispatch, False),
+            ("main push", {"github.event_name": "push", "github.ref_type": "branch"}, False),
+            ("pull request", {"github.event_name": "pull_request", "github.ref_type": "branch"}, False),
+            ("schedule", {"github.event_name": "schedule", "github.ref_type": "branch"}, False),
+        ]
+
+    def scenarios(self):
+        for label, event, namespace in self.events():
+            yield label, RUNNERS | event, namespace
+            yield label + ", github-hosted", RUNNERS | event | {"inputs.github-hosted": True}, False
+            yield label + ", no runner variables", event, False
+
+    def test_release_builds_select_the_configured_runners(self):
+        for name, build, matrix, large, hosted, _ in BUILDS:
+            workflow = (WORKFLOWS / f"{name}.yml").read_text()
+            runner = setting(workflow, job(workflow, build), "runs-on")
+            for label, context, namespace in self.scenarios():
+                with self.subTest(workflow=name, job=build, **matrix, event=label):
+                    context = context | {f"matrix.{key}": value for key, value in matrix.items()}
+                    self.assertEqual(render(runner, context), large if namespace else hosted)
+
+    def test_release_calls_do_not_force_hosted_runners(self):
+        self.assertNotIn("github-hosted", RELEASE)
+        for name in ("server-artifacts", *NAMES):
+            workflow = (WORKFLOWS / f"{name}.yml").read_text()
+            inputs = re.search(r"(?m)^  workflow_call:\n((?:    .*\n)+)", workflow)[1]
+            self.assertRegex(inputs, r"      github-hosted:\n        description: .*\n        type: boolean\n"
+                                     r"        default: false\n", name)
+            self.assertNotIn("use_namespace_runners", inputs)
+
+    def test_release_tags_keep_the_windows_runner(self):
+        for name, build, matrix in (("desktop", "bundle", {"matrix.os": "windows-latest"}),
+                                    ("python-wheels", "desktop", {"matrix.runner": "windows-2025"}),
+                                    ("node-packages", "native", {"matrix.platform": "win32-x64-msvc"}),
+                                    ("jvm-bindings", "natives", {"matrix.platform": "windows-x86_64"}),
+                                    ("server-artifacts", "windows-validation", {})):
+            workflow = (WORKFLOWS / f"{name}.yml").read_text()
+            runner = setting(workflow, job(workflow, build), "runs-on")
+            with self.subTest(workflow=name):
+                self.assertEqual(render(runner, RUNNERS | TAG_PUSH | matrix), WINDOWS)
+                self.assertEqual(render(runner, TAG_PUSH | matrix), WINDOWS_HOSTED)
+                self.assertEqual(render(runner, RUNNERS | TAG_PUSH | matrix | {"inputs.github-hosted": True}),
+                                 WINDOWS_HOSTED)
+
+    def test_release_builds_attach_their_cache_volume(self):
+        scopes = (ROOT / "scripts/ci-rust-volume.sh").read_text().split('case "$scope" in', 1)[1].split("esac", 1)[0]
+        for name, build, _, runner, _, scope in BUILDS:
+            workflow = (WORKFLOWS / f"{name}.yml").read_text()
+            block = job(workflow, build)
+            if "    steps: *linux-steps\n" in block:
+                block = job(workflow, "linux")
+            with self.subTest(workflow=name, job=build, runner=runner):
+                if scope is None:
+                    self.assertNotIn("setup-rust-toolchain@", block)
+                    continue
+                step, = [step for step in block.split("\n      - ") if "scripts/ci-rust-volume.sh " in step]
+                self.assertIn(f"run: scripts/ci-rust-volume.sh {scope}", step)
+                guard = re.search(r"^        if: (.*)$", step, re.M)[1]
+                variable, = [key for key, value in RUNNERS.items() if value == runner]
+                self.assertIn(f"startsWith({variable}, 'namespace-profile-')", guard)
+                for name_ in re.findall(r"[\w-]+", scope.replace("${{ matrix.libc }}", "manylinux")):
+                    self.assertRegex(scopes, rf"[ |]{name_}[ |)]")
+
+    def test_server_container_and_jobs_follow_the_runner(self):
+        workflow = (WORKFLOWS / "server-artifacts.yml").read_text()
+        build = job(workflow, "build")
+        remote = setting(workflow, job(workflow, "images"), "if")
+        local = setting(workflow, job(workflow, "images-local"), "if")
+        for label, context, namespace in self.scenarios():
+            with self.subTest(event=label):
+                options = render(setting(workflow, build, "options"), context)
+                self.assertEqual("--memory 30g --memory-swap 34g" in options, namespace)
+                self.assertEqual("--cpus 4 --memory 14g" in options, not namespace)
+                self.assertEqual("--volume /cache:/cache --volume /gitmirror:/gitmirror" in options, namespace)
+                self.assertEqual(render(setting(workflow, build, "CARGO_BUILD_JOBS"), context),
+                                 "default" if namespace else "1")
+                self.assertEqual(render(remote, context) == "True", namespace)
+                self.assertEqual(render(local, context) == "True", not namespace)
+        # A larger runner from another provider has neither the volume nor the remote builders.
+        other = TAG_PUSH | {"vars.SPARKLES_RUNNER_LARGE": "ubuntu-large"}
+        options = render(setting(workflow, build, "options"), other)
+        self.assertIn("--memory 30g", options)
+        self.assertNotIn("/cache", options)
+        self.assertEqual((render(remote, other), render(local, other)), ("False", "True"))
+
+    def test_privileged_jobs_stay_on_github_runners(self):
+        hosted = {
+            "release": ("preflight", "images", "chart", "release-ready", "pypi", "npm", "maven", "draft", "promote",
+                        "homebrew-tap"),
+            "server-artifacts": ("production-ui", "collect", "images", "images-arm", "images-local", "images-local-arm"),
+            "python-wheels": ("collect", "attest", "prune-caches"),
+            "node-packages": ("collect", "attest", "prune-caches"),
+            "jvm-bindings": ("publish", "attest", "prune-caches"),
+            "desktop": ("publish-macos", "publish-cask", "publish-desktop-assets", "publish-updater"),
+        }
+        checked = {name: set() for name in hosted}
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            workflow = path.read_text()
+            for name in re.findall(r"(?m)^  ([\w-]+):\n", workflow.split("\njobs:\n", 1)[1]):
+                block = job(workflow, name)
+                named = name in hosted.get(path.stem, ())
+                privileged = re.search(r": write\b|permissions: [&*]|secrets\.|attest-build-provenance", block)
+                if not (named or privileged or path.stem == "advisories") or "    runs-on: " not in block:
+                    continue
+                checked.setdefault(path.stem, set()).add(name)
+                with self.subTest(workflow=path.stem, job=name):
+                    runner = setting(workflow, block, "runs-on")
+                    if runner == "${{ matrix.runner }}":
+                        shared = re.search(r"strategy: \*([\w-]+)", block)
+                        matrix = workflow.split(f"strategy: &{shared[1]}\n", 1)[1] if shared else block
+                        runners = re.findall(r"runner: (.*?)[,}\n]", matrix.split("    runs-on:", 1)[0])
+                        self.assertTrue(runners)
+                        self.assertLessEqual(set(runners), {X64_HOSTED, ARM_HOSTED})
+                    elif named:
+                        self.assertEqual(runner, X64_HOSTED)
+                    else:
+                        self.assertNotIn("vars.", runner)
+                        self.assertNotIn("self-hosted", runner)
+        for name, jobs in hosted.items():
+            self.assertLessEqual(set(jobs), checked[name], name)
+
+
 if __name__ == "__main__":
     unittest.main()

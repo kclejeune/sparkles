@@ -16,7 +16,7 @@ pnpm --dir js install --frozen-lockfile
 SPARKLES_BUILD_COMMIT=$(git -c safe.directory=/work rev-parse --verify HEAD)
 export SPARKLES_BUILD_COMMIT
 bash scripts/node-native.sh
-mbx gc --max-size 512MiB
+mbx gc --max-size "${MBX_GC_MAX_SIZE:-512MiB}"
 pnpm --dir js build
 node --test js/common/test/*.test.mjs js/client/test/*.test.mjs js/engine/test/*.test.mjs
 node js/scripts/platforms.mjs

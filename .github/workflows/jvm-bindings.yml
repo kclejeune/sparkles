@@ -68,7 +68,7 @@ on:
   workflow_call:
     inputs:
       github-hosted:
-        description: Force GitHub runners even when a Windows runner is selected
+        description: Force GitHub runners even when Namespace or a Windows runner is selected
         type: boolean
         default: false
   workflow_dispatch:
@@ -126,7 +126,7 @@ jobs:
           - platform: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'macos-aarch64' || 'none' }}
           - platform: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'windows-x86_64' || 'none' }}
           - platform: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'windows-aarch64' || 'none' }}
-    runs-on: ${{ matrix.platform == 'windows-x86_64' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_WINDOWS || 'windows-2025') || matrix.platform == 'windows-aarch64' && 'windows-11-arm' || matrix.platform == 'macos-aarch64' && 'macos-15' || matrix.platform == 'linux-aarch64' && (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm') || github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.platform == 'windows-x86_64' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_WINDOWS || 'windows-2025') || matrix.platform == 'windows-aarch64' && 'windows-11-arm' || matrix.platform == 'macos-aarch64' && 'macos-15' || matrix.platform == 'linux-aarch64' && (!inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm') || !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     defaults:
@@ -255,7 +255,7 @@ jobs:
     timeout-minutes: 90
     needs: natives
     if: github.event_name != 'push' || github.ref_type == 'tag'
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
     steps:
       - &namespace-small
         name: Detect Namespace caches
@@ -298,7 +298,7 @@ jobs:
     timeout-minutes: 30
     needs: natives
     if: github.event_name != 'push' || github.ref_type == 'tag'
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ${{ !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:

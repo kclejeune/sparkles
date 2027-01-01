@@ -158,6 +158,11 @@ jobs:
       - name: Configure Namespace Rust cache
         if: runner.os == 'Linux' && runner.arch == 'X64' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')
         run: scripts/ci-rust-volume.sh desktop
+      # Boxington 2.5.1 runs Cargo without its cache when this is `default`.
+      - name: Give Cargo every CPU of the larger runner
+        if: env.CARGO_BUILD_JOBS == 'default'
+        shell: bash
+        run: echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           target: wasm32-unknown-unknown

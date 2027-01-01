@@ -15,8 +15,8 @@ GUARD = ("(github.event_name != 'pull_request' || github.event.pull_request.head
          "== github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04'")
 ARM_GUARD = ("(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name "
              "== github.repository) && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm'")
-OPT_IN = "github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted"
-DESKTOP = ("!inputs.github-hosted && (github.event_name == 'release' || "
+# Release tags, published releases and manual runs that opt in.
+RELEASE = ("!inputs.github-hosted && (github.event_name == 'release' || "
            "(github.event_name == 'push' && github.ref_type == 'tag') || "
            "(github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners))")
 NAMESPACE_ARCH_GUARD = (
@@ -94,7 +94,7 @@ class RunnerPolicy(unittest.TestCase):
             text = (WORKFLOWS / f"{name}.yml").read_text()
             line, = [line for line in text.splitlines() if "runs-on:" in line and "SPARKLES_RUNNER_WINDOWS" in line]
             self.assertIn(f"{condition} && ({guard})", line, name)
-            self.assertNotIn("github.ref_type", line.split(condition, 1)[1])
+            self.assertNotIn("github.ref_type", line.split(condition, 1)[1].split("'windows-2025'", 1)[0])
             if arm:
                 self.assertIn(arm, text)
         storage = (WORKFLOWS / "windows-storage.yml").read_text()
@@ -105,7 +105,7 @@ class RunnerPolicy(unittest.TestCase):
         self.assertIn("target: x86_64-pc-windows-msvc\n            runner: &windows-runner ${{ " + guard + " }}", server)
         self.assertIn("windows-validation:\n    runs-on: *windows-runner", server)
         self.assertEqual(server.count("SPARKLES_WINDOWS_BUILDER: *windows-runner"), 2)
-        self.assertIn("github-hosted: true", (WORKFLOWS / "release.yml").read_text())
+        self.assertNotIn("github-hosted", (WORKFLOWS / "release.yml").read_text())
 
     def test_large_runners_and_rust_cache_actions_are_mutually_exclusive(self):
         for name, expected in (("ci", 1), ("server-artifacts", 1), ("jvm-bindings", 1),
@@ -115,14 +115,13 @@ class RunnerPolicy(unittest.TestCase):
                 self.assertIn("      - 'scripts/ci-rust-volume.sh'", text)
                 self.assertRegex(text, r"  workflow_dispatch:\n    inputs:\n      use_namespace_runners:\n"
                                  r"        description: [^\n]+\n        type: boolean\n        default: false\n")
-            policy = DESKTOP if name == "desktop" else OPT_IN
             large = [line for line in text.splitlines() if "runs-on:" in line and "SPARKLES_RUNNER_LARGE" in line]
             self.assertEqual(len(large), expected, name)
             for line in large:
                 if name == "ci":
                     self.assertIn(GUARD, line)
                 else:
-                    self.assertIn(policy + " && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04'", line)
+                    self.assertIn(RELEASE + " && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04'", line)
             arm_expected = {
                 "ci": 1,
                 "server-artifacts": 1,
@@ -137,14 +136,14 @@ class RunnerPolicy(unittest.TestCase):
                 if name == "ci":
                     self.assertIn(ARM_GUARD, line)
                 else:
-                    self.assertIn(OPT_IN + " && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm'", line)
+                    self.assertIn(RELEASE + " && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm'", line)
             if name.endswith(("packages", "bindings", "wheels")):
                 small = [line for line in text.splitlines()
                          if "runs-on:" in line and re.search(r"vars\.SPARKLES_RUNNER\b", line)]
                 small_jobs = {"jvm-bindings": ("jars", "compatibility"),
                               "node-packages": (), "python-wheels": ("sdist",)}[name]
                 self.assertEqual(len(small), len(small_jobs), name)
-                small_guard = OPT_IN + " && vars.SPARKLES_RUNNER || 'ubuntu-24.04'"
+                small_guard = RELEASE + " && vars.SPARKLES_RUNNER || 'ubuntu-24.04'"
                 for job in small_jobs:
                     block = re.split(r"\n  [a-z][a-z-]+:\n", text.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
                     self.assertIn(f"\n    runs-on: ${{{{ {small_guard} }}}}\n",
@@ -179,9 +178,10 @@ class RunnerPolicy(unittest.TestCase):
                             self.assertIn("runner.environment == 'self-hosted'", step)
                             self.assertIn("startsWith(vars.SPARKLES_RUNNER_ARM_LARGE, 'namespace-profile-')", step)
                         else:
+                            runner = "SPARKLES_RUNNER" if "ci-rust-volume.sh sdist" in step else "SPARKLES_RUNNER_LARGE"
                             self.assertIn("runner.os == 'Linux' && runner.arch == 'X64'", step)
                             self.assertIn("runner.environment == 'self-hosted'", step)
-                            self.assertIn("startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')", step)
+                            self.assertIn(f"startsWith(vars.{runner}, 'namespace-profile-')", step)
                     if re.search("uses: (Swatinem/rust-cache|actions/cache/(restore|save))@", step):
                         self.assertIn(HOSTED, step, name)
         ci = (WORKFLOWS / "ci.yml").read_text()
@@ -204,7 +204,7 @@ class RunnerPolicy(unittest.TestCase):
                       other_platforms)
         desktop = (WORKFLOWS / "desktop.yml").read_text()
         desktop_bundle = desktop.split("\n  bundle:\n", 1)[1].split("\n  publish-cask:\n", 1)[0]
-        self.assertIn("CARGO_BUILD_JOBS: ${{ matrix.os == 'ubuntu-24.04' && " + DESKTOP
+        self.assertIn("CARGO_BUILD_JOBS: ${{ matrix.os == 'ubuntu-24.04' && " + RELEASE
                       + " && vars.SPARKLES_RUNNER_LARGE && 'default' || '2' }}", desktop_bundle)
         self.assertIn("id: boxington", desktop_bundle)
         self.assertIn("empty-volume-fallback: false", desktop_bundle)
@@ -225,10 +225,36 @@ class RunnerPolicy(unittest.TestCase):
         self.assertIn("&& '--volume /cache:/cache --volume /gitmirror:/gitmirror' || ''", server)
         self.assertIn("NSC_GIT_MIRROR: ${{ env.NSC_GIT_MIRROR }}", server)
         self.assertEqual(server.count("runs-on: *builder-runner"), 1)
-        self.assertIn("runs-on: &arm-builder-runner ${{ " + OPT_IN
+        self.assertIn("runs-on: &arm-builder-runner ${{ " + RELEASE
                       + " && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm' }}", server)
         self.assertEqual(server.count("runs-on: *arm-builder-runner"), 1)
         self.assertLess(server.index("scripts/ci-rust-volume.sh server-gnu"), server.index("*builder-rust"))
+        server_build = server.split("\n  build:\n", 1)[1].split("\n  linux:\n", 1)[0]
+        for block in (server_build, desktop_bundle):
+            gc = block.split("name: Collect the Namespace mbx cache\n", 1)[1]
+            self.assertIn("env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success'", gc)
+            self.assertIn("MBX_GC_MAX_SIZE: 4GiB\n          MBX_GC_MAX_TOTAL_SIZE: 6GiB\n        run: mbx gc\n", gc)
+
+    def test_boxington_never_sees_the_default_job_count(self):
+        # Boxington 2.5.1 neither opens a session nor fills its store when the variable is
+        # `default`, so each job that selects the value resolves it before the first build.
+        seen = []
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            for block in re.split(r"^  [\w-]+:$", path.read_text(), flags=re.M):
+                if not re.search(r"CARGO_BUILD_JOBS: .*'default'", block):
+                    continue
+                seen.append(path.stem)
+                step, = [step for step in block.split("\n      - ") if "if: env.CARGO_BUILD_JOBS == 'default'" in step]
+                for build in ("mise run ", "mbx ", "pnpm -C desktop build", "build-fmt-wasm.sh"):
+                    found = re.search(rf"^ +(?:- )?run: {re.escape(build)}|^ +{re.escape(build)}", block, re.M)
+                    if found:
+                        self.assertLess(block.index(step), found.start(), path.name)
+                with tempfile.TemporaryDirectory() as directory:
+                    env = dict(os.environ, GITHUB_ENV=f"{directory}/env")
+                    script = re.search(r"^        run: (.*)$", step, re.M)[1]
+                    subprocess.run(["bash", "-euc", script], check=True, env=env)
+                    self.assertRegex(Path(directory, "env").read_text(), r"\ACARGO_BUILD_JOBS=[1-9]\d*\n\Z")
+        self.assertEqual(seen, ["desktop", "server-artifacts"])
 
     def test_namespace_checkout_and_fallback(self):
         for name, uses in (("ci", 2), ("server-artifacts", 2), ("jvm-bindings", 3),
@@ -522,7 +548,7 @@ class RunnerPolicy(unittest.TestCase):
             self.assertTrue((cache / "cargo/git").is_symlink())
 
     def test_host_targets_and_toolchains_share_only_their_job_volume(self):
-        for scope in ("ci", "jvm", "node", "client-server", "server-gnu", "desktop"):
+        for scope in ("ci", "jvm", "node", "client-server", "sdist", "server-gnu", "desktop"):
             values, calls = self.setup_volume(scope)
             base = values["SPARKLES_NVME"]
             self.assertTrue(base.endswith(f"/sparkles-v2-{scope}"))
@@ -677,6 +703,17 @@ class RunnerPolicy(unittest.TestCase):
                                            "SPARKLES_RELEASE_CACHE": str(cache_dir)},
                            check=True, timeout=10)
             self.assertIn(f"-v {cache_dir}:/cache", calls.read_text())
+            # The volume keeps a larger store than a GitHub cache entry.
+            self.assertIn("-e MBX_GC_MAX_SIZE=4GiB", calls.read_text())
+            calls.write_text("")
+            subprocess.run(["bash", "-euo", "pipefail", "-c", step3],
+                           env=base_env | {"IMAGE": f"node@sha256:{digest}", "SPARKLES_NVME": "",
+                                           "SPARKLES_RELEASE_CACHE": str(root / "hosted")},
+                           check=True, timeout=10)
+            self.assertIn("ci-node-musl.sh", calls.read_text())
+            self.assertNotIn("MBX_GC_MAX_SIZE", calls.read_text())
+            self.assertIn('mbx gc --max-size "${MBX_GC_MAX_SIZE:-512MiB}"',
+                          (ROOT / "scripts/ci-node-musl.sh").read_text())
 
     def test_container_scopes_keep_their_own_tools(self):
         for scope in ("server-musl", "node-musl", "python-manylinux", "python-musllinux"):

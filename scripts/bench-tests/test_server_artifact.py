@@ -864,8 +864,10 @@ class ReleasePreflight(unittest.TestCase):
             self.assertRegex(docker, rf"namespacelabs/{action}@[0-9a-f]{{40}} # v[.0-9]+\n"
                              r"        if: env.REMOTE_BUILDX == 'true'")
         self.assertIn("if: env.REMOTE_BUILDX != 'true'", docker)
-        remote = ("github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && "
-                  "!inputs.github-hosted && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')")
+        remote = ("!inputs.github-hosted && (github.event_name == 'release' || "
+                  "(github.event_name == 'push' && github.ref_type == 'tag') || "
+                  "(github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && "
+                  "startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')")
         self.assertIn("if: &remote-images ${{ " + remote + " }}", docker)
         self.assertIn("if: &local-images ${{ !(" + remote + ") }}", jobs["images-local"])
         self.assertIn("if: *local-images", jobs["images-local-arm"])
@@ -879,7 +881,7 @@ class ReleasePreflight(unittest.TestCase):
         self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.nix-image", jobs["nix-image"])
         self.assertNotIn("schedule", jobs["nix-image"])
         caller = (ROOT / ".github/workflows/release.yml").read_text().split("\n  candidates:\n")[1].split("\n  images:\n")[0]
-        self.assertIn("github-hosted: true", caller)
+        self.assertNotIn("github-hosted", caller)
         self.assertIn("id-token: write", caller)
 
     def test_remote_builder_exports_for_native_smoke_tests(self):
@@ -1443,7 +1445,8 @@ for arg in sys.argv:
         branches = re.search(r"^    branches: \[([^\]]+)\]$", workflow, re.M).group(1)
         self.assertEqual([value.strip() for value in branches.split(",")], ["main"])
         self.assertIn("  workflow_call:\n    inputs:\n      github-hosted:\n"
-                      "        type: boolean\n        default: true", workflow)
+                      "        description: Force GitHub runners even when Namespace or a Windows runner is selected\n"
+                      "        type: boolean\n        default: false\n", workflow)
         ui, rest = workflow.split("\n  production-ui:\n")[1].split("\n  build:\n")
         build = rest.split("\n  linux:\n")[0]
         hosted = "--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048"
@@ -1452,14 +1455,16 @@ for arg in sys.argv:
         self.assertIn("CARGO_BUILD_JOBS: '1'", ui)
         self.assertNotIn("namespace", ui)
         # Keep both runner sizes' container limits tied to the runner selection.
-        opt_in = "github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners && !inputs.github-hosted"
-        large = opt_in + " && vars.SPARKLES_RUNNER_LARGE"
+        selected = ("!inputs.github-hosted && (github.event_name == 'release' || "
+                  "(github.event_name == 'push' && github.ref_type == 'tag') || "
+                  "(github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners))")
+        large = selected + " && vars.SPARKLES_RUNNER_LARGE"
         self.assertIn("runs-on: &builder-runner ${{ " + large + " || 'ubuntu-24.04' }}", build)
         self.assertIn("options: ${{ " + large + " && '--memory 30g --memory-swap 34g --pids-limit 2048' || '"
-                      + hosted + "' }} ${{ " + opt_in + " && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')"
+                      + hosted + "' }} ${{ " + selected + " && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')"
                       " && '--volume /cache:/cache --volume /gitmirror:/gitmirror' || '' }}", build)
         self.assertIn("CARGO_BUILD_JOBS: ${{ " + large + " && 'default' || '1' }}", build)
-        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["30", "120", "180", "300", "180",
+        self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["30", "120", "180", "300", "300",
                          "10", "10", "10", "10", "330", "180", "20", "30", "30", "30", "30", "330"])
         self.assertLess(workflow.index("scripts/server_preflight.py capacity"),
                         workflow.index("actions-rust-lang/setup-rust-toolchain"))
