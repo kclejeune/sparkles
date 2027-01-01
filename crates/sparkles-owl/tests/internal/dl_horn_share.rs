@@ -401,12 +401,18 @@ fn a_partial_rooted_run_keeps_the_horn_share() {
     }
 }
 
+/// The bytes that the default run of `mixed-031` needs beyond the budget of a partial rooted
+/// run that answers. It retains 430 bytes more, and in a sweep of its budgets 430 more were
+/// too few at three of them and 462 more were enough at every one.
+const MIXED_031_ALLOWANCE: usize = 462;
+
 /// Under memory budgets stepped from an eighth of the default run's high-water mark to
 /// more than it, a rooted run of the four fixtures stops where the default run stops, falls
 /// back to the EL rules where it does, and otherwise gives its answer with the same flags.
 /// The default run of `mixed-031` holds a few hundred bytes of index that its rooted run
-/// does not. At a budget between the needs of the two the rooted run gets further, and the
-/// default run gives the same answer one budget step later.
+/// does not. At a budget between the needs of the two a partial rooted run answers where the
+/// default run is refused, and the default run gives the same answer with
+/// [`MIXED_031_ALLOWANCE`] more. Two runs that both answer are compared at the same budget.
 /// These caps exercise tier selection and taxonomy construction. The later coverage pass
 /// can stop independently because it charges scratch beside the selected tier's retained
 /// state. The Horn handoff leaves the rooted run's Tier D overrun flag clear. The default
@@ -440,19 +446,13 @@ fn a_refused_rooted_run_stops_and_answers_as_the_default_run() {
                 let got = k.classify(&rooted(&limits));
                 let mut plain = Classifier::of(&c.axioms);
                 let mut want = plain.classify(&limits);
-                let differs = match (&got, &want) {
-                    (Ok(g), Ok(w)) => {
-                        answer(&k, g, &c.classes) != answer(&plain, w, &c.classes)
-                            || g.complete != w.complete
-                            || g.stats.horn_over_budget != w.stats.horn_over_budget
-                    }
-                    (Ok(_), Err(Error::Memory { .. })) => true,
-                    _ => false,
-                };
-                if name == "mixed-031" && differs {
+                if name == "mixed-031"
+                    && partial
+                    && matches!((&got, &want), (Ok(_), Err(Error::Memory { .. })))
+                {
                     plain = Classifier::of(&c.axioms);
                     want = plain.classify(&Limits {
-                        max_memory: Some(peak * (step + 1) / 32),
+                        max_memory: Some(budget + MIXED_031_ALLOWANCE),
                         ..limits
                     });
                 }

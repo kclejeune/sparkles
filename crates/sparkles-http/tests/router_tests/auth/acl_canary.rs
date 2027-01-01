@@ -170,6 +170,8 @@ fn users() -> String {
              classes = [\"urn:protected:Patient\"]\n"
         ),
         user("cadmin", "datasets = { canary = \"admin\" }"),
+        // authors shared server dashboards, and reads no dataset
+        user("cboards", "server = [\"dashboard:write\"]"),
         user("cpublic", "datasets = { public = \"read\" }"),
         user("cgraph", &one_graph("read")),
         user("ctriple", "datasets = { canary = \"read\" }"),
@@ -583,6 +585,21 @@ fn unexpected(acl: Acl, statuses: &BTreeMap<&str, Vec<u16>>) -> Option<&'static 
     )
 }
 
+/// What is wrong with the answers of the servers to a probe that states its statuses.
+fn misanswered(p: &Probe, name: &str, answers: &[R]) -> Option<String> {
+    if p.statuses.is_empty() {
+        return None;
+    }
+    let want = p.statuses.iter().find(|(n, _)| *n == name).map(|(_, s)| *s);
+    let got: Vec<u16> = answers.iter().map(|r| r.status.as_u16()).collect();
+    got.iter().any(|s| Some(*s) != want).then(|| {
+        format!(
+            "{} {} as {name:?}: answers {got:?}, not {want:?}",
+            p.method, p.uri
+        )
+    })
+}
+
 #[cfg(all(
     feature = "backup",
     feature = "cypher",
@@ -619,6 +636,7 @@ async fn no_answer_depends_on_hidden_data() {
                     .entry(name)
                     .or_default()
                     .push(answers[0].status.as_u16());
+                wrong.extend(misanswered(p, name, &answers));
                 let [ours, twin] = [0, caller.twin].map(|i| normalized(&answers[i], row.published));
                 for text in [&ours, &twin] {
                     let leaked = found(text, caller.canaries, p);
@@ -635,6 +653,16 @@ async fn no_answer_depends_on_hidden_data() {
                     let d = difference(&ours, &twin);
                     wrong.push(format!("{at}: depends on hidden data: {d}"));
                 }
+            }
+            for (name, _) in p.statuses {
+                if CALLERS.iter().any(|c| c.name.unwrap_or_default() == *name) {
+                    continue;
+                }
+                let mut answers = Vec::new();
+                for s in &servers {
+                    answers.push(send(&s.app, Some(name), p).await);
+                }
+                wrong.extend(misanswered(p, name, &answers));
             }
             // the administrator only reads, so that the data stays the same
             if preview || row.acl.controlled(p.method) {

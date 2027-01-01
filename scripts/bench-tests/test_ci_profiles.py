@@ -356,6 +356,14 @@ class BrowserE2E(unittest.TestCase):
                 self.assertNotEqual(new, last, path)
                 last = new
 
+    def cargo_actions_after_mise(self, job):
+        """The actions of a job that run cargo after mise-action, or None for a job without both."""
+        cargo = {"setup-rust-toolchain", "rust-cache"}
+        steps = re.findall(r"uses: (?:jdx|actions-rust-lang|Swatinem)/([\w-]+)@", job)
+        if "mise-action" not in steps or not cargo & set(steps):
+            return None
+        return [step for step in steps[steps.index("mise-action"):] if step in cargo]
+
     def test_cargo_steps_run_before_mise_wraps_cargo(self):
         # mise-action puts the cargo wrapper of mise.toml on the PATH. It runs mbx, which a
         # later step installs, so an earlier cargo call fails.
@@ -364,14 +372,23 @@ class BrowserE2E(unittest.TestCase):
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
             jobs = re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  \S|\Z)", path.read_text().split("\njobs:\n")[-1])
             for name, text in jobs:
-                steps = re.findall(r"uses: (?:jdx|actions-rust-lang|Swatinem)/([\w-]+)@", text)
-                if "mise-action" not in steps or "setup-rust-toolchain" not in steps:
+                after = self.cargo_actions_after_mise(text)
+                if after is None:
                     continue
                 checked.append(f"{path.stem}/{name}")
                 with self.subTest(workflow=path.stem, job=name):
-                    after = steps[steps.index("mise-action"):]
-                    self.assertFalse({"setup-rust-toolchain", "rust-cache"} & set(after), steps)
+                    self.assertEqual(after, [])
         self.assertIn("browser-e2e/e2e", checked)
+
+    def test_the_cargo_order_check_covers_each_cargo_action_alone(self):
+        mise = "      - uses: jdx/mise-action@v3\n"
+        for action in ("actions-rust-lang/setup-rust-toolchain", "Swatinem/rust-cache"):
+            with self.subTest(action=action):
+                cargo = f"      - uses: {action}@v2\n"
+                self.assertEqual(self.cargo_actions_after_mise(mise + cargo), [action.split("/")[1]])
+                self.assertEqual(self.cargo_actions_after_mise(cargo + mise), [])
+                self.assertIsNone(self.cargo_actions_after_mise(cargo))
+        self.assertIsNone(self.cargo_actions_after_mise(mise))
 
     def test_it_saves_the_server_on_main_before_the_tests_and_prunes_it(self):
         save = self.e2e.index("actions/cache/save@")

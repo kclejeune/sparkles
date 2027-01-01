@@ -60,6 +60,10 @@ pub(super) struct Probe {
     pub(super) uri: String,
     pub(super) content_type: &'static str,
     pub(super) body: String,
+    /// The status that each caller gets, where the class of the row does not say enough.
+    /// Those not in [`CALLERS`], such as the administrators, send the probe after them, in
+    /// this order.
+    pub(super) statuses: &'static [(&'static str, u16)],
 }
 
 impl Probe {
@@ -74,6 +78,7 @@ impl Probe {
             uri: uri.into(),
             content_type,
             body: body.into(),
+            statuses: &[],
         }
     }
 }
@@ -119,6 +124,12 @@ impl Row {
     ) -> Row {
         self.probes
             .push(Probe::new(method, uri, content_type, body));
+        self
+    }
+
+    /// States the status of the last probe for each caller.
+    fn answers(mut self, statuses: &'static [(&'static str, u16)]) -> Row {
+        self.probes.last_mut().unwrap().statuses = statuses;
         self
     }
 
@@ -325,24 +336,177 @@ pub(super) fn dashboard(id: &str, scope: &str, visibility: &str) -> J {
     board
 }
 
-/// The rows of the dashboards under `base`. Everyone who reads the list saves and deletes
-/// their own private dashboards, and a shared one needs `write`, so the probes try both.
-fn dashboards(routes: [&'static str; 3], base: &str, scope: &str) -> [Row; 4] {
+/// The statuses of a `PUT` and a `DELETE` of one dashboard for each caller. A dataset that a
+/// caller has no access to answers `404`, as one that does not exist does.
+type Changes = [&'static [(&'static str, u16)]; 2];
+
+/// `board1` has an alert route, which a shared write keeps and only the administrator of the
+/// server may remove. The administrator of the server sends no `PUT`, which would remove it.
+const SERVER_ALERT: Changes = [
+    &[
+        ("", 401),
+        ("cpublic", 403),
+        ("cgraph", 403),
+        ("ctriple", 403),
+        ("cwriter", 403),
+        ("cadmin", 403),
+        ("cboards", 200),
+    ],
+    &[
+        ("", 401),
+        ("cpublic", 403),
+        ("cgraph", 403),
+        ("ctriple", 403),
+        ("cwriter", 403),
+        ("cadmin", 403),
+        ("cboards", 403),
+        ("alice", 204),
+    ],
+];
+
+const DATASET_ALERT: Changes = [
+    &[
+        ("", 401),
+        ("cpublic", 404),
+        ("cgraph", 403),
+        ("ctriple", 403),
+        ("cwriter", 200),
+        ("cboards", 404),
+        ("cadmin", 200),
+    ],
+    &[
+        ("", 401),
+        ("cpublic", 404),
+        ("cgraph", 403),
+        ("ctriple", 403),
+        ("cwriter", 403),
+        ("cboards", 404),
+        ("cadmin", 403),
+        ("alice", 204),
+    ],
+];
+
+/// A shared dashboard without an alert needs `dashboard:write` on the server or `write` on
+/// the dataset. The first caller who may delete it does, and the next ones find none.
+const SERVER_SHARED: Changes = [
+    &[
+        ("", 401),
+        ("cpublic", 403),
+        ("cgraph", 403),
+        ("ctriple", 403),
+        ("cwriter", 403),
+        ("cadmin", 403),
+        ("cboards", 200),
+        ("alice", 200),
+    ],
+    &[
+        ("", 401),
+        ("cpublic", 403),
+        ("cgraph", 403),
+        ("ctriple", 403),
+        ("cwriter", 403),
+        ("cadmin", 403),
+        ("cboards", 204),
+        ("alice", 404),
+    ],
+];
+
+const DATASET_SHARED: Changes = [
+    &[
+        ("", 401),
+        ("cpublic", 404),
+        ("cgraph", 403),
+        ("ctriple", 403),
+        ("cwriter", 200),
+        ("cboards", 404),
+        ("cadmin", 200),
+        ("alice", 200),
+    ],
+    &[
+        ("", 401),
+        ("cpublic", 404),
+        ("cgraph", 403),
+        ("ctriple", 403),
+        ("cwriter", 204),
+        ("cboards", 404),
+        ("cadmin", 404),
+        ("alice", 404),
+    ],
+];
+
+/// Everyone who reads the list saves and deletes their own private dashboards.
+const SERVER_PRIVATE: Changes = [
+    &[
+        ("", 401),
+        ("cpublic", 200),
+        ("cgraph", 200),
+        ("ctriple", 200),
+        ("cwriter", 200),
+        ("cadmin", 200),
+        ("cboards", 200),
+        ("alice", 200),
+    ],
+    &[
+        ("", 401),
+        ("cpublic", 204),
+        ("cgraph", 204),
+        ("ctriple", 204),
+        ("cwriter", 204),
+        ("cadmin", 204),
+        ("cboards", 204),
+        ("alice", 204),
+    ],
+];
+
+const DATASET_PRIVATE: Changes = [
+    &[
+        ("", 401),
+        ("cpublic", 404),
+        ("cgraph", 200),
+        ("ctriple", 200),
+        ("cwriter", 200),
+        ("cboards", 404),
+        ("cadmin", 200),
+        ("alice", 200),
+    ],
+    &[
+        ("", 401),
+        ("cpublic", 404),
+        ("cgraph", 204),
+        ("ctriple", 204),
+        ("cwriter", 204),
+        ("cboards", 404),
+        ("cadmin", 204),
+        ("alice", 204),
+    ],
+];
+
+/// The rows of the dashboards under `base`, with the statuses of the changes to the one with
+/// an alert, to a shared one without and to a private one.
+fn dashboards(
+    routes: [&'static str; 3],
+    base: &str,
+    scope: &str,
+    [alert, shared, private]: [Changes; 3],
+) -> [Row; 4] {
     let [list, one, versions] = routes;
-    let change = |row: Row, id: &str, visibility: &str| {
+    let change = |row: Row, id: &str, visibility: &str, [put, delete]: Changes| {
         let body = dashboard(id, scope, visibility).to_string();
         let uri = format!("{base}/{id}");
         row.send("PUT", &uri, JSON, &body)
+            .answers(put)
             .send("DELETE", &uri, "", "")
+            .answers(delete)
     };
     let changes = on(one, "PUT DELETE", Acl::Plain);
-    let changes = change(changes, "board1", scope);
+    let changes = change(changes, "board1", scope, alert);
+    let changes = change(changes, "shared", scope, shared);
     [
         on(list, "GET", Acl::Plain).get([base]),
         // the administrator of the server sees where the alerts go
         on(one, "GET", Acl::View).get([format!("{base}/board1")]),
         on(versions, "GET", Acl::Plain).get([format!("{base}/board1/versions")]),
-        change(changes, "own", "private"),
+        change(changes, "own", "private", private),
     ]
 }
 
@@ -1585,6 +1749,7 @@ pub(super) fn matrix() -> Vec<Row> {
         ],
         "/api/v1/dashboards",
         "server",
+        [SERVER_ALERT, SERVER_SHARED, SERVER_PRIVATE],
     ));
     rows.extend(dashboards(
         [
@@ -1594,6 +1759,7 @@ pub(super) fn matrix() -> Vec<Row> {
         ],
         "/api/v1/datasets/canary/dashboards",
         "dataset",
+        [DATASET_ALERT, DATASET_SHARED, DATASET_PRIVATE],
     ));
     rows
 }
