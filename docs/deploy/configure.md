@@ -25,6 +25,41 @@ change. A shared settings file sets cross-dataset defaults and locks selected fi
 dataset administrators cannot override them at runtime. Per-dataset settings live inside
 the data directory and update live over HTTP or through the Web UI.
 
+### Composing configuration files
+
+Repeated `--config` flags and nested `include` files can each add names to
+`instances`, `settings.datasets`, `settings.defaults.prefixes`, `models.providers`,
+`sources.registries` and `connections.connections`. Each name belongs to one file.
+A second definition fails even when the two values match. The error identifies
+the key and both files. Include paths and embedded instance directories resolve
+relative to the file that declares them.
+
+For example, a root file can include a team's prefixes and declare its own.
+
+```yaml
+version: 1
+include: [team/common.yaml]
+settings:
+  defaults:
+    prefixes:
+      local: https://example.org/local/
+```
+
+The included file `team/common.yaml` adds a second prefix.
+
+```yaml
+version: 1
+settings:
+  defaults:
+    prefixes:
+      team: https://example.org/team/
+```
+
+The top-level `datasets` list declares stores and stays in one file. The
+`settings.datasets` map declares settings by dataset name. Lists such as
+`pinned` and `settings.server.locked` also stay in one file. A file reference
+and an inline object for the same section conflict.
+
 ### Published workbenches
 
 A deployment advertises only the remote [instances](../reference/configuration.md#named-instances)

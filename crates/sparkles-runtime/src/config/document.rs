@@ -68,49 +68,7 @@ impl Documents {
             .transpose()
             .with_context(|| format!("invalid include in {}", path.display()))?
             .unwrap_or_default();
-        for (name, value) in fields {
-            if name == "instances" {
-                let Value::Object(entries) = value else {
-                    bail!("expected instances object in {}", path.display())
-                };
-                let merged = self
-                    .fields
-                    .entry("instances")
-                    .or_insert_with(|| json!({}))
-                    .as_object_mut()
-                    .unwrap();
-                for (key, entry) in entries {
-                    ensure!(
-                        super::instances::valid_name(&key),
-                        "invalid or reserved instance name in {}",
-                        path.display()
-                    );
-                    if let Some(old) = self.origins.insert(format!("instances.{key}"), path.into())
-                    {
-                        bail!(
-                            "conflicting instance {key} in {} and {}",
-                            old.display(),
-                            path.display()
-                        );
-                    }
-                    merged.insert(key, entry);
-                }
-                continue;
-            }
-            ensure!(
-                name != "sessions" && !name.starts_with("instances."),
-                "unsupported configuration field {name} in {}",
-                path.display()
-            );
-            if let Some(old) = self.origins.insert(name.clone(), path.into()) {
-                bail!(
-                    "conflicting {name} in {} and {}",
-                    old.display(),
-                    path.display()
-                );
-            }
-            self.fields.insert(name, value);
-        }
+        merge_fields(&mut self.fields, &mut self.origins, "", fields, path)?;
         self.files.push(path.into());
         stack.push(path.into());
         for child in includes {
@@ -123,6 +81,84 @@ impl Documents {
         stack.pop();
         Ok(())
     }
+}
+
+// Only descend through the containers of these maps. Each named entry
+// belongs to one file, even when the entry is itself an object.
+const NAMED_MAPS: &[&str] = &[
+    "instances",
+    "models.providers",
+    "sources.registries",
+    "connections.connections",
+    "settings.datasets",
+    "settings.defaults.prefixes",
+];
+
+fn merge_fields(
+    target: &mut Map<String, Value>,
+    origins: &mut BTreeMap<String, PathBuf>,
+    parent: &str,
+    fields: Map<String, Value>,
+    path: &Path,
+) -> Result<()> {
+    let named = NAMED_MAPS.contains(&parent);
+    for (key, value) in fields {
+        // Dots in entry names are literal. A dotted schema field could otherwise
+        // impersonate a nested origin, such as instances.desk.
+        ensure!(
+            named || !(key.contains('.') || parent.is_empty() && key == "sessions"),
+            "unsupported configuration field {key} in {}",
+            path.display()
+        );
+        if parent == "instances" {
+            ensure!(
+                super::instances::valid_name(&key),
+                "invalid or reserved instance name in {}",
+                path.display()
+            );
+        }
+        let field = if parent.is_empty() {
+            key.clone()
+        } else {
+            format!("{parent}.{key}")
+        };
+        let map = NAMED_MAPS.contains(&field.as_str());
+        let container = matches!(
+            field.as_str(),
+            "models" | "sources" | "connections" | "settings" | "settings.defaults"
+        );
+        if let Some(old) = target.get(&key) {
+            ensure!(
+                map || (container
+                    && old.as_object().is_some_and(|m| !m.is_empty())
+                    && value.as_object().is_some_and(|m| !m.is_empty())),
+                "conflicting {field} in {} and {}",
+                origins[&field].display(),
+                path.display()
+            );
+        }
+        if map {
+            ensure!(
+                value.is_object(),
+                "expected {field} object in {}",
+                path.display()
+            );
+        }
+        origins.entry(field.clone()).or_insert_with(|| path.into());
+        if (map || container)
+            && let Value::Object(entries) = value
+        {
+            let merged = target
+                .entry(key)
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .unwrap();
+            merge_fields(merged, origins, &field, entries, path)?;
+        } else {
+            target.insert(key, value);
+        }
+    }
+    Ok(())
 }
 
 pub fn read_value(path: &Path) -> Result<Value> {
@@ -215,7 +251,7 @@ impl<'de> Visitor<'de> for Json {
         let mut out = Map::new();
         while let Some(k) = m.next_key::<String>()? {
             if out.contains_key(&k) {
-                return Err(de::Error::custom("duplicate key"));
+                return Err(de::Error::custom(format_args!("duplicate key {k:?}")));
             }
             out.insert(k, m.next_value::<Unique>()?.0);
         }
@@ -271,7 +307,7 @@ fn node(p: &mut Parser<std::str::Chars<'_>>, depth: usize) -> Result<Value> {
                 let Value::String(key) = node(p, depth + 1)? else {
                     bail!("expected string key")
                 };
-                ensure!(!out.contains_key(&key), "duplicate key");
+                ensure!(!out.contains_key(&key), "duplicate key {key:?}");
                 out.insert(key, node(p, depth + 1)?);
             }
             p.next_token()?;
@@ -367,6 +403,23 @@ mod tests {
             "a: .NaN",
         ] {
             assert!(yaml(bad).is_err(), "{bad}");
+        }
+    }
+    #[test]
+    fn duplicate_names_in_one_file_identify_the_file_and_decoded_key() {
+        for (file, input) in [
+            ("a.yaml", "models: {providers: {same: {}, same: {}}}"),
+            (
+                "b.jsonc",
+                r#"{"models":{"providers":{"same":{},"sa\u006de":{}}}}"#,
+            ),
+        ] {
+            let error = parse(Path::new(file), input).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(file) && message.contains("same"),
+                "{message}"
+            );
         }
     }
     #[test]
