@@ -571,11 +571,13 @@ jobs:
           run = json.loads(subprocess.check_output(["gh", "api", endpoint]))
           tag, sha = run["head_branch"], run["head_sha"]
           # release.yml dispatches this job while its own run is still in progress.
-          # Older releases built their candidates in a tag run of this workflow.
-          prefix, statuses = {
-              ".github/workflows/release.yml": ("node-packages / ", ("in_progress", "completed")),
-              ".github/workflows/node-packages.yml": ("", ("completed",)),
-          }.get(run["path"], ("", ()))
+          # Its release-ready job covers the server candidates and the chart check.
+          # Older releases built their candidates in a tag run of this workflow, without that job.
+          required, statuses = {
+              ".github/workflows/release.yml": (
+                  {"node-packages / collect", "release-ready"}, ("in_progress", "completed")),
+              ".github/workflows/node-packages.yml": ({"collect"}, ("completed",)),
+          }.get(run["path"], (set(), ()))
           if (run["event"] != "push" or run["status"] not in statuses
                   or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?", tag)):
               raise SystemExit("Expected a Node release tag push")
@@ -590,8 +592,8 @@ jobs:
           pages = json.loads(subprocess.check_output(
               ["gh", "api", "--paginate", "--slurp", endpoint + "/jobs?per_page=100"]))
           passed = {job["name"] for page in pages for job in page["jobs"] if job["conclusion"] == "success"}
-          if not {prefix + "collect", "advisories / Scan shipped dependencies"} <= passed:
-              raise SystemExit("Release collection and dependency scan must have passed")
+          if pending := (required | {"advisories / Scan shipped dependencies"}) - passed:
+              raise SystemExit(f"Release jobs that have not passed: {', '.join(sorted(pending))}")
           with open(os.environ["GITHUB_ENV"], "a") as env:
               print(f"RELEASE_TAG={tag}", file=env)
               print(f"SOURCE_SHA={sha}", file=env)

@@ -298,7 +298,7 @@ web UI pages that do not use Read Receipt v1.
 
 | # | Item | Workflows | Version checks |
 |---|---|---|---|
-| 1832 | **Reusable release workflows** | Move the server, Desktop and binding jobs to `workflow_call` while preserving trusted publisher identities, retry tags and local SSH signing. | The [release workflow](DEVELOPMENT.md#releases) checks the four tag runs before drafting. The version tool and pull request guard check release metadata. |
+| 1832 | **Reusable release workflows** | One [release run](DEVELOPMENT.md#releases) builds every candidate through `workflow_call` and dispatches the trusted PyPI and npm publishers. A live release candidate tag must still confirm the dispatch, publisher identities and draft. | Uploads require the server candidates and chart check, and the draft requires both publishers to succeed. The version tool and release guard check release metadata. |
 
 ### Release 0.2.0
 

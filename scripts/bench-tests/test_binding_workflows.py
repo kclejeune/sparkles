@@ -170,7 +170,7 @@ class NpmPublishFromRun(unittest.TestCase):
         jobs = [{"name": name, "conclusion": "success"}
                 for name in ("collect", "advisories / Scan shipped dependencies")]
         unified = dict(path=".github/workflows/release.yml", status="in_progress", conclusion=None)
-        unified_jobs = [dict(jobs[0], name="node-packages / collect"), jobs[1]]
+        unified_jobs = [dict(jobs[0], name="node-packages / collect"), jobs[1], dict(jobs[0], name="release-ready")]
         endpoint = "repos/owner/repo/actions/runs/53035661987"
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory, "source.py")
@@ -206,9 +206,19 @@ class NpmPublishFromRun(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "different tag"):
                 validate(source_jobs=unified_jobs, ref=("tag", "v0.1.1"), **unified)
             # The job of another called workflow does not stand in for Node's own.
-            for source_jobs in (jobs, [dict(jobs[0], name="python-wheels / collect"), jobs[1]], unified_jobs[:1]):
-                with self.assertRaisesRegex(SystemExit, "collection and dependency scan"):
+            for source_jobs in (jobs, [dict(jobs[0], name="python-wheels / collect"), *unified_jobs[1:]]):
+                with self.assertRaisesRegex(SystemExit, "not passed: .*node-packages / collect"):
                     validate(source_jobs=source_jobs, **unified)
+            # A failed chart or server candidate skips release-ready, and a manual dispatch can precede it.
+            for job in unified_jobs:
+                for conclusion in ("missing", "failure", "cancelled", "skipped", None):
+                    with self.subTest(unified=job["name"], conclusion=conclusion):
+                        source_jobs = [other for other in unified_jobs if other != job]
+                        if conclusion != "missing":
+                            source_jobs.append(dict(job, conclusion=conclusion))
+                        with self.assertRaisesRegex(SystemExit, f"not passed: {job['name']}$"):
+                            validate(source_jobs=source_jobs, **unified)
+                        self.assertFalse(env.exists())
             with self.assertRaises(SystemExit):
                 validate(source_jobs=unified_jobs, **dict(unified, status="queued"))
             for run_id in ("", "42/jobs", "-1", "123\n", "１２"):
@@ -225,7 +235,7 @@ class NpmPublishFromRun(unittest.TestCase):
                         source_jobs = [other for other in jobs if other != job]
                         if conclusion != "missing":
                             source_jobs.append(dict(job, conclusion=conclusion))
-                        with self.assertRaisesRegex(SystemExit, "collection and dependency scan"):
+                        with self.assertRaisesRegex(SystemExit, f"not passed: {job['name']}$"):
                             validate(source_jobs=source_jobs)
                         self.assertFalse(env.exists())
             with self.assertRaises(subprocess.CalledProcessError):
@@ -321,7 +331,7 @@ class PypiPublishFromRun(unittest.TestCase):
         step, = [step for step in self.release.split("\n      - ") if "Validate the release run" in step]
         script = textwrap.dedent(step.split("run: |\n")[1])
         run = dict(path=".github/workflows/release.yml", event="push", head_branch="v0.1.0", head_sha="a" * 40)
-        names = ["python-wheels / collect", "advisories / Scan shipped dependencies"]
+        names = ["python-wheels / collect", "advisories / Scan shipped dependencies", "release-ready"]
         # Apply the workflow's own --jq filter to one job list per page.
         stub = """gh() {
           if [[ $2 != --paginate ]]; then cat api.json; return; fi
@@ -331,10 +341,11 @@ class PypiPublishFromRun(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
 
-            def status(run_id="42", passed=names, conclusion="success", **overrides):
+            def status(run_id="42", passed=names, conclusions={}, **overrides):
                 (root / "api.json").write_text(json.dumps(dict(run, **overrides)))
                 (root / "pages.json").write_text("\n".join(
-                    json.dumps({"jobs": [{"name": name, "conclusion": conclusion}]}) for name in passed))
+                    json.dumps({"jobs": [{"name": name, "conclusion": conclusions.get(name, "success")}]})
+                    for name in passed))
                 env = dict(os.environ, GITHUB_REPOSITORY="owner/repo", GITHUB_REF_NAME="v0.1.0",
                            GITHUB_SHA="a" * 40, RUN_ID=run_id)
                 return subprocess.run(["bash", "-e", "-c", textwrap.dedent(stub) + script], cwd=root, env=env,
@@ -346,9 +357,14 @@ class PypiPublishFromRun(unittest.TestCase):
             for override in (dict(path=".github/workflows/python-wheels.yml"), dict(event="workflow_dispatch"),
                              dict(head_branch="v0.1.1"), dict(head_sha="b" * 40)):
                 self.assertNotEqual(status(**override), 0, override)
-            for passed in ([], names[:1], names[1:], ["node-packages / collect", names[1]]):
+            for passed in ([], *([other for other in names if other != name] for name in names),
+                           ["node-packages / collect", *names[1:]]):
                 self.assertNotEqual(status(passed=passed), 0, passed)
-            self.assertNotEqual(status(conclusion="failure"), 0)
+            # A failed chart or server candidate skips release-ready, and a manual dispatch can precede it.
+            for name in names:
+                for conclusion in ("failure", "cancelled", "skipped", None):
+                    with self.subTest(name=name, conclusion=conclusion):
+                        self.assertNotEqual(status(conclusions={name: conclusion}), 0)
 
 
 class BindingWorkflows(unittest.TestCase):

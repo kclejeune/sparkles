@@ -235,6 +235,8 @@ WORKFLOW_UNMAPPED = {
     "ci.yml",
     "server-artifacts.yml",
     "release.yml",
+    # Checks release metadata on pull requests, pushes and tags. No binding group covers it.
+    "release-guard.yml",
     "release-smoke.yml",
     "release-tag.yml",
     "package-smoke.yml",

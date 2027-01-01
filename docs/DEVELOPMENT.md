@@ -1515,19 +1515,24 @@ packages keep their `main` runs and retry tags.
 | Check the tag and its commit | `preflight` |
 | Build and test the candidates | `advisories`, `candidates`, `desktop`, `python-wheels`, `node-packages`, `jvm-bindings` |
 | Publish the images and test the chart with them in kind | `images`, `chart` |
+| Confirm every candidate and the chart check | `release-ready` |
 | Upload to PyPI and npm | `packages` |
 | Create the draft | `draft` |
 
 The `jvm-bindings` job waits for the advisory scan, because it also stages the Maven
 deployments. PyPI and npm accept a trusted publisher only from the workflow file that
 started the run. The `packages` job therefore dispatches Python wheels and Node packages
-at the tag after every build has succeeded. Each dispatched run verifies the
-attestations of this run's candidates and uploads them without rebuilding. The job
-summary links both runs, and the draft waits for them.
+at the tag after `release-ready` has succeeded. That job requires every build and the
+chart check, which is skipped only when `SERVER_PUBLISH` is off. Each dispatched run
+checks that `release-ready` passed, verifies the attestations of this run's candidates
+and uploads them without rebuilding. The job summary links both runs. The draft waits
+until the `publish-from-run` job of each has succeeded.
 
 If a build fails, rerun the failed jobs in Server release. If a dispatched upload fails,
 rerun its failed jobs first, then rerun the failed jobs in Server release, which joins
-the dispatched runs instead of starting new ones. A maintainer still publishes the draft.
+the dispatched runs instead of starting new ones. If the summary says that a run did not
+publish, its upload job was skipped. Check the repository variable and rerun all jobs of
+that run first. A maintainer still publishes the draft.
 Publication starts the Desktop workflow again to attach the installers and the signed
 update manifest.
 
@@ -1548,8 +1553,10 @@ sections. The `py-vX.Y.Z`, `jvm-vX.Y.Z` and `node-vX.Y.Z` tags can retry one
 registry at the same commit as the canonical tag. Prefer rerunning failed jobs
 so the original tested archives remain available. The `publish_from_run_id` input of
 `python-wheels.yml` and `node-packages.yml` publishes the candidates of a Server release
-run. Select the release tag as the ref of that dispatch. The Node.js workflow also
-accepts `main`, which publishes with the current publisher scripts.
+run whose `release-ready` job has passed. Select the release tag as the ref of that
+dispatch. The Node.js workflow also accepts `main`, which publishes with the current
+publisher scripts, and tag runs of `node-packages.yml` from releases that predate the
+single release run.
 
 Each registry has a separate GitHub environment and publication queue.
 One publication runs at a time per registry and up to 100 can wait in its queue.

@@ -8,6 +8,7 @@ from http.client import IncompleteRead, RemoteDisconnected
 import io
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 import sys
@@ -951,16 +952,31 @@ class Packages(unittest.TestCase):
 
     def test_workflow_publication_guards_and_smoke(self):
         workflows = ROOT / ".github/workflows"
-        for registry, workflow in (
-            ("npm", "node-packages"),
-            ("pypi", "python-wheels"),
-            ("maven", "jvm-bindings"),
+
+        def sections(name):
+            # Comments mention tags too, so drop them before reading the triggers.
+            text = re.sub(r"(?m)^\s*#.*\n", "", (workflows / f"{name}.yml").read_text())
+            return text.split("\non:\n", 1)[1].split("\njobs:\n", 1)
+
+        def tags(triggers):
+            return re.findall(r"(?m)^    tags: \[['\"](.*)['\"]\]$", triggers)
+
+        release_triggers, release_jobs = sections("release")
+        self.assertEqual(tags(release_triggers), ["v*"])
+        for registry, workflow, retry in (
+            ("npm", "node-packages", "node-v*"),
+            ("pypi", "python-wheels", "py-v*"),
+            ("maven", "jvm-bindings", "jvm-v*"),
         ):
             text = (workflows / f"{workflow}.yml").read_text()
             self.assertNotIn("macos-15-intel", text)
+            # A version tag reaches the workflow only through release.yml.
+            triggers, _ = sections(workflow)
+            self.assertRegex(triggers, r"(?m)^  workflow_call:$")
+            self.assertEqual(tags(triggers), [retry])
+            self.assertRegex(release_jobs, rf"(?m)^    uses: \./\.github/workflows/{workflow}\.yml$")
             publish = text.split("\n  publish:\n")[1]
             for required in (
-                "'v*'",
                 "windows-11-arm",
                 "macos-15",
                 "windows-2025",

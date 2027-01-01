@@ -211,16 +211,28 @@ jobs:
           docker pull "ghcr.io/$GITHUB_REPOSITORY:$VERSION"
           SKIP_BUILD=1 SPARKLES_CHART="$PWD/dist/sparkles-$VERSION.tgz" scripts/helm-smoke.sh "ghcr.io/$GITHUB_REPOSITORY:$VERSION"
 
-  # PyPI and npm match a trusted publisher against the top-level workflow file, so the
-  # uploads run in python-wheels.yml and node-packages.yml with this run's candidates.
-  # Every build must succeed first. Only the chart may be skipped, when SERVER_PUBLISH is off.
-  packages:
-    needs: [preflight, chart, desktop, python-wheels, node-packages, jvm-bindings]
+  # Every build must succeed before a registry upload. Only the chart may be skipped, when
+  # SERVER_PUBLISH is off. python-wheels.yml and node-packages.yml look this job up by name
+  # before they publish from this run, so a manual dispatch cannot pass a failed check.
+  release-ready:
+    needs: [preflight, candidates, chart, desktop, python-wheels, node-packages, jvm-bindings]
     if: >-
-      !cancelled() && github.event_name == 'push' &&
+      !cancelled() && github.event_name == 'push' && needs.candidates.result == 'success' &&
       (needs.chart.result == 'success' || needs.preflight.outputs.publish != 'true') &&
       needs.desktop.result == 'success' && needs.python-wheels.result == 'success' &&
       needs.node-packages.result == 'success' && needs.jvm-bindings.result == 'success'
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: echo "Every candidate and required check of this release passed."
+
+  # PyPI and npm match a trusted publisher against the top-level workflow file, so the
+  # uploads run in python-wheels.yml and node-packages.yml with this run's candidates.
+  # The status function keeps a skipped chart from skipping this job as well.
+  packages:
+    needs: release-ready
+    if: ${{ !cancelled() && needs.release-ready.result == 'success' }}
     permissions:
       actions: write
     runs-on: ubuntu-24.04
@@ -246,22 +258,27 @@ jobs:
           enabled = {"python-wheels": os.environ["PYPI"], "node-packages": os.environ["NPM"]}
           workflows = [name for name, value in enabled.items() if value == "true"]
 
-          def find(name):
-              endpoint = (f"repos/{repo}/actions/workflows/{name}.yml/runs"
-                          f"?event=workflow_dispatch&head_sha={sha}&per_page=100")
+          def api(endpoint):
               for attempt in range(3):
                   try:
-                      data = subprocess.check_output(["gh", "api", endpoint], timeout=30)
-                      runs = json.loads(data)["workflow_runs"]
-                      break
+                      return json.loads(subprocess.check_output(["gh", "api", endpoint], timeout=30))
                   except (subprocess.SubprocessError, ValueError):
                       if attempt == 2:
                           raise
                       time.sleep(10)
+
+          def find(name):
+              runs = api(f"repos/{repo}/actions/workflows/{name}.yml/runs"
+                         f"?event=workflow_dispatch&head_sha={sha}&per_page=100")["workflow_runs"]
               return max((run for run in runs
                           if run["event"] == "workflow_dispatch" and run["head_sha"] == sha
                           and run["head_branch"] == tag and run["display_title"] == title),
                          key=lambda run: run["id"], default=None)
+
+          def published(run):
+              # A run whose publisher was skipped still concludes with success.
+              jobs = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
+              return any(job["name"] == "publish-from-run" and job["conclusion"] == "success" for job in jobs)
 
           # A rerun of this job joins the runs that an earlier attempt dispatched.
           for name in workflows:
@@ -281,15 +298,18 @@ jobs:
               if not missing and all(run["status"] == "completed" for run in runs.values()):
                   break
               time.sleep(60)
+          unpublished = [name for name, run in runs.items()
+                         if run["status"] == "completed" and run["conclusion"] == "success" and not published(run)]
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
               for name, value in enabled.items():
                   run = runs.get(name)
                   if run:
-                      print(f"- [{name}]({run['html_url']}) {run['conclusion'] or run['status']}", file=summary)
+                      result = "did not publish" if name in unpublished else run["conclusion"] or run["status"]
+                      print(f"- [{name}]({run['html_url']}) {result}", file=summary)
                   else:
                       print(f"- {name} {'missing' if value == 'true' else 'publication is off'}", file=summary)
-          if missing or failed or any(run["status"] != "completed" for run in runs.values()):
+          if missing or failed or unpublished or any(run["status"] != "completed" for run in runs.values()):
               raise SystemExit(f"Package publication incomplete or unsuccessful for {tag} at {sha}")
 
   draft:

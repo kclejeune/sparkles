@@ -137,12 +137,8 @@ class ReleaseWorkflows(unittest.TestCase):
 
     def test_draft_waits_for_packages_and_publication_stays_separate(self):
         packages = job(RELEASE, "packages")
-        condition = packages.split("    if: >-\n")[1].split("    permissions:")[0]
-        self.assertIn("github.event_name == 'push'", condition)
-        self.assertIn("(needs.chart.result == 'success' || needs.preflight.outputs.publish != 'true')", condition)
-        for name in NAMES:
-            self.assertRegex(packages, rf"needs: \[.*\b{name}\b.*\]\n")
-            self.assertIn(f"needs.{name}.result == 'success'", condition)
+        self.assertIn("    needs: release-ready\n"
+                      "    if: ${{ !cancelled() && needs.release-ready.result == 'success' }}\n", packages)
         self.assertEqual(re.findall(r"[\w-]+: write", packages), ["actions: write"])
         chart = job(RELEASE, "chart")
         self.assertIn("scripts/helm-smoke.sh", chart)
@@ -150,6 +146,34 @@ class ReleaseWorkflows(unittest.TestCase):
         self.assertIn("needs: [preflight, images, chart, packages]", job(RELEASE, "draft"))
         self.assertIn("github.event_name == 'release'", job(RELEASE, "installed"))
         self.assertIn("!github.event.release.prerelease", job(RELEASE, "promote"))
+
+    def test_packages_need_every_candidate_and_the_chart_check(self):
+        ready = job(RELEASE, "release-ready")
+        # The publishers look the job up by its ID, which a display name would replace.
+        self.assertNotRegex(ready, r"(?m)^    name:")
+        self.assertIn("    permissions: {}\n", ready)
+        needs = re.search(r"(?m)^    needs: \[(.*)\]$", ready)[1].split(", ")
+        self.assertEqual(set(needs), {"preflight", "candidates", "chart", *NAMES})
+        condition = " ".join(ready.split("    if: >-\n")[1].split("    permissions:")[0].split())
+
+        def runs(publish="true", event="push", cancelled=False, **results):
+            values = {f"needs.{name}.result": results.get(name.replace("-", "_"), "success") for name in needs}
+            values |= {"needs.preflight.outputs.publish": publish, "github.event_name": event}
+            expression = re.sub(r"(?:needs|github)\.[\w.-]+", lambda name: repr(values[name[0]]), condition)
+            expression = expression.replace("!cancelled()", str(not cancelled))
+            return eval(expression.replace("&&", "and").replace("||", "or"), {"__builtins__": {}})
+
+        self.assertTrue(runs())
+        # With SERVER_PUBLISH off, the chart is skipped but the server candidates still count.
+        self.assertTrue(runs(publish="", chart="skipped"))
+        self.assertFalse(runs(cancelled=True))
+        self.assertFalse(runs(event="workflow_dispatch"))
+        for result in ("failure", "cancelled", "skipped"):
+            self.assertFalse(runs(chart=result), result)
+            for name in ("candidates", *NAMES):
+                for off in ({}, dict(publish="", chart="skipped")):
+                    with self.subTest(name=name, result=result, **off):
+                        self.assertFalse(runs(**off, **{name.replace("-", "_"): result}))
 
     def test_two_macos_jobs_only(self):
         native = job((WORKFLOWS / "server-artifacts.yml").read_text(), "desktop")
@@ -169,12 +193,22 @@ class PackageRuns(unittest.TestCase):
             for i, name in enumerate(PUBLISHERS)
         }
 
-    def coordinate(self, *polls, pypi="true", npm="true"):
-        """Run the step. Each poll maps a workflow to its run list, and the last one repeats."""
+    def coordinate(self, *polls, pypi="true", npm="true", jobs=None):
+        """Run the step. Each poll maps a workflow to its run list, and the last one repeats.
+
+        JOBS maps a workflow to the responses for its job list, where the last one repeats.
+        """
+        lists = {name: list((jobs or {}).get(name, [[("publish-from-run", "success")]])) for name in PUBLISHERS}
         enabled = [name for name, value in zip(PUBLISHERS, (pypi, npm)) if value == "true"]
         dispatched, seen = [], dict.fromkeys(PUBLISHERS, 0)
 
         def request(args, **kwargs):
+            if listing := re.fullmatch(r"repos/a/b/actions/runs/(\d+)/jobs\?per_page=100", args[2]):
+                responses = lists[PUBLISHERS[int(listing[1])]]
+                response = responses.pop(0) if len(responses) > 1 else responses[0]
+                if isinstance(response, Exception):
+                    raise response
+                return json.dumps({"jobs": [dict(name=name, conclusion=conclusion) for name, conclusion in response]})
             name = re.fullmatch(r"repos/a/b/actions/workflows/([\w-]+)\.yml/runs"
                                 r"\?event=workflow_dispatch&head_sha=abc&per_page=100", args[2])[1]
             poll = polls[min(seen[name], len(polls) - 1)]
@@ -195,6 +229,7 @@ class PackageRuns(unittest.TestCase):
                         patch("subprocess.run", side_effect=lambda args, **kw: dispatched.append(args)):
                     exec(self.script, {})
             finally:
+                self.summary = summary.read_text() if summary.exists() else ""
                 self.dispatched = [args[3].removesuffix(".yml") for args in dispatched]
                 for args in dispatched:
                     self.assertEqual(args[:3] + args[4:], [
@@ -239,6 +274,25 @@ class PackageRuns(unittest.TestCase):
             latest = {name: [dict(run, id=100, conclusion=conclusion), run] for name, run in self.runs.items()}
             with self.subTest(conclusion=conclusion), self.assertRaises(SystemExit):
                 self.coordinate(latest)
+
+    def test_a_successful_run_without_its_publisher_blocks_the_draft(self):
+        # A run concludes with success when its publisher is skipped, as after a variable is cleared.
+        others = [("advisories", "skipped"), ("installed / select", "success")]
+        for name in PUBLISHERS:
+            for publisher in ([("publish-from-run", "skipped")], [("publish-from-run", "failure")],
+                              [("publish-from-run", None)], [("publish", "success")], []):
+                with self.subTest(name=name, publisher=publisher):
+                    with self.assertRaisesRegex(SystemExit, "incomplete or unsuccessful"):
+                        self.coordinate(self.listed(), jobs={name: [[*others, *publisher]]})
+                    self.assertIn(f"[{name}](https://example.org/{name}) did not publish", self.summary)
+                    self.assertEqual(self.summary.count("did not publish"), 1)
+                    self.assertEqual(self.dispatched, [])
+
+    def test_transient_job_list_error_is_retried(self):
+        self.coordinate(self.listed(), jobs={"python-wheels": [
+            subprocess.TimeoutExpired("gh", 30), [("publish-from-run", "success")]]})
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.coordinate(self.listed(), jobs={"node-packages": [subprocess.CalledProcessError(1, "gh")]})
 
     def test_a_run_that_never_finishes_blocks_the_draft(self):
         with self.assertRaises(SystemExit):

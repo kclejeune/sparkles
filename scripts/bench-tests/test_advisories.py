@@ -69,7 +69,7 @@ def debian(state="fixed", package="libssl3", kind="deb", distro="debian"):
 
 
 # The workflows that publish a package, an image or a release, and those they call.
-PUBLISHING = ["python-wheels", "jvm-bindings", "node-packages", "release", "server-artifacts",
+PUBLISHING = ["desktop", "python-wheels", "jvm-bindings", "node-packages", "release", "server-artifacts",
               "package-smoke", "release-smoke", "advisories", "release-tag"]
 
 
