@@ -107,6 +107,7 @@
   import ValidTime from '$components/ValidTime.svelte';
   import { clearTemporalInputs, temporalInputs } from '$lib/temporal';
   import TimeSlider, { type TimeChange } from '$components/TimeSlider.svelte';
+  import Promote from '$components/dashboards/Promote.svelte';
   import SparqlEditor from '$components/SparqlEditor.svelte';
   import PatternPane, { type CountAnswer } from '$components/PatternPane.svelte';
   import { SchemaSource, type SchemaApi } from '$lib/pattern-schema';
@@ -4080,6 +4081,17 @@
                   >A named query with typed parameters, for HTTP, MCP and the CLI</span
                 >
               </button>
+              {#if ds && active.query.trim() && queryKind(active.query) !== 'UPDATE'}
+                <Promote
+                  {ds}
+                  branch={branch || 'main'}
+                  target={{
+                    kind: 'sparql',
+                    query: addMissingPrefixes(active.query, app.prefixes(ds)),
+                    refId: 'A',
+                  }}
+                />
+              {/if}
               <div class="menu-head faint small" role="presentation">Examples</div>
               {#each EXAMPLES as ex, i (ex.title)}
                 <button role="menuitem" class="dropdown-item" onclick={() => openExample(i)}>

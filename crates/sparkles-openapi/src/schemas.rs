@@ -963,7 +963,7 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
     put_obj! { put, "TokenRequest" => {
         "name": string(),
         "datasets": map_of(sref("Level")),
-        "server": array(string_enum(&["metrics", "federate", "server-admin"])),
+        "server": array(string_enum(&["metrics", "federate", "dashboard:write", "server-admin"])),
         "expiresIn": string().examples(json!(["30d"])),
     }};
     put_open! { put, "TokenInfo" => {

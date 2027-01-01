@@ -93,6 +93,25 @@ impl Runtime {
         def: ViewDef,
         authorize: impl Fn(&ViewDef) -> Result<()>,
     ) -> Result<(ViewInfo, ViewBuild)> {
+        self.put_build_conditional(store, name, def, authorize, false)
+    }
+
+    /// A create-only request must still find an empty slot at publication.
+    #[doc(hidden)]
+    pub fn put_build_conditional(
+        &self,
+        store: &Store,
+        name: &str,
+        def: ViewDef,
+        authorize: impl Fn(&ViewDef) -> Result<()>,
+        create_only: bool,
+    ) -> Result<(ViewInfo, ViewBuild)> {
+        let replace = |existing: &ViewDef| {
+            if create_only {
+                return Err(crate::error("view-exists", "view already exists"));
+            }
+            authorize(existing)
+        };
         // Cleanup that is queued under `publish` runs after it is released.
         let _operation = Operation::enter();
         // Only a change of a graph view waits for the store's writer, so the others keep
@@ -103,7 +122,13 @@ impl Runtime {
             let done = QueryPool::with_deferred_release_wakes(|| {
                 let serial =
                     (def.is_graph() || self.is_graph_view(name)).then(|| self.publish.lock());
-                self.put_serialized(store, name, def.clone(), &authorize, serial.is_some())
+                self.put_serialized(
+                    store,
+                    name,
+                    def.clone(),
+                    (&authorize, &replace),
+                    serial.is_some(),
+                )
             })?;
             if let Some(done) = done {
                 return Ok(done);
@@ -118,7 +143,10 @@ impl Runtime {
         store: &Store,
         name: &str,
         def: ViewDef,
-        authorize: &impl Fn(&ViewDef) -> Result<()>,
+        (authorize, replace): (
+            &impl Fn(&ViewDef) -> Result<()>,
+            &impl Fn(&ViewDef) -> Result<()>,
+        ),
         serial: bool,
     ) -> Result<Option<(ViewInfo, ViewBuild)>> {
         self.main_only()?;
@@ -165,7 +193,7 @@ impl Runtime {
             return Err(graphs::declassify_error());
         }
         if let Some(old) = self.reg.lock().views.get(name) {
-            authorize(&old.def)?;
+            replace(&old.def)?;
         }
         let reserved = match &output {
             Some(graph) => Some(self.reserve_output(store, name, &def, graph)?),
@@ -180,7 +208,7 @@ impl Runtime {
             let checked = reg.writable().and_then(|()| match reg.views.get(name) {
                 Some(old) => {
                     old_output = old.def.output_graph(name);
-                    authorize(&old.def)
+                    replace(&old.def)
                 }
                 None => Ok(()),
             });

@@ -1046,7 +1046,7 @@ The HTTP API of Sparkles, a SPARQL server compatible with Apache Jena Fuseki. \
 credentials, and every caller may do everything. With it, each operation lists the \
 schemes it accepts, and `x-sparkles-permission` names the permission it needs: `public`, \
 `any caller`, `signed in`, `web session`, a dataset level (`read`, `write`, `admin`) or a \
-server permission (`metrics`, `federate`, `server-admin`). A caller without a level on a \
+server permission (`metrics`, `federate`, `dashboard:write`, `server-admin`). A caller without a level on a \
 dataset gets `404`, as for a missing dataset. Session, proxy and certificate principals send \
 `X-Sparkles-CSRF` on unsafe requests. Trusted proxy headers are honored only from \
 configured proxies and are not listed as schemes.
@@ -1109,6 +1109,11 @@ fn tags() -> J {
             "Stored mappings",
             "R2RML, RML, YARRRML, CSVW and template mappings kept with a dataset, and their runs.",
             "stored-mappings",
+        ),
+        (
+            "Dashboards",
+            "Saved and provisioned dashboards with viewer-authorized panel queries.",
+            "incremental-views",
         ),
         (
             "Views",

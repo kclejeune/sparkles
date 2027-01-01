@@ -753,6 +753,7 @@ impl Store {
             SettingsScope::Directory | SettingsScope::Memory => crate::guard::config::FILES
                 .into_iter()
                 .chain([crate::stored::FILE])
+                .chain(matches!(scope, SettingsScope::Directory).then_some("dashboards.json"))
                 .collect(),
         };
         let mut files = Vec::new();

@@ -912,6 +912,22 @@ fn entries() -> Vec<(&'static str, Entry)> {
             ds.mappings()
                 .run("m", None, &any(), &any(), false, &Default::default());
         }),
+        // Dashboard definitions and viewer-scoped execution belong to the server.
+        server_only!("listServerDashboards", Process),
+        server_only!("getServerDashboard", Process),
+        server_only!("putServerDashboard", Process),
+        server_only!("deleteServerDashboard", Process),
+        server_only!("listServerDashboardVersions", Process),
+        server_only!("listDatasetDashboards", Process),
+        server_only!("getDatasetDashboard", Process),
+        server_only!("putDatasetDashboard", Process),
+        server_only!("deleteDatasetDashboard", Process),
+        server_only!("listDatasetDashboardVersions", Process),
+        server_only!("validateDashboard", Process),
+        server_only!("runDashboardTarget", Process),
+        op!("explainView", "views.explain", |ds| {
+            ds.views().explain("SELECT * WHERE { ?s ?p ?o }");
+        }),
         // ------------------------------------------------ incremental views (F13)
         op!("listViews", "views.list", |ds| {
             ds.views().list();

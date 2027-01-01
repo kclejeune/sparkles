@@ -607,6 +607,56 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/dashboards": {
+        parameters: EmptyParameters;
+        /** List server dashboards */
+        get: operations["listServerDashboards"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dashboards/validate": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /** Validate a dashboard */
+        post: operations["validateDashboard"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dashboards/{id}": {
+        parameters: EmptyParameters;
+        /** Get server dashboard */
+        get: operations["getServerDashboard"];
+        /** Put server dashboard */
+        put: operations["putServerDashboard"];
+        post?: never;
+        /** Delete server dashboard */
+        delete: operations["deleteServerDashboard"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dashboards/{id}/versions": {
+        parameters: EmptyParameters;
+        /** List server dashboard versions */
+        get: operations["listServerDashboardVersions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/datasets": {
         parameters: EmptyParameters;
         /**
@@ -1585,6 +1635,56 @@ export interface paths {
          * @description Runs one read-only openCypher query. `GET` and a form body take `query` and `parameters` (JSON) as parameters. A JSON body has `query` (or `statement`) and `parameters`, and may hold any other parameter of the operation. The parameters and budgets of `/api/v1/datasets/{ds}/sparql` apply, with the same access control. `Accept` or `format` chooses Cypher JSON, a SPARQL results format or `application/x-sparkles+json`. A query that starts with `EXPLAIN` is planned and not run, and `PROFILE` adds the plan with its counts.
          */
         post: operations["cypherPost"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/datasets/{ds}/dashboard-query": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /** Read a dashboard target */
+        post: operations["runDashboardTarget"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/datasets/{ds}/dashboards": {
+        parameters: EmptyParameters;
+        /** List dataset dashboards */
+        get: operations["listDatasetDashboards"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/datasets/{ds}/dashboards/{id}": {
+        parameters: EmptyParameters;
+        /** Get dataset dashboard */
+        get: operations["getDatasetDashboard"];
+        /** Put dataset dashboard */
+        put: operations["putDatasetDashboard"];
+        post?: never;
+        /** Delete dataset dashboard */
+        delete: operations["deleteDatasetDashboard"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/datasets/{ds}/dashboards/{id}/versions": {
+        parameters: EmptyParameters;
+        /** List dataset dashboard versions */
+        get: operations["listDatasetDashboardVersions"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3984,6 +4084,18 @@ export interface paths {
         get: operations["getValidationTimeline"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/datasets/{ds}/view-explain": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /** Check incremental view eligibility */
+        post: operations["explainView"];
         delete?: never;
         options?: never;
         head?: never;
@@ -17389,7 +17501,7 @@ export interface components {
             /** @example 30d */
             expiresIn?: string;
             name?: string;
-            server?: ("metrics" | "federate" | "server-admin")[];
+            server?: ("metrics" | "federate" | "dashboard:write" | "server-admin")[];
         };
         TripleTerm: {
             object: components["schemas"]["RdfTerm"];
@@ -20257,6 +20369,235 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listServerDashboards: {
+        parameters: EmptyParameters;
+        requestBody?: never;
+        responses: {
+            /** @description Result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            default: components["responses"]["Error"];
+        };
+    };
+    validateDashboard: {
+        parameters: EmptyParameters;
+        /** @description Definition or request. */
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+                "application/yaml": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getServerDashboard: {
+        parameters: {
+            query?: {
+                /** @description Administrator override for a private dashboard. */
+                owner?: string;
+            };
+            header?: {
+                /** @description Administrator override for a private dashboard. */
+                "Sparkles-Dashboard-Owner"?: string;
+            };
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                    "application/yaml": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            default: components["responses"]["Error"];
+        };
+    };
+    putServerDashboard: {
+        parameters: {
+            query?: {
+                /** @description Administrator override for a private dashboard. */
+                owner?: string;
+                /** @description Change message for this revision. */
+                message?: string;
+            };
+            header?: {
+                /** @description Administrator override for a private dashboard. */
+                "Sparkles-Dashboard-Owner"?: string;
+                /** @description Current dashboard ETag. */
+                "If-Match"?: string;
+                /** @description Use * to create only. */
+                "If-None-Match"?: string;
+            };
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        /** @description Definition or request. */
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+                "application/yaml": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            default: components["responses"]["Error"];
+        };
+    };
+    deleteServerDashboard: {
+        parameters: {
+            query?: {
+                /** @description Administrator override for a private dashboard. */
+                owner?: string;
+            };
+            header?: {
+                /** @description Administrator override for a private dashboard. */
+                "Sparkles-Dashboard-Owner"?: string;
+                /** @description Current dashboard ETag. */
+                "If-Match"?: string;
+                /** @description Use * to create only. */
+                "If-None-Match"?: string;
+            };
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listServerDashboardVersions: {
+        parameters: {
+            query?: {
+                /** @description Administrator override for a private dashboard. */
+                owner?: string;
+            };
+            header?: {
+                /** @description Administrator override for a private dashboard. */
+                "Sparkles-Dashboard-Owner"?: string;
+            };
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
             default: components["responses"]["Error"];
         };
     };
@@ -23496,6 +23837,261 @@ export interface operations {
             };
             503: components["responses"]["Unavailable"];
             507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    runDashboardTarget: {
+        parameters: {
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+                /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
+                at?: components["parameters"]["at"];
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        /** @description Definition or request. */
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-sparkles+json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listDatasetDashboards: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getDatasetDashboard: {
+        parameters: {
+            query?: {
+                /** @description Administrator override for a private dashboard. */
+                owner?: string;
+            };
+            header?: {
+                /** @description Administrator override for a private dashboard. */
+                "Sparkles-Dashboard-Owner"?: string;
+            };
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                    "application/yaml": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            default: components["responses"]["Error"];
+        };
+    };
+    putDatasetDashboard: {
+        parameters: {
+            query?: {
+                /** @description Administrator override for a private dashboard. */
+                owner?: string;
+                /** @description Change message for this revision. */
+                message?: string;
+            };
+            header?: {
+                /** @description Administrator override for a private dashboard. */
+                "Sparkles-Dashboard-Owner"?: string;
+                /** @description Current dashboard ETag. */
+                "If-Match"?: string;
+                /** @description Use * to create only. */
+                "If-None-Match"?: string;
+            };
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        /** @description Definition or request. */
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+                "application/yaml": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            default: components["responses"]["Error"];
+        };
+    };
+    deleteDatasetDashboard: {
+        parameters: {
+            query?: {
+                /** @description Administrator override for a private dashboard. */
+                owner?: string;
+            };
+            header?: {
+                /** @description Administrator override for a private dashboard. */
+                "Sparkles-Dashboard-Owner"?: string;
+                /** @description Current dashboard ETag. */
+                "If-Match"?: string;
+                /** @description Use * to create only. */
+                "If-None-Match"?: string;
+            };
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listDatasetDashboardVersions: {
+        parameters: {
+            query?: {
+                /** @description Administrator override for a private dashboard. */
+                owner?: string;
+            };
+            header?: {
+                /** @description Administrator override for a private dashboard. */
+                "Sparkles-Dashboard-Owner"?: string;
+            };
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
             default: components["responses"]["Error"];
         };
     };
@@ -35662,6 +36258,48 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    explainView: {
+        parameters: {
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        /** @description Definition or request. */
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            default: components["responses"]["Error"];
+        };
+    };
     listViewGraphs: {
         parameters: {
             query?: never;
@@ -35724,7 +36362,10 @@ export interface operations {
     };
     listViews: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+            };
             header?: never;
             path: {
                 /** @description The dataset name. */
@@ -35751,7 +36392,10 @@ export interface operations {
     };
     getView: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+            };
             header?: never;
             path: {
                 /** @description The dataset name. */
@@ -35781,7 +36425,10 @@ export interface operations {
     putView: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Use * to create only. */
+                "If-None-Match"?: string;
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -35819,6 +36466,7 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
             default: components["responses"]["Error"];
         };
     };

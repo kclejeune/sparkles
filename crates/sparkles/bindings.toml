@@ -1361,6 +1361,11 @@ python = "Dataset.views.delete"
 jvm = "DatasetGraphSparkles.views().delete"
 node = "Dataset.views.delete"
 
+["views.explain"]
+python = "Dataset.views.explain"
+jvm = "DatasetGraphSparkles.views().explain"
+node = "Dataset.views.explain"
+
 ["views.get"]
 python = "Dataset.views.get"
 jvm = "DatasetGraphSparkles.views().get"

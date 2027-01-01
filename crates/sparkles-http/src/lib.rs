@@ -120,6 +120,7 @@ mod ontology {
     pub(super) use self::summary as edit;
     pub(super) use self::summary as diff;
 }
+mod dashboards;
 #[cfg(feature = "otlp")]
 pub mod otel;
 mod patch;
@@ -869,7 +870,7 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
     #[cfg(feature = "fmt")]
     let app = app.merge(format::routes(&state));
     // extension routes supplied by the caller (web UI, MCP, Ask, Explain, Ingest, GraphRAG)
-    let app = app.merge(extra.router);
+    let app = app.merge(dashboards::routes()).merge(extra.router);
     server_layers(state, app, cors, mcp_mounted)
 }
 

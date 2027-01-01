@@ -159,6 +159,7 @@ pub(super) async fn put_view(
     st: St,
     Path((ds_name, name)): Path<(String, String)>,
     Extension(p): Extension<Principal>,
+    headers: axum::http::HeaderMap,
     AdminBody(body): AdminBody,
 ) -> ApiResult<Response> {
     if st.read_only {
@@ -212,19 +213,36 @@ pub(super) async fn put_view(
         }
         def.principal = Some(p.name.to_string());
     }
-    let existed = ds.dataset.views().get(&name).is_some();
+    let create_only = match headers.get(axum::http::header::IF_NONE_MATCH) {
+        None => false,
+        Some(v) if v == "*" => true,
+        Some(_) => return Err(err(StatusCode::BAD_REQUEST, "expected If-None-Match: *")),
+    };
+    let existed = !create_only && ds.dataset.views().get(&name).is_some();
     let who = p.id();
     let definer = p.clone();
     let ds2 = ds.clone();
     let n2 = name.clone();
     let state = (*st).clone();
     let (info, task) = blocking(move || {
-        let (info, build) = ds2.dataset.inner_state().views.put_build(
-            &ds2.store,
-            &n2,
-            def,
-            authorize_branches(&p, &ds2.name, &n2),
-        )?;
+        let (info, build) = ds2
+            .dataset
+            .inner_state()
+            .views
+            .put_build_conditional(
+                &ds2.store,
+                &n2,
+                def,
+                authorize_branches(&p, &ds2.name, &n2),
+                create_only,
+            )
+            .map_err(|e| {
+                if e.code() == "view-exists" {
+                    err(StatusCode::PRECONDITION_FAILED, "view already exists")
+                } else {
+                    e.into()
+                }
+            })?;
         // the first evaluation, as a task the caller can follow
         let task = build_task(&state, &ds2, &n2, build);
         // a task that was not admitted has suspended the view

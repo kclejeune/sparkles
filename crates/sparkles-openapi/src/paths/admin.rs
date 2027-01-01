@@ -774,21 +774,112 @@ pub(super) fn queries(p: &mut Paths) {
             .ok("The kept versions the caller may see, newest first.", "StoredQueryVersions");
     }}
 
+    routes! { p, tag = "Dashboards" => {
+        GET "/api/v1/dashboards" => "listServerDashboards", "List server dashboards"
+            .resp("200", "Result.", Some(media_content([("application/json", any_object("Result."))])))
+            .errors(&[400, 403, 404, 409, 412]);
+
+        GET "/api/v1/dashboards/{id}" => "getServerDashboard", "Get server dashboard"
+            .query("owner", string(), "Administrator override for a private dashboard.")
+            .header("Sparkles-Dashboard-Owner", string(), "Administrator override for a private dashboard.")
+            .resp("200", "Result.", Some(media_content([("application/json", any_object("Dashboard.")), ("application/yaml", any_object("Dashboard."))])))
+            .errors(&[400, 403, 404, 409, 412]);
+
+        PUT "/api/v1/dashboards/{id}" => "putServerDashboard", "Put server dashboard"
+            .query("owner", string(), "Administrator override for a private dashboard.")
+            .header("Sparkles-Dashboard-Owner", string(), "Administrator override for a private dashboard.")
+            .header("If-Match", string(), "Current dashboard ETag.")
+            .header("If-None-Match", string(), "Use * to create only.")
+            .query("message", string(), "Change message for this revision.")
+            .body(true, "Definition or request.", media_content([("application/json", any_object("Request.")), ("application/yaml", any_object("Request."))]))
+            .resp("200", "Result.", Some(media_content([("application/json", any_object("Result."))])))
+            .errors(&[400, 403, 404, 409, 412]);
+
+        DELETE "/api/v1/dashboards/{id}" => "deleteServerDashboard", "Delete server dashboard"
+            .query("owner", string(), "Administrator override for a private dashboard.")
+            .header("Sparkles-Dashboard-Owner", string(), "Administrator override for a private dashboard.")
+            .header("If-Match", string(), "Current dashboard ETag.")
+            .header("If-None-Match", string(), "Use * to create only.")
+            .no_content("Deleted.")
+            .errors(&[400, 403, 404, 409, 412]);
+
+        GET "/api/v1/dashboards/{id}/versions" => "listServerDashboardVersions", "List server dashboard versions"
+            .query("owner", string(), "Administrator override for a private dashboard.")
+            .header("Sparkles-Dashboard-Owner", string(), "Administrator override for a private dashboard.")
+            .resp("200", "Result.", Some(media_content([("application/json", any_object("Result."))])))
+            .errors(&[400, 403, 404, 409, 412]);
+
+        GET "/api/v1/datasets/{ds}/dashboards" => "listDatasetDashboards", "List dataset dashboards"
+            .resp("200", "Result.", Some(media_content([("application/json", any_object("Result."))])))
+            .errors(&[400, 403, 404, 409, 412]);
+
+        GET "/api/v1/datasets/{ds}/dashboards/{id}" => "getDatasetDashboard", "Get dataset dashboard"
+            .query("owner", string(), "Administrator override for a private dashboard.")
+            .header("Sparkles-Dashboard-Owner", string(), "Administrator override for a private dashboard.")
+            .resp("200", "Result.", Some(media_content([("application/json", any_object("Dashboard.")), ("application/yaml", any_object("Dashboard."))])))
+            .errors(&[400, 403, 404, 409, 412]);
+
+        PUT "/api/v1/datasets/{ds}/dashboards/{id}" => "putDatasetDashboard", "Put dataset dashboard"
+            .query("owner", string(), "Administrator override for a private dashboard.")
+            .header("Sparkles-Dashboard-Owner", string(), "Administrator override for a private dashboard.")
+            .header("If-Match", string(), "Current dashboard ETag.")
+            .header("If-None-Match", string(), "Use * to create only.")
+            .query("message", string(), "Change message for this revision.")
+            .body(true, "Definition or request.", media_content([("application/json", any_object("Request.")), ("application/yaml", any_object("Request."))]))
+            .resp("200", "Result.", Some(media_content([("application/json", any_object("Result."))])))
+            .errors(&[400, 403, 404, 409, 412]);
+
+        DELETE "/api/v1/datasets/{ds}/dashboards/{id}" => "deleteDatasetDashboard", "Delete dataset dashboard"
+            .query("owner", string(), "Administrator override for a private dashboard.")
+            .header("Sparkles-Dashboard-Owner", string(), "Administrator override for a private dashboard.")
+            .header("If-Match", string(), "Current dashboard ETag.")
+            .header("If-None-Match", string(), "Use * to create only.")
+            .no_content("Deleted.")
+            .errors(&[400, 403, 404, 409, 412]);
+
+        GET "/api/v1/datasets/{ds}/dashboards/{id}/versions" => "listDatasetDashboardVersions", "List dataset dashboard versions"
+            .query("owner", string(), "Administrator override for a private dashboard.")
+            .header("Sparkles-Dashboard-Owner", string(), "Administrator override for a private dashboard.")
+            .resp("200", "Result.", Some(media_content([("application/json", any_object("Result."))])))
+            .errors(&[400, 403, 404, 409, 412]);
+
+        POST "/api/v1/dashboards/validate" => "validateDashboard", "Validate a dashboard"
+            .body(true, "Definition or request.", media_content([("application/json", any_object("Request.")), ("application/yaml", any_object("Request."))]))
+            .resp("200", "Result.", Some(media_content([("application/json", any_object("Result."))])))
+            .errors(&[400, 403, 404, 409, 412]);
+
+        POST "/api/v1/datasets/{ds}/view-explain" => "explainView", "Check incremental view eligibility"
+            .param("branch")
+            .body(true, "Definition or request.", media_content([("application/json", any_object("Request."))]))
+            .resp("200", "Result.", Some(media_content([("application/json", any_object("Result."))])))
+            .errors(&[400, 403, 404, 409, 412]);
+
+        POST "/api/v1/datasets/{ds}/dashboard-query" => "runDashboardTarget", "Read a dashboard target"
+            .param("branch")
+            .param("at")
+            .body(true, "Definition or request.", media_content([("application/json", any_object("Request."))]))
+            .resp("200", "Result.", Some(media_content([("application/x-sparkles+json", any_object("Result."))])))
+            .errors(&[400, 403, 404, 409, 412]);
+    }}
+
     routes! { p, tag = "Views", see = "incremental-views" => {
         GET "/$/views/{ds}" => "listViews", "List views"
+            .param("branch")
             .doc("The dataset's incremental views with their state: `building`, `current`, `behind` with the commits it lags, `suspended` with a reason, or `failed`.")
             .ok("The views without their plans.", "ViewList");
 
         GET "/$/views/{ds}/{name}" => "getView", "Get a view"
+            .param("branch")
             .ok("The view with its state and its plan, each operator marked `incremental` or `recompute`.", "View")
             .errors(&[404]);
 
         PUT "/$/views/{ds}/{name}" => "putView", "Define a view"
+            .header("If-None-Match", string(), "Use * to create only.")
             .doc("Compiles the query, keeps the definition and starts the first evaluation as a task in `/api/v1/server/tasks`. Needs `admin` on the dataset. A query outside the incremental fragment is refused with `400 not-incremental`, and an option that this release does not support with `400 unsupported-option`. A `graph` view needs `declassify: true` where the policy restricts reads (`403 declassify-required`), and its graph must be empty and belong to no other view (`409 view-graph`). Cancelling the task suspends the view until a rebuild.")
             .json_req("ViewDefinition")
             .ok("Replaced.", "View")
             .created("Created.", "View")
-            .errors(&[400, 403, 409]);
+            .errors(&[400, 403, 409, 412]);
 
         DELETE "/$/views/{ds}/{name}" => "deleteView", "Delete a view"
             .doc("Removes the view and its state. Needs `admin` on the dataset. The triples that a `graph` view wrote stay in its graph, which then belongs to no view, unless `dropGraph` is set. Setting it needs `admin` on every branch of the dataset.")

@@ -37,3 +37,4 @@ export * from './api/profiles';
 export * from './api/graph';
 export * from './api/facets';
 export * from './api/stored-queries';
+export * from './api/dashboards';

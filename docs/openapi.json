@@ -39772,6 +39772,7 @@
               "enum": [
                 "metrics",
                 "federate",
+                "dashboard:write",
                 "server-admin"
               ],
               "type": "string"
@@ -43259,7 +43260,7 @@
     "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md"
   },
   "info": {
-    "description": "The HTTP API of Sparkles, a SPARQL server compatible with Apache Jena Fuseki. `docs/API.md` is the reference, and each operation links to its section.\n\n**Authentication.** Without `sparkles serve --auth-config` the server needs no credentials, and every caller may do everything. With it, each operation lists the schemes it accepts, and `x-sparkles-permission` names the permission it needs: `public`, `any caller`, `signed in`, `web session`, a dataset level (`read`, `write`, `admin`) or a server permission (`metrics`, `federate`, `server-admin`). A caller without a level on a dataset gets `404`, as for a missing dataset. Session, proxy and certificate principals send `X-Sparkles-CSRF` on unsafe requests. Trusted proxy headers are honored only from configured proxies and are not listed as schemes.\n\n**Errors.** Every non-2xx response has the `Error` body, with the `requestId` of the response's `X-Request-Id`. A budget error (`507`) adds `budget`, `limit` and `requested`.\n\n**Pagination.** Listings that page say so in `x-sparkles-pagination`. Schema listings take `limit` and an opaque `cursor` and answer `{items, total, next}`. Commit listings take `limit` with `before` or `after`. Backup listings take `limit` and `before`. A null `next` ends the listing.\n\n**Conditional requests.** Graph Store reads carry a weak `ETag` naming the commit read. `If-Match` and `If-None-Match` make writes conditional, and a failed condition answers `412`. Responses of queries and writes carry `Sparkles-Commit` and `Sparkles-Dataset-Id`.\n\n**Coverage.** Every route of the server is described with its methods, parameters and media types. Every named schema is described member by member. Members the reference calls free-form, such as SHACL results and GeoJSON geometries, are open objects inside them, and a few answers, such as class profiles and MCP messages, are plain objects.",
+    "description": "The HTTP API of Sparkles, a SPARQL server compatible with Apache Jena Fuseki. `docs/API.md` is the reference, and each operation links to its section.\n\n**Authentication.** Without `sparkles serve --auth-config` the server needs no credentials, and every caller may do everything. With it, each operation lists the schemes it accepts, and `x-sparkles-permission` names the permission it needs: `public`, `any caller`, `signed in`, `web session`, a dataset level (`read`, `write`, `admin`) or a server permission (`metrics`, `federate`, `dashboard:write`, `server-admin`). A caller without a level on a dataset gets `404`, as for a missing dataset. Session, proxy and certificate principals send `X-Sparkles-CSRF` on unsafe requests. Trusted proxy headers are honored only from configured proxies and are not listed as schemes.\n\n**Errors.** Every non-2xx response has the `Error` body, with the `requestId` of the response's `X-Request-Id`. A budget error (`507`) adds `budget`, `limit` and `requested`.\n\n**Pagination.** Listings that page say so in `x-sparkles-pagination`. Schema listings take `limit` and an opaque `cursor` and answer `{items, total, next}`. Commit listings take `limit` with `before` or `after`. Backup listings take `limit` and `before`. A null `next` ends the listing.\n\n**Conditional requests.** Graph Store reads carry a weak `ETag` naming the commit read. `If-Match` and `If-None-Match` make writes conditional, and a failed condition answers `412`. Responses of queries and writes carry `Sparkles-Commit` and `Sparkles-Dataset-Id`.\n\n**Coverage.** Every route of the server is described with its methods, parameters and media types. Every named schema is described member by member. Members the reference calls free-form, such as SHACL results and GeoJSON geometries, are open objects inside them, and a few answers, such as class profiles and MCP messages, are plain objects.",
     "license": {
       "identifier": "Apache-2.0",
       "name": "Apache-2.0"
@@ -47032,6 +47033,530 @@
         ],
         "x-sparkles-family": "native",
         "x-sparkles-feature": "auth",
+        "x-sparkles-permission": "signed in"
+      }
+    },
+    "/api/v1/dashboards": {
+      "get": {
+        "operationId": "listServerDashboards",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Result.",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Result."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List server dashboards",
+        "tags": [
+          "Dashboards"
+        ],
+        "x-sparkles-action": "listServerDashboards",
+        "x-sparkles-checks": [
+          "Enforce visibility and owner permissions for each dashboard."
+        ],
+        "x-sparkles-experimental": true,
+        "x-sparkles-family": "native",
+        "x-sparkles-feature": "always",
+        "x-sparkles-permission": "signed in"
+      }
+    },
+    "/api/v1/dashboards/validate": {
+      "post": {
+        "operationId": "validateDashboard",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "description": "Request.",
+                "type": "object"
+              }
+            },
+            "application/yaml": {
+              "schema": {
+                "additionalProperties": true,
+                "description": "Request.",
+                "type": "object"
+              }
+            }
+          },
+          "description": "Definition or request.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Result.",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Result."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Validate a dashboard",
+        "tags": [
+          "Dashboards"
+        ],
+        "x-sparkles-action": "validateDashboard",
+        "x-sparkles-checks": [
+          "Enforce visibility and owner permissions for each dashboard."
+        ],
+        "x-sparkles-experimental": true,
+        "x-sparkles-family": "native",
+        "x-sparkles-feature": "always",
+        "x-sparkles-permission": "signed in"
+      }
+    },
+    "/api/v1/dashboards/{id}": {
+      "delete": {
+        "operationId": "deleteServerDashboard",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "description": "Administrator override for a private dashboard.",
+            "in": "query",
+            "name": "owner",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Administrator override for a private dashboard.",
+            "in": "header",
+            "name": "Sparkles-Dashboard-Owner",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Current dashboard ETag.",
+            "in": "header",
+            "name": "If-Match",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use * to create only.",
+            "in": "header",
+            "name": "If-None-Match",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Delete server dashboard",
+        "tags": [
+          "Dashboards"
+        ],
+        "x-sparkles-action": "deleteServerDashboard",
+        "x-sparkles-checks": [
+          "Enforce visibility and owner permissions for each dashboard."
+        ],
+        "x-sparkles-experimental": true,
+        "x-sparkles-family": "native",
+        "x-sparkles-feature": "always",
+        "x-sparkles-permission": "signed in"
+      },
+      "get": {
+        "operationId": "getServerDashboard",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "description": "Administrator override for a private dashboard.",
+            "in": "query",
+            "name": "owner",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Administrator override for a private dashboard.",
+            "in": "header",
+            "name": "Sparkles-Dashboard-Owner",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Dashboard.",
+                  "type": "object"
+                }
+              },
+              "application/yaml": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Dashboard.",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Result."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get server dashboard",
+        "tags": [
+          "Dashboards"
+        ],
+        "x-sparkles-action": "getServerDashboard",
+        "x-sparkles-checks": [
+          "Enforce visibility and owner permissions for each dashboard."
+        ],
+        "x-sparkles-experimental": true,
+        "x-sparkles-family": "native",
+        "x-sparkles-feature": "always",
+        "x-sparkles-permission": "signed in"
+      },
+      "put": {
+        "operationId": "putServerDashboard",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "description": "Administrator override for a private dashboard.",
+            "in": "query",
+            "name": "owner",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Administrator override for a private dashboard.",
+            "in": "header",
+            "name": "Sparkles-Dashboard-Owner",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Current dashboard ETag.",
+            "in": "header",
+            "name": "If-Match",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use * to create only.",
+            "in": "header",
+            "name": "If-None-Match",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Change message for this revision.",
+            "in": "query",
+            "name": "message",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "description": "Request.",
+                "type": "object"
+              }
+            },
+            "application/yaml": {
+              "schema": {
+                "additionalProperties": true,
+                "description": "Request.",
+                "type": "object"
+              }
+            }
+          },
+          "description": "Definition or request.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Result.",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Result."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Put server dashboard",
+        "tags": [
+          "Dashboards"
+        ],
+        "x-sparkles-action": "putServerDashboard",
+        "x-sparkles-checks": [
+          "Enforce visibility and owner permissions for each dashboard."
+        ],
+        "x-sparkles-experimental": true,
+        "x-sparkles-family": "native",
+        "x-sparkles-feature": "always",
+        "x-sparkles-permission": "signed in"
+      }
+    },
+    "/api/v1/dashboards/{id}/versions": {
+      "get": {
+        "operationId": "listServerDashboardVersions",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "description": "Administrator override for a private dashboard.",
+            "in": "query",
+            "name": "owner",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Administrator override for a private dashboard.",
+            "in": "header",
+            "name": "Sparkles-Dashboard-Owner",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Result.",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Result."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List server dashboard versions",
+        "tags": [
+          "Dashboards"
+        ],
+        "x-sparkles-action": "listServerDashboardVersions",
+        "x-sparkles-checks": [
+          "Enforce visibility and owner permissions for each dashboard."
+        ],
+        "x-sparkles-experimental": true,
+        "x-sparkles-family": "native",
+        "x-sparkles-feature": "always",
         "x-sparkles-permission": "signed in"
       }
     },
@@ -54820,6 +55345,549 @@
         "x-sparkles-experimental": true,
         "x-sparkles-family": "native",
         "x-sparkles-feature": "cypher",
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/api/v1/datasets/{ds}/dashboard-query": {
+      "post": {
+        "operationId": "runDashboardTarget",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/branch"
+          },
+          {
+            "$ref": "#/components/parameters/at"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "description": "Request.",
+                "type": "object"
+              }
+            }
+          },
+          "description": "Definition or request.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-sparkles+json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Result.",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Result."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Read a dashboard target",
+        "tags": [
+          "Dashboards"
+        ],
+        "x-sparkles-action": "runDashboardTarget",
+        "x-sparkles-checks": [],
+        "x-sparkles-experimental": true,
+        "x-sparkles-family": "native",
+        "x-sparkles-feature": "always",
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/api/v1/datasets/{ds}/dashboards": {
+      "get": {
+        "operationId": "listDatasetDashboards",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Result.",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Result."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List dataset dashboards",
+        "tags": [
+          "Dashboards"
+        ],
+        "x-sparkles-action": "listDatasetDashboards",
+        "x-sparkles-checks": [
+          "Enforce visibility and owner permissions for each dashboard."
+        ],
+        "x-sparkles-experimental": true,
+        "x-sparkles-family": "native",
+        "x-sparkles-feature": "always",
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/api/v1/datasets/{ds}/dashboards/{id}": {
+      "delete": {
+        "operationId": "deleteDatasetDashboard",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "description": "Administrator override for a private dashboard.",
+            "in": "query",
+            "name": "owner",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Administrator override for a private dashboard.",
+            "in": "header",
+            "name": "Sparkles-Dashboard-Owner",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Current dashboard ETag.",
+            "in": "header",
+            "name": "If-Match",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use * to create only.",
+            "in": "header",
+            "name": "If-None-Match",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Delete dataset dashboard",
+        "tags": [
+          "Dashboards"
+        ],
+        "x-sparkles-action": "deleteDatasetDashboard",
+        "x-sparkles-checks": [
+          "Enforce visibility and owner permissions for each dashboard."
+        ],
+        "x-sparkles-experimental": true,
+        "x-sparkles-family": "native",
+        "x-sparkles-feature": "always",
+        "x-sparkles-permission": "read"
+      },
+      "get": {
+        "operationId": "getDatasetDashboard",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "description": "Administrator override for a private dashboard.",
+            "in": "query",
+            "name": "owner",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Administrator override for a private dashboard.",
+            "in": "header",
+            "name": "Sparkles-Dashboard-Owner",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Dashboard.",
+                  "type": "object"
+                }
+              },
+              "application/yaml": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Dashboard.",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Result."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get dataset dashboard",
+        "tags": [
+          "Dashboards"
+        ],
+        "x-sparkles-action": "getDatasetDashboard",
+        "x-sparkles-checks": [
+          "Enforce visibility and owner permissions for each dashboard."
+        ],
+        "x-sparkles-experimental": true,
+        "x-sparkles-family": "native",
+        "x-sparkles-feature": "always",
+        "x-sparkles-permission": "read"
+      },
+      "put": {
+        "operationId": "putDatasetDashboard",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "description": "Administrator override for a private dashboard.",
+            "in": "query",
+            "name": "owner",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Administrator override for a private dashboard.",
+            "in": "header",
+            "name": "Sparkles-Dashboard-Owner",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Current dashboard ETag.",
+            "in": "header",
+            "name": "If-Match",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Use * to create only.",
+            "in": "header",
+            "name": "If-None-Match",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Change message for this revision.",
+            "in": "query",
+            "name": "message",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "description": "Request.",
+                "type": "object"
+              }
+            },
+            "application/yaml": {
+              "schema": {
+                "additionalProperties": true,
+                "description": "Request.",
+                "type": "object"
+              }
+            }
+          },
+          "description": "Definition or request.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Result.",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Result."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Put dataset dashboard",
+        "tags": [
+          "Dashboards"
+        ],
+        "x-sparkles-action": "putDatasetDashboard",
+        "x-sparkles-checks": [
+          "Enforce visibility and owner permissions for each dashboard."
+        ],
+        "x-sparkles-experimental": true,
+        "x-sparkles-family": "native",
+        "x-sparkles-feature": "always",
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/api/v1/datasets/{ds}/dashboards/{id}/versions": {
+      "get": {
+        "operationId": "listDatasetDashboardVersions",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "description": "Administrator override for a private dashboard.",
+            "in": "query",
+            "name": "owner",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Administrator override for a private dashboard.",
+            "in": "header",
+            "name": "Sparkles-Dashboard-Owner",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Result.",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Result."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List dataset dashboard versions",
+        "tags": [
+          "Dashboards"
+        ],
+        "x-sparkles-action": "listDatasetDashboardVersions",
+        "x-sparkles-checks": [
+          "Enforce visibility and owner permissions for each dashboard."
+        ],
+        "x-sparkles-experimental": true,
+        "x-sparkles-family": "native",
+        "x-sparkles-feature": "always",
         "x-sparkles-permission": "read"
       }
     },
@@ -88084,6 +89152,95 @@
         "x-sparkles-permission": "read"
       }
     },
+    "/api/v1/datasets/{ds}/view-explain": {
+      "post": {
+        "operationId": "explainView",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/branch"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "description": "Request.",
+                "type": "object"
+              }
+            }
+          },
+          "description": "Definition or request.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "description": "Result.",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Result."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Check incremental view eligibility",
+        "tags": [
+          "Dashboards"
+        ],
+        "x-sparkles-action": "explainView",
+        "x-sparkles-checks": [],
+        "x-sparkles-experimental": true,
+        "x-sparkles-family": "native",
+        "x-sparkles-feature": "always",
+        "x-sparkles-permission": "read"
+      }
+    },
     "/api/v1/datasets/{ds}/view-graphs": {
       "get": {
         "description": "The output graphs of `graph` views, and the graphs that a view without `declassify` wrote. Needs `admin` on every branch of the dataset.",
@@ -88225,6 +89382,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/branch"
           }
         ],
         "responses": {
@@ -88347,6 +89507,9 @@
           },
           {
             "$ref": "#/components/parameters/name"
+          },
+          {
+            "$ref": "#/components/parameters/branch"
           }
         ],
         "responses": {
@@ -88396,6 +89559,14 @@
           },
           {
             "$ref": "#/components/parameters/name"
+          },
+          {
+            "description": "Use * to create only.",
+            "in": "header",
+            "name": "If-None-Match",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -88444,6 +89615,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -107195,6 +108369,13 @@
         "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#stored-mappings"
       },
       "name": "Stored mappings"
+    },
+    {
+      "description": "Saved and provisioned dashboards with viewer-authorized panel queries.",
+      "externalDocs": {
+        "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#incremental-views"
+      },
+      "name": "Dashboards"
     },
     {
       "description": "Incremental views kept current after every commit, and live queries.",

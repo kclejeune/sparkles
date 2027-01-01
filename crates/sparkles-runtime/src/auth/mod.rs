@@ -117,14 +117,18 @@ pub enum ServerPerm {
     Metrics,
     /// outbound HTTP from queries and updates (`SERVICE`, `LOAD <http…>`)
     Federate,
+    /// Author shared server dashboards without administering datasets.
+    #[serde(rename = "dashboard:write")]
+    DashboardWrite,
     /// everything
     ServerAdmin,
 }
 
 impl ServerPerm {
-    pub const ALL: [ServerPerm; 3] = [
+    pub const ALL: [ServerPerm; 4] = [
         ServerPerm::Metrics,
         ServerPerm::Federate,
+        ServerPerm::DashboardWrite,
         ServerPerm::ServerAdmin,
     ];
 
@@ -132,6 +136,7 @@ impl ServerPerm {
         match self {
             ServerPerm::Metrics => "metrics",
             ServerPerm::Federate => "federate",
+            ServerPerm::DashboardWrite => "dashboard:write",
             ServerPerm::ServerAdmin => "server-admin",
         }
     }
@@ -1332,14 +1337,15 @@ impl Principal {
         }
     }
 
-    /// The server permissions held, for `whoami`.
+    /// The stable `whoami` response has a closed permission enum. The dashboard
+    /// index reports shared dashboard authoring separately through `canWrite`.
     pub fn server_perms(&self) -> Vec<ServerPerm> {
         if self.has(ServerPerm::ServerAdmin) {
             return vec![ServerPerm::ServerAdmin];
         }
         ServerPerm::ALL
             .into_iter()
-            .filter(|p| self.has(*p))
+            .filter(|p| *p != ServerPerm::DashboardWrite && self.has(*p))
             .collect()
     }
 }

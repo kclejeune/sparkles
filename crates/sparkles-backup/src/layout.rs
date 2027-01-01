@@ -165,7 +165,7 @@ pub fn valid_blob_id(s: &str) -> bool {
 }
 
 /// Files at the database root that a backup may hold.
-pub const ROOT_FILES: [&str; 36] = [
+pub const ROOT_FILES: [&str; 37] = [
     sparkles_core::store::source_manifests::CURRENT,
     "CURRENT",
     "dataset.json",
@@ -191,6 +191,7 @@ pub const ROOT_FILES: [&str; 36] = [
     "validation-backfill-shacl.jsonl",
     "validation-backfill-shex.jsonl",
     "queries.json",
+    "dashboards.json",
     "mappings.json",
     "algo.json",
     "graphql.json",
@@ -546,6 +547,9 @@ mod tests {
 
     #[test]
     fn backup_paths() {
+        assert!(valid_backup_path("dashboards.json"));
+        assert!(!valid_backup_path("other-dashboards.json"));
+        assert!(!valid_backup_path("dashboards.json/secret"));
         for ok in [
             "CURRENT",
             "commits.bin",

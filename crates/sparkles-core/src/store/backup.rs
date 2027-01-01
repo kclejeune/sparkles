@@ -1835,6 +1835,17 @@ const OPTIONAL_META: [&str; 23] = [
 // These files belong to repository backups, never to replication seeds.
 fn capture_dataset_configs(root: &Path, files: &mut Vec<CapturedFile>) -> Result<()> {
     super::require_real_dir(root, "dataset backup root")?;
+    // Saved dashboards include private definitions. Keep them out of replication seeds.
+    if let Some(bytes) =
+        super::read_real_file_opt(&root.join("dashboards.json"), "dashboards.json")?
+    {
+        files.push(CapturedFile {
+            path: "dashboards.json".into(),
+            kind: FileKind::Meta,
+            len: bytes.len() as u64,
+            src: FileSource::Bytes(bytes.into()),
+        });
+    }
     for (name, _) in crate::replication::registry::dataset_configs() {
         use std::io::Read;
         let Some(mut file) = super::open_nofollow_read(&root.join(name), name)? else {
@@ -6696,6 +6707,27 @@ mod tests {
         assert!(out.join("validation-schema.json").exists());
         let r = Store::open(&out, StoreOptions::default()).unwrap();
         assert_eq!(r.prefixes(), p);
+    }
+
+    #[test]
+    fn dashboard_definitions_survive_backup_and_clone_but_are_not_replicated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let store = Store::open(&root, StoreOptions::default()).unwrap();
+        ins(&store, 1);
+        let definitions = br#"{"version":1,"dashboards":{},"private":{}}"#;
+        let name = "dashboards.json";
+        std::fs::write(root.join(name), definitions).unwrap();
+        let copy = dir.path().join("clone");
+        store.clone_to(&copy, &Default::default()).unwrap();
+        assert_eq!(std::fs::read(copy.join(name)).unwrap(), definitions);
+        let backup = dir.path().join("backup");
+        let capture = store.backup_capture("dashboard").unwrap();
+        std::fs::write(root.join(name), b"replacement").unwrap();
+        capture.write_to(&backup).unwrap();
+        assert_eq!(std::fs::read(backup.join(name)).unwrap(), definitions);
+        let replica = store.replication_capture("replica").unwrap();
+        assert!(replica.file(name).is_none());
     }
 
     /// A backup keeps the validation record of its node, and a replica does not get it.
