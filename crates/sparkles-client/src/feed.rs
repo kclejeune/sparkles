@@ -377,8 +377,18 @@ impl EventParser {
     }
 
     /// Parse up to the end of the next event. Answers the bytes used and the event, if
-    /// `chunk` completes one. The parser is not usable after an error.
+    /// `chunk` completes one. An error releases the partial event, and the parser is not
+    /// usable after it.
     fn feed(&mut self, chunk: &[u8]) -> Result<(usize, Option<Event>), TooLarge> {
+        let fed = self.parse(chunk);
+        if fed.is_err() {
+            self.line = Vec::new();
+            self.event = Event::default();
+        }
+        fed
+    }
+
+    fn parse(&mut self, chunk: &[u8]) -> Result<(usize, Option<Event>), TooLarge> {
         let mut at = 0;
         while at < chunk.len() {
             if std::mem::take(&mut self.after_cr) && chunk[at] == b'\n' {
@@ -398,43 +408,70 @@ impl EventParser {
             };
             self.after_cr = rest[end] == b'\r';
             at += end + 1;
-            if let Some(event) = self.end_line() {
+            if let Some(event) = self.end_line()? {
                 return Ok((at, Some(event)));
-            }
-            // Replacement characters make a line of invalid UTF-8 longer.
-            if self.event.size() > self.max {
-                return Err(TooLarge(self.max));
             }
         }
         Ok((at, None))
     }
 
-    fn end_line(&mut self) -> Option<Event> {
+    /// Add the finished line to the event, or answer the event if the line is blank. The
+    /// line is split before it is decoded, since decoding keeps every ASCII byte and the
+    /// byte order mark in place.
+    fn end_line(&mut self) -> Result<Option<Event>, TooLarge> {
         let bytes = std::mem::take(&mut self.line);
-        let line = String::from_utf8_lossy(&bytes);
-        let mut line = line.as_ref();
+        let mut line = bytes.as_slice();
         if !std::mem::replace(&mut self.started, true) {
-            line = line.strip_prefix('\u{feff}').unwrap_or(line);
+            line = line.strip_prefix("\u{feff}".as_bytes()).unwrap_or(line);
         }
         if line.is_empty() {
             let mut event = std::mem::take(&mut self.event);
             if event.data.ends_with('\n') {
                 event.data.pop();
             }
-            return (event != Event::default()).then_some(event);
+            return Ok((event != Event::default()).then_some(event));
         }
-        let (field, value) = line.split_once(':').unwrap_or((line, ""));
-        let value = value.strip_prefix(' ').unwrap_or(value);
+        let (field, value) = match line.iter().position(|&b| b == b':') {
+            Some(colon) => (&line[..colon], &line[colon + 1..]),
+            None => (line, &[][..]),
+        };
+        let value = value.strip_prefix(b" ").unwrap_or(value);
         match field {
-            "event" => self.event.name = value.into(),
-            "data" => {
-                self.event.data.push_str(value);
+            b"event" => self.event.name = self.decode(value, self.event.name.len(), 0)?,
+            b"data" => {
+                let value = self.decode(value, 0, 1)?;
+                self.event.data.push_str(&value);
                 self.event.data.push('\n');
             }
-            "id" if !value.contains('\0') => self.event.id = Some(value.into()),
+            b"id" if !value.contains(&0) => {
+                let replaced = self.event.id.as_ref().map_or(0, String::len);
+                self.event.id = Some(self.decode(value, replaced, 0)?);
+            }
             _ => {}
         }
-        None
+        Ok(None)
+    }
+
+    /// Decode a field's value if the event has room for it. The value takes the place of
+    /// `replaced` bytes and brings `extra` bytes with it. The size is checked before
+    /// anything is allocated, since each replacement character takes three bytes and can
+    /// stand for a single invalid byte.
+    fn decode(&self, value: &[u8], replaced: usize, extra: usize) -> Result<String, TooLarge> {
+        let decoded: usize = value
+            .utf8_chunks()
+            .map(|chunk| {
+                let mark = match chunk.invalid() {
+                    [] => 0,
+                    _ => char::REPLACEMENT_CHARACTER.len_utf8(),
+                };
+                chunk.valid().len() + mark
+            })
+            .sum();
+        let held = self.event.size() - replaced;
+        if decoded + extra > self.max.saturating_sub(held) {
+            return Err(TooLarge(self.max));
+        }
+        Ok(String::from_utf8_lossy(value).into_owned())
     }
 }
 
@@ -454,8 +491,13 @@ mod tests {
         for chunk in chunks {
             let mut rest = *chunk;
             while !rest.is_empty() {
-                let (used, event) = parser.feed(rest)?;
-                assert!(parser.line.len() + parser.event.size() <= max);
+                let fed = parser.feed(rest);
+                let held = parser.line.len() + parser.event.size();
+                assert!(held <= max, "{held} bytes held after {fed:?}");
+                if fed.is_err() {
+                    assert_eq!(held, 0, "a refused event is released");
+                }
+                let (used, event) = fed?;
                 assert!(used > 0);
                 rest = &rest[used..];
                 out.extend(event.map(|e| (e.name, e.id, e.data)));
@@ -498,7 +540,10 @@ mod tests {
         let many_fields = "data: 1\ndata: 2\ndata: 3\ndata: 4\ndata: 5\ndata: 6\n";
         let bare_fields = "data\n".repeat(20);
         let mixed_fields = "event: 12345\nid: 12345\ndata: 1\n";
-        let invalid = b"data: \xff\xff\xff\xff\xff\xff\n";
+        // Each invalid byte is held as a replacement character of three bytes.
+        let invalid_data = b"data: \xff\xff\xff\xff\xff\xff\n";
+        let invalid_id = b"id: \xff\xff\xff\xff\xff\xff\n";
+        let invalid_name = b"event: \xff\xff\xff\xff\xff\xff\n";
         let want = vec![
             (String::new(), None, "0123456789".into()),
             (String::new(), None, "1\n3\n".into()),
@@ -515,7 +560,9 @@ mod tests {
             many_fields.as_bytes(),
             bare_fields.as_bytes(),
             mixed_fields.as_bytes(),
-            invalid,
+            invalid_data,
+            invalid_id,
+            invalid_name,
         ] {
             for cut in 0..=text.len() {
                 assert_eq!(split(text, cut), Err(TooLarge(16)), "{text:?} cut at {cut}");
@@ -525,17 +572,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_value_over_the_limit_is_refused_before_it_is_held() {
+        for field in ["data", "id", "event"] {
+            let mut parser = EventParser::new(16);
+            parser.feed(b"data: 1\n").unwrap();
+            parser.line = [field.as_bytes(), b": \xff\xff\xff\xff\xff"].concat();
+            assert_eq!(parser.end_line(), Err(TooLarge(16)), "{field}");
+            let want = Event {
+                data: "1\n".into(),
+                ..Event::default()
+            };
+            assert_eq!(parser.event, want, "{field}");
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_counts_as_its_replacement_characters() {
+        let marks = |n: usize| "\u{fffd}".repeat(n);
+        for (text, want) in [
+            // Five replacement characters and the line feed fill the limit.
+            (
+                &b"data: \xff\xff\xff\xff\xff\n\n"[..],
+                (String::new(), None, marks(5)),
+            ),
+            // A repeated field replaces the value before it.
+            (
+                b"id: \xff\xff\xff\nid: \xff\xff\xff\n\n",
+                (String::new(), Some(marks(3)), String::new()),
+            ),
+            (
+                b"event: \xff\xff\nevent: \xff\xff\xff\n\n",
+                (marks(3), None, String::new()),
+            ),
+            // Comments and unknown fields are not held.
+            (
+                b":\xff\xff\xff\xff\xff\xff\nx:\xff\xff\xff\xff\xff\xff\ndata: 1\n\n",
+                (String::new(), None, "1".into()),
+            ),
+        ] {
+            assert_eq!(parse_within(16, &[text]), Ok(vec![want]), "{text:?}");
+        }
+    }
+
     #[tokio::test]
     async fn an_event_over_the_limit_ends_the_stream() {
         for chunks in [
-            ["id: 4\n\ndata: 01234", "5678901234", "5678901234"],
+            [&b"id: 4\n\ndata: 01234"[..], b"5678901234", b"5678901234"],
             [
-                "id: 4\n\ndata: 0123\n",
-                "data: 0123\ndata: 0123\n",
-                "data: 0123\n\n",
+                b"id: 4\n\ndata: 0123\n",
+                b"data: 0123\ndata: 0123\n",
+                b"data: 0123\n\n",
             ],
+            [b"id: 4\n\ndata: \xff\xff\xff", b"\xff\xff\xff\xff", b"\n\n"],
         ] {
-            let chunks = chunks.map(|c| Ok::<_, std::io::Error>(Bytes::from(c)));
+            let chunks = chunks.map(|c| Ok::<_, std::io::Error>(Bytes::from_static(c)));
             let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
             let response = axum::http::Response::builder()
                 .header("content-type", EVENT_STREAM)
@@ -557,6 +648,7 @@ mod tests {
                 "{error:?}"
             );
             assert_eq!(error.request_id(), Some("r1"));
+            assert_eq!(stream.events.line.len() + stream.events.event.size(), 0);
             assert!(stream.next().await.is_none());
             assert_eq!(stream.position(), Some(4));
         }
