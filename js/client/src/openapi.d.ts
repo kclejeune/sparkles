@@ -32035,7 +32035,22 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["PrefixBinding"] | components["schemas"]["Prefixes"] | Record<string, never>;
+                    "application/json": {
+                        /** @description With `discover=true`, the shortened form of `iri`, or null when no prefix matches or `iri` is absent. */
+                        curie?: string | null;
+                        /** @description With `discover=true`, the bindings proposed for namespaces that had no prefix. */
+                        discovered?: {
+                            [key: string]: string;
+                        };
+                        /** @description With `pack=NAME`, the name of the pack that `prefixes` holds. */
+                        pack?: string;
+                        /** @description With `packs=true`, the names of the bundled packs. */
+                        packs?: string[];
+                        /** @description With `discover=true`, the discovered bindings as SPARQL `PREFIX` lines. */
+                        sparql?: string;
+                        /** @description With `discover=true`, the discovered bindings as Turtle `@prefix` lines. */
+                        turtle?: string;
+                    } | components["schemas"]["PrefixBinding"] | components["schemas"]["Prefixes"] | Record<string, never>;
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -32129,13 +32144,22 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The binding. The schema describes the answer without `pack`. An installation answers a `Prefixes` object with the dataset's effective prefixes, or a `PrefixDefaultsImport` object for `target=defaults`. */
+            /** @description The binding. The required `prefix` and `uri` describe the answer without `pack`. An installation answers neither, but a `Prefixes` object with the dataset's effective prefixes, or a `PrefixDefaultsImport` object for `target=defaults`. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["PrefixBinding"];
+                    "application/json": {
+                        /** @description With `pack` and `target=dataset`, the dataset's effective prefixes. */
+                        prefixes?: {
+                            [key: string]: string;
+                        };
+                        /** @description With `pack` and `target=defaults`, the supplied document with the missing bindings of the pack under `defaults.prefixes`. */
+                        settings?: {
+                            [key: string]: unknown;
+                        };
+                    } & components["schemas"]["PrefixBinding"];
                 };
             };
             400: components["responses"]["BadRequest"];

@@ -43574,7 +43574,7 @@
     "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md"
   },
   "info": {
-    "description": "The HTTP API of Sparkles, a SPARQL server compatible with Apache Jena Fuseki. `docs/API.md` is the reference, and each operation links to its section.\n\n**Authentication.** Without `sparkles serve --auth-config` the server needs no credentials, and every caller may do everything. With it, each operation lists the schemes it accepts, and `x-sparkles-permission` names the permission it needs: `public`, `any caller`, `signed in`, `web session`, a dataset level (`read`, `write`, `admin`) or a server permission (`metrics`, `federate`, `dashboard:write`, `server-admin`). A caller without a level on a dataset gets `404`, as for a missing dataset. Session, proxy and certificate principals send `X-Sparkles-CSRF` on unsafe requests. Trusted proxy headers are honored only from configured proxies and are not listed as schemes.\n\n**Errors.** Every non-2xx response has the `Error` body, with the `requestId` of the response's `X-Request-Id`. A budget error (`507`) adds `budget`, `limit` and `requested`.\n\n**Pagination.** Listings that page say so in `x-sparkles-pagination`. Schema listings take `limit` and an opaque `cursor` and answer `{items, total, next}`. Commit listings take `limit` with `before` or `after`. Backup listings take `limit` and `before`. A null `next` ends the listing.\n\n**Conditional requests.** Graph Store reads carry a weak `ETag` naming the commit read. `If-Match` and `If-None-Match` make writes conditional, and a failed condition answers `412`. Responses of queries and writes carry `Sparkles-Commit` and `Sparkles-Dataset-Id`.\n\n**Coverage.** Every route of the server is described with its methods, parameters and media types. Every named schema is described member by member. Members the reference calls free-form, such as SHACL results and GeoJSON geometries, are open objects inside them, and a few answers, such as class profiles and MCP messages, are plain objects.",
+    "description": "The HTTP API of Sparkles, a SPARQL server compatible with Apache Jena Fuseki. `docs/API.md` is the reference, and each operation links to its section.\n\n**Authentication.** Without `sparkles serve --auth-config` the server needs no credentials, and every caller may do everything. With it, each operation lists the schemes it accepts, and `x-sparkles-permission` names the permission it needs: `public`, `any caller`, `signed in`, `web session`, a dataset level (`read`, `write`, `admin`) or a server permission (`metrics`, `federate`, `dashboard:write`, `server-admin`). A caller without a level on a dataset gets `404`, as for a missing dataset. Session, proxy and certificate principals send `X-Sparkles-CSRF` on unsafe requests. Trusted proxy headers are honored only from configured proxies and are not listed as schemes.\n\n**Errors.** Every non-2xx response has the `Error` body, with the `requestId` of the response's `X-Request-Id`. A budget error (`507`) adds `budget`, `limit` and `requested`.\n\n**Pagination.** Listings that page say so in `x-sparkles-pagination`. Schema listings take `limit` and an opaque `cursor` and answer `{items, total, next}`. Commit listings take `limit` with `before` or `after`. Backup listings take `limit` and `before`. A null `next` ends the listing.\n\n**Variants.** A response whose body depends on query parameters lists the schema of each selection in `x-sparkles-variants`. The first entry whose `parameters` the request matches describes the body, and `*` stands for any value. Without a match the response schema does.\n\n**Conditional requests.** Graph Store reads carry a weak `ETag` naming the commit read. `If-Match` and `If-None-Match` make writes conditional, and a failed condition answers `412`. Responses of queries and writes carry `Sparkles-Commit` and `Sparkles-Dataset-Id`.\n\n**Coverage.** Every route of the server is described with its methods, parameters and media types. Every named schema is described member by member. Members the reference calls free-form, such as SHACL results and GeoJSON geometries, are open objects inside them, and a few answers, such as class profiles and MCP messages, are plain objects.",
     "license": {
       "identifier": "Apache-2.0",
       "name": "Apache-2.0"
@@ -77081,11 +77081,70 @@
                     {
                       "type": "object"
                     }
-                  ]
+                  ],
+                  "properties": {
+                    "curie": {
+                      "description": "With `discover=true`, the shortened form of `iri`, or null when no prefix matches or `iri` is absent.",
+                      "oneOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "discovered": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "description": "With `discover=true`, the bindings proposed for namespaces that had no prefix.",
+                      "type": "object"
+                    },
+                    "pack": {
+                      "description": "With `pack=NAME`, the name of the pack that `prefixes` holds.",
+                      "type": "string"
+                    },
+                    "packs": {
+                      "description": "With `packs=true`, the names of the bundled packs.",
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "sparql": {
+                      "description": "With `discover=true`, the discovered bindings as SPARQL `PREFIX` lines.",
+                      "type": "string"
+                    },
+                    "turtle": {
+                      "description": "With `discover=true`, the discovered bindings as Turtle `@prefix` lines.",
+                      "type": "string"
+                    }
+                  }
                 }
               }
             },
-            "description": "The binding or bindings. `packs=true` answers a `PrefixPacks` object, `pack=NAME` a `PrefixPack` object and `discover=true` a `PrefixDiscovery` object."
+            "description": "The binding or bindings. `packs=true` answers a `PrefixPacks` object, `pack=NAME` a `PrefixPack` object and `discover=true` a `PrefixDiscovery` object.",
+            "x-sparkles-variants": [
+              {
+                "parameters": {
+                  "packs": "true"
+                },
+                "schema": "#/components/schemas/PrefixPacks"
+              },
+              {
+                "parameters": {
+                  "pack": "*"
+                },
+                "schema": "#/components/schemas/PrefixPack"
+              },
+              {
+                "parameters": {
+                  "discover": "true"
+                },
+                "schema": "#/components/schemas/PrefixDiscovery"
+              }
+            ]
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -77221,11 +77280,44 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/PrefixBinding"
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PrefixBinding"
+                    }
+                  ],
+                  "properties": {
+                    "prefixes": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "description": "With `pack` and `target=dataset`, the dataset's effective prefixes.",
+                      "type": "object"
+                    },
+                    "settings": {
+                      "additionalProperties": true,
+                      "description": "With `pack` and `target=defaults`, the supplied document with the missing bindings of the pack under `defaults.prefixes`.",
+                      "type": "object"
+                    }
+                  }
                 }
               }
             },
-            "description": "The binding. The schema describes the answer without `pack`. An installation answers a `Prefixes` object with the dataset's effective prefixes, or a `PrefixDefaultsImport` object for `target=defaults`."
+            "description": "The binding. The required `prefix` and `uri` describe the answer without `pack`. An installation answers neither, but a `Prefixes` object with the dataset's effective prefixes, or a `PrefixDefaultsImport` object for `target=defaults`.",
+            "x-sparkles-variants": [
+              {
+                "parameters": {
+                  "pack": "*",
+                  "target": "defaults"
+                },
+                "schema": "#/components/schemas/PrefixDefaultsImport"
+              },
+              {
+                "parameters": {
+                  "pack": "*"
+                },
+                "schema": "#/components/schemas/Prefixes"
+              }
+            ]
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"

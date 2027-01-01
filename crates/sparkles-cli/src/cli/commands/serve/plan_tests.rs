@@ -597,69 +597,147 @@ fn deployment_environment_and_flags_respect_locks() {
     assert!(status.success());
 }
 
+/// A root document that includes `team/child.yaml`, which declares `dir`.
+fn declare_dashboards(root: &std::path::Path, dir: &std::path::Path, pinned: Value) -> String {
+    let file = root.join("root.json");
+    std::fs::create_dir_all(root.join("team/boards")).unwrap();
+    std::fs::write(
+        &file,
+        json!({"version":1,"include":["team/child.yaml"],"pinned":pinned}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("team/child.yaml"),
+        json!({"version":1,"dashboards":{"provisioning":{"dirs":[dir]}}}).to_string(),
+    )
+    .unwrap();
+    file.to_str().unwrap().to_owned()
+}
+
 #[test]
-fn dashboard_directories_follow_includes_environment_and_pins() {
-    const CHILD: &str = "SPARKLES_TEST_DASHBOARDS";
+fn dashboard_directories_resolve_against_the_declaring_file() {
     let root = tempfile::tempdir().unwrap();
-    let file = root.path().join("root.json");
-    let child = root.path().join("child.yaml");
-    let boards = root.path().join("boards");
-    std::fs::create_dir(&boards).unwrap();
-    let args = ["--config", file.to_str().unwrap()];
-    let declare = |dir: &std::path::Path, pinned: Value| {
-        std::fs::write(
-            &file,
-            json!({"version":1,"include":["child.yaml"],"pinned":pinned}).to_string(),
-        )
-        .unwrap();
-        std::fs::write(
-            &child,
-            json!({"version":1,"dashboards":{"provisioning":{"dirs":[dir]}}}).to_string(),
-        )
-        .unwrap();
-    };
-    declare(&boards, json!([]));
-    if let Some(ambient) = std::env::var_os(CHILD) {
-        // The variable overrides the document, unless the document pins its value.
-        let p = effective(plan(&args).unwrap(), Layout::Native).unwrap();
-        assert_eq!(
-            p["dashboards"]["provisioning"]["dirs"],
-            json!([ambient.to_str()])
-        );
+    let declare = |dir: &str, pinned: Value| declare_dashboards(root.path(), dir.as_ref(), pinned);
+    let file = declare("boards", json!([]));
+    let boards = root.path().join("team/boards");
+    let p = effective(plan(&["--config", &file]).unwrap(), Layout::Native).unwrap();
+    assert_eq!(p["dashboards"], json!({"provisioning":{"dirs":[boards]}}));
+    assert_eq!(
+        p["provenance"]["dashboards.provisioning.dirs[0]"],
+        format!("config:{}", root.path().join("team/child.yaml").display())
+    );
+    assert!(plan(&[]).unwrap().get("dashboards").is_none());
+    declare("absent", json!([]));
+    let error = plan(&["--config", &file]).unwrap_err().to_string();
+    let absent = root.path().join("team/absent");
+    assert_eq!(
+        error,
+        format!("missing dashboard directory {}", absent.display())
+    );
+    std::fs::write(&file, r#"{"version":1,"pinned":["dashboards"]}"#).unwrap();
+    let error = plan(&["--config", &file]).unwrap_err().to_string();
+    assert!(error.contains("dashboards has no value"), "{error}");
+}
+
+#[test]
+fn dashboard_flags_override_the_document_unless_pinned() {
+    let root = tempfile::tempdir().unwrap();
+    let other = root.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let other = other.to_str().unwrap();
+    let boards = root.path().join("team/boards");
+    let boards = boards.to_str().unwrap();
+    let file = declare_dashboards(root.path(), "boards".as_ref(), json!([]));
+    let p = plan(&[
+        "--config",
+        &file,
+        "--dashboard-dir",
+        other,
+        "--dashboard-dir",
+        boards,
+    ])
+    .unwrap();
+    assert_eq!(
+        p["dashboards"]["provisioning"]["dirs"],
+        json!([other, boards])
+    );
+    assert_eq!(p["provenance"]["dashboards"], "cli:--dashboard-dir");
+    let error = plan(&["--dashboard-dir", &format!("{other}/absent")])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("missing dashboard directory"), "{error}");
+
+    declare_dashboards(root.path(), "boards".as_ref(), json!(["dashboards"]));
+    let error = plan(&["--config", &file, "--dashboard-dir", other])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("pinned setting dashboards"), "{error}");
+    // Another spelling of the declared directory is the same value.
+    for same in [boards, &format!("{other}/../team/boards")] {
+        plan(&["--config", &file, "--dashboard-dir", same]).unwrap();
+    }
+}
+
+#[test]
+fn dashboard_environment_ranks_between_flags_and_the_document() {
+    const CHILD: &str = "SPARKLES_TEST_DASHBOARDS";
+    const NAME: &str = "dashboard_environment_ranks_between_flags_and_the_document";
+    if let Some(mode) = std::env::var_os(CHILD) {
+        if mode == "absent" {
+            // A file that declares a valid directory does not hide the missing one.
+            let root = tempfile::tempdir().unwrap();
+            let file = declare_dashboards(root.path(), "boards".as_ref(), json!([]));
+            for args in [&[][..], &["--config", &file]] {
+                let error = plan(args).unwrap_err().to_string();
+                assert!(error.contains("missing dashboard directory"), "{error}");
+            }
+            return;
+        }
+        let root = PathBuf::from(mode);
+        let ambient = root.join("ambient");
+        let boards = root.join("team/boards");
+        let file = declare_dashboards(&root, "boards".as_ref(), json!([]));
+        let p = effective(plan(&["--config", &file]).unwrap(), Layout::Native).unwrap();
+        assert_eq!(p["dashboards"]["provisioning"]["dirs"], json!([ambient]));
         assert_eq!(
             p["provenance"]["dashboards.provisioning.dirs[0]"],
             "env:SPARKLES_DASHBOARD_DIRS"
         );
-        declare(&boards, json!(["dashboards"]));
-        let error = plan(&args).unwrap_err().to_string();
-        assert!(error.contains("pinned setting dashboards"), "{error}");
-        declare(ambient.as_ref(), json!(["dashboards"]));
-        plan(&args).unwrap();
-        // It also applies on its own.
         let p = plan(&[]).unwrap();
         assert_eq!(p["provenance"]["dashboards"], "env:SPARKLES_DASHBOARD_DIRS");
+        let flag = [
+            "--config",
+            &file,
+            "--dashboard-dir",
+            boards.to_str().unwrap(),
+        ];
+        let p = plan(&flag).unwrap();
+        assert_eq!(p["dashboards"]["provisioning"]["dirs"], json!([boards]));
+        assert_eq!(p["provenance"]["dashboards"], "cli:--dashboard-dir");
+        // A pin compares the value that would win.
+        declare_dashboards(&root, "boards".as_ref(), json!(["dashboards"]));
+        let error = plan(&["--config", &file]).unwrap_err().to_string();
+        assert!(error.contains("pinned setting dashboards"), "{error}");
+        plan(&flag).unwrap();
+        declare_dashboards(&root, "../ambient".as_ref(), json!(["dashboards"]));
+        plan(&["--config", &file]).unwrap();
         return;
     }
-    let p = effective(plan(&args).unwrap(), Layout::Native).unwrap();
-    assert_eq!(p["dashboards"], json!({"provisioning":{"dirs":[boards]}}));
-    assert_eq!(
-        p["provenance"]["dashboards.provisioning.dirs[0]"],
-        format!("config:{}", child.display())
-    );
-    assert!(plan(&[]).unwrap().get("dashboards").is_none());
-    std::fs::write(&file, r#"{"version":1,"pinned":["dashboards"]}"#).unwrap();
-    assert!(plan(&args).is_err());
-    declare(&root.path().join("absent"), json!([]));
-    let error = plan(&args).unwrap_err().to_string();
-    assert!(error.contains("missing dashboard directory"), "{error}");
-
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg("dashboard_directories_follow_includes_environment_and_pins")
-        .env(CHILD, root.path())
-        .env("SPARKLES_DASHBOARD_DIRS", root.path())
-        .status()
-        .unwrap();
-    assert!(status.success());
+    let root = tempfile::tempdir().unwrap();
+    let ambient = root.path().join("ambient");
+    std::fs::create_dir(&ambient).unwrap();
+    for (mode, dirs) in [
+        (root.path(), ambient.clone()),
+        ("absent".as_ref(), root.path().join("absent")),
+    ] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(NAME)
+            .env(CHILD, mode)
+            .env("SPARKLES_DASHBOARD_DIRS", dirs)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 }
 
 #[test]

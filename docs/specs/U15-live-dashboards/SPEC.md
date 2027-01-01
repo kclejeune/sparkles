@@ -1670,9 +1670,11 @@ the view explorer and the pin dialogs. Dataset dashboards are part of backups an
 These points differ from the design or settle what it left open.
 
 - **Provisioning configuration:** `dashboards.provisioning.dirs` is the only setting of the
-  `dashboards` section. `SPARKLES_DASHBOARD_DIRS` overrides it, and
-  `pinned: ["dashboards"]` refuses a conflicting value. The `watch`, `allowedLinkOrigins`
-  and `limits` settings of the example are refused as unknown fields.
+  `dashboards` section. A relative path resolves against the file that declares it.
+  `SPARKLES_DASHBOARD_DIRS` overrides the list, the repeatable `--dashboard-dir` flag of
+  `serve` overrides both, and `pinned: ["dashboards"]` refuses a conflicting value. Startup
+  requires each directory to exist, whichever source names it. The `watch`,
+  `allowedLinkOrigins` and `limits` settings of the example are refused as unknown fields.
 - **Reloading definitions:** the server reads the provisioned files again on each access, so
   an edit needs no watcher. An invalid file keeps the previous definitions. Changing the list
   of directories requires a restart.

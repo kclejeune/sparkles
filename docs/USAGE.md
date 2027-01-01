@@ -706,10 +706,18 @@ JSON and JSONC allow line and block comments, trailing commas and a string
 tags and multiple documents in one file are refused.
 
 Each file requires `version: 1`. Entries in `include` resolve relative to the including
-file, and an embedded instance's `dataDir` resolves relative to its defining file, while
-other paths resolve relative to the working directory. Each domain section belongs to one
-file across all roots and includes. The [instance map](#named-instances) combines distinct
-names. Duplicate keys, missing includes and cycles fail validation.
+file. An embedded instance's `dataDir` and the
+[dashboard directories](reference/configuration.md#dashboard-directories) resolve relative
+to the file that declares them, while other paths resolve relative to the working directory.
+
+Files across all roots and includes can add distinct names to `instances`,
+`settings.datasets`, `settings.defaults.prefixes`, `models.providers`, `sources.registries`
+and `connections.connections`. Each name belongs to one file, and so does every other
+setting, including lists such as `datasets`, `pinned` and the dashboard directories. Two
+files that define the same name or setting fail validation, even with equal values, and the
+error identifies the key and both files. Duplicate keys within a file, missing includes and
+cycles also fail. [Composing configuration
+files](deploy/configure.md#composing-configuration-files) gives an example.
 
 The default `--preflight` check verifies local references and requires each
 `--source-file-root` to be an existing canonical directory separate from data and dataset

@@ -63,7 +63,8 @@ pub struct Dashboards {
     pub provisioning: Provisioning,
 }
 
-/// Directories of read-only dashboard definitions.
+/// Directories of read-only dashboard definitions. A relative path is resolved
+/// against the directory of the file that declares it.
 #[derive(JsonSchema, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Provisioning {
@@ -267,15 +268,19 @@ pub fn decode(docs: &mut Documents, insecure: bool) -> Result<(Deployment, Publi
     let mut deployment: Deployment = serde_json::from_value(Value::Object(fields))
         .context("invalid deployment configuration")?;
     ensure!(deployment.version == 1, "unsupported deployment version");
-    if let Some(dashboards) = &deployment.dashboards {
-        ensure!(
-            dashboards
-                .provisioning
-                .dirs
-                .iter()
-                .all(|dir| !dir.as_os_str().is_empty()),
-            "empty directory in dashboards.provisioning.dirs"
-        );
+    if let Some(dashboards) = &mut deployment.dashboards {
+        let base = docs
+            .origins
+            .get("dashboards")
+            .and_then(|file| file.parent())
+            .context("missing dashboards origin")?;
+        for dir in &mut dashboards.provisioning.dirs {
+            ensure!(
+                !dir.as_os_str().is_empty(),
+                "empty directory in dashboards.provisioning.dirs"
+            );
+            *dir = std::path::absolute(base.join(&*dir))?;
+        }
     }
     deployment.instances = resolved.entries;
     Ok((deployment, resolved.published))
@@ -333,9 +338,12 @@ impl Deployment {
                 }
             }
         }
-        for dir in self.dashboards.iter().flat_map(|d| &d.provisioning.dirs) {
-            protect(&mut policy, "dashboards", dir)?;
-        }
+        // Decoding already resolved these against the declaring file.
+        policy.extend(
+            self.dashboards
+                .iter()
+                .flat_map(|d| d.provisioning.dirs.iter().cloned()),
+        );
         for (section, input) in [
             ("settings", &self.settings),
             ("models", &self.models),
@@ -402,8 +410,7 @@ mod tests {
             [
                 std::path::absolute("guard.json")?,
                 PathBuf::from("root/shared/guard.json"),
-                std::path::absolute("boards")?,
-                PathBuf::from("root/shared/boards"),
+                std::path::absolute("root/shared/boards")?,
                 std::path::absolute("rules.json")?,
                 PathBuf::from("root/shared/rules.json")
             ]
@@ -422,7 +429,10 @@ mod tests {
         assert_eq!(read(json!({}))?, Dashboards::default());
         let dirs = [PathBuf::from("/etc/boards"), PathBuf::from("boards")];
         let declared = read(json!({"provisioning":{"dirs":dirs}}))?;
-        assert_eq!(declared.provisioning.dirs, dirs);
+        assert_eq!(
+            declared.provisioning.dirs,
+            [dirs[0].clone(), std::path::absolute("boards")?]
+        );
         for bad in [
             json!({"provisioning":{"dirs":[""]}}),
             json!({"provisioning":{"dirs":"boards"}}),
@@ -432,7 +442,7 @@ mod tests {
             assert!(read(bad.clone()).is_err(), "{bad}");
         }
         let joined = std::env::join_paths(&dirs)?;
-        assert_eq!(Dashboards::split(&joined), Some(declared));
+        assert_eq!(Dashboards::split(&joined).unwrap().provisioning.dirs, dirs);
         assert_eq!(Dashboards::split("".as_ref()), None);
         Ok(())
     }

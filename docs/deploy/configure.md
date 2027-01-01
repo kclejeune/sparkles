@@ -31,8 +31,8 @@ Repeated `--config` flags and nested `include` files can each add names to
 `instances`, `settings.datasets`, `settings.defaults.prefixes`, `models.providers`,
 `sources.registries` and `connections.connections`. Each name belongs to one file.
 A second definition fails even when the two values match. The error identifies
-the key and both files. Include paths and embedded instance directories resolve
-relative to the file that declares them.
+the key and both files. Include paths, embedded instance directories and dashboard
+directories resolve relative to the file that declares them.
 
 For example, a root file can include a team's prefixes and declare its own.
 

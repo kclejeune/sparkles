@@ -8,7 +8,9 @@ use sparkles_runtime::config::{
     Candidate, Documents, Domain, NAMED_MAPS, Provenance, Registry, Resolver,
 };
 use sparkles_runtime::config::{
-    deployment::{Dashboards, Deployment, Input, Readiness, Setting, Storage, decode},
+    deployment::{
+        Dashboards, Deployment, Input, Provisioning, Readiness, Setting, Storage, decode,
+    },
     layout::Layout,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -160,9 +162,9 @@ fn readiness(args: &ServeArgs) -> Result<Readiness> {
     }
 }
 
-// Canonicalize existing path components without creating a database. A path
+// Canonicalize existing path components without creating anything. A path
 // below a missing directory may still alias another through a symlink or "..".
-fn database_key(path: &str, no_preflight: bool) -> Result<PathBuf> {
+fn path_key(path: impl AsRef<std::path::Path>, no_preflight: bool) -> Result<PathBuf> {
     let mut key = PathBuf::new();
     for part in std::path::absolute(path)?.components() {
         if part == std::path::Component::ParentDir {
@@ -206,7 +208,7 @@ fn datasets(
     for spec in &a.loc {
         let (name, path) = spec.split_once('=').context("--loc expects NAME=PATH")?;
         ensure!(!path.is_empty(), "empty database path");
-        let key = database_key(path, no_preflight)?;
+        let key = path_key(path, no_preflight)?;
         ensure!(paths.insert(key), "multiple writers for one database");
         insert(name, Storage::Persistent(path.into()))?;
     }
@@ -805,41 +807,51 @@ pub(crate) fn compile(
     layer!("readiness", ready_id, ready, s.readiness);
     a.ready_ignore_failed = ready == Readiness::IgnoreFailed;
     a.require_all_datasets = ready == Readiness::RequireAll;
-    // The variable is not a serve flag, so Clap has no source for it.
+    // Clap does not read the variable, since its value has the syntax of PATH.
     let (dashboards, dashboard_source) = {
         let declared = deployment.dashboards;
-        let ambient = Dashboards::from_env();
+        let explicit = if a.dashboard_dirs.is_empty() {
+            Dashboards::from_env().map(|d| (d, Provenance::Env(Dashboards::ENV.to_owned())))
+        } else {
+            let provisioning = Provisioning {
+                dirs: std::mem::take(&mut a.dashboard_dirs),
+            };
+            source("dashboard_dirs").map(|source| (Dashboards { provisioning }, source))
+        };
         if pinned.remove("dashboards") {
-            ensure!(declared.is_some(), "pinned setting dashboards has no value");
-            ensure!(
-                ambient.is_none() || ambient == declared,
-                "pinned setting dashboards conflicts with override"
-            );
-        }
-        match (ambient, declared) {
-            (Some(dashboards), _) => (
-                Some(dashboards),
-                Provenance::Env(Dashboards::ENV.to_owned()),
-            ),
-            (None, Some(dashboards)) => {
-                // A missing directory would otherwise surface only as an error of
-                // the first dashboard request.
-                for dir in &dashboards.provisioning.dirs {
-                    ensure!(
-                        no_preflight || reloading || dir.is_dir(),
-                        "missing dashboard directory {}",
-                        dir.display()
-                    );
-                }
-                (Some(dashboards), origin("dashboards").unwrap())
+            let declared = declared
+                .as_ref()
+                .context("pinned setting dashboards has no value")?;
+            // An override can name a declared directory relative to the working directory.
+            let keys = |d: &Dashboards| -> Result<Vec<PathBuf>> {
+                let dirs = d.provisioning.dirs.iter();
+                dirs.map(|dir| path_key(dir, no_preflight)).collect()
+            };
+            if let Some((dashboards, _)) = &explicit {
+                ensure!(
+                    keys(dashboards)? == keys(declared)?,
+                    "pinned setting dashboards conflicts with override"
+                );
             }
-            (None, None) => (None, Provenance::Default),
+        }
+        match explicit.or_else(|| Some((declared?, origin("dashboards").unwrap()))) {
+            Some((dashboards, source)) => (Some(dashboards), source),
+            None => (None, Provenance::Default),
         }
     };
     a.dashboard_dirs = dashboards
         .as_ref()
         .map(|d| d.provisioning.dirs.clone())
         .unwrap_or_default();
+    // A missing directory would otherwise surface only as an error of the first
+    // dashboard request. A reload never changes the directories in use.
+    for dir in &a.dashboard_dirs {
+        ensure!(
+            no_preflight || reloading || dir.is_dir(),
+            "missing dashboard directory {}",
+            dir.display()
+        );
+    }
     ensure!(pinned.is_empty(), "unrecognized deployment pin");
     let mut dataset_sources = BTreeMap::new();
     for (flag, specs) in [("--mem", &a.mem), ("--loc", &a.loc)] {

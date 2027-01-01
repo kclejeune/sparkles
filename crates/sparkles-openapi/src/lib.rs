@@ -360,6 +360,26 @@ impl Op {
         self
     }
 
+    /// The named schemas of a response whose body depends on query parameters, as
+    /// `x-sparkles-variants` of the response. A released response schema cannot gain
+    /// a union member or lose a required one, so it cannot state these exactly.
+    pub fn variants(mut self, status: &str, variants: &[(&[(&str, &str)], &str)]) -> Self {
+        self.responses.get_mut(status).unwrap()["x-sparkles-variants"] = variants
+            .iter()
+            .map(|(parameters, schema)| {
+                let parameters: Map<String, J> = parameters
+                    .iter()
+                    .map(|(name, value)| ((*name).into(), (*value).into()))
+                    .collect();
+                json!({
+                    "parameters": parameters,
+                    "schema": format!("#/components/schemas/{schema}"),
+                })
+            })
+            .collect();
+        self
+    }
+
     /// Pagination of the listing, as `x-sparkles-pagination`.
     pub fn paginated(self, style: &str, request: &[&str], next: &str) -> Self {
         self.ext(
@@ -1058,6 +1078,10 @@ response's `X-Request-Id`. A budget error (`507`) adds `budget`, `limit` and `re
 take `limit` and an opaque `cursor` and answer `{items, total, next}`. Commit listings \
 take `limit` with `before` or `after`. Backup listings take `limit` and `before`. A null \
 `next` ends the listing.
+
+**Variants.** A response whose body depends on query parameters lists the schema of each \
+selection in `x-sparkles-variants`. The first entry whose `parameters` the request matches \
+describes the body, and `*` stands for any value. Without a match the response schema does.
 
 **Conditional requests.** Graph Store reads carry a weak `ETag` naming the commit read. \
 `If-Match` and `If-None-Match` make writes conditional, and a failed condition answers \

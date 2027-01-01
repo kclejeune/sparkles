@@ -429,7 +429,7 @@
     },
     "Provisioning": {
       "additionalProperties": false,
-      "description": "Directories of read-only dashboard definitions.",
+      "description": "Directories of read-only dashboard definitions. A relative path is resolved\nagainst the directory of the file that declares it.",
       "properties": {
         "dirs": {
           "default": [],

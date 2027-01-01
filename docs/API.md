@@ -20241,8 +20241,14 @@ is a `412`. A lock on a name that the declared layers leave unbound refuses the 
 with `409` and `locked-by-config`.
 
 With `target=defaults`, a server administrator sends a settings or deployment document as
-`settings`. The answer is the document with the missing bindings under `defaults.prefixes`.
-The server stores nothing, so the operator deploys the result.
+`settings`. The answer is `{ settings }`, whose member is that document with the missing
+bindings added to its default prefixes. The server stores nothing, so the operator deploys
+the value of `settings`. With `target=dataset`, the default, the answer is `{ prefixes }`, the
+effective prefixes of the dataset after the import.
+
+The OpenAPI description names the exact schema of each selection in `x-sparkles-variants` of
+the response. The response schema lists the members of these answers as optional, and for
+`POST` it still requires `prefix` and `uri`, which an answer to `pack` does not have.
 
 ##### Shadowed well-known prefixes
 

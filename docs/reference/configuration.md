@@ -73,6 +73,7 @@ with the same bounds.
 | Flag | Default | Reload | Behaviour |
 |---|---|---|---|
 | `--mem NAME`, `--mount NAME=PATH`, `--fuseki-config PATH` | none | `restart` | Mount in-memory datasets, existing local databases, or a Fuseki `config.ttl` directory. |
+| `--dashboard-dir DIR` | none | `restart` | Repeatable directory of read-only [dashboard definitions](#dashboard-directories) (`SPARKLES_DASHBOARD_DIRS`). |
 | `--settings FILE`, `--model-config FILE` | unset | `live` | Layered JSON dataset settings and model provider configuration; reloaded on SIGHUP or poll. |
 | `--secrets-key SOURCE` | `credential:sparkles-secrets-key`, else `<data>/secrets.key` | `restart` | 32-byte key sealing `/api/v1/server/secrets` (`file:`, `ring-file:`, `env:`, `credential:`, `command:`, or `none`). |
 | `--lock-config` | off | `restart` | Rejects runtime configuration edits with HTTP 409 and `locked-by-config`. Data operations remain available. |
@@ -126,7 +127,8 @@ Backup restores handle configuration files defensively:
 
 `dashboards.provisioning.dirs` lists directories of dashboard definitions that the server
 offers read-only beside the saved dashboards. Each directory holds JSON, JSONC or YAML
-files. Relative paths resolve against the working directory of the server.
+files. A relative path in the list resolves against the directory of the file that declares
+it, including an included file.
 
 ```yaml
 version: 1
@@ -135,15 +137,18 @@ dashboards:
     dirs: [/etc/sparkles/dashboards, ./dashboards]
 ```
 
-The `dashboards` section belongs to one file, which can be an included one. A non-empty
-`SPARKLES_DASHBOARD_DIRS` replaces the declared list, and supplies the directories when no
-file declares them. Listing `dashboards` in `pinned` refuses a start whose environment
-names other directories.
+The `dashboards` section belongs to one file, which can be an included one. The repeatable
+`--dashboard-dir DIR` flag names directories on the command line. The flags replace a
+non-empty `SPARKLES_DASHBOARD_DIRS`, which replaces the declared list, and either one works
+without a declared list. Relative paths in the flags and the variable resolve against the
+working directory of the server. Listing `dashboards` in `pinned` refuses a start whose
+flags or environment select other directories.
 
-Startup and `sparkles config check` require each declared directory to exist, unless
-`--no-preflight` is set. The server reads the definitions again on each request, so an
-edited file takes effect without a reload. An invalid file leaves the previous definitions
-in place. Changing the list of directories requires a restart.
+Startup and `sparkles config check` require each selected directory to exist, whichever
+source names it, unless `config check` runs with `--no-preflight`. The server reads the
+definitions again on each request, so an edited file takes effect without a reload. An
+invalid file leaves the previous definitions in place. Changing the list of directories
+requires a restart.
 
 ### Named instances
 
@@ -259,7 +264,7 @@ credentials, model API keys, and webhook secrets) also read the named variable.
 | `SPARKLES_SEGMENT_TIER_CONFIG` | Unset | Filesystem path | S3 segment tier bucket and local cache TOML path for `serve`. |
 | `SPARKLES_STREAM_IDLE_TIMEOUT` | `60` | Positive seconds | Maximum idle wait for unread streamed HTTP response bytes or EOF. |
 | `SPARKLES_STREAM_TRANSFER_TIMEOUT` | Unset | Positive seconds | Optional absolute transfer deadline for streamed HTTP responses. |
-| `SPARKLES_DASHBOARD_DIRS` | Unset | Directory paths, separated as in `PATH` | Read-only dashboard directories. A non-empty value replaces [`dashboards.provisioning.dirs`](#dashboard-directories). |
+| `SPARKLES_DASHBOARD_DIRS` | Unset | Directory paths, separated as in `PATH` | Read-only dashboard directories. A non-empty value replaces [`dashboards.provisioning.dirs`](#dashboard-directories), and `--dashboard-dir` replaces both. |
 | `SPARKLES_UI_DIR` | Embedded bundle | Directory path | Serves web UI static assets from disk instead of the compiled bundle. |
 | `SPARKLES_HEALTHCHECK_PORT`, `SPARKLES_HEALTHCHECK_URL` | `3030`, `127.0.0.1:$SPARKLES_HEALTHCHECK_PORT` | Port or URL | Target address probed by `scripts/docker-healthcheck.sh` against `/api/v1/server/ready`. |
 

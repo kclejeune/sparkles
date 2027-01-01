@@ -5,7 +5,7 @@
 ### Configuration
 
 - Several configuration files can add distinct names to `instances`, `settings.datasets`, `settings.defaults.prefixes`, `models.providers`, `sources.registries` and `connections.connections` (item 1830). A name defined twice fails and the error identifies both files.
-- `dashboards.provisioning.dirs` lists the directories of provisioned dashboards. `SPARKLES_DASHBOARD_DIRS` overrides it.
+- `dashboards.provisioning.dirs` lists the directories of provisioned dashboards, relative to the declaring file. `SPARKLES_DASHBOARD_DIRS` overrides it, and `serve --dashboard-dir` overrides both. A directory that does not exist fails the start.
 - `sparkles config show --effective` names the file that declares each entry of a merged map.
 
 ### Workbench and Desktop

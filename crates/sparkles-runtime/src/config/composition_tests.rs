@@ -125,7 +125,11 @@ fn dashboard_directories_load_from_an_include_and_belong_to_one_file() -> anyhow
     assert_eq!(deployment.server.port, Some(3031));
     assert_eq!(
         deployment.dashboards.unwrap().provisioning.dirs,
-        ["/etc/sparkles/dashboards", "boards"].map(PathBuf::from)
+        [
+            PathBuf::from("/etc/sparkles/dashboards"),
+            // Relative to the included file, neither the root nor the working directory.
+            dir.path().join("team/boards"),
+        ]
     );
 
     // The list has one owner, as every section that is not a named map.

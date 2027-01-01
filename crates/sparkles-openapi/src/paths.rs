@@ -933,6 +933,13 @@ fn prefix_pack() -> J {
     string_enum(&["bioregistry", "lov", "prefix.cc", "obo"])
 }
 
+/// Name optional members beside a released composition. A new union member would
+/// break the released response, while an optional member only adds to it.
+fn with_members(mut schema: J, members: J) -> J {
+    schema["properties"] = members;
+    schema
+}
+
 /// The native prefixes route, which adds packs and discovery to Fuseki's service.
 fn native_prefixes(p: &mut Paths) {
     const ROUTE: &str = "/api/v1/datasets/{ds}/prefixes";
@@ -946,7 +953,19 @@ fn native_prefixes(p: &mut Paths) {
             .query("pack", prefix_pack(), "Read the bindings of this pack.")
             .q_enum("discover", &["true"], "Find the namespaces the visible data uses and return declarations for those without a prefix.")
             .q_str("iri", "With `discover=true`, an IRI to shorten with the returned prefixes.")
-            .ok_inline("The binding or bindings. `packs=true` answers a `PrefixPacks` object, `pack=NAME` a `PrefixPack` object and `discover=true` a `PrefixDiscovery` object.", any_of([sref("PrefixBinding"), sref("Prefixes"), any_obj()]))
+            .ok_inline("The binding or bindings. `packs=true` answers a `PrefixPacks` object, `pack=NAME` a `PrefixPack` object and `discover=true` a `PrefixDiscovery` object.", with_members(any_of([sref("PrefixBinding"), sref("Prefixes"), any_obj()]), props! {
+                "packs": strings() => "With `packs=true`, the names of the bundled packs.",
+                "pack": string() => "With `pack=NAME`, the name of the pack that `prefixes` holds.",
+                "discovered": map_of(string()) => "With `discover=true`, the bindings proposed for namespaces that had no prefix.",
+                "sparql": string() => "With `discover=true`, the discovered bindings as SPARQL `PREFIX` lines.",
+                "turtle": string() => "With `discover=true`, the discovered bindings as Turtle `@prefix` lines.",
+                "curie": or_null(string()) => "With `discover=true`, the shortened form of `iri`, or null when no prefix matches or `iri` is absent.",
+            }))
+            .variants("200", &[
+                (&[("packs", "true")], "PrefixPacks"),
+                (&[("pack", "*")], "PrefixPack"),
+                (&[("discover", "true")], "PrefixDiscovery"),
+            ])
             .errors(&[400, 503]),
     );
     p.add(
@@ -967,7 +986,14 @@ fn native_prefixes(p: &mut Paths) {
                 }),
                 ("application/x-www-form-urlencoded", sref("PrefixBinding")),
             ]))
-            .ok("The binding. The schema describes the answer without `pack`. An installation answers a `Prefixes` object with the dataset's effective prefixes, or a `PrefixDefaultsImport` object for `target=defaults`.", "PrefixBinding")
+            .ok_inline("The binding. The required `prefix` and `uri` describe the answer without `pack`. An installation answers neither, but a `Prefixes` object with the dataset's effective prefixes, or a `PrefixDefaultsImport` object for `target=defaults`.", with_members(all_of([sref("PrefixBinding")]), props! {
+                "prefixes": map_of(string()) => "With `pack` and `target=dataset`, the dataset's effective prefixes.",
+                "settings": any_object("With `pack` and `target=defaults`, the supplied document with the missing bindings of the pack under `defaults.prefixes`."),
+            }))
+            .variants("200", &[
+                (&[("pack", "*"), ("target", "defaults")], "PrefixDefaultsImport"),
+                (&[("pack", "*")], "Prefixes"),
+            ])
             .errors(&[400, 409, 412]),
     );
 }
@@ -1006,6 +1032,59 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|p| p["name"] == "provenance")
+        );
+    }
+
+    #[test]
+    fn prefix_answers_add_members_and_name_the_schema_of_each_selection() {
+        let mut paths = Paths::new(|_, _| Some(RouteNeed::Dataset("read")), "server-admin");
+        protocol(&mut paths);
+        let route = &paths.entries["/api/v1/datasets/{ds}/prefixes"];
+        let body = |method: &str| {
+            let response = &route[method]["responses"]["200"];
+            let members: Vec<_> = response["content"]["application/json"]["schema"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            let variants: Vec<_> = response["x-sparkles-variants"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| (v["parameters"].to_string(), v["schema"].as_str().unwrap()))
+                .collect();
+            (members, variants)
+        };
+        let named = |parameters: &str, schema| (parameters.to_owned(), schema);
+        let (members, variants) = body("get");
+        // `prefixes` stays out, because the answer to `uri` has a list under that name.
+        assert_eq!(
+            members,
+            ["curie", "discovered", "pack", "packs", "sparql", "turtle"]
+        );
+        assert_eq!(
+            variants,
+            [
+                named(r#"{"packs":"true"}"#, "#/components/schemas/PrefixPacks"),
+                named(r#"{"pack":"*"}"#, "#/components/schemas/PrefixPack"),
+                named(
+                    r#"{"discover":"true"}"#,
+                    "#/components/schemas/PrefixDiscovery"
+                ),
+            ]
+        );
+        let (members, variants) = body("post");
+        assert_eq!(members, ["prefixes", "settings"]);
+        assert_eq!(
+            variants,
+            [
+                named(
+                    r#"{"pack":"*","target":"defaults"}"#,
+                    "#/components/schemas/PrefixDefaultsImport"
+                ),
+                named(r#"{"pack":"*"}"#, "#/components/schemas/Prefixes"),
+            ]
         );
     }
 

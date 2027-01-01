@@ -123,7 +123,7 @@ remain intact for post-merge re-baseline in Wave G.
 Waves D through F organize the core v1 work into **29 workstreams**
 (`D2`–`D4`, `D6`–`D11`, `E1`–`E12`, `F1`, `F2` and `F4`–`F9`) across **9 parallel execution batches**,
 alongside [stabilization for 0.1.x](#stabilization-for-01x). Wave G holds
-**285 evidence-gated post-release items** and the deferred phases of the v1
+**283 evidence-gated post-release items** and the deferred phases of the v1
 workstreams. The existing correctness, conformance, performance and resource
 gates apply throughout.
 
@@ -315,7 +315,7 @@ ordered-family stream and F30 failover work.
 
 ### Wave G. Evidence-gated breadth and distributed operation
 
-Wave G retains **285 deferred post-release items** and the remaining deferred
+Wave G retains **283 deferred post-release items** and the remaining deferred
 tail phases of the narrowed v1 umbrellas. Work moves from Wave G into an
 active release only when post-v1 workloads demonstrate concrete demand and the
 prerequisites in each spec or in [extension decisions](specs/EXTENSION-DECISIONS.md) are met.

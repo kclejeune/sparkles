@@ -62,8 +62,6 @@ pub struct ServeArgs {
     #[arg(skip)]
     inline: sparkles_runtime::config::Inline,
     #[arg(skip)]
-    dashboard_dirs: Vec<PathBuf>,
-    #[arg(skip)]
     pub(crate) resolver: Option<sparkles_runtime::config::Resolver>,
     /// Print the validated JSON deployment plan without binding or writing files.
     #[arg(long, help_heading = "Datasets and storage")]
@@ -98,6 +96,15 @@ pub struct ServeArgs {
     /// flags given here win; a part with no Sparkles equivalent stops the start
     #[arg(long, value_name = "PATH", help_heading = "Datasets and storage")]
     pub fuseki_config: Option<PathBuf>,
+    /// Offer the dashboard definitions of this directory read-only (repeatable).
+    /// The directories given here replace those of SPARKLES_DASHBOARD_DIRS, which
+    /// replace dashboards.provisioning.dirs of --config
+    #[arg(
+        long = "dashboard-dir",
+        value_name = "DIR",
+        help_heading = "Datasets and storage"
+    )]
+    pub dashboard_dirs: Vec<PathBuf>,
     /// Serve an existing database directory, e.g. --loc ds=/path/to/db
     #[arg(long, help_heading = "Datasets and storage")]
     pub loc: Vec<String>,
