@@ -88,8 +88,12 @@ with the same bounds.
 `--config PATH` (repeatable) and `SPARKLES_CONFIG` load version 1 JSONC (`.json`,
 `.jsonc`) or single-document YAML 1.2 (`.yaml`, `.yml`) files. Duplicate keys, YAML
 anchors, aliases, and custom tags fail validation. Files compose through top-level
-`include` arrays (resolved relative to the including file, cycle-checked) and reject
-overlapping top-level sections across inputs except for distinct instance names.
+`include` arrays (resolved relative to the including file, cycle-checked). Files can add
+distinct names to `instances`, `settings.datasets`, `settings.defaults.prefixes`,
+`models.providers`, `sources.registries` and `connections.connections`. Declaring the same
+name or any other setting in two files fails with an error that identifies the key and
+both files. [Composing configuration files](../deploy/configure.md#composing-configuration-files)
+gives an example.
 
 Each document carries `version: 1`, optional `$schema`, `include`, `pinned` (server fields
 rejecting conflicting overrides), and up to ten domain sections: `server`, `datasets`,
@@ -97,7 +101,8 @@ rejecting conflicting overrides), and up to ten domain sections: `server`, `data
 `replication`. Run `sparkles config schema` for the build's JSON Schema,
 `sparkles config check --config FILE` to validate offline, and
 `sparkles config show --effective --config FILE` to inspect resolved values and field
-provenance (`default`, `config:PATH`, `env:VAR`, `cli:--flag`).
+provenance (`default`, `config:PATH`, `env:VAR`, `cli:--flag`). Each entry of a merged map
+reports the file that declares it.
 
 Precedence runs from explicit CLI flags to environment variables, configuration
 documents, and built-in defaults. Declared sections govern runtime mutability:

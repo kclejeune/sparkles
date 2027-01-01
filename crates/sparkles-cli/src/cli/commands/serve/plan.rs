@@ -4,7 +4,9 @@ use anyhow::ensure;
 use clap::parser::ValueSource;
 use serde::Serialize;
 use serde_json::{Value, json};
-use sparkles_runtime::config::{Candidate, Documents, Domain, Provenance, Registry, Resolver};
+use sparkles_runtime::config::{
+    Candidate, Documents, Domain, NAMED_MAPS, Provenance, Registry, Resolver,
+};
 use sparkles_runtime::config::{
     deployment::{Deployment, Input, Readiness, Setting, Storage, decode},
     layout::Layout,
@@ -1123,6 +1125,16 @@ pub(crate) fn compile(
         provenance.insert(name, src.unwrap_or(Provenance::Default));
         plan["provenance"][name] = json!(provenance[name]);
     }
+    // Merged sections can have a different owner for each field and named entry.
+    // A file reference or an explicit override replaces the section as a whole.
+    for (key, path) in &docs.origins {
+        if let Some((section, _)) = key.split_once('.')
+            && section != "instances"
+            && plan[section].is_object()
+        {
+            plan["provenance"][key] = json!(Provenance::Config(path.clone()));
+        }
+    }
     for (key, id) in [
         ("unixSocket", "unix_socket"),
         ("metricsAddr", "metrics_addr"),
@@ -1161,18 +1173,27 @@ pub(crate) fn compile(
 /// Retain the flat server keys of the dry-run contract and qualify the
 /// individual members of compound declarations in the inspection command.
 pub(crate) fn effective(mut plan: Value, fallback: Layout) -> Result<Value> {
-    fn leaves(path: &str, value: &Value, source: &Value, out: &mut Value) {
-        let local = out.get(path).cloned();
-        let source = local.as_ref().unwrap_or(source);
+    fn leaves(path: &str, value: &Value, source: &Value, declared: &Value, out: &mut Value) {
+        let source = declared.get(path).unwrap_or(source);
+        // Each named entry has one owner. Its name may contain dots, so a field
+        // of entry a can share its path with an entry named a.b from another file.
+        // Instance names have no dots, and their fields can have other sources.
+        let entries = path != "instances" && NAMED_MAPS.contains(&path);
         match value {
             Value::Object(fields) if !fields.is_empty() => {
                 for (key, v) in fields {
-                    leaves(&format!("{path}.{key}"), v, source, out);
+                    let path = format!("{path}.{key}");
+                    if entries {
+                        let source = declared.get(&path).unwrap_or(source);
+                        leaves(&path, v, source, &Value::Null, out);
+                    } else {
+                        leaves(&path, v, source, declared, out);
+                    }
                 }
             }
             Value::Array(items) if !items.is_empty() => {
                 for (i, v) in items.iter().enumerate() {
-                    leaves(&format!("{path}[{i}]"), v, source, out);
+                    leaves(&format!("{path}[{i}]"), v, source, declared, out);
                 }
             }
             _ => out[path] = source.clone(),
@@ -1200,12 +1221,19 @@ pub(crate) fn effective(mut plan: Value, fallback: Layout) -> Result<Value> {
             }
         }
     }
+    let declared = provenance.clone();
     for (key, _) in Domain::SECTIONS {
         if key == "server" {
             for (field, v) in plan[key].as_object().unwrap() {
                 let name = if field == "auth" { "authConfig" } else { field };
                 let src = provenance.get(name).cloned().unwrap_or(json!("default"));
-                leaves(&format!("server.{field}"), v, &src, &mut provenance);
+                leaves(
+                    &format!("server.{field}"),
+                    v,
+                    &src,
+                    &declared,
+                    &mut provenance,
+                );
             }
         } else if key == "datasets" {
             for (dataset, v) in plan[key].as_object().unwrap() {
@@ -1213,16 +1241,22 @@ pub(crate) fn effective(mut plan: Value, fallback: Layout) -> Result<Value> {
                     .get(dataset)
                     .cloned()
                     .unwrap_or(json!("default"));
-                leaves(&format!("datasets.{dataset}"), v, &src, &mut provenance);
+                leaves(
+                    &format!("datasets.{dataset}"),
+                    v,
+                    &src,
+                    &declared,
+                    &mut provenance,
+                );
             }
         } else if let Some(v) = plan.get(key) {
             let src = provenance[key].clone();
-            leaves(key, v, &src, &mut provenance);
+            leaves(key, v, &src, &declared, &mut provenance);
         }
     }
     for field in ["storage", "instances", "web"] {
         if let Some(value) = plan.get(field) {
-            leaves(field, value, &json!("default"), &mut provenance);
+            leaves(field, value, &json!("default"), &declared, &mut provenance);
         }
     }
     plan["provenance"] = provenance;

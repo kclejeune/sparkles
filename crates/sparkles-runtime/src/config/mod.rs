@@ -8,7 +8,7 @@ pub mod launch;
 pub mod layout;
 pub mod session;
 pub use document::Documents;
-pub use document::{parse, read_value};
+pub use document::{NAMED_MAPS, parse, read_value};
 
 use serde::Serialize;
 use serde_json::Value;

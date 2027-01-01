@@ -83,9 +83,10 @@ impl Documents {
     }
 }
 
-// Only descend through the containers of these maps. Each named entry
-// belongs to one file, even when the entry is itself an object.
-const NAMED_MAPS: &[&str] = &[
+/// Only descend through the containers of these maps. Each named entry
+/// belongs to one file, even when the entry is itself an object.
+#[doc(hidden)]
+pub const NAMED_MAPS: &[&str] = &[
     "instances",
     "models.providers",
     "sources.registries",

@@ -160,6 +160,71 @@ fn deployment_limits_are_optional_typed_and_lockable() {
 }
 
 #[test]
+fn effective_provenance_names_the_file_of_each_merged_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root.json");
+    let child = dir.path().join("team/common.yaml");
+    std::fs::create_dir(child.parent().unwrap()).unwrap();
+    let fragment = |name: &str| {
+        json!({
+            "version": 1,
+            "instances": {name: {"kind":"embedded","environment":"local","dataDir":"db"}},
+            "models": {"providers": {name: {"kind":"ollama","endpoint":"http://127.0.0.1:11434"}}},
+            "sources": {"registries": {name: {"kind":"obo-foundry","endpoint":"https://example.org/registry"}}},
+            "connections": {"connections": {name: {"kind":"s3","bucket":name}}},
+            "settings": {
+                "datasets": {name: {"prefixes":{"ex":"https://example.org/"}}},
+                "defaults": {"prefixes": {name: format!("https://example.org/{name}/")}}
+            }
+        })
+    };
+    let mut first = fragment("local");
+    first["include"] = json!(["team/common.yaml"]);
+    std::fs::write(&root, first.to_string()).unwrap();
+    let mut second = fragment("team");
+    // This name also spells the path of the prefixes field of dataset local.
+    second["settings"]["datasets"]["local.prefixes"] = json!({"locked":["assistant.send"]});
+    second["settings"]["server"] = json!({"locked":["models.providers.team"]});
+    std::fs::write(&child, second.to_string()).unwrap();
+
+    let args = ["--config", root.to_str().unwrap()];
+    let shown = effective(plan(&args).unwrap(), Layout::Native).unwrap();
+    let sources = &shown["provenance"];
+    for (name, file) in [("local", &root), ("team", &child)] {
+        let expected = json!(format!("config:{}", file.display()));
+        for leaf in [
+            format!("instances.{name}.kind"),
+            format!("instances.{name}.dataDir"),
+            format!("models.providers.{name}.kind"),
+            format!("models.providers.{name}.endpoint"),
+            format!("sources.registries.{name}.endpoint"),
+            format!("connections.connections.{name}.bucket"),
+            format!("settings.datasets.{name}.prefixes.ex"),
+            format!("settings.defaults.prefixes.{name}"),
+        ] {
+            assert_eq!(sources[&leaf], expected, "{leaf}");
+        }
+    }
+    let expected = json!(format!("config:{}", child.display()));
+    for leaf in [
+        "settings.datasets.local.prefixes.locked[0]",
+        "settings.server.locked[0]",
+    ] {
+        assert_eq!(sources[leaf], expected, "{leaf}");
+    }
+
+    // An override replaces the merged section and the sources of its entries.
+    let file = dir.path().join("override.json");
+    std::fs::write(&file, "{}").unwrap();
+    let overridden = plan(&[&args[..], &["--settings", file.to_str().unwrap()]].concat()).unwrap();
+    let shown = effective(overridden, Layout::Native).unwrap();
+    let sources = shown["provenance"].as_object().unwrap();
+    assert_eq!(sources["settings"], "cli:--settings");
+    assert!(!sources.keys().any(|key| key.starts_with("settings.")));
+    assert_eq!(sources["models.providers.team.kind"], expected);
+}
+
+#[test]
 fn deployment_checks_retained_and_total_pool_capacity() {
     let root = tempfile::tempdir().unwrap();
     let input = root.path().join("deployment.json");
