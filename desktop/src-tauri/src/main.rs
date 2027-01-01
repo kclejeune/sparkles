@@ -328,9 +328,46 @@ fn open_request_with_history(
         }
     };
     let dataset = choice.dataset.clone();
+    let title = window_title(&request, &managed_workspaces());
     work.views.get_mut(&opened.0).unwrap().request = Some(WindowRequest::Launch(request, history));
     drop(work);
     show_window(app, opened, title, dataset)
+}
+
+// Either layout can hold the workspace that opens without an explicit choice.
+fn managed_workspaces() -> Vec<PathBuf> {
+    [Layout::Native, Layout::Xdg]
+        .into_iter()
+        .filter_map(|layout| Some(layout.desktop().ok()?.workspace))
+        .collect()
+}
+
+// Errors and dialogs keep the full path from Choice::display. The title bar
+// shows only what tells one window from another.
+fn window_title(request: &Launch, managed: &[PathBuf]) -> String {
+    let choice = &request.selected;
+    let same = |a: &Path, b: &Path| {
+        // Recent workspaces are canonical and the default path may not be.
+        a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    };
+    if let Target::Catalog(path) = &choice.target
+        && managed.iter().any(|dir| same(path, dir))
+    {
+        return "Sparkles".into();
+    }
+    // An unnamed choice carries a placeholder such as "local" or "remote".
+    let named = request
+        .choices
+        .get(&choice.name)
+        .is_some_and(|entry| entry.target == choice.target);
+    let label = match &choice.target {
+        _ if named => Some(choice.name.clone()),
+        Target::Remote(url) => Some(url.clone()),
+        Target::Catalog(path) | Target::Store(path) => path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+    };
+    label.map_or_else(|| "Sparkles".into(), |label| format!("Sparkles — {label}"))
 }
 
 fn open_shared(
@@ -344,7 +381,7 @@ fn open_shared(
     let view = with_view(Router::new(), move |view, update| {
         update_view(handle, view, update)
     });
-    let title = owner.target();
+    let title = format!("Sparkles — {}", owner.target());
     let opened = workspaces(app).open_shared(owner, dataset.clone(), assets(app), view)?;
     show_window(app, opened, title, dataset)
 }
@@ -368,7 +405,7 @@ fn show_window(
     let popup = app.clone();
     let shell = url.clone();
     let result = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
-        .title(format!("Sparkles — {title}"))
+        .title(title)
         .inner_size(1240., 820.)
         .min_inner_size(760., 500.)
         .initialization_script(init)
@@ -675,6 +712,65 @@ mod tests {
         std::fs::write(&path, r#"{"version":1,"storag":{"layout":"xdg"}}"#)?;
         let error = roots.desktop_layout().unwrap_err();
         assert!(format!("{error:#}").contains("storag"), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn window_titles_name_the_workspace_without_its_path() -> Result<()> {
+        use sparkles_runtime::config::launch::Choice;
+
+        let dir = tempfile::tempdir()?;
+        let managed = dir.path().join("Application Support/app/workspace");
+        let custom = dir.path().join("my-kg");
+        let choice = |name: &str, target: Target| Choice {
+            target,
+            name: name.into(),
+            environment: None,
+            dataset: None,
+            alternative: None,
+        };
+        let remote = || Target::Remote("https://example.org/kg".into());
+        let title = |selected: Choice| {
+            let request = Launch {
+                config: vec![],
+                selected,
+                choices: [
+                    choice("production", remote()),
+                    choice("local", Target::Catalog(dir.path().join("other"))),
+                ]
+                .into_iter()
+                .map(|entry| (entry.name.clone(), entry))
+                .collect(),
+                layout: Layout::Native,
+            };
+            window_title(&request, std::slice::from_ref(&managed))
+        };
+        // The first launch names the workspace before its directory exists.
+        let default = || choice("desktop", Target::Catalog(managed.clone()));
+        assert_eq!(title(default()), "Sparkles");
+        std::fs::create_dir_all(&managed)?;
+        assert_eq!(title(default()), "Sparkles");
+        // Another spelling of the same directory is still the default.
+        let indirect = managed.join("../workspace");
+        assert_eq!(
+            title(choice("local", Target::Catalog(indirect))),
+            "Sparkles"
+        );
+
+        for target in [Target::Catalog(custom.clone()), Target::Store(custom)] {
+            assert_eq!(title(choice("local", target)), "Sparkles — my-kg");
+        }
+        let root = Target::Catalog(PathBuf::from("/"));
+        assert_eq!(title(choice("local", root)), "Sparkles");
+
+        assert_eq!(
+            title(choice("production", remote())),
+            "Sparkles — production"
+        );
+        assert_eq!(
+            title(choice("remote", remote())),
+            "Sparkles — https://example.org/kg"
+        );
         Ok(())
     }
 

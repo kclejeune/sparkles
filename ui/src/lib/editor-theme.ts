@@ -1,14 +1,27 @@
 import { EditorView } from '@codemirror/view';
 
 // A single theme reads the live CSS palette for all three editors. Keep the focus
-// outline inside the scrollport so the editor's overflow cannot clip it.
+// outline inside the editor so its container's overflow cannot clip it. The gutters and
+// the scroller paint over the editor's own outline, so an overlay repeats it above them
+// (z-index 200) and below CodeMirror's panels (300) and tooltips (500).
 export const editorTheme = EditorView.theme({
   '&': {
     fontSize: 'var(--fs-sm)',
     backgroundColor: 'var(--surface)',
     color: 'var(--text)',
   },
-  '&.cm-focused': { outline: '2px solid var(--focus-ring)', outlineOffset: '-2px' },
+  '&.cm-focused, &.cm-focused::after': {
+    outline: '2px solid var(--focus-ring)',
+    outlineOffset: '-2px',
+  },
+  '&.cm-focused::after': {
+    content: '""',
+    position: 'absolute',
+    inset: '0',
+    zIndex: '201',
+    borderRadius: 'inherit',
+    pointerEvents: 'none',
+  },
   '.cm-scroller': { fontFamily: 'var(--font-mono)', lineHeight: '1.5' },
   '.cm-content': { caretColor: 'var(--focus-ring)', padding: 'var(--sp-1-5) 0' },
   '.cm-cursor': { borderLeftColor: 'var(--focus-ring)', borderLeftWidth: '2px' },

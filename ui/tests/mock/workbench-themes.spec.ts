@@ -20,6 +20,30 @@ async function ring(control: Locator) {
   await paint(control, 'outline-color', '--focus-ring');
 }
 
+// Computed styles cannot show that the gutters cover part of the ring. The overlay must
+// span the editor and stack above them, and must not swallow clicks.
+async function expectRingOnEveryEdge(editor: Locator) {
+  const overlay = await editor.evaluate((el) => {
+    const style = getComputedStyle(el, '::after');
+    const gutters = getComputedStyle(el.querySelector('.cm-gutters')!);
+    return {
+      outline: `${style.outlineStyle} ${style.outlineWidth} ${style.outlineOffset}`,
+      sameColor: style.outlineColor === getComputedStyle(el).outlineColor,
+      fills:
+        parseFloat(style.width) === el.clientWidth && parseFloat(style.height) === el.clientHeight,
+      aboveGutters: Number(style.zIndex) > Number(gutters.zIndex),
+      pointerEvents: style.pointerEvents,
+    };
+  });
+  expect(overlay).toEqual({
+    outline: 'solid 2px -2px',
+    sameColor: true,
+    fills: true,
+    aboveGutters: true,
+    pointerEvents: 'none',
+  });
+}
+
 for (const [layout, viewport, hasTouch] of [
   ['dense', VIEWPORTS.MEDIUM, false],
   ['phone', { width: 320, height: 720 }, true],
@@ -80,6 +104,7 @@ for (const [layout, viewport, hasTouch] of [
       await expect(editor).toBeVisible();
       await editor.click();
       await ring(page.locator('.cm-editor'));
+      await expectRingOnEveryEdge(page.locator('.cm-editor'));
       await scheme('light');
       await page.emulateMedia({ colorScheme: 'dark' });
       await scheme('dark');
