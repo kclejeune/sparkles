@@ -728,11 +728,10 @@ root lock with `mise run py:lock` when shared library dependencies change.
 #### Release workflow
 
 `.github/workflows/python-wheels.yml` runs on `main` pushes and PRs touching the binding
-or its crates (building the x86_64 manylinux dev wheel), on `py-v*` tags and on manual
-dispatches. The server release calls it for `v*` tags. Release builds produce an sdist
+or its crates (building the x86_64 manylinux dev wheel) and on manual dispatches. The
+server release calls it for `v*` tags. Release builds produce an sdist
 and abi3 wheels for manylinux 2.28, musllinux 1.2 and Windows on x64 and arm64, plus
-Apple Silicon macOS.
-Each job tests installed wheels on CPython 3.10 and 3.14 (Alpine for musl;
+Apple Silicon macOS. Each job tests installed wheels on CPython 3.10 and 3.14 (Alpine for musl;
 wheel-from-sdist for sdist) before publishing
 ([Releases](#releases)). Reproduce x86_64 Linux wheels locally with Docker
 (`quay.io/pypa/manylinux_2_28_x86_64` or `musllinux_1_2_x86_64`) using
@@ -1271,10 +1270,9 @@ Debian packages. The workflow keeps the report, the image inventories and the sc
 output as artifacts for 90 days.
 
 The server release scans both image architectures alongside the candidate builds.
-Publishing images requires a clean scan of the images and dependencies. Each Python,
-JVM and Node.js retry tag runs its own Cargo and npm scan with `--dependencies-only`
-alongside the package builds. A failed scan blocks publication to that registry. On a
-`vX.Y.Z` tag, the scan of the server release covers the packages too.
+Publishing images requires a clean scan of the images and dependencies, and the same scan
+covers the language packages. A `jvm-vX.Y.Z` retry tag runs its own Cargo and npm scan
+with `--dependencies-only` alongside the JVM builds. A failed scan blocks publication.
 
 The `owner` in `.github/advisory-exceptions.toml` (`[policy]`) triages failed scans by
 updating dependencies across all affected lockfiles first.
@@ -1536,31 +1534,29 @@ is running with a successful preflight.
 The Server release workflow calls the Desktop, Python wheels, Node packages and JVM
 bindings workflows, so one run builds and tests every candidate for the tag. Each
 called workflow also keeps its own pull request and manual runs, and the language
-packages keep their `main` runs and retry tags.
+packages keep their `main` runs.
 
 | Stage of the tag run | Jobs |
 |---|---|
 | Check the tag and its commit | `preflight` |
 | Build and test the candidates | `advisories`, `candidates`, `desktop`, `python-wheels`, `node-packages`, `jvm-bindings` |
 | Publish the images and test the chart with them in kind | `images`, `chart` |
-| Confirm every candidate and the chart check | `release-ready` |
-| Upload to PyPI and npm | `packages` |
+| Confirm every candidate, the advisory scan and the chart check | `release-ready` |
+| Upload to PyPI and npm and stage the Maven deployments | `pypi`, `npm`, `maven` |
+| Install the public packages | `pypi-installed`, `npm-installed` |
 | Create the draft | `draft` |
 
-The `jvm-bindings` job waits for the advisory scan, because it also stages the Maven
-deployments. PyPI and npm accept a trusted publisher only from the workflow file that
-started the run. The `packages` job therefore dispatches Python wheels and Node packages
-at the tag after `release-ready` has succeeded. That job requires every build and the
-chart check, which is skipped only when `SERVER_PUBLISH` is off. Each dispatched run
-checks that `release-ready` passed, verifies the attestations of this run's candidates
-and uploads them without rebuilding. The job summary links both runs. The draft waits
-until the `publish-from-run` job of each has succeeded.
+No registry upload starts before `release-ready` has succeeded. That job requires every
+build, the advisory scan and the chart check, which is skipped only when `SERVER_PUBLISH`
+is off. The called workflows build, test and attest the candidates. The `pypi`, `npm` and
+`maven` jobs then verify those attestations and upload the candidates of the same run
+without rebuilding. They are defined in `release.yml` itself, because PyPI matches a
+trusted publisher against the file that defines the job. A publisher whose repository
+variable is off is skipped. The draft waits for the other publishers and for the
+installation checks of the PyPI and npm packages.
 
-If a build fails, rerun the failed jobs in Server release. If a dispatched upload fails,
-rerun its failed jobs first, then rerun the failed jobs in Server release, which joins
-the dispatched runs instead of starting new ones. If the summary says that a run did not
-publish, its upload job was skipped. Check the repository variable and rerun all jobs of
-that run first. A maintainer still publishes the draft.
+If a build or an upload fails, rerun the failed jobs of Server release. A maintainer still
+publishes the draft.
 Publication starts the Desktop workflow again to attach the installers and the signed
 update manifest.
 
@@ -1573,38 +1569,33 @@ longer. Nix still warms the cache on matching pushes to `main`.
 ### Language packages
 
 A `vX.Y.Z` tag builds the Python, JVM and Node.js packages in the server release run.
-A manual run builds and tests candidates without publishing, unless it names a release
-run to publish from.
+A manual run builds and tests candidates without publishing.
 Publication requires a tag push on the history of `main`, matching workspace,
 chart and package versions, and one changelog entry with Format and Compatibility
-sections. The `py-vX.Y.Z`, `jvm-vX.Y.Z` and `node-vX.Y.Z` tags can retry one
-registry at the same commit as the canonical tag. Prefer rerunning failed jobs
-so the original tested archives remain available. The `publish_from_run_id` input of
-`python-wheels.yml` and `node-packages.yml` publishes the candidates of a Server release
-run whose `release-ready` job has passed. Select the release tag as the ref of that
-dispatch. The Node.js workflow also accepts `main`, which publishes with the current
-publisher scripts, and tag runs of `node-packages.yml` from releases that predate the
-single release run.
+sections. Rerun failed jobs to retry a registry, so that the original tested archives
+are uploaded. A `jvm-vX.Y.Z` tag at the same commit as the canonical tag can also retry
+Maven Central from `jvm-bindings.yml`. PyPI and npm have no retry tag, because their
+trusted publishers accept only `release.yml`.
 
 Each registry has a separate GitHub environment and publication queue.
 One publication runs at a time per registry and up to 100 can wait in its queue.
 Restrict its deployment tags and configure required reviewers before enabling the
 corresponding repository variable.
 The publish job starts only after a clean [advisory scan](#dependency-advisories) of the
-tagged commit. Each workflow checks the SHA-256 manifest, creates GitHub attestations tied to
-the source commit and its own file, and verifies them before upload. It retains the
-manifest and Sigstore bundle. It checks the
-whole registry version before writing. Matching files are skipped and a conflict
-stops the release. A rebuilt archive with different bytes needs investigation.
+tagged commit. Each binding workflow creates GitHub attestations tied to the source commit
+and its own file, and retains the SHA-256 manifest and Sigstore bundle. The publish job
+verifies the manifest and attestations, then checks the whole registry version before
+writing. Matching files are skipped and a conflict stops the release. A rebuilt archive
+with different bytes needs investigation.
 
 For PyPI, configure a pending trusted publisher for `sparkles-db` with
-`python-wheels.yml` and the `pypi` environment. Set `PYPI_PUBLISH=true`.
+`release.yml` and the `pypi` environment. Set `PYPI_PUBLISH=true`.
 The workflow uploads the missing abi3 wheels and source distribution with
 trusted publishing and PEP 740 attestations.
 
 For npm, reserve the `sparkles-db` organization and set `NPM_PUBLISH=true`.
 Bootstrap new packages with a narrowly scoped `NPM_TOKEN` in the `npm`
-environment. Configure `node-packages.yml` and that environment as trusted
+environment. Configure `release.yml` and that environment as trusted
 publisher for all ten packages, then remove the token. The seven native
 packages precede the engine. The publisher checks SHA-512 integrity and
 requests provenance for each upload. A backfill uses a version-specific tag
@@ -1633,7 +1624,8 @@ one in the Portal. A partial public release blocks another upload.
 
 A retry within the same run reads the deployment IDs from `deployment.txt`,
 one per line. A separate `jvm-vX.Y.Z` run, a missing receipt or an uncertain
-upload requires a Portal check. An empty `MAVEN_DEPLOYMENT_ID` uses the
+upload requires a Portal check. This includes a rerun whose first attempt failed before
+the `maven` job started. An empty `MAVEN_DEPLOYMENT_ID` uses the
 receipts. To replace them, set this variable in the `maven` environment to
 all surviving deployment IDs separated by commas. Each deployment name must
 match the version, manifest digest and part number when the release spans

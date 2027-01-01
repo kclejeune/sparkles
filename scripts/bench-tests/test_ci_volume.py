@@ -149,8 +149,8 @@ class RunnerPolicy(unittest.TestCase):
                     block = re.split(r"\n  [a-z][a-z-]+:\n", text.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
                     self.assertIn(f"\n    runs-on: ${{{{ {small_guard} }}}}\n",
                                   block, f"{name}:{job}")
-                hosted_jobs = (("publish", "prune-caches") if name == "jvm-bindings"
-                               else ("collect", "publish", "prune-caches"))
+                hosted_jobs = (("publish", "attest", "prune-caches") if name == "jvm-bindings"
+                               else ("collect", "attest", "prune-caches"))
                 for job in hosted_jobs:
                     block = re.split(r"\n  [a-z][a-z-]+:\n", text.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
                     self.assertIn("\n    runs-on: ubuntu-24.04\n", block, f"{name}:{job}")

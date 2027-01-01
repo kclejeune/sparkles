@@ -110,18 +110,28 @@ class Advisories(unittest.TestCase):
         self.assertIn("  images:\n    needs: [preflight, candidates, advisories]", release)
 
     def test_publishing_a_package_waits_for_the_scan(self):
-        for name in ("python-wheels", "jvm-bindings", "node-packages"):
-            with self.subTest(name):
-                workflow = (ROOT / f".github/workflows/{name}.yml").read_text()
-                jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  \S|\Z)", workflow.split("\njobs:\n")[1]))
-                self.assertIn("uses: ./.github/workflows/advisories.yml", jobs["advisories"])
-                self.assertRegex(jobs["publish"], r"(?m)^    needs: \[.*\badvisories\]$")
-                # a status function here would let the job run after a failed scan
-                condition = re.search(r"(?m)^    if: (.*)$", jobs["publish"]).group(1)
-                self.assertNotRegex(condition, r"always|failure|cancelled")
-                # the scan runs whenever the publish job can
-                scan = re.search(r"(?m)^    if: (.*)$", jobs["advisories"]).group(1)
-                self.assertTrue(condition.startswith(scan + " && "), condition)
+        def jobs_of(name):
+            workflow = (ROOT / f".github/workflows/{name}.yml").read_text()
+            return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  \S|\Z)", workflow.split("\njobs:\n")[1]))
+
+        release = jobs_of("release")
+        self.assertRegex(release["release-ready"], r"(?m)^    needs: \[.*\badvisories\b.*\]$")
+        self.assertIn("needs.advisories.result == 'success' &&", release["release-ready"])
+        for publisher in ("pypi", "npm", "maven"):
+            self.assertIn("    needs: release-ready\n", release[publisher])
+            self.assertIn("&& needs.release-ready.result == 'success' &&", release[publisher])
+        for name in ("python-wheels", "node-packages"):
+            self.assertNotIn("publish", jobs_of(name))
+
+        jobs = jobs_of("jvm-bindings")
+        self.assertIn("uses: ./.github/workflows/advisories.yml", jobs["advisories"])
+        self.assertRegex(jobs["publish"], r"(?m)^    needs: \[.*\badvisories\]$")
+        # a status function here would let the job run after a failed scan
+        condition = re.search(r"(?m)^    if: (.*)$", jobs["publish"]).group(1)
+        self.assertNotRegex(condition, r"always|failure|cancelled")
+        # the scan runs whenever the publish job can
+        scan = re.search(r"(?m)^    if: (.*)$", jobs["advisories"]).group(1)
+        self.assertTrue(condition.startswith(scan + " && "), condition)
 
     def test_the_actions_of_the_publishing_workflows_are_pinned(self):
         files = [ROOT / f".github/workflows/{name}.yml" for name in PUBLISHING]

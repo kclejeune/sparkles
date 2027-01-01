@@ -803,12 +803,15 @@ class Packages(unittest.TestCase):
             patch.dict(os.environ, GITHUB_SHA="abc"),
             patch.object(pub.subprocess, "check_output", return_value="abc\n") as git,
         ):
-            for registry, prefix in (("npm", "node-"), ("pypi", "py-"), ("maven", "jvm-")):
-                self.assertEqual(pub.check_tag(registry, prefix + "v" + VERSION), VERSION)
-                notes.assert_called_with(ROOT, "v" + VERSION)
+            self.assertEqual(pub.check_tag("maven", "jvm-v" + VERSION), VERSION)
+            notes.assert_called_with(ROOT, "v" + VERSION)
             git.return_value = "different"
             with self.assertRaisesRegex(ValueError, "differs"):
-                pub.check_tag("npm", "node-v" + VERSION)
+                pub.check_tag("maven", "jvm-v" + VERSION)
+        for registry, prefix in (("npm", "node-"), ("pypi", "py-")):
+            self.assertEqual(pub.check_tag(registry, "v" + VERSION), VERSION)
+            with self.assertRaises(ValueError):
+                pub.check_tag(registry, prefix + "v" + VERSION)
 
     def test_binding_retry_and_missing_receipts_require_portal_decision(self):
         self.maven()
@@ -855,12 +858,14 @@ class Packages(unittest.TestCase):
         git("update-ref", "refs/remotes/origin/main", "HEAD")
         git("commit", "--allow-empty", "-qm", "unreleased")
         git("tag", "origin/main")
-        for workflow in ("python-wheels", "jvm-bindings", "node-packages"):
+        for workflow, publishers in (("release", 3), ("jvm-bindings", 1)):
             text = (ROOT / ".github/workflows" / (workflow + ".yml")).read_text()
-            guard = next(line.strip().split() for line in text.splitlines()
-                         if line.strip().startswith("git merge-base --is-ancestor"))
-            result = subprocess.run(guard, cwd=self.root, capture_output=True)
-            self.assertEqual(result.returncode, 1, workflow)
+            guards = [line.strip().split() for line in text.splitlines()
+                      if line.strip().startswith("git merge-base --is-ancestor HEAD refs/")]
+            self.assertEqual(len(guards), publishers, workflow)
+            for guard in guards:
+                result = subprocess.run(guard, cwd=self.root, capture_output=True)
+                self.assertEqual(result.returncode, 1, workflow)
 
     def test_smoke_sources_and_verification_tokens_are_isolated(self):
         smoke = (ROOT / ".github/workflows/package-smoke.yml").read_text()
@@ -964,40 +969,46 @@ class Packages(unittest.TestCase):
         release_triggers, release_jobs = sections("release")
         self.assertEqual(tags(release_triggers), ["v*"])
         for registry, workflow, retry in (
-            ("npm", "node-packages", "node-v*"),
-            ("pypi", "python-wheels", "py-v*"),
-            ("maven", "jvm-bindings", "jvm-v*"),
+            ("npm", "node-packages", []),
+            ("pypi", "python-wheels", []),
+            ("maven", "jvm-bindings", ["jvm-v*"]),
         ):
             text = (workflows / f"{workflow}.yml").read_text()
             self.assertNotIn("macos-15-intel", text)
             # A version tag reaches the workflow only through release.yml.
             triggers, _ = sections(workflow)
             self.assertRegex(triggers, r"(?m)^  workflow_call:$")
-            self.assertEqual(tags(triggers), [retry])
+            self.assertEqual(tags(triggers), retry)
             self.assertRegex(release_jobs, rf"(?m)^    uses: \./\.github/workflows/{workflow}\.yml$")
-            publish = text.split("\n  publish:\n")[1]
+            publish = re.split(r"(?m)^  [\w-]+:$", release_jobs.split(f"\n  {registry}:\n")[1])[0]
             for required in (
                 "windows-11-arm",
                 "macos-15",
                 "windows-2025",
                 "ubuntu-24.04-arm",
-                "package-smoke.yml",
                 f"package_publish.py {registry} collect",
+                "actions/attest@",
             ):
                 self.assertIn(required, text)
             for required in (
-                "github.event_name == 'push' && github.ref_type == 'tag'",
-                f"vars.{registry.upper()}_PUBLISH",
+                "needs.release-ready.result == 'success'",
+                f"vars.{registry.upper()}_PUBLISH == 'true'",
                 "git merge-base --is-ancestor",
-                "actions/attest@",
+                f"package_publish.py {registry} check",
+                "sha256sum --check --strict SHA256SUMS",
                 "--source-digest",
-                "--signer-workflow",
+                "--source-ref",
+                f".github/workflows/{workflow}.yml",
                 f"environment: {registry}",
                 f"concurrency:\n      group: publish-{registry}\n      cancel-in-progress: false\n      queue: max\n",
-                "id-token: write",
                 f"package_publish.py {registry} publish",
             ):
                 self.assertIn(required, publish)
+            if registry != "maven":
+                self.assertIn(f"package_publish.py {registry} verify", publish)
+                self.assertNotIn("environment:", text)
+                self.assertNotRegex(text, r"package_publish\.py \w+ (check|publish|verify)")
+                self.assertRegex(release_jobs, rf"package-smoke\.yml\n    with:\n      registry: {registry}\n")
             self.assertNotIn("skip-existing", publish)
         smoke = (workflows / "package-smoke.yml").read_text()
         self.assertNotIn("macos-15-intel", smoke)

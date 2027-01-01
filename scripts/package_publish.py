@@ -79,11 +79,11 @@ def digest(path, algorithm="sha256"):
 
 
 def check_tag(registry, tag, root=ROOT):
-    prefix = {"pypi": "py-", "npm": "node-", "maven": "jvm-"}[registry]
-    canonical = tag.removeprefix(prefix)
+    # PyPI and npm trust only release.yml, which no retry tag starts.
+    canonical = tag.removeprefix("jvm-") if registry == "maven" else tag
     release_notes(root, canonical)
     if tag != canonical:
-        # A binding-only retry must use the original release tree.
+        # A Maven-only retry must use the original release tree.
         commit = subprocess.check_output(["git", "rev-parse", f"refs/tags/{canonical}^{{commit}}"], text=True)
         require(commit.strip() == os.environ["GITHUB_SHA"], "retry differs from release commit")
     return canonical[1:]

@@ -647,13 +647,14 @@ items 58 and 59.
 
 ### Language distributions and provenance
 
-Item 58 keeps each trusted publisher in its own workflow. All three respond
-directly to the canonical version tag. A binding-specific retry checks the
+The canonical version tag starts one release run, which calls the three binding
+workflows and publishes their candidates from `release.yml`. That file is the trusted
+publisher of PyPI and npm. Only Maven Central keeps a retry tag, which must name the
 canonical commit. Manual builds stop at tested candidates. The collector checks
 seven Python wheels and an sdist, ten npm archives and nineteen Maven files.
-Publishers create and verify GitHub attestations tied to the source commit and
-workflow, then reconcile immutable files before upload. The installed-package
-workflow verifies those attestations on the public downloads. Central records
+The binding workflows create GitHub attestations tied to the source commit and
+workflow. Publishers verify them, then reconcile immutable files before upload.
+The installed-package workflow verifies those attestations on the public downloads. Central records
 the manifest digest in the deployment name and waits for manual release after
 validation. A retry without a receipt requires the deployment ID or a check
 that the Portal has no deployment for this version.

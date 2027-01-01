@@ -1,7 +1,6 @@
-"""Release workflow contracts and offline execution of the package dispatch step."""
+"""Release workflow contracts."""
 import git_isolation  # noqa: F401
 import fnmatch
-import json
 import os
 from pathlib import Path
 import re
@@ -10,7 +9,6 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
@@ -19,9 +17,10 @@ GUARD = (WORKFLOWS / "release-guard.yml").read_text()
 VERSION, FILES = runpy.run_path(str(ROOT / "scripts/bump-version.py"))["plan"](ROOT)
 TAG = "v" + VERSION
 NAMES = ("desktop", "python-wheels", "node-packages", "jvm-bindings")
-# These registries accept a trusted publisher only from its own workflow.
-PUBLISHERS = ("python-wheels", "node-packages")
-RETRY_TAGS = {"desktop": [], "python-wheels": ["py-v*"], "node-packages": ["node-v*"], "jvm-bindings": ["jvm-v*"]}
+# Each registry job of release.yml uploads the candidates of one called workflow.
+PUBLISHERS = {"pypi": "python-wheels", "npm": "node-packages", "maven": "jvm-bindings"}
+# PyPI and npm trust only release.yml, so a retry tag of their workflows could not publish.
+RETRY_TAGS = {"desktop": [], "python-wheels": [], "node-packages": [], "jvm-bindings": ["jvm-v*"]}
 
 
 def job(workflow, name):
@@ -96,19 +95,10 @@ class ReleaseWorkflows(unittest.TestCase):
     def test_called_workflows_share_one_scan_and_keep_artifact_names_apart(self):
         # Another scan in the run would clash on its concurrency group and report name.
         self.assertEqual(RELEASE.count("uses: ./.github/workflows/advisories.yml"), 1)
-        jvm = job(RELEASE, "jvm-bindings")
-        self.assertIn("needs: [preflight, advisories]\n", jvm)
-        self.assertIn("dependencies-scanned: true", jvm)
         called = (WORKFLOWS / "jvm-bindings.yml").read_text()
-        self.assertIn("&& !inputs.dependencies-scanned\n", job(called, "advisories"))
-        self.assertIn("&& !inputs.dependencies-scanned &&", job(called, "publish"))
-        staging = job(called, "publish-release")
-        self.assertIn("needs: [staged, compatibility]\n    if: inputs.dependencies-scanned && ", staging)
-        self.assertIn("environment: maven", staging)
-        self.assertIn("steps: *publish-steps", staging)
-        secrets = re.findall(r"^      (MAVEN_\w+): \{required: true\}$", called, re.M)
-        self.assertEqual(re.findall(r"^      (MAVEN_\w+): \$\{\{ secrets\.\1 \}\}$", jvm, re.M), secrets)
-        self.assertEqual(set(re.findall(r"secrets\.(MAVEN_\w+)", called)), set(secrets))
+        own = "contains(github.workflow_ref, '/jvm-bindings.yml@')"
+        for name in ("advisories", "publish"):
+            self.assertIn(f"&& {own}", job(called, name))
         owners = {}
         for name in (*NAMES, "server-artifacts", "advisories"):
             text = (WORKFLOWS / f"{name}.yml").read_text()
@@ -120,48 +110,96 @@ class ReleaseWorkflows(unittest.TestCase):
                               ("sparkles-desktop-", "desktop"), ("jvm-native-", "jvm-bindings")):
             self.assertEqual({name for artifact, name in owners.items() if artifact.startswith(prefix)}, {owner})
 
-    def test_trusted_publishers_upload_only_from_their_own_top_level_run(self):
-        for name in ("python-wheels", "node-packages"):
-            with self.subTest(name=name):
-                text = (WORKFLOWS / f"{name}.yml").read_text()
-                own = f"contains(github.workflow_ref, '/{name}.yml@')"
-                for gated in ("advisories", "publish"):
-                    self.assertRegex(job(text, gated), rf"(?m)^    if: .* && {re.escape(own)}")
-                attest = job(text, "attest")
-                self.assertIn(f"&& !{own}\n", attest)
-                self.assertNotIn("environment:", attest)
-                self.assertNotIn("secrets.", attest)
-                self.assertIn("github.event_name == 'workflow_dispatch'", job(text, "publish-from-run"))
-                self.assertIn("run-name: ${{ inputs.publish_from_run_id && "
-                              "format('Publish packages from run {0}', inputs.publish_from_run_id) || '' }}\n", text)
+    def test_registries_are_published_by_jobs_of_this_file(self):
+        # PyPI matches the file that defines the job, so a called workflow could not upload.
+        permissions = {"pypi": {("contents", "read"), ("id-token", "write"), ("attestations", "read")},
+                       "maven": {("contents", "read"), ("attestations", "read")}}
+        permissions["npm"] = permissions["pypi"]
+        for registry, workflow in PUBLISHERS.items():
+            with self.subTest(registry=registry):
+                publisher = job(RELEASE, registry)
+                self.assertIn("    needs: release-ready\n"
+                              "    if: ${{ !cancelled() && needs.release-ready.result == 'success' && "
+                              f"vars.{registry.upper()}_PUBLISH == 'true' }}}}\n", publisher)
+                self.assertNotRegex(publisher, r"(?m)^    uses:")
+                self.assertIn("    runs-on: ubuntu-24.04\n", publisher)
+                self.assertIn(f"    environment: {registry}\n", publisher)
+                block = publisher.split("    permissions:\n")[1].split("    steps:\n")[0]
+                self.assertEqual(set(re.findall(r"([\w-]+): (read|write)", block)), permissions[registry])
+                self.assertIn(f"with: {{name: {registry}-candidates, path: dist}}", publisher)
+                steps = [f"{registry} check", f"{registry}-candidates", "gh attestation verify",
+                         f"/.github/workflows/{workflow}.yml", f"package_publish.py {registry} publish"]
+                steps += [f"package_publish.py {registry} verify"] if registry != "maven" else []
+                positions = [publisher.index(step) for step in steps]
+                self.assertEqual(positions, sorted(positions))
+        self.assertIn("pypa/gh-action-pypi-publish@", job(RELEASE, "pypi"))
+        for registry in ("pypi", "npm"):
+            installed = job(RELEASE, f"{registry}-installed")
+            self.assertIn(f"needs: [preflight, {registry}]\n"
+                          f"    if: ${{{{ !cancelled() && needs.{registry}.result == 'success' }}}}\n", installed)
+            self.assertIn(f"uses: ./.github/workflows/package-smoke.yml\n    with:\n      registry: {registry}\n"
+                          "      version: ${{ needs.preflight.outputs.version }}\n", installed)
+
+    def test_no_dispatch_or_polling_between_workflows(self):
+        for name in ("release", *NAMES):
+            text = (WORKFLOWS / f"{name}.yml").read_text()
+            for bridge in ("publish_from_run_id", "publish-from-run", "gh workflow run", '"workflow", "run"',
+                           "time.sleep", "run-id:", "actions/runs"):
+                with self.subTest(name=name, bridge=bridge):
+                    self.assertNotIn(bridge, text)
+        # Only the grant to called workflows, whose cache pruning declares it, writes to Actions.
+        self.assertEqual(RELEASE.count("actions: write"), 1)
+        self.assertIn("actions: write", job(RELEASE, "python-wheels"))
+
+    def evaluate(self, name, results, outputs=(), **values):
+        """Evaluate the condition of a job with every need successful unless RESULTS says otherwise."""
+        text = job(RELEASE, name)
+        needs = re.search(r"(?m)^    needs: \[(.*)\]$", text)[1].split(", ")
+        condition = " ".join(text.split("    if: >-\n")[1].split("\n    permissions:")[0]
+                             .split("\n    environment:")[0].split())
+        results = {need: results.get(need.replace("-", "_"), "success") for need in needs}
+        known = {f"needs.{need}.result": result for need, result in results.items()} | dict(outputs)
+        known["github.event_name"] = values.get("event", "push")
+        condition = condition.replace("!cancelled()", str(not values.get("cancelled", False)))
+        condition = re.sub(r"!contains\(needs\.\*\.result, ('\w+')\)", rf"\1 not in {list(results.values())}", condition)
+        condition = re.sub(r"(?:needs|github)\.[\w.-]+", lambda match: repr(known[match[0]]), condition)
+        return eval(condition.replace("&&", "and").replace("||", "or"), {"__builtins__": {}})
 
     def test_draft_waits_for_packages_and_publication_stays_separate(self):
-        packages = job(RELEASE, "packages")
-        self.assertIn("    needs: release-ready\n"
-                      "    if: ${{ !cancelled() && needs.release-ready.result == 'success' }}\n", packages)
-        self.assertEqual(re.findall(r"[\w-]+: write", packages), ["actions: write"])
         chart = job(RELEASE, "chart")
         self.assertIn("scripts/helm-smoke.sh", chart)
         self.assertNotIn(": write", chart)
-        self.assertIn("needs: [preflight, images, chart, packages]", job(RELEASE, "draft"))
+        needs = re.search(r"(?m)^    needs: \[(.*)\]$", job(RELEASE, "draft"))[1].split(", ")
+        self.assertEqual(set(needs), {"preflight", "release-ready", *PUBLISHERS, "pypi-installed", "npm-installed"})
+
+        def runs(publish="true", event="push", cancelled=False, **results):
+            return self.evaluate("draft", results, {"needs.preflight.outputs.publish": publish},
+                                 event=event, cancelled=cancelled)
+
+        self.assertTrue(runs())
+        # A publisher is skipped when its repository variable is off.
+        self.assertTrue(runs(pypi="skipped", pypi_installed="skipped", npm="skipped", npm_installed="skipped",
+                             maven="skipped"))
+        self.assertFalse(runs(publish=""))
+        self.assertFalse(runs(event="workflow_dispatch"))
+        self.assertFalse(runs(cancelled=True))
+        self.assertFalse(runs(release_ready="skipped"))
+        for name in needs:
+            for result in ("failure", "cancelled"):
+                with self.subTest(name=name, result=result):
+                    self.assertFalse(runs(**{name.replace("-", "_"): result}))
         self.assertIn("github.event_name == 'release'", job(RELEASE, "installed"))
         self.assertIn("!github.event.release.prerelease", job(RELEASE, "promote"))
 
     def test_packages_need_every_candidate_and_the_chart_check(self):
         ready = job(RELEASE, "release-ready")
-        # The publishers look the job up by its ID, which a display name would replace.
-        self.assertNotRegex(ready, r"(?m)^    name:")
         self.assertIn("    permissions: {}\n", ready)
         needs = re.search(r"(?m)^    needs: \[(.*)\]$", ready)[1].split(", ")
-        self.assertEqual(set(needs), {"preflight", "candidates", "chart", *NAMES})
-        condition = " ".join(ready.split("    if: >-\n")[1].split("    permissions:")[0].split())
+        self.assertEqual(set(needs), {"preflight", "advisories", "candidates", "chart", *NAMES})
 
         def runs(publish="true", event="push", cancelled=False, **results):
-            values = {f"needs.{name}.result": results.get(name.replace("-", "_"), "success") for name in needs}
-            values |= {"needs.preflight.outputs.publish": publish, "github.event_name": event}
-            expression = re.sub(r"(?:needs|github)\.[\w.-]+", lambda name: repr(values[name[0]]), condition)
-            expression = expression.replace("!cancelled()", str(not cancelled))
-            return eval(expression.replace("&&", "and").replace("||", "or"), {"__builtins__": {}})
+            return self.evaluate("release-ready", results, {"needs.preflight.outputs.publish": publish},
+                                 event=event, cancelled=cancelled)
 
         self.assertTrue(runs())
         # With SERVER_PUBLISH off, the chart is skipped but the server candidates still count.
@@ -170,7 +208,7 @@ class ReleaseWorkflows(unittest.TestCase):
         self.assertFalse(runs(event="workflow_dispatch"))
         for result in ("failure", "cancelled", "skipped"):
             self.assertFalse(runs(chart=result), result)
-            for name in ("candidates", *NAMES):
+            for name in ("advisories", "candidates", *NAMES):
                 for off in ({}, dict(publish="", chart="skipped")):
                     with self.subTest(name=name, result=result, **off):
                         self.assertFalse(runs(**off, **{name.replace("-", "_"): result}))
@@ -180,123 +218,6 @@ class ReleaseWorkflows(unittest.TestCase):
         self.assertIn("target: aarch64-apple-darwin, runner: macos-15", native)
         self.assertIn("CARGO_BUILD_JOBS: ${{ matrix.target == 'aarch64-apple-darwin' && '2' || '1' }}", native)
         self.assertIn("CARGO_BUILD_JOBS: '2'", job((WORKFLOWS / "desktop.yml").read_text(), "bundle-macos"))
-
-
-class PackageRuns(unittest.TestCase):
-    script = textwrap.dedent(job(RELEASE, "packages").split("run: |\n", 1)[1])
-    title = "Publish packages from run 42"
-
-    def setUp(self):
-        self.runs = {
-            name: dict(id=i, event="workflow_dispatch", head_sha="abc", head_branch=TAG, display_title=self.title,
-                       status="completed", conclusion="success", html_url=f"https://example.org/{name}")
-            for i, name in enumerate(PUBLISHERS)
-        }
-
-    def coordinate(self, *polls, pypi="true", npm="true", jobs=None):
-        """Run the step. Each poll maps a workflow to its run list, and the last one repeats.
-
-        JOBS maps a workflow to the responses for its job list, where the last one repeats.
-        """
-        lists = {name: list((jobs or {}).get(name, [[("publish-from-run", "success")]])) for name in PUBLISHERS}
-        enabled = [name for name, value in zip(PUBLISHERS, (pypi, npm)) if value == "true"]
-        dispatched, seen = [], dict.fromkeys(PUBLISHERS, 0)
-
-        def request(args, **kwargs):
-            if listing := re.fullmatch(r"repos/a/b/actions/runs/(\d+)/jobs\?per_page=100", args[2]):
-                responses = lists[PUBLISHERS[int(listing[1])]]
-                response = responses.pop(0) if len(responses) > 1 else responses[0]
-                if isinstance(response, Exception):
-                    raise response
-                return json.dumps({"jobs": [dict(name=name, conclusion=conclusion) for name, conclusion in response]})
-            name = re.fullmatch(r"repos/a/b/actions/workflows/([\w-]+)\.yml/runs"
-                                r"\?event=workflow_dispatch&head_sha=abc&per_page=100", args[2])[1]
-            poll = polls[min(seen[name], len(polls) - 1)]
-            seen[name] += 1
-            if isinstance(poll, Exception):
-                raise poll
-            return json.dumps({"workflow_runs": poll.get(name, [])})
-
-        with tempfile.TemporaryDirectory() as directory:
-            summary = Path(directory) / "summary"
-            env = dict(GITHUB_REPOSITORY="a/b", GITHUB_SHA="abc", GITHUB_REF_NAME=TAG, GITHUB_RUN_ID="42",
-                       GITHUB_STEP_SUMMARY=str(summary), PYPI=pypi, NPM=npm)
-            clock = [0]
-            try:
-                with patch.dict(os.environ, env), patch("time.monotonic", side_effect=lambda: sum(clock)), \
-                        patch("time.sleep", side_effect=clock.append), \
-                        patch("subprocess.check_output", side_effect=request), \
-                        patch("subprocess.run", side_effect=lambda args, **kw: dispatched.append(args)):
-                    exec(self.script, {})
-            finally:
-                self.summary = summary.read_text() if summary.exists() else ""
-                self.dispatched = [args[3].removesuffix(".yml") for args in dispatched]
-                for args in dispatched:
-                    self.assertEqual(args[:3] + args[4:], [
-                        "gh", "workflow", "run", "--repo", "a/b", "--ref", TAG, "-f", "publish_from_run_id=42"])
-            for name in PUBLISHERS:
-                self.assertIn(f"[{name}](https://example.org/{name}) success" if name in enabled
-                              else f"{name} publication is off", summary.read_text())
-
-    def listed(self, **overrides):
-        return {name: [dict(run, **overrides)] for name, run in self.runs.items()}
-
-    def test_dispatches_each_publisher_once_and_waits(self):
-        self.coordinate({}, {}, self.listed(status="in_progress", conclusion=None), self.listed())
-        self.assertEqual(self.dispatched, list(PUBLISHERS))
-
-    def test_rerun_joins_the_runs_it_already_dispatched(self):
-        self.coordinate(self.listed(status="in_progress", conclusion=None), self.listed())
-        self.assertEqual(self.dispatched, [])
-
-    def test_disabled_registries_are_not_dispatched(self):
-        for pypi, npm, expected in (("true", "", ["python-wheels"]), ("", "true", ["node-packages"]), ("", "", [])):
-            with self.subTest(pypi=pypi, npm=npm):
-                self.coordinate({}, self.listed(), pypi=pypi, npm=npm)
-                self.assertEqual(self.dispatched, expected)
-
-    def test_transient_api_error_retries_without_dispatching_twice(self):
-        self.coordinate(subprocess.TimeoutExpired("gh", 30), self.listed())
-        self.assertEqual(self.dispatched, [])
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.coordinate(subprocess.CalledProcessError(1, "gh"))
-        self.assertEqual(self.dispatched, [])
-
-    def test_other_runs_cannot_satisfy_the_gate(self):
-        for key, value in (("head_sha", "def"), ("head_branch", "main"), ("event", "push"),
-                           ("display_title", "Publish packages from run 41"), ("display_title", "Python wheels")):
-            with self.subTest(key=key, value=value), self.assertRaises(SystemExit):
-                self.coordinate(self.listed(**{key: value}))
-            self.assertEqual(self.dispatched, list(PUBLISHERS))
-
-    def test_unsuccessful_runs_block_the_draft_even_with_an_older_success(self):
-        for conclusion in ("failure", "cancelled", "skipped"):
-            latest = {name: [dict(run, id=100, conclusion=conclusion), run] for name, run in self.runs.items()}
-            with self.subTest(conclusion=conclusion), self.assertRaises(SystemExit):
-                self.coordinate(latest)
-
-    def test_a_successful_run_without_its_publisher_blocks_the_draft(self):
-        # A run concludes with success when its publisher is skipped, as after a variable is cleared.
-        others = [("advisories", "skipped"), ("installed / select", "success")]
-        for name in PUBLISHERS:
-            for publisher in ([("publish-from-run", "skipped")], [("publish-from-run", "failure")],
-                              [("publish-from-run", None)], [("publish", "success")], []):
-                with self.subTest(name=name, publisher=publisher):
-                    with self.assertRaisesRegex(SystemExit, "incomplete or unsuccessful"):
-                        self.coordinate(self.listed(), jobs={name: [[*others, *publisher]]})
-                    self.assertIn(f"[{name}](https://example.org/{name}) did not publish", self.summary)
-                    self.assertEqual(self.summary.count("did not publish"), 1)
-                    self.assertEqual(self.dispatched, [])
-
-    def test_transient_job_list_error_is_retried(self):
-        self.coordinate(self.listed(), jobs={"python-wheels": [
-            subprocess.TimeoutExpired("gh", 30), [("publish-from-run", "success")]]})
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.coordinate(self.listed(), jobs={"node-packages": [subprocess.CalledProcessError(1, "gh")]})
-
-    def test_a_run_that_never_finishes_blocks_the_draft(self):
-        with self.assertRaises(SystemExit):
-            self.coordinate(self.listed(status="waiting", conclusion=None))
 
 
 if __name__ == "__main__":

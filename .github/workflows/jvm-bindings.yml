@@ -1,4 +1,5 @@
-# Tag and manual runs build all native targets. Only stable release pushes can publish.
+# Tag and manual runs build all native targets. release.yml publishes the candidates of a
+# 'v*' tag, and a 'jvm-v*' tag retries Maven Central from this workflow.
 name: JVM bindings
 
 # Pushes to main and pull requests run when the JVM bindings or a crate the native library
@@ -70,16 +71,6 @@ on:
         description: Force GitHub runners even when a Windows runner is selected
         type: boolean
         default: false
-      dependencies-scanned:
-        description: The caller already passed the advisory scan of this commit
-        type: boolean
-        default: false
-    # The maven environment holds the values. A called workflow receives only named secrets.
-    secrets:
-      MAVEN_USERNAME: {required: true}
-      MAVEN_PASSWORD: {required: true}
-      MAVEN_SIGNING_KEY: {required: true}
-      MAVEN_SIGNING_PASSWORD: {required: true}
   workflow_dispatch:
     inputs:
       use_namespace_runners:
@@ -339,7 +330,7 @@ jobs:
 
   # A package is published only after a clean scan of the commit's dependencies.
   advisories:
-    if: github.event_name == 'push' && github.ref_type == 'tag' && !inputs.dependencies-scanned
+    if: github.event_name == 'push' && github.ref_type == 'tag' && contains(github.workflow_ref, '/jvm-bindings.yml@')
     permissions: {contents: read, actions: read}
     uses: ./.github/workflows/advisories.yml
     with:
@@ -347,7 +338,7 @@ jobs:
 
   publish:
     needs: [staged, compatibility, advisories]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && !inputs.dependencies-scanned && vars.MAVEN_PUBLISH == 'true'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && contains(github.workflow_ref, '/jvm-bindings.yml@') && vars.MAVEN_PUBLISH == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: maven
@@ -355,27 +346,28 @@ jobs:
       group: publish-maven
       cancel-in-progress: false
       queue: max
-    permissions: &publish-permissions
+    permissions: &attest-permissions
       contents: read
       id-token: write
       attestations: write
       artifact-metadata: write
-    outputs:
-      version: ${{ steps.check.outputs.version }}
-    steps: &publish-steps
+    steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {fetch-depth: 0, persist-credentials: false}
-      - id: check
-        run: |
+      - run: |
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
-          python3 scripts/package_publish.py maven check >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+          python3 scripts/package_publish.py maven check
+      - &candidates
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: {name: maven-candidates, path: dist}
-      - run: (cd dist && sha256sum --check --strict SHA256SUMS)
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      - &checksums
+        run: (cd dist && sha256sum --check --strict SHA256SUMS)
+      - &provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         id: provenance
         with: {subject-path: 'dist/*'}
-      - name: Verify the source of every candidate
+      - &verify-source
+        name: Verify the source of every candidate
         env:
           GH_TOKEN: ${{ github.token }}
           BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
@@ -385,7 +377,8 @@ jobs:
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/jvm-bindings.yml" --bundle "$BUNDLE"
           done
           cp "$BUNDLE" SHA256SUMS.sigstore.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - &retain-provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: maven-provenance-${{ github.run_attempt }}
           path: |
@@ -409,20 +402,20 @@ jobs:
           name: central-deployment-${{ github.run_attempt }}
           path: deployment.txt
 
-  # A skipped scan would also skip publish, so a caller that scanned the commit uses this
-  # job. Central has no trusted publisher, and reruns find the receipts in the caller's run.
-  publish-release:
+  # A run that release.yml calls stops here. The attestation names this file as the signer,
+  # and the maven job of release.yml verifies it before it stages the deployments.
+  attest:
     needs: [staged, compatibility]
-    if: inputs.dependencies-scanned && github.event_name == 'push' && github.ref_type == 'tag' && vars.MAVEN_PUBLISH == 'true'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.workflow_ref, '/jvm-bindings.yml@')
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    environment: maven
-    concurrency:
-      group: publish-maven
-      cancel-in-progress: false
-      queue: max
-    permissions: *publish-permissions
-    steps: *publish-steps
+    timeout-minutes: 15
+    permissions: *attest-permissions
+    steps:
+      - *candidates
+      - *checksums
+      - *provenance
+      - *verify-source
+      - *retain-provenance
 
   # Each push to main saves new caches under keys that end in the commit's SHA or a lock
   # hash, and the earlier entries would stay until GitHub's 10 GB repository limit evicts

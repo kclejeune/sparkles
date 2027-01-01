@@ -7,8 +7,7 @@ on:
   schedule:
     - cron: '40 5 * * *'
   workflow_dispatch:
-  # The server release and the publish jobs of the Python, JVM and npm packages wait for
-  # this scan.
+  # The server release and the Maven retry of jvm-bindings.yml wait for this scan.
   workflow_call:
     inputs:
       dependencies-only:
