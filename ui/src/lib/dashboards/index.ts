@@ -6,6 +6,7 @@ import type {
   DashboardBindings,
   Term,
   SparklesResult,
+  ViewStatus,
 } from '../api';
 export const initialTime = { from: 'now-1h', to: 'now', timezone: 'utc' };
 export function instant(text: string, now: number, local = false) {
@@ -38,10 +39,6 @@ export function bindings(
     __to: { type: 'dateTime' },
     __intervalMs: { type: 'integer' },
   };
-  if (time.at) {
-    parameters.__commit = { type: 'string' };
-    values.__commit = time.at;
-  }
   for (const p of params ?? []) {
     const value = Object.hasOwn(inputs, p.name) ? inputs[p.name] : p.default;
     if (value == null || value === '') continue;
@@ -58,6 +55,64 @@ export function bindings(
       : value;
   }
   return { parameters, values };
+}
+/**
+ * The state that `target` reads, from its own pin or else the dashboard's, with `?__commit`
+ * bound to that same state.
+ */
+export function pinned(
+  target: DashboardTarget,
+  at: string | undefined,
+  { parameters, values }: DashboardBindings,
+): { at?: string; bindings: DashboardBindings } {
+  const pin = target.at || at || undefined;
+  if (!pin) return { bindings: { parameters, values } };
+  return {
+    at: pin,
+    bindings: {
+      parameters: { ...parameters, __commit: { type: 'string' } },
+      values: { ...values, __commit: pin },
+    },
+  };
+}
+const builtIn = ['__from', '__to', '__intervalMs', '__commit'];
+const covers = (glob: string, branch: string) =>
+  new RegExp(
+    '^' +
+      glob
+        .split('*')
+        .map((s) => s.replace(/[\\^$.+?()[\]{}|]/g, '\\$&'))
+        .join('.*') +
+      '$',
+  ).test(branch);
+/**
+ * The target that reads `view` in place of the SPARQL `target` it was created from, with the
+ * same branch, dataset and pin. Answers the reason instead when the view's rows would differ
+ * from the target's. `parameters` names the parameters of the dashboard.
+ */
+export function viewTarget(
+  target: DashboardTarget,
+  view: Pick<ViewStatus, 'name' | 'definition'>,
+  branch: string,
+  parameters: string[] = [],
+): { target: DashboardTarget; reason?: undefined } | { target?: undefined; reason: string } {
+  const query = target.query ?? '';
+  // A name in a comment or a string counts too, which at worst keeps the original query.
+  const names = new Set(Array.from(query.matchAll(/[?$]([\p{L}\p{N}_]+)/gu), (m) => m[1]));
+  const used = [...builtIn, ...parameters].filter((name) => names.has(name));
+  if (used.length)
+    return {
+      reason:
+        'The view has no dashboard parameters, so the panel would no longer filter by ' +
+        used.map((name) => '?' + name).join(', ') +
+        '.',
+    };
+  if (view.definition.query?.trim() !== query.trim())
+    return { reason: 'The view was created from a different query than the panel has.' };
+  if (!(view.definition.branches ?? ['main']).some((glob) => covers(glob, branch)))
+    return { reason: 'The view is not maintained on the branch ' + branch + '.' };
+  const { query: _, ...rest } = target;
+  return { target: { ...rest, kind: 'view', name: view.name } };
 }
 export function panelFor(
   target: DashboardTarget,

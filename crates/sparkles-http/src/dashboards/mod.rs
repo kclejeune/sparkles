@@ -56,6 +56,31 @@ impl Storage {
     }
 }
 
+/// The most encoded bytes of the shared dashboards, and of all private ones. Together with
+/// the envelope around them they stay below what a clone copies. Each half has its own
+/// limit, so private dashboards never use the space of the shared ones.
+const MAX_HALF_BYTES: usize = sparkles::formats::MAX_SETTINGS_BYTES as usize / 2 - 1024;
+/// The most revisions of one dashboard.
+const MAX_REVISIONS: usize = 100;
+
+/// The bytes of `value` in `dashboards.json`.
+fn encoded_bytes(value: &impl Serialize) -> ApiResult<usize> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value)
+        .map_err(|_| ApiError::internal("cannot encode dashboards"))?;
+    Ok(count.0)
+}
+
 type Revisions = Vec<J>;
 type Entries = BTreeMap<String, Revisions>;
 #[derive(Deserialize, Serialize, Clone)]
@@ -75,6 +100,34 @@ impl Default for Catalog {
     }
 }
 impl Catalog {
+    /// Drop the oldest superseded revisions until the half that was written fits its limit.
+    /// `owner` names the writer of a private dashboard, which gives up only that owner's
+    /// revisions. The current revision of a dashboard always stays, so a write that needs
+    /// more space than the superseded revisions hold is refused.
+    fn fit(&mut self, owner: Option<&str>) -> ApiResult<()> {
+        let (mut bytes, entries) = match owner {
+            Some(owner) => (
+                encoded_bytes(&self.private)?,
+                self.private.entry(owner.to_owned()).or_default(),
+            ),
+            None => (encoded_bytes(&self.dashboards)?, &mut self.dashboards),
+        };
+        while bytes > MAX_HALF_BYTES {
+            let oldest = entries
+                .values_mut()
+                .filter(|rows| rows.len() > 1)
+                .min_by(|a, b| a[0]["created"].as_str().cmp(&b[0]["created"].as_str()))
+                .ok_or_else(|| {
+                    err(
+                        S::PAYLOAD_TOO_LARGE,
+                        "saved dashboards have reached their size limit, delete one first",
+                    )
+                })?;
+            // the revision and the comma after it
+            bytes -= encoded_bytes(&oldest.remove(0))? + 1;
+        }
+        Ok(())
+    }
     fn metadata(&self, access: &Access, route: &Route) -> (u64, String, String) {
         let id = route.id.as_ref().expect("writes have an id");
         let last = access
@@ -614,7 +667,7 @@ fn operate(
         c.dashboards.remove(id).unwrap_or_default()
     };
     history.push(r);
-    if history.len() > 100 {
+    if history.len() > MAX_REVISIONS {
         history.remove(0);
     }
     let map = if personal {
@@ -623,5 +676,6 @@ fn operate(
         &mut c.dashboards
     };
     map.insert(id.clone(), history);
+    c.fit(a.owner.as_deref().filter(|_| personal))?;
     Ok(answer(d, tag, a.server_admin, &HeaderMap::new()))
 }

@@ -111,6 +111,100 @@ fn dashboard_storage() {
     std::fs::write(&file, r#"{"version":2}"#).unwrap();
     assert!(Catalog::read(&file).is_err());
 }
+/// A catalog filled with the largest dashboards gives up its oldest superseded revisions,
+/// so that the file it is saved as never stops the dataset from being cloned.
+#[test]
+fn dashboard_full_catalog_still_clones() {
+    let large = |id: &str, owner: Option<&str>| {
+        let mut d = board();
+        d["id"] = id.into();
+        d["description"] = "x".repeat((2 << 20) - 4096).into();
+        if let Some(owner) = owner {
+            d["visibility"] = "private".into();
+            d["owner"] = owner.into();
+        }
+        d
+    };
+    let history = |d: &J, versions: std::ops::RangeInclusive<u64>| -> Revisions {
+        versions
+            .map(|n| revision(d.clone(), n, "a", None))
+            .collect()
+    };
+    let mut c = Catalog::default();
+    // Each half holds 16 of these revisions.
+    // "old" is superseded before "ops", and the revisions of "b" belong to another owner
+    for (id, versions) in [("old", 1..=8), ("ops", 1..=20)] {
+        c.dashboards
+            .insert(id.into(), history(&large(id, None), versions));
+    }
+    for (owner, id, versions) in [("b", "theirs", 1..=3), ("a", "mine", 1..=20)] {
+        c.private
+            .entry(owner.into())
+            .or_default()
+            .insert(id.into(), history(&large(id, Some(owner)), versions));
+    }
+    let save = |c: &mut Catalog, id: &str, private: bool| {
+        let access = Access {
+            owner: Some("a".into()),
+            author: "a".into(),
+            explicit: false,
+            admin: false,
+            write: true,
+            server_admin: false,
+        };
+        let route = Route {
+            ds: Some("ds".into()),
+            id: Some(id.into()),
+        };
+        operate(
+            c,
+            &Default::default(),
+            &access,
+            &route,
+            &Method::PUT,
+            &HeaderMap::new(),
+            Some(large(id, private.then_some("a"))),
+            false,
+            None,
+        )
+    };
+    save(&mut c, "ops", false).unwrap_or_else(|e| panic!("{}", e.message()));
+    save(&mut c, "mine", true).unwrap_or_else(|e| panic!("{}", e.message()));
+    let versions = |rows: &Revisions| -> Vec<u64> {
+        rows.iter()
+            .map(|r| r["version"].as_u64().unwrap())
+            .collect()
+    };
+    assert_eq!(versions(&c.dashboards["old"]), [8]);
+    assert_eq!(versions(&c.dashboards["ops"]), Vec::from_iter(7..=21));
+    assert_eq!(versions(&c.private["b"]["theirs"]), [1, 2, 3]);
+    assert_eq!(versions(&c.private["a"]["mine"]), Vec::from_iter(9..=21));
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("persisted");
+    let store = sparkles::store::Store::open(&root, Default::default()).unwrap();
+    let bytes = serde_json::to_vec(&c).unwrap();
+    let limit = sparkles::formats::MAX_SETTINGS_BYTES as usize;
+    assert!(bytes.len() < limit && bytes.len() > limit - (8 << 20));
+    sparkles::fsutil::write_setting(&root.join("dashboards.json"), &bytes).unwrap();
+    let copy = dir.path().join("copy");
+    store.clone_to(&copy, &Default::default()).unwrap();
+    let copied =
+        Catalog::read(&copy.join("dashboards.json")).unwrap_or_else(|e| panic!("{}", e.message()));
+    assert_eq!(copied.dashboards["ops"].len(), 15);
+
+    // current revisions alone can fill the space, and no write may drop one of them
+    for rows in c.dashboards.values_mut() {
+        rows.drain(..rows.len() - 1);
+    }
+    for n in 0..14 {
+        save(&mut c, &format!("more-{n}"), false).unwrap_or_else(|e| panic!("{}", e.message()));
+    }
+    let refused = save(&mut c, "one-more", false).unwrap_err();
+    assert_eq!(refused.status(), S::PAYLOAD_TOO_LARGE);
+    // the shared dashboards leave the space of the private ones alone
+    save(&mut c, "mine", true).unwrap_or_else(|e| panic!("{}", e.message()));
+}
 #[test]
 fn dashboard_invalid_provisioning_keeps_previous_generation() {
     let root = tempfile::tempdir().unwrap();
@@ -158,6 +252,10 @@ fn dashboard_provisioning_refuses_escape() {
     assert!(provision::load(&[root.path().into()]).is_err());
 }
 fn server() -> (tempfile::TempDir, Router) {
+    let (dir, _, app) = server_with_state();
+    (dir, app)
+}
+fn server_with_state() -> (tempfile::TempDir, Arc<AppState>, Router) {
     let dir = tempfile::tempdir().unwrap();
     let state = Arc::new(
         AppState::new(
@@ -170,7 +268,7 @@ fn server() -> (tempfile::TempDir, Router) {
     state
         .attach("ds", sparkles_runtime::state::DbType::Mem, None)
         .unwrap();
-    (dir, crate::router(state))
+    (dir, state.clone(), crate::router(state))
 }
 async fn call(
     app: &Router,
@@ -273,6 +371,107 @@ async fn dashboard_parameters_are_terms() {
             assert_eq!(result["rows"][0][0]["value"], value, "{result}");
         }
     }
+}
+
+/// A governed metric answers the value of its evaluator and never the facts of its query.
+#[tokio::test]
+async fn dashboard_metrics_are_aggregated() {
+    let (_dir, state, app) = server_with_state();
+    let data = state.get("ds").unwrap().dataset.clone();
+    data.update(
+        "PREFIX : <urn:> INSERT DATA {
+            :a :amount 10 ; :country \"DE\" . :b :amount 20 ; :country \"DE\" .
+            :c :amount 5 ; :country \"FR\" }",
+    )
+    .unwrap();
+    let earlier = data.store().head_commit().seq;
+    let define = |status: &str| {
+        json!({
+            "query": "PREFIX : <urn:> SELECT ?order ?amount ?country WHERE { ?order :amount ?amount ; :country ?country }",
+            "metric": {"aggregate": "sum", "measure": "amount", "unit": "EUR", "grain": ["order"],
+                "dimensions": ["country"], "status": status}
+        })
+    };
+    let run = |values: J, rows: u64| {
+        let body = json!({"target": {"kind": "storedQuery", "name": "revenue"}, "maxRows": rows,
+            "parameters": {"__from": {"type": "dateTime"}, "team": {"type": "string"}},
+            "values": values});
+        let app = app.clone();
+        async move { call(&app, "POST", "dashboard-query", body, None).await }
+    };
+    let path = "stored-queries/revenue";
+    let (s, _, v) = call(&app, "PUT", path, define("draft"), None).await;
+    assert_eq!(s, S::CREATED, "{v}");
+    let (s, _, v) = run(json!({}), 100).await;
+    assert_eq!(
+        (s, &v["code"]),
+        (S::CONFLICT, &json!("metric-not-approved"))
+    );
+    call(&app, "PUT", path, define("approved"), None).await;
+
+    // controls that the metric does not declare leave it alone
+    let other = json!({"__from": "2026-01-01T00:00:00Z", "team": "red"});
+    let (s, h, v) = run(other, 100).await;
+    assert_eq!(s, S::OK, "{v}");
+    assert_eq!(h[header::CONTENT_TYPE], "application/x-sparkles+json");
+    assert_eq!(h["sparkles-query-version"], "2");
+    assert_eq!(v["vars"], json!(["metric_value", "metric_facts"]));
+    assert_eq!(v["rows"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["rows"][0][0]["value"], "35");
+    assert_eq!(v["rows"][0][1]["value"], "3");
+    assert_eq!(v["meta"]["commit"], earlier);
+    assert_eq!(v["meta"]["metric"]["unit"], "EUR");
+
+    let (s, _, v) = run(json!({"by": ["country"]}), 100).await;
+    assert_eq!(s, S::OK, "{v}");
+    assert_eq!(
+        v["vars"],
+        json!(["country", "metric_value", "metric_facts"])
+    );
+    let (_, _, canonical) = call(
+        &app,
+        "GET",
+        &format!("{path}/run?by=country"),
+        J::Null,
+        None,
+    )
+    .await;
+    let expected = canonical["rows"].as_array().unwrap();
+    assert_eq!(expected.len(), 2);
+    for (row, expected) in v["rows"].as_array().unwrap().iter().zip(expected) {
+        assert_eq!(row[0], expected["dimensions"]["country"]);
+        assert_eq!(row[1]["value"], expected["value"]);
+        assert_eq!(row[1]["datatype"], expected["datatype"]);
+        assert_eq!(row[2]["value"], expected["facts"].to_string());
+    }
+    let (_, _, v) = run(json!({"by": "country"}), 1).await;
+    assert_eq!(v["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&v["meta"]["status"], &v["meta"]["totalRows"]),
+        (&json!("stopped"), &J::Null)
+    );
+    let (s, _, v) = run(json!({"by": "order"}), 100).await;
+    assert_eq!(
+        (s, &v["code"]),
+        (S::BAD_REQUEST, &json!("metric-dimension"))
+    );
+
+    // an order in two countries would count twice, which only the evaluator refuses
+    data.update("PREFIX : <urn:> INSERT DATA { :a :country \"FR\" }")
+        .unwrap();
+    let (s, _, v) = run(json!({"by": "country"}), 100).await;
+    assert_eq!(
+        (s, &v["code"]),
+        (S::UNPROCESSABLE_ENTITY, &json!("metric-fan-out"))
+    );
+    let body = json!({"target": {"kind": "storedQuery", "name": "revenue"}});
+    let pinned = format!("dashboard-query?at=commit:{earlier}");
+    let (s, _, v) = call(&app, "POST", &pinned, body, None).await;
+    assert_eq!(s, S::OK, "{v}");
+    assert_eq!(
+        (&v["rows"][0][0]["value"], &v["meta"]["commit"]),
+        (&json!("35"), &json!(earlier))
+    );
 }
 
 #[cfg(feature = "auth")]

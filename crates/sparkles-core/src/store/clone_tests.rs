@@ -704,6 +704,26 @@ fn a_clone_reads_only_bounded_regular_settings_files() {
     refused("size limit");
 }
 
+/// The clone ceiling of `dashboards.json` is the constant that its writer keeps to.
+#[test]
+fn a_clone_copies_dashboards_up_to_the_settings_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("src");
+    let src = Store::open(&root, StoreOptions::default()).unwrap();
+    let limit = crate::formats::MAX_SETTINGS_BYTES;
+    let file = std::fs::File::create(root.join("dashboards.json")).unwrap();
+    file.set_len(limit).unwrap();
+    let out = dir.path().join("largest");
+    src.clone_to(&out, &CloneOptions::default()).unwrap();
+    let copied = std::fs::metadata(out.join("dashboards.json")).unwrap();
+    assert_eq!(copied.len(), limit);
+    file.set_len(limit + 1).unwrap();
+    let out = dir.path().join("larger");
+    let e = src.clone_to(&out, &CloneOptions::default()).unwrap_err();
+    assert!(e.to_string().contains("size limit"), "{e}");
+    assert!(!out.exists());
+}
+
 fn a_cancelled_file_clone_leaves_nothing(options: fn() -> StoreOptions) {
     let dir = tempfile::tempdir().unwrap();
     let src = source(&dir.path().join("src"), options);

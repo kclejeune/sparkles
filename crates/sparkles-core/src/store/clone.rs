@@ -747,7 +747,7 @@ impl Store {
         if self.root.is_none() && matches!(scope, SettingsScope::Memory) {
             return self.capture_memory_settings();
         }
-        let read = |path: &Path| super::definitions::read(path, archive::MAX_BLOCK as u64);
+        let read = |path: &Path| super::definitions::read(path, crate::formats::MAX_SETTINGS_BYTES);
         let names: Vec<&str> = match scope {
             SettingsScope::Archive => archive::settings().collect(),
             SettingsScope::Directory | SettingsScope::Memory => crate::guard::config::FILES

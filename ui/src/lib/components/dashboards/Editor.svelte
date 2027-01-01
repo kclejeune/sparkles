@@ -8,12 +8,14 @@
     ds,
     branch,
     server,
+    parameters,
     close,
   }: {
     panel: DashboardPanel;
     ds: string;
     branch: string;
     server: boolean;
+    parameters?: string[];
     close: () => void;
   } = $props();
   const kinds: PanelKind[] = [
@@ -84,6 +86,7 @@
               kind,
               branch: target.branch,
               dataset: target.dataset,
+              at: target.at,
               ...(kind === 'sparql' ? { query: '' } : { name: '' }),
             };
           }}
@@ -127,15 +130,8 @@
           ds={target.dataset || ds}
           branch={target.branch || branch}
           {target}
-          oncreate={(name) => {
-            panel.targets[i] = {
-              refId: target.refId,
-              kind: 'view',
-              name,
-              branch: target.branch,
-              dataset: target.dataset,
-            };
-          }}
+          {parameters}
+          onrebind={(next) => (panel.targets[i] = next)}
         />
       {:else}<label>Name<input class="input" bind:value={target.name} /></label>{/if}
     </fieldset>

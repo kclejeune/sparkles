@@ -313,9 +313,13 @@ To prevent silent overwrites under concurrent promotion, U15 extends view PUT to
 support an atomic create-only `If-None-Match: *` precondition checked under the view
 registry lock, returning HTTP 412 Precondition Failed if the view already exists and
 leaving the existing definition and its `view:{name}` grants untouched. When started
-from a dashboard panel editor, the caller can optionally rebind the panel target to
-that new view (view target kind with live streaming mode) so the panel switches
-immediately to F13 live streaming. Promotion never modifies server authorization policy
+from a dashboard panel editor, the panel keeps its original target, and the caller can
+then rebind it to that new view (view target kind with live streaming mode) so the panel
+switches immediately to F13 live streaming. A rebound target keeps the dataset, branch
+and `at` pin of the original. The editor disables the rebind and gives the reason when
+the query references a built-in variable or a dashboard parameter, when the view was
+created from a different query, or when the view does not cover the target's branch.
+Promotion never modifies server authorization policy
 or creates view grants automatically.
 
 From the Views explorer, any readable view exposes **Pin to dashboard** whenever the
@@ -632,6 +636,13 @@ combinations include:
 * Joining a GraphRAG community summary table (target A) with live SHACL conformance
   counts (target B) by target entity IRI.
 
+A `storedQuery` target that names a [governed metric](../../API.md#governed-metrics) runs
+its newest approved version through the metric evaluator, with the same checks, refusals
+and aggregation as `/stored-queries/{name}/run`. The panel receives one column for each
+dimension, then `metric_value` and `metric_facts`, and never the facts of the metric's
+query. A dashboard parameter named `by` chooses the dimensions. The metric takes only the
+parameters that it declares.
+
 Each target executes under its own dataset ACL, timeout and row cap. After targets
 return bounded tabular or series frames, optional declarative `transforms` run
 deterministically in the UI worker thread:
@@ -658,7 +669,8 @@ values using C16 §3.2 rules.
 1. Built-in time and state variables bind automatically when referenced in a query:
    `?__from` and `?__to` as XSD dateTime literals, `?__intervalMs` as an XSD integer
    (derived from pixel width and time span for bucket sizing) and `?__commit` when
-   pinned.
+   pinned. `?__commit` holds the state that the target reads, which is the target's own
+   `at` or else the dashboard's.
 2. Single-value parameters bind via `QueryOptions::initial_bindings` directly on the
    parsed SPARQL algebra, identical to C16 stored-query execution.
 3. Multi-value parameters and cross-filters from a map region, HNSW lasso or GraphRAG
@@ -1053,10 +1065,17 @@ dataset file allowlist (`ROOT_FILES` in `crates/sparkles-backup/src/layout.rs` a
 adds `<catalog>/dashboards.json` to the whole-server backup layout, and includes
 `dashboards.json` in C06 dataset clones while continuing to reject unregistered paths.
 
+A clone copies a settings file of at most 64 MiB, so `dashboards.json` always stays below
+that size. Shared and private dashboards each have half of the space. A write that would
+exceed its half drops the oldest superseded revisions first, from the shared dashboards
+for a shared write and from the writer's own private dashboards for a private one. The
+current revision of a dashboard is never dropped, and a write that still does not fit
+answers HTTP 413 without changing the file.
+
 #### Versioning, visibility, concurrency and auditability
 
-Every mutation to a saved dashboard appends a version record (retaining the last 100
-versions per dashboard, matching C16 §3.4):
+Every mutation to a saved dashboard appends a version record (retaining at most the last
+100 versions per dashboard, matching C16 §3.4, within the size limit above):
 
 ```json
 {

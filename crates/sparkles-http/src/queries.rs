@@ -23,7 +23,7 @@ use sparkles_runtime::state::{AppState, Dataset};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-mod metric;
+pub(crate) mod metric;
 
 pub use sparkles_runtime::http::queries_ctx::{
     SPARKLES_QUERY_OWNER, SPARKLES_QUERY_VERSION, StoredUpdateAudit, owner_header, resolve_run,
@@ -602,6 +602,7 @@ pub(super) async fn run(
             name,
             stored,
             given,
+            metric::Form::Document,
         )
         .await;
     }

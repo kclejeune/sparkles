@@ -1,6 +1,7 @@
 import { enc, request, json, jsonBody, workspaceRead, boundedText } from './client';
 import type { SparklesResult } from './query-results';
 import type { StoredParam } from './stored-queries';
+import { pinned } from '../dashboards';
 
 export type DashboardTarget = {
   refId: string;
@@ -140,9 +141,15 @@ export async function runDashboardTarget(
   signal: AbortSignal,
 ) {
   const q = new URLSearchParams({ branch: target.branch || branch || 'main' });
-  if (target.at || at) q.set('at', target.at || at!);
+  const state = pinned(target, at, bindings);
+  if (state.at) q.set('at', state.at);
   const response = await request(datasetRoot(target.dataset || ds) + '/dashboard-query?' + q, {
-    ...jsonBody({ target, ...bindings, maxRows: limits?.maxRows, timeoutMs: limits?.timeoutMs }),
+    ...jsonBody({
+      target,
+      ...state.bindings,
+      maxRows: limits?.maxRows,
+      timeoutMs: limits?.timeoutMs,
+    }),
     ...workspaceRead(signal),
   });
   return JSON.parse(await boundedText(response, 16 * 1024 * 1024)) as SparklesResult;

@@ -1,11 +1,12 @@
 //! Resolve one target after Query authorization. Never carry a saved author's grants.
 use super::*;
 use crate::Params;
+use crate::queries::metric;
 use axum::http::Uri;
 use sparkles::{
     access::GraphAccess,
     incr::{Kind, ViewDef},
-    stored::{self, Definition, Parameter},
+    stored::{self, Definition, Parameter, Stored},
 };
 use sparkles_runtime::state::Dataset;
 
@@ -165,7 +166,23 @@ fn view_query(ds: &Dataset, name: &str, p: &Principal) -> ApiResult<String> {
         columns.join(", ")
     ))
 }
-fn resolve(ds: &Dataset, p: &Principal, r: Run) -> ApiResult<(String, stored::Bindings)> {
+/// What a target runs.
+enum Plan {
+    Query(String, stored::Bindings),
+    /// A governed metric with the values for its parameters and the dimensions `by`. Only
+    /// the metric evaluator checks and aggregates its facts, so its query never runs here.
+    Metric(Box<Stored>, BTreeMap<String, J>),
+}
+fn check_lists(values: &BTreeMap<String, J>) -> ApiResult<()> {
+    if values
+        .values()
+        .any(|v| v.as_array().is_some_and(|a| a.len() > 1000))
+    {
+        return Err(ApiError::bad_request("choose at most 1000 values"));
+    }
+    Ok(())
+}
+fn resolve(ds: &Dataset, p: &Principal, r: Run) -> ApiResult<Plan> {
     schema::target(&r.target).map_err(|e| err(S::BAD_REQUEST, e.to_string()))?;
     let name = r.target["name"].as_str().unwrap_or_default();
     let mut def: Definition = match r.target["kind"].as_str() {
@@ -177,6 +194,14 @@ fn resolve(ds: &Dataset, p: &Principal, r: Run) -> ApiResult<(String, stored::Bi
                 .ok_or_else(|| ApiError::not_found("stored query unavailable"))?;
             if stored.definition.metric.is_some() {
                 stored = queries.approved_metric(name, viewer)?;
+                // A dashboard sends its controls to every panel. The metric takes the
+                // parameters it declares, and no others change what it means.
+                let mut values = r.values;
+                values.retain(|k, _| {
+                    k == stored::metric::BY || stored.definition.parameters.contains_key(k)
+                });
+                check_lists(&values)?;
+                return Ok(Plan::Metric(Box::new(stored), values));
             }
             stored.definition
         }
@@ -223,16 +248,11 @@ fn resolve(ds: &Dataset, p: &Principal, r: Run) -> ApiResult<(String, stored::Bi
     }
     let mut values = r.values;
     values.retain(|k, _| def.parameters.contains_key(k));
-    if values
-        .values()
-        .any(|v| v.as_array().is_some_and(|a| a.len() > 1000))
-    {
-        return Err(ApiError::bad_request("choose at most 1000 values"));
-    }
+    check_lists(&values)?;
     let mut prefixes = sparkles::io::standard_prefixes();
     prefixes.extend(ds.store.prefixes());
     let bindings = def.bind(&values, &prefixes)?.mentioned_in(&def.query);
-    Ok((def.query, bindings))
+    Ok(Plan::Query(def.query, bindings))
 }
 
 pub(super) async fn run(
@@ -247,10 +267,8 @@ pub(super) async fn run(
     p.view_reader(&ds.name).ok_or_else(denied)?;
     let mut params = Params::from_query(&uri);
     params.0.retain(|(k, _)| k == "at");
-    params.0.push((
-        "send".into(),
-        r.max_rows.unwrap_or(10000).clamp(1, 10000).to_string(),
-    ));
+    let limit = r.max_rows.unwrap_or(10000).clamp(1, 10000);
+    params.0.push(("send".into(), limit.to_string()));
     params.0.push((
         "timeout".into(),
         (r.timeout_ms.unwrap_or(15000).clamp(1, 15000) as f64 / 1000.0).to_string(),
@@ -260,6 +278,14 @@ pub(super) async fn run(
         header::HeaderValue::from_static("application/x-sparkles+json"),
     );
     let (target, viewer) = (ds.clone(), p.clone());
-    let (query, bindings) = blocking(move || resolve(&target, &viewer, r)).await?;
-    crate::run_query(st.0, ds, p, uri, h, params, query, bindings).await
+    let name = r.target["name"].as_str().unwrap_or_default().to_owned();
+    match blocking(move || resolve(&target, &viewer, r)).await? {
+        Plan::Query(query, bindings) => {
+            crate::run_query(st.0, ds, p, uri, h, params, query, bindings).await
+        }
+        Plan::Metric(stored, values) => {
+            let form = metric::Form::Table { limit };
+            metric::run(st.0, ds, p, uri, h, params, name, *stored, values, form).await
+        }
+    }
 }

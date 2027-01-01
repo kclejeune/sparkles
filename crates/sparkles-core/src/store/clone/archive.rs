@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
 const MAGIC: &[u8; 8] = b"SPKX\0\0\0\x01";
-pub(super) const MAX_BLOCK: usize = 64 << 20;
+pub(super) const MAX_BLOCK: usize = crate::formats::MAX_SETTINGS_BYTES as usize;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

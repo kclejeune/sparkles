@@ -8,6 +8,8 @@ import {
   takePin,
   panelFor,
   frame,
+  pinned,
+  viewTarget,
   type Frame,
 } from './index';
 it('resolves both bounds from one clock and preserves typed selections', () => {
@@ -61,4 +63,38 @@ it('keeps false ASK results and empty tables distinct', () => {
   const answer = frame({ boolean: false });
   expect(answer.rows[0][0]?.value).toBe('false');
   expect(infer({ cols: ['x'], rows: [] })).toBe('table');
+});
+it('binds ?__commit to the state that the target reads', () => {
+  const shared = bindings({ from: 'now-1h', to: 'now', at: 'commit:3' }, [], {});
+  const target = panelFor({ kind: 'sparql', query: 'ASK {}', refId: 'A' }).targets[0];
+  const own = pinned({ ...target, at: 'commit:7' }, 'commit:3', shared);
+  expect(own.at).toBe('commit:7');
+  expect(own.bindings.values.__commit).toBe('commit:7');
+  const global = pinned(target, 'commit:3', shared);
+  expect(global.at).toBe('commit:3');
+  expect(global.bindings.values.__commit).toBe('commit:3');
+  expect(global.bindings.parameters.__commit).toEqual({ type: 'string' });
+  const head = pinned(target, undefined, shared);
+  expect(head.at).toBeUndefined();
+  expect(head.bindings.values).not.toHaveProperty('__commit');
+  expect(shared.values).not.toHaveProperty('__commit');
+});
+it('reads a view in place of a query only where the rows stay the same', () => {
+  const query = 'SELECT ?team WHERE { ?team a <urn:Team> }';
+  const target = { kind: 'sparql', query, refId: 'B', at: 'commit:7', dataset: 'hr' } as const;
+  const view = { name: 'teams', definition: { query, branches: ['main', 'release/*'] } };
+  expect(viewTarget(target, view, 'main', ['team2']).target).toEqual({
+    kind: 'view',
+    name: 'teams',
+    refId: 'B',
+    at: 'commit:7',
+    dataset: 'hr',
+  });
+  expect(viewTarget(target, view, 'release/1').target).toBeDefined();
+  expect(viewTarget(target, view, 'dev').reason).toContain('dev');
+  expect(viewTarget(target, view, 'main', ['team']).reason).toContain('?team');
+  const windowed = { ...target, query: query + ' FILTER(?t > $__from)' };
+  const same = { ...view, definition: { ...view.definition, query: windowed.query } };
+  expect(viewTarget(windowed, same, 'main').reason).toContain('?__from');
+  expect(viewTarget({ ...target, query: query + ' LIMIT 1' }, view, 'main').reason).toBeDefined();
 });

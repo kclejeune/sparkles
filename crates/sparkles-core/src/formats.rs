@@ -889,6 +889,10 @@ pub const DEFINITIONS: &[DefinitionKind] = &[
 /// The largest definition file that is defined, captured and restored.
 pub const MAX_DEFINITION_BYTES: u64 = 1 << 20;
 
+/// The largest settings file, such as `dashboards.json`, that a clone copies. Whoever
+/// writes such a file keeps it within this size, so that the dataset can be cloned.
+pub const MAX_SETTINGS_BYTES: u64 = 64 << 20;
+
 /// The definition kind named `id`.
 pub fn definition_kind(id: &str) -> Option<&'static DefinitionKind> {
     DEFINITIONS.iter().find(|k| k.id == id)

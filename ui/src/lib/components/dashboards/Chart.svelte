@@ -27,27 +27,29 @@
     fields.map((field, i) => {
       const j = data.cols.indexOf(field);
       const rule = panel.overrides?.find((o) => o.match.field === field);
-      const points = data.rows
-        .map((row) => {
-          const label = text(row[x]);
-          const value = text(row[j]);
-          const position =
-            panel.kind === 'timeseries'
-              ? Date.parse(label)
-              : panel.kind === 'scatter'
-                ? Number(label)
-                : 0;
-          return {
-            label,
-            category: text(row[y]),
-            value: value === '' ? NaN : Number(value),
-            position,
-          };
-        })
+      const all = data.rows.map((row) => {
+        const label = text(row[x]);
+        const value = text(row[j]);
+        const position =
+          panel.kind === 'timeseries'
+            ? Date.parse(label)
+            : panel.kind === 'scatter'
+              ? Number(label)
+              : 0;
+        return {
+          label,
+          category: text(row[y]),
+          value: value === '' ? NaN : Number(value),
+          position,
+        };
+      });
+      const points = all
         .filter((p) => Number.isFinite(p.value) && Number.isFinite(p.position))
         .sort((a, b) => a.position - b.position);
       return {
         points,
+        // one entry for each row, so that every series keeps a category at the same index
+        slots: all.map((p) => (Number.isFinite(p.value) ? p.value : null)),
         label: rule?.displayName || field,
         color: safeColor(rule?.color, palette[i % palette.length]),
         unit: rule?.unit,
@@ -70,6 +72,14 @@
     for (const n of ns) bins[Math.min(count - 1, Math.floor((n - min) / size))].value++;
     return bins;
   });
+  const bars = $derived(
+    panel.kind === 'histogram'
+      ? points.map((p) => ({ label: p.label, values: [p.value] }))
+      : data.rows.map((row, i) => ({
+          label: text(row[x]),
+          values: series.map((s) => s.slots[i]),
+        })),
+  );
   const matrix = $derived.by(() => {
     const columns = new Map<string, number>();
     const rows = new Map<string, number>();
@@ -95,6 +105,8 @@
     return { min: opts.min ?? min, max: opts.max ?? (max || 1), start, end };
   });
   const value = $derived(points.at(-1)?.value);
+  const barred = $derived(['bar', 'bargauge', 'histogram'].includes(panel.kind));
+  const empty = $derived(barred ? series.every((s) => !s.points.length) : value == null);
   const threshold = $derived(
     panel.thresholds?.filter((t) => value != null && value >= t.value).at(-1),
   );
@@ -106,8 +118,8 @@
     new Date(t).toLocaleString(undefined, { timeZone: local ? undefined : 'UTC' });
 </script>
 
-{#if value == null}<p class="faint">No numeric results for the selected fields.</p>
-{:else if panel.kind === 'stat' || panel.kind === 'gauge'}
+{#if empty}<p class="faint">No numeric results for the selected fields.</p>
+{:else if value != null && (panel.kind === 'stat' || panel.kind === 'gauge')}
   <div class="stat" style:color>
     <strong
       >{value.toLocaleString(undefined, {
@@ -119,22 +131,21 @@
     {#if panel.kind === 'gauge'}<meter min={bounds.min} max={bounds.max} {value}></meter>{/if}
     <span>{primary.label} {threshold?.label ?? threshold?.state ?? ''}</span>
   </div>
-{:else if panel.kind === 'bar' || panel.kind === 'bargauge' || panel.kind === 'histogram'}
-  {#each points as point, i}<div class="bar">
-      <span>{point.label}</span>
+{:else if barred}
+  {#each bars as bar}<div class="bar">
+      <span>{bar.label}</span>
       <div>
-        {#each panel.kind === 'histogram' ? [{ points, color }] : series as s}
-          {@const n = s.points[i]?.value}
+        {#each bar.values as n, i}
           {#if n != null}<div class="track">
               <i
-                style:background-color={s.color}
+                style:background-color={panel.kind === 'histogram' ? color : series[i].color}
                 style:left={Math.min(scale(0), scale(n)) * 100 + '%'}
                 style:width={Math.abs(scale(n) - scale(0)) * 100 + '%'}
               ></i>
             </div>{/if}
         {/each}
       </div>
-      <b>{point.value}</b>
+      <b>{bar.values[0] ?? '–'}</b>
     </div>{/each}
 {:else}
   <svg viewBox="0 0 600 165" role="img" aria-label={panel.title}>

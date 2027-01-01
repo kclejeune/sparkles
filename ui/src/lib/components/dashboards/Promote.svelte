@@ -9,8 +9,9 @@
     type DashboardTarget,
     type DashboardIndex,
     type PanelKind,
+    type ViewStatus,
   } from '$lib/api';
-  import { panelFor, pin } from '$lib/dashboards';
+  import { panelFor, pin, viewTarget } from '$lib/dashboards';
   import Modal from '../Modal.svelte';
   import Author from './Author.svelte';
   let {
@@ -18,20 +19,26 @@
     branch = 'main',
     target,
     kind = 'table',
-    oncreate,
+    parameters,
+    onrebind,
   }: {
     ds: string;
     branch?: string;
     target: DashboardTarget;
     kind?: PanelKind;
-    oncreate?: (name: string) => void;
+    /** The names of the dashboard's parameters. */
+    parameters?: string[];
+    /** Makes the panel of `target` read the created view, when the author asks for it. */
+    onrebind?: (target: DashboardTarget) => void;
   } = $props();
   let dialog = $state(false),
     action = $state(''),
     index = $state<DashboardIndex>(),
     scope = $state(''),
     error = $state(''),
-    readOnly = $state(true);
+    readOnly = $state(true),
+    created = $state.raw<ViewStatus>();
+  const rebound = $derived(created && viewTarget(target, created, branch, parameters));
   async function open(next: string) {
     action = next;
     error = '';
@@ -75,7 +82,7 @@
     onclick={() => open('view')}>Promote to incremental view</button
   >
 {/if}
-{#if !oncreate}<button class="btn sm" onclick={() => open('pin')}
+{#if !onrebind}<button class="btn sm" onclick={() => open('pin')}
     >{target.kind === 'view' ? 'Pin to dashboard' : 'Add to dashboard'}</button
   >{/if}
 <Modal
@@ -93,11 +100,29 @@
       {branch}
       initial={target.query ?? ''}
       done={(view) => {
-        oncreate?.(view.name);
+        created = view;
         action = 'created';
       }}
     />
-  {:else if action === 'created'}<p>View created. The first evaluation runs in the background.</p>
+  {:else if action === 'created'}
+    <p>View created. The first evaluation runs in the background.</p>
+    {#if onrebind && rebound}
+      <p>The panel still reads its original query.</p>
+      {#if rebound.target}<p>
+          Reading the view returns the same rows{target.at ? ' at ' + target.at : ''}. Viewers of
+          the panel need access to the view.
+        </p>{:else}<p role="note">{rebound.reason}</p>{/if}
+      <button
+        class="btn"
+        disabled={!rebound.target}
+        onclick={() => {
+          if (!rebound.target) return;
+          onrebind(rebound.target);
+          dialog = false;
+          action = '';
+        }}>Use view in panel</button
+      >
+    {/if}
   {:else if action === 'pin'}
     <label
       >Destination <select class="select" bind:value={scope}

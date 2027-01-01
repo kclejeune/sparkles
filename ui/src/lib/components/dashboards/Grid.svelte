@@ -109,6 +109,7 @@
           {ds}
           {branch}
           server={doc.scope === 'server'}
+          parameters={doc.parameters?.map((p) => p.name)}
           close={() => (selected = '')}
         />
       </Modal>
