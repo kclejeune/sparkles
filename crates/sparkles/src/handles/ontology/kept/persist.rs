@@ -34,6 +34,7 @@ use super::super::check;
 use super::super::classify::ClassifiedExclusions;
 use super::{InputKey, KeptClassification, Provenance, cache_parent, retention_cap};
 use crate::error::{Error, Result};
+use crate::fsutil::sync_dir;
 use crate::sparql::QueryOptions;
 use crate::store::Snapshot;
 use crate::{Budget, BudgetKind};
@@ -2133,20 +2134,6 @@ fn open_regular_nonblock(path: &Path) -> Result<Option<File>> {
         )));
     }
     Ok(Some(file))
-}
-
-/// Sync a directory so atomic renames inside it survive a crash.
-fn sync_dir(dir: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        let f = File::open(dir)?;
-        f.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

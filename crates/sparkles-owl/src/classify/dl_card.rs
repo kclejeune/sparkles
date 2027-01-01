@@ -769,62 +769,43 @@ pub(crate) fn lin_cons_bytes(cons: &[LinConstraint]) -> usize {
     outer.saturating_add(inner)
 }
 
-/// Conservative heap size estimate for a hashbrown `FxHashMap` / `FxHashSet` table.
+// Keep the cardinality solver's conservative trailer and extra bucket at
+// load-factor boundaries. Its tracked capacity must use the same bucket count.
+fn card_buckets(len: usize) -> Option<usize> {
+    if len <= 3 {
+        Some(4)
+    } else {
+        sparkles_budget::sizes::checked_buckets(len.checked_add(1)?)
+    }
+}
+
 pub(crate) fn hash_table_bytes(cap: usize, entry_size: usize) -> usize {
     if cap == 0 {
         return 0;
     }
-    let buckets = ((cap.saturating_mul(8)) / 7)
-        .saturating_add(1)
-        .next_power_of_two()
-        .max(4);
-    buckets
+    card_buckets(cap)
+        .unwrap_or(usize::MAX)
         .saturating_mul(entry_size.saturating_add(1))
         .saturating_add(32)
-}
-
-#[inline]
-fn min_vec_cap<T>() -> usize {
-    let s = size_of::<T>();
-    if s == 1 {
-        8
-    } else if s <= 1024 {
-        4
-    } else {
-        1
-    }
 }
 
 /// Admits growth for pushing 1 element into `v`, covering both old and new buffers across
 /// reallocation. Returns `Some(old_cap_bytes_to_release_after_push)` or `None` if refused.
 #[inline]
 fn admit_vec_push<T>(v: &Vec<T>, hooks: &mut HookTracker<'_>) -> Option<usize> {
-    if v.len() < v.capacity() {
-        return Some(0);
-    }
-    let old_cap = v.capacity();
-    let new_cap = old_cap.saturating_mul(2).max(min_vec_cap::<T>());
-    let new_bytes = new_cap.checked_mul(size_of::<T>())?;
-    if !hooks.take(new_bytes) {
-        return None;
-    }
-    Some(old_cap.saturating_mul(size_of::<T>()))
+    admit_vec_reserve(v, 1, hooks)
 }
 
 /// Admits growth for reserving `add` more elements into `v`, covering both old and new
 /// buffers across reallocation.
 #[inline]
 fn admit_vec_reserve<T>(v: &Vec<T>, add: usize, hooks: &mut HookTracker<'_>) -> Option<usize> {
-    let need_len = v.len().checked_add(add)?;
-    if need_len <= v.capacity() {
+    let old_cap = v.capacity();
+    let new_bytes =
+        sparkles_budget::sizes::checked_vec_growth(old_cap, v.len(), add, size_of::<T>())?;
+    if new_bytes == 0 {
         return Some(0);
     }
-    let old_cap = v.capacity();
-    let new_cap = old_cap
-        .saturating_mul(2)
-        .max(need_len)
-        .max(min_vec_cap::<T>());
-    let new_bytes = new_cap.checked_mul(size_of::<T>())?;
     if !hooks.take(new_bytes) {
         return None;
     }
@@ -845,16 +826,13 @@ fn admit_map_grow<K, V>(
     if next_len <= *tracked_cap {
         return Some(0);
     }
+    let next_cap = sparkles_budget::sizes::bucket_capacity(card_buckets(next_len)?);
     let new_bytes = hash_table_bytes(next_len, size_of::<(K, V)>());
     if !hooks.take(new_bytes) {
         return None;
     }
     let old_bytes = *tracked_bytes;
-    let buckets = ((next_len.saturating_mul(8)) / 7)
-        .saturating_add(1)
-        .next_power_of_two()
-        .max(4);
-    *tracked_cap = (buckets.saturating_mul(7)) / 8;
+    *tracked_cap = next_cap;
     *tracked_bytes = new_bytes;
     Some(old_bytes)
 }

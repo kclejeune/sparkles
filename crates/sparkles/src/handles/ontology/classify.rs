@@ -1156,29 +1156,31 @@ fn memory_refused(e: &Error) -> bool {
     )
 }
 
+struct WorkingCharge<'a>(&'a Working);
+
+impl sparkles_budget::sizes::VecCharge for WorkingCharge<'_> {
+    type Error = Error;
+
+    fn try_grow(&mut self, bytes: usize) -> Result<()> {
+        self.0.lock().grow(bytes as u64)
+    }
+
+    fn shrink(&mut self, bytes: usize) {
+        release_work(self.0, bytes as u64);
+    }
+
+    fn overflow(&self) -> Error {
+        crate::reasoning::parent_error(sparkles_budget::ParentRefused::Overflow)
+    }
+}
+
 /// Pushes `item` onto `v`, charging a new backing on `work` before it is allocated
 /// while the old backing is still live, and releasing the old backing's charge once
 /// it is freed. `charged` holds the bytes charged for `v`'s backing, which the caller
 /// releases after it drops `v`, on success and on error alike.
 fn push_charged<T>(v: &mut Vec<T>, charged: &mut usize, item: T, work: &Working) -> Result<()> {
-    if v.len() == v.capacity() {
-        let elem = size_of::<T>();
-        let grow = v.capacity().max(64);
-        let next = v.capacity().saturating_add(grow).saturating_mul(elem);
-        let grow_res = work.lock().grow(next as u64);
-        grow_res?;
-        v.reserve_exact(grow);
-        // the old backing is freed
-        release_work(work, *charged as u64);
-        *charged = next;
-        let actual = v.capacity().saturating_mul(elem);
-        if actual > next {
-            let extra_res = work.lock().grow((actual - next) as u64);
-            extra_res?;
-            *charged = actual;
-        }
-    }
-    v.push(item);
+    sparkles_budget::sizes::push_charged(v, item, &mut WorkingCharge(work), 64)?;
+    *charged = v.capacity() * size_of::<T>();
     Ok(())
 }
 

@@ -566,13 +566,7 @@ fn set_growth_bytes<T>(set: &FxHashSet<T>, add: usize) -> usize {
 }
 
 fn vec_growth_bytes<T>(v: &Vec<T>, add: usize) -> usize {
-    let need = v.len() + add;
-    if need <= v.capacity() {
-        0
-    } else {
-        let next = (v.capacity() * 2).max(need).max(4);
-        next * size_of::<T>()
-    }
+    sparkles_budget::sizes::vec_growth(v.capacity(), v.len(), add, size_of::<T>())
 }
 
 /// A unary class/property equivalence rule of the form

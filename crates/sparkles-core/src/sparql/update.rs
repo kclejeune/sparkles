@@ -1189,14 +1189,7 @@ struct BnodeLabelMap<'a> {
 
 impl<'a> BnodeLabelMap<'a> {
     fn table_bytes_for(cap: usize) -> u64 {
-        if cap == 0 {
-            return 0;
-        }
-        let buckets = (cap as u64)
-            .saturating_mul(8)
-            .div_ceil(7)
-            .next_power_of_two();
-        buckets.saturating_mul((std::mem::size_of::<BnodeLabelEntry<'a>>() + 1) as u64)
+        sparkles_budget::sizes::table_bytes_for::<BnodeLabelEntry<'a>>(cap) as u64
     }
 
     fn table_bytes(&self) -> u64 {
@@ -1261,16 +1254,9 @@ impl<'a> BnodeLabelMap<'a> {
 }
 
 /// Conservative byte estimate of a `FxHashMap<K, V>` backing table for `cap` entries
-/// (power-of-two bucket count at 7/8 load factor plus 1 control byte per bucket).
+/// including the trailing control group.
 fn hash_map_table_bytes<K, V>(cap: usize) -> u64 {
-    if cap == 0 {
-        return 0;
-    }
-    let buckets = (cap as u64)
-        .saturating_mul(8)
-        .div_ceil(7)
-        .next_power_of_two();
-    buckets.saturating_mul((std::mem::size_of::<(K, V)>() + 1) as u64)
+    sparkles_budget::sizes::table_bytes_for::<(K, V)>(cap) as u64
 }
 
 /// Pre-admit a single insertion into `map` before resizing its backing table, covering

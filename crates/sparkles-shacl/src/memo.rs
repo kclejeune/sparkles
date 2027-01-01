@@ -29,26 +29,26 @@ const MIN_BUDGET_BYTES: u64 = 256 * 1024;
 /// (including per-bucket control bytes, SIMD group trailer, and alignment padding).
 #[inline]
 pub(crate) const fn hash_table_bytes<T>(buckets: usize) -> usize {
-    if buckets == 0 {
-        return 0;
+    // The shard budget also rounds the trailing control bytes to the
+    // entry alignment, including the smallest four-bucket table.
+    let bytes = sparkles_budget::sizes::table_bytes_for_buckets_with_group(
+        buckets,
+        size_of::<T>(),
+        align_of::<T>(),
+        16,
+    );
+    match bytes.checked_next_multiple_of(align_of::<T>()) {
+        Some(aligned) => aligned,
+        None => usize::MAX,
     }
-    let align = std::mem::align_of::<T>();
-    let ctrl = buckets + 16;
-    let ctrl_aligned = (ctrl + align - 1) & !(align - 1);
-    buckets * std::mem::size_of::<T>() + ctrl_aligned
 }
 
 /// Number of hashbrown buckets allocated to hold at least `len` entries.
 #[inline]
 pub(crate) const fn hash_buckets_for_len(len: usize) -> usize {
-    if len == 0 {
-        0
-    } else if len <= 3 {
-        4
-    } else if len <= 7 {
-        8
-    } else {
-        (len * 8).div_ceil(7).next_power_of_two()
+    match sparkles_budget::sizes::checked_buckets(len) {
+        Some(buckets) => buckets,
+        None => usize::MAX,
     }
 }
 

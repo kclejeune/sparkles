@@ -24,6 +24,10 @@ use crate::task::Control;
 use crate::{Budget, BudgetKind, Error, Result};
 use base64::Engine as _;
 use oxrdf::{NamedNode, Term, Triple};
+use sparkles_budget::sizes::{
+    bucket_capacity as hashbrown_full_capacity, buckets_for_group, checked_table_bytes_for_group,
+    doubled_capacity as next_vec_cap, table_control_group_width,
+};
 use sparkles_evidence::prepare::{has_blank, locate_boundaries};
 use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
@@ -321,58 +325,8 @@ struct PendingPassage {
     outcome: Option<PendingOutcome>,
 }
 
-/// Control-group width matching hashbrown 0.16 on this target.
-const HASHBROWN_GROUP_WIDTH: usize = if cfg!(all(
-    target_feature = "sse2",
-    any(target_arch = "x86", target_arch = "x86_64"),
-    not(miri),
-)) {
-    16
-} else if cfg!(any(
-    target_pointer_width = "64",
-    target_arch = "aarch64",
-    target_arch = "x86_64",
-    target_arch = "wasm32",
-)) {
-    8
-} else {
-    4
-};
-
-fn hashbrown_buckets(capacity: usize, entry: usize) -> Option<usize> {
-    let capacity = match (HASHBROWN_GROUP_WIDTH, entry) {
-        (16, 0..=1) => capacity.max(14),
-        (16, 2..=3) => capacity.max(7),
-        (8, 0..=1) => capacity.max(7),
-        _ => capacity,
-    };
-    if capacity < 8 {
-        Some(if capacity < 4 { 4 } else { 8 })
-    } else {
-        let scaled = capacity.checked_mul(8)? / 7;
-        scaled.checked_next_power_of_two()
-    }
-}
-
 fn hashbrown_layout_bytes<T>(buckets: usize) -> Option<u64> {
-    if buckets == 0 {
-        return Some(0);
-    }
-    let size = std::mem::size_of::<T>();
-    let ctrl_align = std::mem::align_of::<T>().max(HASHBROWN_GROUP_WIDTH);
-    let ctrl_offset = size.checked_mul(buckets)?.checked_add(ctrl_align - 1)? & !(ctrl_align - 1);
-    let len = ctrl_offset.checked_add(buckets.checked_add(HASHBROWN_GROUP_WIDTH)?)?;
-    u64::try_from(len).ok()
-}
-
-fn hashbrown_full_capacity(buckets: usize) -> usize {
-    if buckets == 0 {
-        0
-    } else if buckets < 8 {
-        buckets - 1
-    } else {
-        (buckets / 8) * 7
-    }
+    checked_table_bytes_for_group::<T>(buckets, table_control_group_width())
 }
 
 fn hashbrown_buckets_from_alloc<T>(allocation_size: usize) -> Option<usize> {
@@ -400,22 +354,13 @@ fn hashbrown_table_growth_buckets<T>(
 ) -> Option<u64> {
     let full_capacity = hashbrown_full_capacity(current_buckets);
     let target = len.checked_add(more)?.max(full_capacity.checked_add(1)?);
-    let next_buckets = hashbrown_buckets(target, std::mem::size_of::<T>())?;
+    let next_buckets = buckets_for_group(table_control_group_width(), target, size_of::<T>())?;
     let next_buckets = if current_buckets > 0 {
         next_buckets.max(current_buckets.checked_mul(2)?)
     } else {
         next_buckets
     };
     hashbrown_layout_bytes::<T>(next_buckets)
-}
-
-fn next_vec_cap(current: usize, min_cap: usize, min_needed: usize) -> Option<usize> {
-    let target = current.saturating_mul(2).max(min_cap).max(min_needed);
-    if target < min_needed {
-        None
-    } else {
-        Some(target)
-    }
 }
 
 type PendingOrderHeap = BinaryHeap<Reverse<(usize, usize)>>;

@@ -1339,25 +1339,12 @@ const PAIR_BUF_BYTES: u64 = (RANGE_CHUNK * std::mem::size_of::<(Id, Id)>()) as u
 const HASH_GROUP_WIDTH: usize = 32;
 
 fn hashtable_buckets(cap: usize) -> usize {
-    if cap == 0 {
-        0
-    } else {
-        cap.saturating_mul(8).div_ceil(7).max(4).next_power_of_two()
-    }
+    sparkles_budget::sizes::checked_buckets(cap).unwrap_or(usize::MAX)
 }
 
 fn hashtable_bytes_for_buckets<T>(buckets: usize) -> u64 {
-    if buckets == 0 {
-        return 0;
-    }
-    let size = std::mem::size_of::<T>();
-    let ctrl_align = std::mem::align_of::<T>().max(HASH_GROUP_WIDTH);
-    let data_bytes = (buckets as u64).saturating_mul(size as u64);
-    let mask = (ctrl_align as u64).saturating_sub(1);
-    let ctrl_offset = data_bytes.saturating_add(mask) & !mask;
-    ctrl_offset
-        .saturating_add(buckets as u64)
-        .saturating_add(HASH_GROUP_WIDTH as u64)
+    sparkles_budget::sizes::checked_table_bytes_for_group::<T>(buckets, HASH_GROUP_WIDTH)
+        .unwrap_or(u64::MAX)
 }
 
 /// Bytes of a hash table of `T` whose capacity is `cap`.

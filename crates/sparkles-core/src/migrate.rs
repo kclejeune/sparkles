@@ -26,6 +26,7 @@
 
 use crate::error::{Error, Result};
 use crate::formats::{self, FileKind};
+use crate::fsutil::sync_parent;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -674,26 +675,16 @@ fn absolute(root: &Path) -> Result<PathBuf> {
     Ok(parent.join(name))
 }
 
-fn sync_parent(root: &Path) -> Result<()> {
-    let parent = match root.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    crate::store::sync_dir(parent)
-}
-
 /// Mark the work directory as checked, durably.
 fn write_mark(work: &Path, mark: &CheckedMark) -> Result<()> {
     let path = work.join(CHECKED_MARK);
-    let mut f = std::fs::File::create(&path)?;
-    std::io::Write::write_all(
-        &mut f,
+    crate::fsutil::write_synced(
+        &path,
         &serde_json::to_vec(mark).map_err(|e| Error::Invalid(e.to_string()))?,
     )?;
-    f.sync_all()?;
     crate::store::sync_dir(work)?;
     // the work directory's own entry must be durable before the root is moved aside
-    sync_parent(work)
+    Ok(sync_parent(work)?)
 }
 
 /// Copy the files and directories of `from` into the existing directory `to`. The

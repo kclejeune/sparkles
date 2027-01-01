@@ -3027,18 +3027,9 @@ fn admit_vec_push<T>(
     held: &mut crate::budget::Held,
     charged: &mut usize,
 ) -> Result<()> {
-    let old = vec.capacity();
-    let elem = size_of::<T>();
-    let next = sparkles_budget::sizes::vec_grown(old, vec.len(), 1, elem);
-    if next > old {
-        let add = next.saturating_mul(elem);
-        held.try_grow(add)
-            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
-        vec.reserve_exact(next - vec.len());
-        let release = old.saturating_mul(elem);
-        held.shrink(release);
-        *charged = charged.saturating_add(add).saturating_sub(release);
-    }
+    let delta = sparkles_budget::sizes::reserve_charged(vec, held, 0)
+        .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
+    *charged = charged.saturating_add(delta);
     vec.push(value);
     Ok(())
 }
@@ -4235,15 +4226,8 @@ fn estimate_rendered_bytes(
 
 /// Admit the new buffer alongside the old one before growing a group vector.
 fn reserve_group_slot<T>(vec: &mut Vec<T>, held: &mut crate::budget::Held) -> Result<()> {
-    let old = vec.capacity();
-    let elem = size_of::<T>();
-    let next = sparkles_budget::sizes::vec_grown(old, vec.len(), 1, elem);
-    if next > old {
-        held.try_grow(next.saturating_mul(elem))
-            .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
-        vec.reserve_exact(next - vec.len());
-        held.shrink(old * elem);
-    }
+    sparkles_budget::sizes::reserve_charged(vec, held, 0)
+        .map_err(|e| crate::query::memory_error(e, "the OWL 2 QL rewriting"))?;
     Ok(())
 }
 

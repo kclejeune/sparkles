@@ -8,6 +8,7 @@ use crate::vocab::{rdf, sh};
 use anyhow::{Result, anyhow, bail};
 use oxrdf::{BlankNode, NamedNode, Term, Triple};
 use rustc_hash::{FxHashMap, FxHashSet};
+use sparkles_budget::sizes::bucket_capacity as usable_capacity;
 use sparkles_budget::{MemoryLease, ParentHandle};
 use sparkles_core::id::Id;
 use std::collections::VecDeque;
@@ -792,18 +793,6 @@ const ARC_CACHED_SLICE_HEADER: usize = arc_inner_bytes::<CachedSliceInner>();
 #[inline]
 const fn arc_cached_slice_bytes(len: usize) -> usize {
     ARC_CACHED_SLICE_HEADER.saturating_add(len.saturating_mul(std::mem::size_of::<Id>()))
-}
-
-/// Usable entry capacity of a hashbrown SwissTable with `buckets` physical buckets.
-#[inline]
-const fn usable_capacity(buckets: usize) -> usize {
-    if buckets == 0 {
-        0
-    } else if buckets < 8 {
-        buckets - 1
-    } else {
-        (buckets / 8) * 7
-    }
 }
 
 #[inline]

@@ -460,23 +460,7 @@ fn sum_bytes(parts: &[Option<usize>]) -> Option<usize> {
 }
 
 fn vec_grow_for<T>(v: &Vec<T>, add: usize) -> Option<usize> {
-    if add == 0 {
-        return Some(0);
-    }
-    let needed = v.len().checked_add(add)?;
-    if needed <= v.capacity() {
-        return Some(0);
-    }
-    let sz = std::mem::size_of::<T>();
-    let min_cap = if sz == 1 {
-        8
-    } else if sz <= 1024 {
-        4
-    } else {
-        1
-    };
-    let next = v.capacity().checked_mul(2)?.max(needed).max(min_cap);
-    next.checked_mul(sz)
+    sparkles_budget::sizes::checked_vec_growth(v.capacity(), v.len(), add, size_of::<T>())
 }
 
 impl Out {

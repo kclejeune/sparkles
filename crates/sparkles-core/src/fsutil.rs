@@ -31,7 +31,7 @@ pub(crate) fn entry_metadata(entry: &std::fs::DirEntry) -> io::Result<std::fs::M
 
 /// Flush a regular file after copying it. Windows requires write access
 /// for FlushFileBuffers even when all writes went through another handle.
-pub(crate) fn sync_file(path: &Path) -> io::Result<()> {
+pub fn sync_file(path: &Path) -> io::Result<()> {
     open_for_sync(path)?.sync_all()
 }
 
@@ -59,17 +59,27 @@ pub(crate) fn set_aside_index(dir: &Path, aside: &Path) -> io::Result<()> {
     }
 }
 
+/// Sync the directory containing a file, including a bare relative name.
+pub fn sync_parent(path: &Path) -> io::Result<()> {
+    sync_dir(path.parent().unwrap_or(Path::new(".")))
+}
+
+#[cfg(unix)]
+fn directory_path(dir: &Path) -> &Path {
+    if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    }
+}
+
 /// Flush a directory's entries (created, renamed or removed files) to stable storage.
 /// An empty path is the current directory. Directories cannot be opened for syncing on
 /// Windows, where this is a no-op.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        let dir = if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir
-        };
+        let dir = directory_path(dir);
         #[cfg(test)]
         if FAIL_DIR_SYNC
             .try_with(|path| path.borrow().as_deref() == Some(dir))
@@ -133,7 +143,7 @@ pub(crate) fn write_atomic_via_then(
 ) -> io::Result<()> {
     replace_via(path, tmp, bytes)?;
     before_sync();
-    sync_dir(path.parent().unwrap_or(Path::new(".")))
+    sync_parent(path)
 }
 
 /// Replace a settings file. Only an error before publication can be
@@ -167,11 +177,29 @@ pub fn write_atomic_with(
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
     replace_with(path, &path.with_extension("tmp"), write)?;
-    sync_dir(path.parent().unwrap_or(Path::new(".")))
+    sync_parent(path)
 }
 
 /// Stream and sync a replacement before renaming it. The caller syncs the directory.
 pub fn replace_with(
+    path: &Path,
+    tmp: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    replace(path, tmp, |file| {
+        write(file)?;
+        file.sync_all()
+    })
+}
+
+/// Atomically replace a rebuildable cache through a sibling temporary file.
+/// Neither the file nor its directory is synced. The caller must tolerate
+/// losing the cache after a crash.
+pub fn replace_cache(path: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace(path, tmp, |file| file.write_all(bytes))
+}
+
+fn replace(
     path: &Path,
     tmp: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
@@ -205,7 +233,7 @@ pub fn replace_with(
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = match opts.open(tmp) {
+    let file = match opts.open(tmp) {
         Ok(file) => file,
         #[cfg(unix)]
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
@@ -219,6 +247,25 @@ pub fn replace_with(
         }
         Err(e) => return Err(e),
     };
+    publish(path, tmp, file, write)
+}
+
+/// Durably replace a file using a temporary name that must be unused.
+/// A collision never truncates or removes another writer's temporary file.
+pub fn write_atomic_new(path: &Path, tmp: &Path, bytes: &[u8]) -> io::Result<()> {
+    publish(path, tmp, File::create_new(tmp)?, |file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })?;
+    sync_parent(path)
+}
+
+fn publish(
+    path: &Path,
+    tmp: &Path,
+    mut file: File,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let written = (|| {
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
@@ -227,7 +274,6 @@ pub fn replace_with(
             ));
         }
         write(&mut file)?;
-        file.sync_all()?;
         drop(file);
         std::fs::rename(tmp, path)
     })();
@@ -377,11 +423,7 @@ pub fn replace_together(
 /// Wait for the lock of a directory, which is held until the handle is dropped.
 #[cfg(unix)]
 fn lock_dir(dir: &Path) -> io::Result<File> {
-    let path = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
+    let path = directory_path(dir);
     let lock = || {
         #[cfg(test)]
         if FAIL_DIR_LOCK.with(|fail| fail.get()) {
@@ -412,6 +454,50 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_name_syncs_the_current_directory_after_rename() {
+        // Avoid changing the process-wide working directory in a parallel test.
+        let file = tempfile::NamedTempFile::new_in(".")
+            .unwrap()
+            .into_temp_path();
+        let path = Path::new(file.file_name().unwrap());
+        assert_eq!(path.parent(), Some(Path::new("")));
+        sync_dir(Path::new("")).unwrap();
+        take_dir_syncs();
+        write_atomic(path, b"published").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"published");
+        let syncs = take_dir_syncs();
+        #[cfg(unix)]
+        {
+            assert_eq!(syncs.len(), 1);
+            assert_eq!(syncs[0].0, Path::new("."));
+            assert!(syncs[0].1.contains(&path.to_string_lossy().into_owned()));
+            assert!(!path.with_extension("tmp").exists());
+        }
+        #[cfg(not(unix))]
+        assert!(syncs.is_empty());
+    }
+
+    #[test]
+    fn exclusive_publication_preserves_a_competing_temp_and_cache_skips_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let tmp = dir.path().join("state.tmp");
+        replace_cache(&path, &tmp, b"old").unwrap();
+        assert!(take_dir_syncs().is_empty());
+        std::fs::write(&tmp, b"other").unwrap();
+        assert_eq!(
+            write_atomic_new(&path, &tmp, b"new").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"other");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        std::fs::remove_file(&tmp).unwrap();
+        write_atomic_new(&path, &tmp, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert!(!tmp.exists());
+    }
 
     #[cfg(unix)]
     #[test]

@@ -415,27 +415,7 @@ fn table_growth<T>(len: usize, capacity: usize, more: usize) -> u64 {
     table_bound(target, std::mem::size_of::<T>())
 }
 
-/// The width in bytes of hashbrown's control groups on this target, chosen as hashbrown
-/// 0.16 chooses its group implementation. SSE2 on x86 scans 16 bytes at once, NEON on
-/// little-endian ARM64 scans 8, and the portable groups scan a machine word. The
-/// workspace pins hashbrown and does not enable its `nightly` feature, so the 16-byte
-/// LSX groups of LoongArch are not chosen.
-const GROUP_WIDTH: usize = if cfg!(all(
-    target_feature = "sse2",
-    any(target_arch = "x86", target_arch = "x86_64"),
-    not(miri),
-)) {
-    16
-} else if cfg!(any(
-    target_pointer_width = "64",
-    target_arch = "aarch64",
-    target_arch = "x86_64",
-    target_arch = "wasm32",
-)) {
-    8
-} else {
-    4
-};
+const GROUP_WIDTH: usize = sparkles_budget::sizes::table_control_group_width();
 
 /// The buckets a hashbrown table of entries of `entry` bytes allocates for room for
 /// `capacity` entries, which are a power of two at most seven eighths full, and at
@@ -449,17 +429,7 @@ fn buckets(capacity: usize, entry: usize) -> usize {
 
 /// [`buckets`] for control groups of `width` bytes.
 fn buckets_for(width: usize, capacity: usize, entry: usize) -> usize {
-    let capacity = match (width, entry) {
-        (16, 0..=1) => capacity.max(14),
-        (16, 2..=3) => capacity.max(7),
-        (8, 0..=1) => capacity.max(7),
-        _ => capacity,
-    };
-    if capacity < 8 {
-        if capacity < 4 { 4 } else { 8 }
-    } else {
-        (capacity.saturating_mul(8) / 7).next_power_of_two()
-    }
+    sparkles_budget::sizes::buckets_for_group(width, capacity, entry).unwrap_or(usize::MAX)
 }
 
 /// The room for entries a hashbrown table of `len` entries and room for `capacity` has
@@ -472,11 +442,7 @@ fn table_capacity_after<T>(len: usize, capacity: usize, more: usize) -> usize {
         len.saturating_add(more).max(capacity.saturating_add(1)),
         std::mem::size_of::<T>(),
     );
-    if buckets <= 8 {
-        buckets - 1
-    } else {
-        buckets / 8 * 7
-    }
+    sparkles_budget::sizes::bucket_capacity(buckets)
 }
 
 #[allow(dead_code, reason = "the operators of item 1192 use it")]

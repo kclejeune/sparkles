@@ -15,7 +15,7 @@
 //! [`Budget`]/[`Held`], cancellation/deadlines are polled inside every scan, and work
 //! ordering is deterministic across thread counts.
 
-use super::{Atom, CBuiltin, CHead, CRule, Limits, Slot, incremental_blocker};
+use super::{Atom, CBuiltin, CHead, CRule, Limits, Slot, incremental_blocker, push_charged};
 use crate::budget::{Budget, BudgetFailure, Held, table_bytes, table_grown};
 use crate::builtins::{BuiltinKind, same_value};
 use crate::facts::{BaseCursor, Memo};
@@ -860,22 +860,6 @@ impl Drop for BaseMemo<'_> {
             b.add_scans(self.memo.scans);
         }
     }
-}
-
-fn push_charged<T>(v: &mut Vec<T>, held: &mut Held, val: T) -> Result<(), BudgetFailure> {
-    if v.len() == v.capacity() {
-        let old = v.capacity();
-        let next = (old * 2).max(16);
-        held.try_grow(next * size_of::<T>())?;
-        v.reserve_exact(next - v.len());
-        held.shrink(old * size_of::<T>());
-        let actual = v.capacity();
-        if actual > next {
-            held.try_grow((actual - next) * size_of::<T>())?;
-        }
-    }
-    v.push(val);
-    Ok(())
 }
 
 fn smallvec_push_charged<A: smallvec::Array>(

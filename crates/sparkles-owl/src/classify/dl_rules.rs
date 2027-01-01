@@ -14172,16 +14172,7 @@ fn guard_admit_vec_push<T, S: Sink>(v: &Vec<T>, guard: &mut Guard<'_, S>) -> boo
     if v.len() < v.capacity() {
         return true;
     }
-    let s = std::mem::size_of::<T>();
-    let min_cap = if s == 1 {
-        8
-    } else if s <= 1024 {
-        4
-    } else {
-        1
-    };
-    let next_cap = v.capacity().saturating_mul(2).max(min_cap);
-    let Some(need) = next_cap.checked_mul(s) else {
+    let Some(need) = super::dl_clause::vec_grow_bound(v) else {
         return false;
     };
     guard.admit_add(need)

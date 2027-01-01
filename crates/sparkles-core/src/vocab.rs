@@ -4135,27 +4135,14 @@ const APPEND_VOCAB_HASH_GROUP_WIDTH: usize = 32;
 const APPEND_VOCAB_ARC_OVERHEAD: u64 = 32;
 
 fn append_vocab_hashtable_buckets(cap: usize) -> usize {
-    if cap == 0 {
-        0
-    } else {
-        cap.saturating_mul(8).div_ceil(7).max(4).next_power_of_two()
-    }
+    sparkles_budget::sizes::checked_buckets(cap).unwrap_or(usize::MAX)
 }
 
 fn append_vocab_hashtable_bytes<T>(buckets: usize) -> Option<u64> {
-    if buckets == 0 {
-        return Some(0);
-    }
-    let size = u64::try_from(std::mem::size_of::<T>()).ok()?;
-    let ctrl_align =
-        u64::try_from(std::mem::align_of::<T>().max(APPEND_VOCAB_HASH_GROUP_WIDTH)).ok()?;
-    let buckets = u64::try_from(buckets).ok()?;
-    let data_bytes = buckets.checked_mul(size)?;
-    let mask = ctrl_align.checked_sub(1)?;
-    let ctrl_offset = data_bytes.checked_add(mask)? & !mask;
-    ctrl_offset
-        .checked_add(buckets)?
-        .checked_add(APPEND_VOCAB_HASH_GROUP_WIDTH as u64)
+    sparkles_budget::sizes::checked_table_bytes_for_group::<T>(
+        buckets,
+        APPEND_VOCAB_HASH_GROUP_WIDTH,
+    )
 }
 
 /// Heap bytes of the pointer vector and hash table of a dictionary built with room for

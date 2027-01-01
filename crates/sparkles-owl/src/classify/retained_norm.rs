@@ -393,13 +393,7 @@ pub(super) fn each_entity(
 /// one overlaps until it is copied, at the larger of the need and the next capacity of
 /// the vector's growth, which starts from its minimum non-zero capacity.
 pub(super) fn vec_growth(len: usize, cap: usize, add: usize, size: usize) -> usize {
-    let need = len.saturating_add(add);
-    if need <= cap {
-        0
-    } else {
-        need.max(next_vec_cap(cap, size).unwrap_or(usize::MAX))
-            .saturating_mul(size)
-    }
+    sparkles_budget::sizes::vec_growth(cap, len, add, size)
 }
 
 /// The most bytes that a vector of `len` entries of `size` bytes with capacity `cap`

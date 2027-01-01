@@ -299,15 +299,11 @@ pub(super) fn memo_table_bytes(capacity: usize) -> u64 {
 
 /// The bytes of a hash map's table for `capacity` entries of `entry` bytes each.
 fn table_bytes(capacity: usize, entry: usize) -> u64 {
-    if capacity == 0 {
-        return 0;
-    }
-    let buckets = match capacity {
-        0..4 => 4,
-        4..8 => 8,
-        n => (n.saturating_mul(8) / 7).next_power_of_two(),
-    } as u64;
-    buckets.saturating_mul(entry as u64 + 1).saturating_add(16)
+    let Some(buckets) = sparkles_budget::sizes::checked_buckets(capacity) else {
+        return u64::MAX;
+    };
+    sparkles_budget::sizes::checked_table_layout(buckets, entry, 1, 16)
+        .map_or(u64::MAX, |bytes| bytes as u64)
 }
 
 /// The directory of a persistent store's change log.

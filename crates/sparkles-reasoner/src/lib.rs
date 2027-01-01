@@ -1218,20 +1218,8 @@ fn push_admitted<T>(
     held: &mut Held,
     context: &str,
 ) -> Result<(), budget::BudgetFailure> {
-    if vec.len() == vec.capacity() {
-        let elem = size_of::<T>();
-        let old = vec.capacity();
-        let next = sparkles_budget::sizes::vec_grown(old, vec.len(), 1, elem);
-        let grow = next
-            .checked_mul(elem)
-            .ok_or_else(|| budget_overflow(held.budget(), context))?;
-        held.try_grow(grow)
-            .map_err(|e| e.with_context(context.into()))?;
-        vec.reserve_exact(next - vec.len());
-        held.shrink(old * elem);
-    }
-    vec.push(item);
-    Ok(())
+    sparkles_budget::sizes::push_charged(vec, item, held, 0)
+        .map_err(|e| e.with_context(context.into()))
 }
 
 /// What a reconciliation did before a cancellation stopped it, for tests.

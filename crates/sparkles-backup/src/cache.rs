@@ -195,14 +195,8 @@ fn write_atomic(path: &std::path::Path, e: &impl Serialize) -> std::io::Result<(
         std::process::id(),
         uuid::Uuid::new_v4().simple()
     ));
-    let r = serde_json::to_vec(e)
-        .map_err(std::io::Error::other)
-        .and_then(|b| std::fs::write(&tmp, b))
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if r.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    r
+    let bytes = serde_json::to_vec(e).map_err(std::io::Error::other)?;
+    sparkles_core::fsutil::replace_cache(path, &tmp, &bytes)
 }
 
 #[cfg(test)]

@@ -97,6 +97,7 @@ mod dl_norm;
 pub use copy::copy_axiom_checked;
 mod dl_reduce;
 use dl_reduce::individuals;
+pub(super) use sparkles_budget::sizes::proportional_table_bytes as hash_table_bytes;
 mod finite_cover;
 mod locality;
 pub(crate) use dl_clause::{hash_table_bytes as hash_table_size, next_hash_table_bytes};
@@ -22992,7 +22993,7 @@ impl Saturation {
                 };
                 let next_cap = saturate::hash_usable_cap(next_buckets);
                 let elem_size = std::mem::size_of::<(usize, Vec<Ex>)>();
-                let next_bytes = saturate::table_bytes_saturating(next_cap, elem_size);
+                let next_bytes = saturate::table_bytes(next_cap, elem_size);
                 if next_bytes == usize::MAX {
                     return Err(mem_err(usize::MAX));
                 }
@@ -23002,7 +23003,7 @@ impl Saturation {
                 by_rep
                     .try_reserve(next_cap.saturating_sub(by_rep.len()))
                     .map_err(|_| mem_err(held.saturating_add(*scratch)))?;
-                let actual_bytes = saturate::table_bytes_saturating(by_rep.capacity(), elem_size);
+                let actual_bytes = saturate::table_bytes(by_rep.capacity(), elem_size);
                 if actual_bytes > next_bytes {
                     admit_extra(totals, *scratch, actual_bytes)?;
                 }
@@ -26840,11 +26841,8 @@ pub(super) fn vec_reserve<T>(
         return Ok(());
     }
     let old_cap = v.capacity();
-    let new_cap = old_cap
-        .checked_mul(2)
-        .ok_or_else(|| budget.overflow())?
-        .max(need)
-        .max(8);
+    let new_cap = sparkles_budget::sizes::doubled_capacity(old_cap, 8, need)
+        .ok_or_else(|| budget.overflow())?;
     let old_bytes = old_cap
         .checked_mul(std::mem::size_of::<T>())
         .ok_or_else(|| budget.overflow())?;
@@ -26855,11 +26853,6 @@ pub(super) fn vec_reserve<T>(
     v.reserve_exact(new_cap - v.len());
     budget.release(old_bytes);
     Ok(())
-}
-
-pub(super) fn hash_table_bytes(cap: usize, entry_bytes: usize) -> Option<usize> {
-    cap.checked_mul(entry_bytes)
-        .and_then(|b| b.checked_add(b / 7))
 }
 
 fn set_bytes<K>(s: &FxHashSet<K>) -> usize {

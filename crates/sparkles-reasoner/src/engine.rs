@@ -4239,15 +4239,7 @@ struct SameAsBatch {
 }
 
 fn push_charged<T>(v: &mut Vec<T>, held: &mut Held, val: T) -> Result<(), BudgetFailure> {
-    if v.len() == v.capacity() {
-        let old = v.capacity();
-        let next = (old * 2).max(16);
-        held.try_grow(next * size_of::<T>())?;
-        v.reserve_exact(next - v.len());
-        held.shrink(old * size_of::<T>());
-    }
-    v.push(val);
-    Ok(())
+    sparkles_budget::sizes::push_charged(v, val, held, 16)
 }
 
 /// Detect and initialize Union-Find `owl:sameAs` canonical compression for a full run.

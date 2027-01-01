@@ -452,10 +452,7 @@ pub fn write_axioms_reported<'a>(
     tmp.as_file().sync_all().map_err(io)?;
     tmp.persist(&target).map_err(|e| io(e.error))?;
     drop(stage_dir);
-    #[cfg(unix)]
-    if let Ok(dir) = std::fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    let _ = crate::fsutil::sync_dir(parent);
     Ok(report)
 }
 

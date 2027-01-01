@@ -16,8 +16,10 @@ use sparkles_core::id::Tag;
 use sparkles_core::jobs::Sha256Stream;
 use sparkles_core::store::{Snapshot, Store};
 use sparkles_incremental::prov::Key128;
-use std::fs::{self, File};
-use std::io::{Read, Write};
+#[cfg(test)]
+use std::fs;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 pub(crate) const FILE: &str = REASONING_WITNESSES.files;
@@ -162,18 +164,11 @@ impl Scope<'_> {
         hash.update(&out);
         out.extend_from_slice(hash.finalize_hex().as_bytes());
         let tmp = root.join(format!(".{FILE}.{}", uuid::Uuid::new_v4()));
-        let mut f = File::create_new(&tmp)?;
-        let result = (|| {
-            f.write_all(&out)?;
-            f.sync_all()?;
-            drop(f);
-            fs::rename(&tmp, root.join(FILE))?;
-            File::open(root)?.sync_all()
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(tmp);
-        }
-        Ok(result?)
+        Ok(sparkles_core::fsutil::write_atomic_new(
+            &root.join(FILE),
+            &tmp,
+            &out,
+        )?)
     }
 
     pub(crate) fn load(

@@ -2759,11 +2759,7 @@ fn saved_typings(
 /// state file that is missing, torn or of another commit only makes the next run a full
 /// one (the commit and the checksums are checked on reading).
 fn write_atomic(root: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = root.join(format!("{name}.tmp"));
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(bytes)?;
-    drop(f);
-    std::fs::rename(&tmp, root.join(name))
+    sparkles_core::fsutil::replace_cache(&root.join(name), &root.join(format!("{name}.tmp")), bytes)
 }
 
 /// Save the generalized facts of the materialization at the run's commit. With `prev`,

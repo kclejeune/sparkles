@@ -27,50 +27,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-/// Bucket count of a hashbrown table with `capacity` usable slots.
-#[inline]
-fn hash_buckets(capacity: usize) -> Option<usize> {
-    if capacity == 0 {
-        Some(0)
-    } else if capacity < 4 {
-        Some(4)
-    } else if capacity < 8 {
-        Some(8)
-    } else {
-        capacity
-            .checked_mul(8)?
-            .checked_div(7)?
-            .checked_next_power_of_two()
-    }
-}
-
-/// Control-byte SIMD group width of hashbrown on the current target: 16 bytes with SSE2 or
-/// AArch64 NEON, 8 bytes on other 64-bit targets, and 4 bytes on other 32-bit targets.
-const HASH_GROUP_WIDTH: usize = if cfg!(any(
-    target_feature = "sse2",
-    target_arch = "x86_64",
-    target_arch = "aarch64"
-)) {
-    16
-} else if cfg!(target_pointer_width = "64") {
-    8
-} else {
-    4
+pub(super) use sparkles_budget::sizes::next_vec_cap;
+use sparkles_budget::sizes::{
+    checked_buckets as hash_buckets, checked_table_layout, table_control_group_width,
 };
 
-/// Allocation size of a hashbrown table with `buckets` slots of `entry_size` bytes plus
-/// its control bytes and group clone trailer.
-#[inline]
 fn table_layout_bytes(buckets: usize, entry_size: usize) -> Option<usize> {
-    if buckets == 0 {
-        return Some(0);
-    }
-    let data = buckets.checked_mul(entry_size)?;
-    let align_mask = HASH_GROUP_WIDTH - 1;
-    let ctrl_offset = data.checked_add(align_mask)? & !align_mask;
-    ctrl_offset
-        .checked_add(buckets)?
-        .checked_add(HASH_GROUP_WIDTH)
+    checked_table_layout(buckets, entry_size, 1, table_control_group_width())
 }
 
 /// Exact heap allocation size of a `FxHashMap`/`FxHashSet` with `capacity` slots of
@@ -135,32 +98,11 @@ pub(super) fn hash_table_grow_bound(
     hash_table_grow_bound_with_phys(len, cap, cap, add, entry_size)
 }
 
-/// Next capacity of a `Vec<T>` when `len == cap` (matching `alloc::raw_vec` growth).
-#[inline]
-pub(super) fn next_vec_cap(cap: usize, elem_size: usize) -> Option<usize> {
-    let min_cap = if elem_size == 1 {
-        8
-    } else if elem_size <= 1024 {
-        4
-    } else {
-        1
-    };
-    if cap == 0 {
-        Some(min_cap)
-    } else {
-        cap.checked_mul(2).map(|doubled| doubled.max(min_cap))
-    }
-}
-
 /// Upper bound on the new buffer allocation when pushing one element to `v` (0 when spare
 /// capacity remains, full new buffer size when reallocating).
 #[inline]
 pub(super) fn vec_grow_bound<T>(v: &Vec<T>) -> Option<usize> {
-    if v.len() < v.capacity() {
-        Some(0)
-    } else {
-        next_vec_cap(v.capacity(), std::mem::size_of::<T>())?.checked_mul(std::mem::size_of::<T>())
-    }
+    sparkles_budget::sizes::checked_vec_growth(v.capacity(), v.len(), 1, size_of::<T>())
 }
 
 /// Pushes `x` to `v` and returns the exact retained capacity increase in bytes.

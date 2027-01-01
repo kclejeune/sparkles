@@ -764,6 +764,22 @@ impl Held {
     }
 }
 
+impl sparkles_budget::sizes::VecCharge for Held {
+    type Error = BudgetFailure;
+
+    fn try_grow(&mut self, bytes: usize) -> Result<(), Self::Error> {
+        self.try_grow(bytes)
+    }
+
+    fn shrink(&mut self, bytes: usize) {
+        self.shrink(bytes);
+    }
+
+    fn overflow(&self) -> Self::Error {
+        self.budget.overflow()
+    }
+}
+
 impl Drop for Held {
     fn drop(&mut self) {
         self.budget.release(self.bytes + self.credit);
@@ -913,6 +929,25 @@ fn default_memory_cap_from(capacity: Option<u64>) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn charged_push_preserves_the_initial_capacity_and_requires_overlap() {
+        let b = Budget::new(Some(47));
+        let mut held = Held::new(&b);
+        let mut v = Vec::new();
+        for i in 0..16u8 {
+            crate::predicate_components::push_charged(&mut v, i, &mut held).unwrap();
+        }
+        assert_eq!((v.capacity(), b.used()), (16, 16));
+        assert!(crate::predicate_components::push_charged(&mut v, 16, &mut held).is_err());
+        assert_eq!((v.len(), v.capacity(), b.used()), (16, 16, 16));
+        drop(held);
+        assert_eq!(b.used(), 0);
+        let mut held = Held::new(&b);
+        let mut v = Vec::new();
+        crate::incremental::push_charged(&mut v, 0u8, &mut held).unwrap();
+        assert_eq!((v.capacity(), b.used()), (8, 8));
+    }
 
     #[test]
     fn charges_fail_at_the_limit_and_track_the_peak() {

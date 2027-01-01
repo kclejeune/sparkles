@@ -255,27 +255,7 @@ impl RuleIds {
 /// Charge growth of `v` before reserving space for one more element.
 #[inline]
 pub(crate) fn push_charged<T>(v: &mut Vec<T>, x: T, held: &mut Held) -> Result<(), BudgetFailure> {
-    if v.len() == v.capacity() {
-        let before = v.capacity();
-        let want = (before * 2).max(16);
-        let elem = size_of::<T>();
-        let new_bytes = want.checked_mul(elem).ok_or_else(|| {
-            BudgetFailure::local(
-                held.budget()
-                    .used()
-                    .saturating_add(held.budget().available()),
-                " (compact predicate component buffer overflow)".into(),
-            )
-        })?;
-        held.try_grow(new_bytes)?;
-        v.reserve_exact(want - v.len());
-        if v.capacity() > want {
-            held.try_grow((v.capacity() - want) * elem)?;
-        }
-        held.shrink(before * elem);
-    }
-    v.push(x);
-    Ok(())
+    sparkles_budget::sizes::push_charged(v, x, held, 16)
 }
 
 /// Charge growth of `map` before inserting a new key `k`.

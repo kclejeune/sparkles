@@ -22,6 +22,7 @@ use object_store::{GetOptions, ObjectStore};
 use serde_json::Value as J;
 use sparkles_core::check::{CheckOptions, CheckReport, Status};
 use sparkles_core::commit::ForkedFrom;
+use sparkles_core::fsutil::{sync_dir, sync_file};
 use sparkles_core::store::{ProcessLock, Store};
 use sparkles_core::task::counted_bytes;
 use std::fs::{File, OpenOptions};
@@ -1106,15 +1107,6 @@ fn sync_tree(dir: &Path) -> std::io::Result<()> {
     sync_dir(dir)
 }
 
-/// Flush a file that other handles wrote. Windows flushes only through a writable handle.
-fn sync_file(path: &Path) -> std::io::Result<()> {
-    OpenOptions::new()
-        .read(true)
-        .write(cfg!(windows))
-        .open(path)?
-        .sync_all()
-}
-
 // A failed rename leaves the stage for the caller to remove. Once renamed
 // the complete child remains visible even if the durability barrier fails.
 fn publish_child(stage: &Path, target: &Path, parent: &Path) -> Result<()> {
@@ -1124,14 +1116,6 @@ fn publish_child(stage: &Path, target: &Path, parent: &Path) -> Result<()> {
     #[cfg(test)]
     tests::publication_step("sync")?;
     sync_dir(parent)?;
-    Ok(())
-}
-
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    File::open(dir)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = dir;
     Ok(())
 }
 

@@ -151,43 +151,20 @@ impl<T> Default for Small<T> {
     }
 }
 
-/// The bytes of a hash table with room for `capacity` entries of `size` bytes: its
-/// buckets, of which it fills at most seven in eight, and a control byte for each.
+/// Proportional estimate for the saturation accounting model. Exact
+/// allocation bounds use [`super::dl_clause::checked_hash_table_bytes`].
 pub fn table_bytes(capacity: usize, size: usize) -> usize {
-    capacity * (size + 1) * 8 / 7
+    if capacity == 0 {
+        return 0;
+    }
+    size.checked_add(1)
+        .and_then(|entry| sparkles_budget::sizes::proportional_table_bytes(capacity, entry))
+        .unwrap_or(usize::MAX)
 }
 
-/// Overflow-safe [`table_bytes`] returning `usize::MAX` on overflow.
-pub(crate) fn table_bytes_saturating(capacity: usize, size: usize) -> usize {
-    let bytes = (capacity as u128)
-        .saturating_mul((size as u128).saturating_add(1))
-        .saturating_mul(8)
-        / 7;
-    usize::try_from(bytes).unwrap_or(usize::MAX)
-}
-
-/// Usable entry capacity of a `hashbrown` / `FxHashSet` table with `buckets`
-/// power-of-two slots (load factor 7/8 for `buckets >= 16`, `buckets - 1` for 4 and 8).
-pub(crate) fn hash_usable_cap(buckets: usize) -> usize {
-    if buckets == 0 {
-        0
-    } else {
-        buckets - (buckets >> 3).max(1)
-    }
-}
-
-/// Smallest power-of-two bucket count that `hashbrown` allocates to hold at least
-/// `min_cap` entries (`0` when `min_cap == 0`, `None` on overflow).
-pub(crate) fn hash_buckets_for(min_cap: usize) -> Option<usize> {
-    if min_cap == 0 {
-        return Some(0);
-    }
-    let mut buckets = 4usize;
-    while hash_usable_cap(buckets) < min_cap {
-        buckets = buckets.checked_mul(2)?;
-    }
-    Some(buckets)
-}
+pub(crate) use sparkles_budget::sizes::{
+    bucket_capacity as hash_usable_cap, checked_buckets as hash_buckets_for,
+};
 
 /// The members a [`Small`] set searches in its list before it keeps a hash set.
 const SMALL: usize = 16;
@@ -237,15 +214,7 @@ impl<T: Copy + Eq + std::hash::Hash> Small<T> {
     pub(super) fn insert_admitted<S: Sink>(&mut self, item: T, out: &mut S) -> bool {
         let size = std::mem::size_of::<T>();
         let growth = || {
-            let list = if self.list.len() == self.list.capacity() {
-                self.list
-                    .capacity()
-                    .checked_mul(2)?
-                    .max(4)
-                    .checked_mul(size)?
-            } else {
-                0
-            };
+            let list = super::dl_clause::vec_grow_bound(&self.list)?;
             let set = match &self.set {
                 None if self.list.len() == SMALL => {
                     super::dl_clause::checked_hash_table_bytes(2 * SMALL, size)?

@@ -1459,10 +1459,10 @@ pub type Rid = u32;
 
 /// Exact upper bound on the power-of-two bucket count hashbrown allocates for `cap`.
 pub(in super::super) fn map_buckets_for(cap: usize) -> usize {
-    if cap == 0 {
-        0
-    } else {
-        cap.saturating_mul(8).div_ceil(7).next_power_of_two().max(8)
+    match sparkles_budget::sizes::checked_buckets(cap) {
+        Some(0) => 0,
+        Some(buckets) => buckets.max(8),
+        None => usize::MAX,
     }
 }
 
@@ -1500,10 +1500,7 @@ pub(in super::super) fn table_growth<T>(len: usize, capacity: usize) -> usize {
 }
 
 fn vec_growth<T>(v: &Vec<T>) -> usize {
-    if v.len() < v.capacity() {
-        return 0;
-    }
-    v.capacity().max(4).saturating_mul(size_of::<T>())
+    sparkles_budget::sizes::vec_growth(v.capacity(), v.len(), 1, size_of::<T>())
 }
 
 /// Shared work and temporary storage controls for warm lookup and cold point algebra.

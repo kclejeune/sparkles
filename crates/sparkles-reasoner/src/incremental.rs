@@ -2939,26 +2939,6 @@ struct Search {
     memo: Memo,
 }
 
-/// The bytes of the allocation a vector of capacity `cap` with `len` elements of `elem`
-/// bytes grows to when `add` more do not fit, or 0 when they fit (the standard
-/// library's doubling rule).
-fn vec_grown(cap: usize, len: usize, add: usize, elem: usize) -> usize {
-    let want = len.saturating_add(add);
-    if want <= cap {
-        return 0;
-    }
-    let min = if elem == 1 {
-        8
-    } else if elem <= 1024 {
-        4
-    } else {
-        1
-    };
-    want.max(cap.saturating_mul(2))
-        .max(min)
-        .saturating_mul(elem)
-}
-
 impl Search {
     fn new(budget: &Arc<Budget>) -> Search {
         Search {
@@ -3102,11 +3082,10 @@ impl Search {
         }
     }
 
-    /// The new allocation (charged) and the old one (to release once the elements are
-    /// in) of a vector growing for `add` more elements: `Some((0, 0))` when they fit,
-    /// `None` when the growth is refused.
+    /// Charge the new allocation and return the old bytes to release after
+    /// growth, zero if the elements fit, or `None` if the charge was refused.
     fn vec_growth(&mut self, cap: usize, len: usize, add: usize, elem: usize) -> Option<usize> {
-        match vec_grown(cap, len, add, elem) {
+        match sparkles_budget::sizes::vec_growth(cap, len, add, elem) {
             0 => Some(0),
             n if self.charge(n) => Some(cap * elem),
             _ => None,
@@ -3284,7 +3263,7 @@ impl Search {
     fn used_by(&mut self, m: u32, inst: u32) -> bool {
         let u = &self.nodes[m as usize].uses;
         let (cap, len) = (u.capacity(), u.len());
-        let grown = vec_grown(cap, len, 1, 4);
+        let grown = sparkles_budget::sizes::vec_growth(cap, len, 1, 4);
         if grown > 0 {
             if !self.charge(grown) {
                 return false;
@@ -3500,15 +3479,7 @@ impl Search {
 
 /// Push `x` onto `v`, charging any reallocation to `held` before it occurs.
 pub(crate) fn push_charged<T>(v: &mut Vec<T>, x: T, held: &mut Held) -> Result<(), BudgetFailure> {
-    let (cap, len) = (v.capacity(), v.len());
-    let grown = vec_grown(cap, len, 1, size_of::<T>());
-    if grown > 0 {
-        held.try_grow(grown)?;
-        v.reserve_exact((grown / size_of::<T>()) - len);
-        held.shrink(cap * size_of::<T>());
-    }
-    v.push(x);
-    Ok(())
+    sparkles_budget::sizes::push_charged(v, x, held, 0)
 }
 
 /// Insert `x` into `set`, charging any table growth to `held` before it occurs.

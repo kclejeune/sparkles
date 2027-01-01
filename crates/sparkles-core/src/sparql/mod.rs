@@ -3385,42 +3385,19 @@ fn graph_vec_room<T, B: BudgetSink>(ctx: &Ctx, held: &mut B, values: &mut Vec<T>
 /// The buckets hashbrown allocates for a table that must hold `items`, following
 /// its `capacity_to_buckets`.
 fn set_buckets(items: usize) -> Option<usize> {
-    if items < 4 {
-        Some(4)
-    } else if items < 8 {
-        Some(8)
-    } else {
-        items
-            .checked_mul(8)
-            .map(|n| n / 7)?
-            .checked_next_power_of_two()
-    }
+    sparkles_budget::sizes::checked_buckets(items.max(1))
 }
 /// The buckets of an allocated table with `capacity`, the inverse of hashbrown's
 /// `bucket_mask_to_capacity`, which gives `buckets - 1` below 8 buckets and 7/8 of
 /// them above. A table with no capacity has no allocation.
 fn set_buckets_of(capacity: usize) -> Option<usize> {
-    if capacity == 0 {
-        Some(0)
-    } else if capacity < 8 {
-        capacity.checked_add(1)?.checked_next_power_of_two()
-    } else {
-        (capacity / 7).checked_mul(8)?.checked_next_power_of_two()
-    }
+    sparkles_budget::sizes::checked_buckets(capacity)
 }
 /// The allocation of a hashbrown table of `T` with `buckets`: the values rounded up
 /// to the control alignment, then one control byte per bucket and one trailing group.
 /// A group of 16 bytes is exact with SSE2 and an upper bound for 8-byte groups.
 fn set_table_bytes<T>(buckets: usize) -> Option<u64> {
-    if buckets == 0 {
-        return Some(0);
-    }
-    const GROUP: usize = 16;
-    let align = std::mem::align_of::<T>().max(GROUP);
-    let values = buckets
-        .checked_mul(std::mem::size_of::<T>())?
-        .checked_next_multiple_of(align)?;
-    u64::try_from(values.checked_add(buckets)?.checked_add(GROUP)?).ok()
+    sparkles_budget::sizes::checked_table_bytes_for_group::<T>(buckets, 16)
 }
 pub(in crate::sparql) fn graph_set_room<T: std::hash::Hash + Eq, B: BudgetSink>(
     ctx: &Ctx,

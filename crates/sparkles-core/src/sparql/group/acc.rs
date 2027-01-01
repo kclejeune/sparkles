@@ -31,6 +31,7 @@ use crate::view_contract::persist::{Reader, Writer};
 use oxsdatatypes::{Decimal, Double, Float};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use spargebra::algebra::AggregateFunction;
+use sparkles_budget::sizes::bucket_capacity;
 use std::any::Any;
 use std::cmp::Ordering;
 
@@ -154,17 +155,6 @@ fn shrink_map<K: Eq + std::hash::Hash, V>(m: &mut HbMap<K, V>) {
         {
             m.shrink_to(m.len() + m.len() / 2);
         }
-    }
-}
-
-#[inline]
-fn bucket_capacity(buckets: usize) -> usize {
-    if buckets == 0 {
-        0
-    } else if buckets < 8 {
-        buckets - 1
-    } else {
-        buckets / 8 * 7
     }
 }
 

@@ -103,26 +103,11 @@ struct FrozenKey {
 const HASH_GROUP_WIDTH: usize = 32;
 
 fn hashtable_buckets(cap: usize) -> usize {
-    if cap == 0 {
-        0
-    } else {
-        cap.saturating_mul(8).div_ceil(7).max(4).next_power_of_two()
-    }
+    sparkles_budget::sizes::checked_buckets(cap).unwrap_or(usize::MAX)
 }
 
 fn hashtable_bytes<T>(buckets: usize) -> Option<u64> {
-    if buckets == 0 {
-        return Some(0);
-    }
-    let size = u64::try_from(std::mem::size_of::<T>()).ok()?;
-    let ctrl_align = u64::try_from(std::mem::align_of::<T>().max(HASH_GROUP_WIDTH)).ok()?;
-    let buckets = u64::try_from(buckets).ok()?;
-    let data_bytes = buckets.checked_mul(size)?;
-    let mask = ctrl_align.checked_sub(1)?;
-    let ctrl_offset = data_bytes.checked_add(mask)? & !mask;
-    ctrl_offset
-        .checked_add(buckets)?
-        .checked_add(HASH_GROUP_WIDTH as u64)
+    sparkles_budget::sizes::checked_table_bytes_for_group::<T>(buckets, HASH_GROUP_WIDTH)
 }
 
 #[derive(Debug, Default)]
@@ -321,7 +306,8 @@ impl Terms {
         let keys_peak = if self.keys.len() >= cur_keys_cap {
             // Rust's `RawVec::MIN_NON_ZERO_CAP` is 4 for `size_of::<Arc<Key>>() <= 1024`,
             // so a cloned 1-key `Vec` grows `1 -> 4`, not `1 -> 2`.
-            let next_cap = cur_keys_cap.checked_mul(2)?.max(4);
+            let next_cap =
+                sparkles_budget::sizes::next_vec_cap(cur_keys_cap, size_of::<Arc<Key>>())?;
             u64::try_from(cur_keys_cap.checked_add(next_cap)?)
                 .ok()?
                 .checked_mul(ptr_size)?

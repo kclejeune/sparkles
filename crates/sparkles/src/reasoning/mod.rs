@@ -367,11 +367,7 @@ thread_local! {
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(test)]
     SYNCED.with_borrow_mut(|s| s.push(dir.to_path_buf()));
-    #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
+    Ok(crate::fsutil::sync_dir(dir)?)
 }
 
 pub(crate) fn parent_error(error: sparkles_budget::ParentRefused) -> Error {
