@@ -346,6 +346,18 @@ fn managed_workspaces() -> Vec<PathBuf> {
 // shows only what tells one window from another.
 fn window_title(request: &Launch, managed: &[PathBuf]) -> String {
     let choice = &request.selected;
+    // An unnamed choice carries a placeholder such as "local" or "remote",
+    // which an instance can also use as its name. Only an explicit URL has no
+    // environment, and it stays a URL even when an instance has the same one.
+    let named = choice.environment.is_some()
+        && request
+            .choices
+            .get(&choice.name)
+            .is_some_and(|entry| entry.target == choice.target);
+    // A configured name wins even when its dataDir is a default workspace.
+    if named {
+        return format!("Sparkles — {}", choice.name);
+    }
     let same = |a: &Path, b: &Path| {
         // Recent workspaces are canonical and the default path may not be.
         a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
@@ -355,13 +367,7 @@ fn window_title(request: &Launch, managed: &[PathBuf]) -> String {
     {
         return "Sparkles".into();
     }
-    // An unnamed choice carries a placeholder such as "local" or "remote".
-    let named = request
-        .choices
-        .get(&choice.name)
-        .is_some_and(|entry| entry.target == choice.target);
     let label = match &choice.target {
-        _ if named => Some(choice.name.clone()),
         Target::Remote(url) => Some(url.clone()),
         Target::Catalog(path) | Target::Store(path) => path
             .file_name()
@@ -717,15 +723,19 @@ mod tests {
 
     #[test]
     fn window_titles_name_the_workspace_without_its_path() -> Result<()> {
-        use sparkles_runtime::config::launch::Choice;
+        use sparkles_runtime::config::{instances::Environment, launch::Choice};
 
         let dir = tempfile::tempdir()?;
         let managed = dir.path().join("Application Support/app/workspace");
         let custom = dir.path().join("my-kg");
         let choice = |name: &str, target: Target| Choice {
+            environment: match target {
+                Target::Remote(_) if name == "remote" => None,
+                Target::Remote(_) => Some(Environment::Prod),
+                Target::Catalog(_) | Target::Store(_) => Some(Environment::Local),
+            },
             target,
             name: name.into(),
-            environment: None,
             dataset: None,
             alternative: None,
         };
@@ -771,6 +781,48 @@ mod tests {
             title(choice("remote", remote())),
             "Sparkles — https://example.org/kg"
         );
+        Ok(())
+    }
+
+    fn write_instances(dir: &Path, instances: serde_json::Value) -> Result<Vec<PathBuf>> {
+        let path = dir.join("sparkles.json");
+        let config = serde_json::json!({"version": 1, "instances": instances});
+        std::fs::write(&path, serde_json::to_vec(&config)?)?;
+        Ok(vec![path])
+    }
+
+    #[test]
+    fn instance_in_a_default_workspace_keeps_its_name_in_the_title() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let managed = dir.path().join("workspace");
+        let desk = serde_json::json!({
+            "desk": {"kind": "embedded", "environment": "local", "dataDir": managed},
+        });
+        let config = write_instances(dir.path(), desk)?;
+        let request = Launch::resolve(config, Some("desk".into()), None, None)?;
+        assert_eq!(request.selected.target, Target::Catalog(managed.clone()));
+        assert_eq!(window_title(&request, &[managed]), "Sparkles — desk");
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_url_is_not_titled_as_an_instance_named_remote() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let url = "https://example.org/kg";
+        let remote = serde_json::json!({
+            "remote": {"kind": "remote", "environment": "prod", "url": url},
+        });
+        let config = write_instances(dir.path(), remote)?;
+        let explicit = Launch::resolve(config.clone(), None, Some(url.into()), None)?;
+        // Both selections differ only in their environment.
+        let instance = Launch::resolve(config, Some("remote".into()), None, None)?;
+        assert_eq!(explicit.selected.name, instance.selected.name);
+        assert_eq!(explicit.selected.target, instance.selected.target);
+        assert_eq!(
+            window_title(&explicit, &[]),
+            "Sparkles — https://example.org/kg"
+        );
+        assert_eq!(window_title(&instance, &[]), "Sparkles — remote");
         Ok(())
     }
 
