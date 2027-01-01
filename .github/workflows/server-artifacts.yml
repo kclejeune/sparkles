@@ -381,7 +381,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 330
     env:
-      CARGO_BUILD_JOBS: '1'
+      # Match the two-job Desktop limit on macOS. Keep Windows PDB builds serial.
+      CARGO_BUILD_JOBS: ${{ matrix.target == 'aarch64-apple-darwin' && '2' || '1' }}
       CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: packed
       MACOSX_DEPLOYMENT_TARGET: '11.0'
       PYTHONUTF8: '1'

@@ -298,7 +298,7 @@ web UI pages that do not use Read Receipt v1.
 
 | # | Item | Workflows | Version checks |
 |---|---|---|---|
-| 1832 | **Unified release orchestrator and automated version bump** | Have `release.yml` invoke `server-release`, `desktop`, `python-wheels`, `node-packages` and `jvm-bindings` through `workflow_call`. Maintainers continue to sign release tags locally with SSH. | Track `scripts/bump-version.py` to update the 28 release files together. Add a `release-guard.yml` pull request check for version drift. |
+| 1832 | **Reusable release workflows** | Move the server, Desktop and binding jobs to `workflow_call` while preserving trusted publisher identities, retry tags and local SSH signing. | The [release workflow](DEVELOPMENT.md#releases) checks the four tag runs before drafting. The version tool and pull request guard check release metadata. |
 
 ### Release 0.2.0
 

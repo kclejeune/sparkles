@@ -1,0 +1,73 @@
+name: Release guard
+
+on:
+  pull_request:
+    paths: &metadata
+      - '.github/workflows/release*.yml'
+      - '.github/workflows/desktop.yml'
+      - '.github/workflows/server-artifacts.yml'
+      - '.github/workflows/python-wheels.yml'
+      - '.github/workflows/node-packages.yml'
+      - '.github/workflows/jvm-bindings.yml'
+      - 'scripts/bump-version.py'
+      - 'scripts/server_preflight.py'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/*/Cargo.toml'
+      - 'crates/*/Cargo.lock'
+      - 'crates/sparkles-py/pyproject.toml'
+      - 'desktop/package.json'
+      - 'desktop/src-tauri/Cargo.*'
+      - 'desktop/src-tauri/tauri.conf.json'
+      - 'js/**/package.json'
+      - 'jvm/gradle.properties'
+      - 'deploy/helm/sparkles/**'
+      - 'deploy/kustomize/**'
+      - 'CHANGELOG.md'
+      - 'README.md'
+      - 'docs/api-breaks.toml'
+      - 'docs/api-compatibility.toml'
+      - 'docs/*.md'
+      - 'docs/get-started/*.md'
+      - 'docs/deploy/monitoring-and-upgrades.md'
+      - 'docs/reference/libraries/jvm.md'
+      - 'website/src/content/partials/status.mdx'
+      - 'website/src/pages/index.astro'
+  push:
+    branches: ['**']
+    tags: ['v*']
+    paths: *metadata
+  workflow_dispatch:
+    inputs:
+      tag:
+        type: string
+        description: Expected release tag for the selected revision (optional)
+
+permissions:
+  contents: read
+
+jobs:
+  metadata:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
+      - name: Check release inputs and generated manifests
+        env:
+          EXPECTED_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            git merge-base --is-ancestor HEAD origin/main
+            [[ -z $EXPECTED_TAG || $EXPECTED_TAG == "$GITHUB_REF_NAME" ]]
+            EXPECTED_TAG=$GITHUB_REF_NAME
+          fi
+          if [[ -n $EXPECTED_TAG ]]; then
+            python3 scripts/bump-version.py --check --tag "$EXPECTED_TAG"
+            python3 scripts/server_preflight.py release "$EXPECTED_TAG" > /dev/null
+          else
+            python3 scripts/bump-version.py --check
+          fi
+          deploy/kustomize/generate.sh --check

@@ -6,6 +6,9 @@ on:
     tags: ['v*']
   workflow_dispatch:
     inputs:
+      tag:
+        type: string
+        description: Expected vX.Y.Z or vX.Y.Z-rc.N for the selected revision (optional)
       dry-run:
         type: boolean
         default: true
@@ -37,11 +40,21 @@ jobs:
         env:
           ENABLED: ${{ vars.SERVER_PUBLISH }}
           HUB: ${{ vars.DOCKERHUB_IMAGE }}
+          EXPECTED_TAG: ${{ inputs.tag }}
           DRY_RUN: ${{ inputs.dry-run }}
         run: |
-          if [[ $GITHUB_EVENT_NAME == push ]]; then
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
             git merge-base --is-ancestor HEAD origin/main
-            python3 scripts/server_preflight.py release "$GITHUB_REF_NAME"
+            [[ -z $EXPECTED_TAG || $EXPECTED_TAG == "$GITHUB_REF_NAME" ]]
+            EXPECTED_TAG=$GITHUB_REF_NAME
+          fi
+          if [[ -n $EXPECTED_TAG ]]; then
+            python3 scripts/bump-version.py --check --tag "$EXPECTED_TAG"
+            python3 scripts/server_preflight.py release "$EXPECTED_TAG" > /dev/null
+          else
+            python3 scripts/bump-version.py --check
+          fi
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
             echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           elif [[ $DRY_RUN == true ]]; then
             exit 0
@@ -126,8 +139,75 @@ jobs:
           DIGEST: ${{ steps.index.outputs.digest }}
         run: gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA"
 
-  draft:
+  # The four tag workflows own their environments, trusted publishers and
+  # attestation identities. Join the existing runs without dispatching duplicates.
+  companions:
     needs: [preflight, images]
+    if: >-
+      !cancelled() && github.event_name == 'push' &&
+      needs.preflight.result == 'success' &&
+      (needs.images.result == 'success' || needs.preflight.outputs.publish != 'true')
+    permissions:
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Require Desktop and language packages for this tag and commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import json
+          import os
+          import subprocess
+          import time
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          workflows = ("desktop", "python-wheels", "node-packages", "jvm-bindings")
+          paths = {f".github/workflows/{name}.yml": name for name in workflows}
+          endpoint = f"repos/{repo}/actions/runs?event=push&head_sha={sha}&per_page=100"
+
+          def fetch_runs():
+              for attempt in range(3):
+                  try:
+                      data = subprocess.check_output(["gh", "api", endpoint], timeout=30)
+                      return json.loads(data)["workflow_runs"]
+                  except (subprocess.SubprocessError, ValueError):
+                      if attempt == 2:
+                          raise
+                      time.sleep(10)
+
+          start = time.monotonic()
+          while True:
+              runs = {}
+              for run in sorted(fetch_runs(), key=lambda r: r["id"]):
+                  if (run["event"] == "push" and run["head_sha"] == sha
+                          and run["head_branch"] == tag and run["path"] in paths):
+                      runs[paths[run["path"]]] = run
+              missing = set(workflows) - runs.keys()
+              failed = [name for name, run in runs.items()
+                        if run["status"] == "completed" and run["conclusion"] != "success"]
+              elapsed = time.monotonic() - start
+              if failed or elapsed >= 345 * 60 or (missing and elapsed >= 5 * 60):
+                  break
+              if not missing and all(run["status"] == "completed" for run in runs.values()):
+                  break
+              time.sleep(60)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              for name in workflows:
+                  run = runs.get(name)
+                  if run:
+                      print(f"- [{name}]({run['html_url']}) {run['conclusion'] or run['status']}", file=summary)
+                  else:
+                      print(f"- {name} missing", file=summary)
+          if missing or failed or any(run["status"] != "completed" for run in runs.values()):
+              raise SystemExit(f"Release workflows incomplete or unsuccessful for {tag} at {sha}")
+
+  draft:
+    needs: [preflight, images, companions]
     if: github.event_name == 'push' && needs.preflight.outputs.publish == 'true'
     environment: server-release
     runs-on: ubuntu-24.04

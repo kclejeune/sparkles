@@ -1351,6 +1351,9 @@ The large GNU server builder allows 30 GiB of RAM and up to 4 GiB of swap in
 its container. Cargo uses the available CPUs. The default GitHub runner limits the
 container to four CPUs and 14 GiB of RAM and runs one Cargo job for ThinLTO.
 The job logs its cgroup limits, memory peak and events around the build.
+The macOS server archive and Desktop builds each use two Cargo jobs to limit
+concurrent compiler memory use. The Windows server archive keeps one job for
+the build with PDB debug information.
 
 ### Caches
 
@@ -1450,6 +1453,42 @@ workspace crates and disables dependency debug information.
 
 ## Releases
 
+Prepare the release notes under `## Unreleased` in `CHANGELOG.md`. Include
+`### Format` and `### Compatibility`, even when neither changed. Replace
+`X.Y.Z` below with a stable version or a release candidate such as `X.Y.Z-rc.1`.
+The [version tool](../scripts/bump-version.py) requires Python 3.11 or later.
+
+```sh
+scripts/bump-version.py --dry-run X.Y.Z
+scripts/bump-version.py X.Y.Z
+scripts/bump-version.py --check --tag vX.Y.Z
+deploy/kustomize/generate.sh --check
+```
+
+The tool checks the current versions before writing any files. It updates
+local Cargo packages in the five release lockfiles, binding manifests, desktop
+metadata, chart and Kustomize manifests, website and installation examples.
+Python takes its version from Cargo. The desktop package and Tauri configuration
+keep the numeric part for Windows installers. Published macOS bundles use the
+full tag version. The tool moves the Unreleased notes into a dated entry and
+updates the targets and changelog references in `docs/api-breaks.toml`. Review
+each compatibility entry against its original baseline. Fill in any empty
+sections the tool added before checking the tag.
+
+`scripts/bump-version.py --check` checks for drift without writing files.
+The [release guard](../.github/workflows/release-guard.yml) runs this check on
+pull requests and pushes that change release inputs. A tag push also checks
+ancestry on `main`, agreement with the tag and nonempty release notes. A manual
+guard or [release](../.github/workflows/release.yml) run accepts an expected
+tag to check against the selected revision. The input neither creates a tag nor
+changes the revision. A manual release builds server candidates only.
+
+Commit the reviewed changes and sign the tag locally with the configured SSH key.
+
+```sh
+git tag -s vX.Y.Z -m 'Sparkles X.Y.Z'
+```
+
 Push the release commit and its tag together so that both refs are visible when
 the workflows start. Replace `vX.Y.Z` with the local release tag.
 
@@ -1462,6 +1501,13 @@ release. The release checks that the commit belongs to `main` before it builds
 server candidates and scans advisories. The corresponding `main` workflows skip
 duplicate work only when the release for that tag and commit has succeeded or
 is running with a successful preflight.
+
+The Server release workflow checks the Desktop, Python wheels, Node packages
+and JVM bindings runs for the same tag push and commit. Their links and results
+appear in the `companions` job summary. All four must succeed before the server
+draft can be created. Each workflow keeps its own registry credentials and
+attestation identity. If a run fails, rerun its failed jobs first, then rerun
+the failed jobs in Server release. A maintainer still publishes the draft.
 
 A tag pushed before `main` can fail the ancestry check. The `main` builds run as
 usual if the release failed, has not passed preflight or cannot be verified.
