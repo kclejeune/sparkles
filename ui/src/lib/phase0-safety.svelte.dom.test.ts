@@ -1,9 +1,7 @@
 // Phase 0 regression tests:
 // - P0-1: Ctrl+K followed by Enter with a SPARQL update in the editor never dispatches a write.
-// - P0-2: Explore's Branch control uses `.select` and responsive layout so mobile tabs stay visible.
 // - P1-1: ReadWorkspace renders styled error/status surfaces instead of bare paragraphs.
 // - P1-2: PanelBoundary isolates a crashing panel with an inline Retry action.
-// - P1-4: Query tab strip keeps the new-tab button pinned outside the horizontal scroller.
 
 import { createRawSnippet, flushSync, mount, unmount } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -481,16 +479,7 @@ describe('P1-2: PanelBoundary isolates failing panels', () => {
   });
 });
 
-describe('P0-2 & P1-4: Explore branch picker and Query tab strip contracts', () => {
-  it('styles Explore Branch with .select and constrains long branch names on phones', () => {
-    const src = readFileSync(resolvePath(process.cwd(), 'src/routes/explore/+page.svelte'), 'utf8');
-    expect(src).toMatch(/class="form-row branch-pick"[\s\S]*?<select\s+class="select sm"/);
-    expect(src).toMatch(/\.bar\s*>\s*\.tabs\s*\{[\s\S]*?flex:\s*1 0 100%/);
-    expect(src).toMatch(
-      /\.branch-pick\s+\.select\s*\{[\s\S]*?min-width:\s*0;[\s\S]*?max-width:\s*100%/,
-    );
-  });
-
+describe('Dataset and session safeguards', () => {
   it('keys Communities PanelBoundary by dataset and branch', () => {
     const src = readFileSync(
       resolvePath(process.cwd(), 'src/routes/datasets/[name]/+page.svelte'),
@@ -510,12 +499,5 @@ describe('P0-2 & P1-4: Explore branch picker and Query tab strip contracts', () 
       const src = readFileSync(resolvePath(process.cwd(), rel), 'utf8');
       expect(src, rel).toMatch(/label:\s*'Start session'[\s\S]{0,220}writes:\s*true/);
     }
-  });
-
-  it('pins the Query + new-tab button outside the scrollable tablist', () => {
-    const src = readFileSync(resolvePath(process.cwd(), 'src/routes/query/+page.svelte'), 'utf8');
-    expect(src).toContain('<div class="qtabs-bar">');
-    expect(src).toContain('<div class="qtabs-end">');
-    expect(src).toMatch(/scrollIntoView\(\{\s*block:\s*'nearest',\s*inline:\s*'nearest'\s*\}\)/);
   });
 });

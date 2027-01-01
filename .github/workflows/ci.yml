@@ -69,6 +69,7 @@ jobs:
       doctests: ${{ steps.filter.outputs.doctests }}
       clippy: ${{ steps.filter.outputs.clippy }}
       base: ${{ steps.base.outputs.base }}
+      tooling_base: ${{ github.event.pull_request.base.sha || steps.rust-base.outputs.rust_base }}
     steps:
       - uses: actions/checkout@v5
       - name: Trusted API base for main and release tags
@@ -107,6 +108,26 @@ jobs:
       # The fixed bootstrap source and trusted base need complete ancestry proof.
       - uses: actions/checkout@v5
         with: { fetch-depth: 0 }
+      # The last successful build covers coalesced pushes. The API base alone
+      # could advance past a failed script suite. Only a clean diff allows a skip.
+      - name: Select tooling tests
+        id: tooling
+        env:
+          BASE: ${{ needs.changes.outputs.tooling_base }}
+        run: |
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
+            push:refs/heads/main|pull_request:*) ;;
+            *) exit 0 ;;
+          esac
+          if [[ $BASE =~ ^[0-9a-f]{40}$ ]] && git diff --quiet --no-renames "$BASE" HEAD -- \
+            scripts .github mise.toml .config .cargo .mbx.toml rust-toolchain.toml \
+            deploy packaging Dockerfile .dockerignore compose.yaml nix flake.nix flake.lock vendor \
+            desktop js jvm crates/sparkles-{node,ffi,py} '*Cargo.toml' '*Cargo.lock' 'crates/*/build.rs' \
+            '*package.json' '*pnpm-lock.yaml' '*pnpm-workspace.yaml' '*package-lock.json' '*yarn.lock' \
+            'THIRD_PARTY_LICENSES*.md' \
+            docs/benchmarks docs/DEVELOPMENT.md testsuite/graphalytics; then
+            echo 'skip=true' >> "$GITHUB_OUTPUT"
+          fi
       # rustfmt for the formatting check and rustc for the crash harness's tests
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with: { cache: false, rustflags: "" }
@@ -131,7 +152,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: mise run lint:shell
       - name: Helm, Kustomize and Compose packaging
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tooling.outputs.skip != 'true' }}
         run: mise run test:packaging
       - name: Cited doc paths (mise run lint:doc-paths)
         if: ${{ !cancelled() }}
@@ -161,11 +182,17 @@ jobs:
             python3 scripts/api-compat.py --check-manifest --base-ref "$API_BASE_REF"
           fi
       - name: Benchmark scripts and crash harness (mise run test:bench-scripts)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tooling.outputs.skip != 'true' }}
         run: |
           python3 scripts/unittest-parallel.py --split test_x08_latency scripts/bench-tests
           rustc --edition 2024 --test -o "$RUNNER_TEMP/crash-harness-test" scripts/crash-harness.rs
           "$RUNNER_TEMP/crash-harness-test"
+      # These modules also check Rust source and public docs in the checkout.
+      - name: Source and documentation contracts
+        if: ${{ !cancelled() && steps.tooling.outputs.skip == 'true' }}
+        run: |
+          PYTHONPATH=scripts/bench-tests python3 -m unittest \
+            test_binding_sources test_changed_crates test_doc_style test_nix_sources test_timing_cohort
       - name: Homebrew tap scripts and desktop release contracts
         if: ${{ !cancelled() }}
         run: python3 -m unittest scripts/test_homebrew_tap.py

@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 import subprocess
 import tempfile
+import textwrap
 import tomllib
 import unittest
 
@@ -178,6 +179,77 @@ class CiProfiles(unittest.TestCase):
         task = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]["ci"]
         self.assertIn('flag "--exhaustive-features"', task["usage"])
         self.assertIn("${usage_exhaustive_features:+--exhaustive-features}", task["run"])
+
+
+class HostedTooling(unittest.TestCase):
+    def setUp(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.checks = workflow.split("\n  checks:\n")[1].split("\n  clippy:\n")[0]
+        self.assertIn("tooling_base: ${{ github.event.pull_request.base.sha || "
+                      "steps.rust-base.outputs.rust_base }}", workflow)
+        step = self.checks.split("id: tooling\n")[1].split("\n      - ", 1)[0]
+        self.assertIn("BASE: ${{ needs.changes.outputs.tooling_base }}", step)
+        self.command = textwrap.dedent(step.split("run: |\n")[1])
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.repo = Path(directory.name)
+        self.git("init", "-q")
+        self.base = self.commit("README.md")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.repo, text=True).strip()
+
+    def commit(self, name):
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+        self.git("add", name)
+        self.git("commit", "-qm", name)
+        return self.git("rev-parse", "HEAD")
+
+    def skipped(self, event="push", ref="refs/heads/main"):
+        output = self.repo / "output"
+        output.write_text("")
+        env = dict(os.environ, BASE=self.base, GITHUB_OUTPUT=str(output),
+                   GITHUB_EVENT_NAME=event, GITHUB_REF=ref)
+        subprocess.run(["bash", "-eo", "pipefail", "-c", self.command], cwd=self.repo,
+                       env=env, check=True, capture_output=True, timeout=10)
+        return output.read_text().strip() == "skip=true"
+
+    def test_only_ordinary_diffs_can_skip_the_slow_suites(self):
+        self.commit("crates/sparkles-core/src/lib.rs")
+        self.assertTrue(self.skipped())
+        self.assertTrue(self.skipped("pull_request", "refs/pull/2/merge"))
+        self.assertFalse(self.skipped("push", "refs/tags/v1.0.0"))
+        for event in ("schedule", "workflow_dispatch", "release", "merge_group"):
+            self.assertFalse(self.skipped(event), event)
+        for base in ("", "invalid", "0" * 40):
+            self.base = base
+            self.assertFalse(self.skipped(), base)
+
+    def test_tooling_changes_include_coalesced_pushes_and_renames_out(self):
+        for path in ("scripts/release.sh", ".github/workflows/ci.yml", "mise.toml", "Dockerfile",
+                     "compose.yaml", "deploy/helm/chart.yaml", "nix/package.nix", "Cargo.lock",
+                     "crates/example/Cargo.toml", "ui/package.json", "desktop/src-tauri/tauri.conf.json",
+                     "js/engine/index.ts", "website/pnpm-lock.yaml", "crates/sparkles-py/pyproject.toml"):
+            with self.subTest(path=path):
+                tip = self.commit(path)
+                self.assertFalse(self.skipped())
+                self.base = tip
+        self.commit("scripts/tool.py")
+        self.commit("ui/src/app.css")
+        self.assertFalse(self.skipped())
+        self.base = self.git("rev-parse", "HEAD")
+        self.git("mv", "scripts/tool.py", "old.py")
+        self.git("commit", "-qm", "move out of scripts")
+        self.assertFalse(self.skipped())
+
+    def test_only_slow_steps_use_the_skip_condition(self):
+        guarded = [step.splitlines()[0] for step in self.checks.split("      - name: ")
+                   if "if: ${{ !cancelled() && steps.tooling.outputs.skip != 'true' }}" in step]
+        self.assertEqual(guarded, ["Helm, Kustomize and Compose packaging",
+                                   "Benchmark scripts and crash harness (mise run test:bench-scripts)"])
+        self.assertIn("if: ${{ !cancelled() && steps.tooling.outputs.skip == 'true' }}", self.checks)
 
 
 class ManualPlatformShells(unittest.TestCase):

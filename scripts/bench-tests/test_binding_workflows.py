@@ -355,19 +355,23 @@ class BindingWorkflows(unittest.TestCase):
                 matrix = native.split("        platform: [")[1].split("    runs-on:")[0]
                 included, excluded = matrix.split("]\n        exclude:\n")
                 self.assertCountEqual(included.split(", "), platforms)
+                narrow = ("github.ref_type != 'tag' && (github.event_name == 'push' || "
+                          "github.event_name == 'pull_request')") if workflow == NODE else ordinary
                 self.assertCountEqual(excluded.splitlines(), [
-                    "          - platform: ${{ " + ordinary + " && '" + platform + "' || 'none' }}"
+                    "          - platform: ${{ " + narrow + " && '" + platform + "' || 'none' }}"
                     for platform in platforms[1:]
                 ])
                 tests = [step for step in native.split("\n      - ") if "mbx test " in step]
                 self.assertEqual(len(tests), 1)
-                self.assertNotIn("if:", tests[0])
                 self.assertIn('--lib --profile "$TEST_PROFILE"', tests[0])
                 if workflow == JVM:
+                    self.assertNotIn("if:", tests[0])
                     self.assertIn("TEST_PROFILE: ${{ env.JVM_PROFILE == 'dev' && 'dev' || 'test' }}", tests[0])
                     self.assertIn("crates/sparkles-ffi/Cargo.toml --target-dir target -p sparkles-ffi", tests[0])
                     self.assertIn(":sparkles-jena:test :sparkles-jena:testUniffi :sample-java:build", tests[0])
                 else:
+                    self.assertIn("if: matrix.platform == 'linux-x64' || github.ref_type == 'tag' || "
+                                  "(github.event_name != 'push' && github.event_name != 'pull_request')", tests[0])
                     self.assertIn("TEST_PROFILE: ${{ runner.os == 'Linux' && env.NODE_PROFILE == 'release' "
                                   "&& 'test' || env.NODE_PROFILE }}", tests[0])
 
