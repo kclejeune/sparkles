@@ -4,20 +4,23 @@ use crate::proto::{
         trace::v1::ExportTraceServiceRequest,
     },
     common::v1::{KeyValue, any_value::Value},
-    metrics::v1::metric::Data,
+    metrics::v1::{Exemplar, metric::Data},
     resource::v1::Resource,
 };
 use crate::{Config, Error};
 use oxrdf::Literal;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use regex::Regex;
-use std::{fmt::Write, sync::LazyLock};
+use std::{collections::BTreeSet, fmt::Write, sync::LazyLock};
 use uuid::Uuid;
 
 pub(crate) type Id = [u8; 16];
 pub(crate) type Edge = (String, String);
 pub(crate) struct Event {
     pub trace: Option<Id>,
+    /// Traces named by metric exemplars. An elevated metric promotes them, while
+    /// a normal metric bypasses the tail ring and leaves them undecided.
+    pub exemplars: Vec<Id>,
     pub priority: bool,
     pub log_reference: bool,
     pub edge: Option<(Edge, u64)>,
@@ -171,6 +174,7 @@ impl<'a> Context<'a> {
     fn event(&self, kind: &str, time: u64, id: Option<Id>, attrs: &[KeyValue]) -> Event {
         let mut e = Event {
             trace: id,
+            exemplars: vec![],
             priority: self.priority || elevated(attrs),
             log_reference: false,
             edge: None,
@@ -209,6 +213,20 @@ impl Event {
         )
         .unwrap();
         self.quads += 1
+    }
+    /// Link a metric to its exemplar traces. An exemplar recorded outside a trace
+    /// carries an empty or zero ID and contributes no link.
+    fn correlate(&mut self, exemplars: &[Exemplar]) -> Result<(), Error> {
+        let ids = exemplars
+            .iter()
+            .filter(|x| x.trace_id.iter().any(|b| *b != 0))
+            .map(|x| trace(&x.trace_id))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        for id in ids {
+            self.field("traceId", hex(&id));
+            self.exemplars.push(id);
+        }
+        Ok(())
     }
     fn finish(mut self) -> Self {
         self.rdf.push_str(" .\n");
@@ -383,13 +401,18 @@ impl Map for ExportMetricsServiceRequest {
         for r in self.resource_metrics {
             let ctx = Context::new(cfg, r.resource.as_ref());
             for scope in r.scope_metrics {
+                let priority = scope
+                    .scope
+                    .is_some_and(|s| security(&s.name) || elevated(&s.attributes));
                 for m in scope.metrics {
                     macro_rules! points {
-                        ($data:expr,$kind:literal) => {
+                        ($data:expr,$kind:literal,$point:ident => $exemplars:expr) => {
                             for p in $data.data_points {
                                 let mut e =
                                     ctx.event("Metric", p.time_unix_nano, None, &p.attributes);
-                                e.priority |= security(&m.name);
+                                e.priority |= priority || security(&m.name);
+                                let $point = &p;
+                                e.correlate($exemplars)?;
                                 e.field("name", cfg.clean(&m.name));
                                 e.field("unit", cfg.clean(&m.unit));
                                 e.field("metricKind", $kind.into());
@@ -399,11 +422,13 @@ impl Map for ExportMetricsServiceRequest {
                         };
                     }
                     match m.data {
-                        Some(Data::Gauge(v)) => points!(v, "gauge"),
-                        Some(Data::Sum(v)) => points!(v, "sum"),
-                        Some(Data::Histogram(v)) => points!(v, "histogram"),
-                        Some(Data::ExponentialHistogram(v)) => points!(v, "exponentialHistogram"),
-                        Some(Data::Summary(v)) => points!(v, "summary"),
+                        Some(Data::Gauge(v)) => points!(v, "gauge", p => &p.exemplars),
+                        Some(Data::Sum(v)) => points!(v, "sum", p => &p.exemplars),
+                        Some(Data::Histogram(v)) => points!(v, "histogram", p => &p.exemplars),
+                        Some(Data::ExponentialHistogram(v)) => {
+                            points!(v, "exponentialHistogram", p => &p.exemplars)
+                        }
+                        Some(Data::Summary(v)) => points!(v, "summary", _p => &[]),
                         None => return Err(Error::Invalid),
                     }
                 }

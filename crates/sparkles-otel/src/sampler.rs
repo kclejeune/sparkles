@@ -54,6 +54,7 @@ pub(crate) struct State {
     used: usize,
     closed: bool,
     pub blocked: bool,
+    failures: u64,
     dropped: u64,
     ignored: u64,
     rejected: [u64; 3],
@@ -69,6 +70,13 @@ impl State {
     fn stage(&mut self, e: Event) {
         self.quads += e.quads;
         self.ready.push_back(e);
+    }
+    fn tail(&mut self, id: Id, cfg: &Config, now: Instant) -> &mut Tail {
+        self.tails.entry(id).or_insert_with(|| {
+            self.deadlines.push_back((now + cfg.tail, id));
+            self.used += TAIL_BYTES;
+            Tail::default()
+        })
     }
     fn expire(&mut self, cfg: &Config, now: Instant, all: bool) {
         while self
@@ -119,49 +127,48 @@ impl State {
                     promoted.contains(&id) || self.tails.get(&id).is_some_and(|t| t.promoted)
                 })
         };
+        let elevated: Vec<_> = records.iter().map(priority).collect();
         // Preflight the entire export before mutating any counts. A retry must not
-        // double count normal edges or accept a prefix of the priority records.
+        // double count edges or accept a prefix of the priority records. Elevated
+        // records are charged first, so they pay for the edges and traces that they
+        // share with normal records, which may then be shed.
         let mut edges = HashSet::new();
         let mut ids = HashSet::new();
-        let mut required = self.used;
-        let mut normal = 0;
-        let mut elevated = vec![];
-        for e in &records {
-            if let Some((key, _)) = &e.edge
-                && !self.edges.contains_key(key)
-                && edges.insert(key)
-            {
-                required += edge_charge(key)
+        let mut cost = |high: bool| -> usize {
+            let mut sum = 0;
+            for (e, _) in records.iter().zip(&elevated).filter(|(_, h)| **h == high) {
+                sum += e.charge();
+                if let Some((key, _)) = &e.edge
+                    && !self.edges.contains_key(key)
+                    && edges.insert(key)
+                {
+                    sum += edge_charge(key)
+                }
+                let exemplars = if high { &e.exemplars[..] } else { &[] };
+                for id in e.trace.iter().chain(exemplars) {
+                    if !self.tails.contains_key(id) && ids.insert(*id) {
+                        sum += TAIL_BYTES
+                    }
+                }
             }
-            let mut cost = e.charge();
-            if let Some(id) = e.trace
-                && !self.tails.contains_key(&id)
-                && ids.insert(id)
-            {
-                cost += TAIL_BYTES
-            }
-            if priority(e) {
-                required += cost;
-                elevated.push(true)
-            } else {
-                normal += cost;
-                elevated.push(false)
-            }
-        }
-        let limit = cfg.capacity - cfg.priority_reserve;
-        let shed = normal > 0 && required + normal > limit;
-        if self.closed
-            || self.blocked
-            || required > cfg.capacity
-            || (shed && !cfg.partial)
-            || (required > limit && !elevated.contains(&true) && required > self.used)
-        {
+            sum
+        };
+        let required = self.used + cost(true);
+        let normal = cost(false);
+        // Normal records and their edges never enter the priority reserve.
+        let shed = normal > 0 && required + normal > cfg.capacity - cfg.priority_reserve;
+        if self.closed || self.blocked || required > cfg.capacity || (shed && !cfg.partial) {
             self.rejected[i] += records.len() as u64;
             return Err(Error::Busy);
         }
         self.ignored += batch.ignored as u64;
         let mut rejected = 0;
         for (mut e, high) in records.into_iter().zip(elevated) {
+            // A shed record leaves no trace state and no topology edge.
+            if shed && !high {
+                rejected += 1;
+                continue;
+            }
             if let Some((key, ns)) = e.edge.take() {
                 self.edges
                     .entry(key)
@@ -171,25 +178,18 @@ impl State {
                     })
                     .add(ns);
             }
-            if shed && !high {
-                rejected += 1;
-                continue;
-            }
             self.used += e.charge();
-            if let Some(id) = e.trace {
-                let tail = self.tails.entry(id).or_insert_with(|| {
-                    self.deadlines.push_back((now + cfg.tail, id));
-                    self.used += TAIL_BYTES;
-                    Tail::default()
-                });
-                if !high {
-                    tail.pending.push(e);
-                    continue;
+            if high {
+                for id in e.trace.into_iter().chain(std::mem::take(&mut e.exemplars)) {
+                    let tail = self.tail(id, cfg, now);
+                    tail.promoted = true;
+                    for span in std::mem::take(&mut tail.pending) {
+                        self.stage(span)
+                    }
                 }
-                tail.promoted = true;
-                for span in std::mem::take(&mut tail.pending) {
-                    self.stage(span)
-                }
+            } else if let Some(id) = e.trace {
+                self.tail(id, cfg, now).pending.push(e);
+                continue;
             }
             self.stage(e);
         }
@@ -207,12 +207,15 @@ impl State {
         if !self.edges.is_empty() {
             let at = observed(chrono::Utc::now().timestamp_nanos_opt().unwrap() as u64);
             for (key, h) in self.edges.drain() {
-                let rdf = h.render(&key, &at);
+                let mut rdf = h.render(&key, &at);
+                // Keep the rendered edge within the charge that admitted it.
+                rdf.shrink_to_fit();
                 let event = Event {
                     rdf,
                     priority: false,
                     log_reference: false,
                     trace: None,
+                    exemplars: vec![],
                     edge: None,
                     quads: EDGE_QUADS,
                 };
@@ -247,10 +250,31 @@ impl State {
         self.blocked = false
     }
 
+    pub fn closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Refuse further exports once no writer remains, and release staged records
+    /// that can no longer be committed.
+    pub fn exited(&mut self, failed: bool) {
+        *self = Self {
+            closed: true,
+            failures: self.failures + u64::from(failed),
+            dropped: self.dropped,
+            ignored: self.ignored,
+            rejected: self.rejected,
+            shed: self.shed,
+            ..Self::default()
+        };
+    }
+
     pub fn metrics(&self) -> String {
         let mut out = format!(
-            "sparkles_otlp_dropped_events_total{{signal=\"traces\",reason=\"tail\"}} {}\nsparkles_otlp_dropped_events_total{{signal=\"logs\",reason=\"tier2\"}} {}\n",
-            self.dropped, self.ignored
+            "sparkles_otlp_worker_up {}\nsparkles_otlp_worker_failures_total {}\nsparkles_otlp_dropped_events_total{{signal=\"traces\",reason=\"tail\"}} {}\nsparkles_otlp_dropped_events_total{{signal=\"logs\",reason=\"tier2\"}} {}\n",
+            u8::from(!self.closed),
+            self.failures,
+            self.dropped,
+            self.ignored
         );
         for (i, name) in ["traces", "logs", "metrics"].iter().enumerate() {
             for (action, count) in [("dropped", self.shed[i]), ("rejected", self.rejected[i])] {

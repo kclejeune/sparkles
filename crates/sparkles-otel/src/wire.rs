@@ -29,6 +29,9 @@ impl Collector {
         if bytes.len() > self.0.config.payload {
             return Err(Error::Invalid);
         }
+        if !self.is_available() {
+            return Err(Error::Busy);
+        }
         fn decode<T: Message + Default + DeserializeOwned>(
             bytes: &[u8],
             json: bool,

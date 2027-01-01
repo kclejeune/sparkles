@@ -135,7 +135,7 @@ async fn priority_reserve_partial_acceptance_and_atomic_rejection() {
     w.shutdown().await.unwrap();
     let data = out.lock().concat();
     assert_eq!(data.matches("important").count(), n);
-    assert!(data.contains("sec:count 2") && data.contains("call-2") && !data.contains("call-1"));
+    assert!(data.contains("sec:count 1 ") && data.contains("call-2") && !data.contains("call-1"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -260,4 +260,190 @@ async fn commit_retry_replays_the_same_batch_and_linked_info_never_persists_raw(
     assert_eq!(log.len(), 2);
     assert_eq!(log[0], log[1]);
     assert!(log[0].contains("LogReference") && !log[0].contains("raw info"));
+}
+
+fn calls(n: u64, code: u32, service: &str) -> Value {
+    let mut span = span(n, code);
+    span["attributes"][0]["value"]["stringValue"] = json!(service);
+    span
+}
+/// Fill the collector with elevated logs and count those admitted before refusal.
+fn fill(c: &Collector) -> usize {
+    let high = logs(vec![json!({"severityNumber":17})]);
+    (0..10_000)
+        .take_while(|_| send(c, Signal::Logs, high.clone()).is_ok())
+        .count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_batches_keep_the_priority_reserve_and_shed_records_add_no_edges() {
+    const RESERVE: usize = 150_000;
+    let (c, w, out) = setup(Config {
+        capacity: RESERVE + 50_000,
+        priority_reserve: RESERVE,
+        ..Config::default()
+    });
+    // Admit normal records and edges until the normal share is exhausted.
+    let mut admitted = 0;
+    loop {
+        let n = admitted + 10;
+        let normal = spans(vec![calls(n, 0, &format!("normal-{n}"))]);
+        let r = send(&c, Signal::Traces, normal).unwrap();
+        if r != json!({}) {
+            assert_eq!(r["partialSuccess"]["rejectedSpans"], "1");
+            break;
+        }
+        admitted += 1;
+        assert!(admitted < 100);
+    }
+    assert!(admitted > 0);
+    // Normal edges in a mixed batch cannot spend the reserve, in either position.
+    let error = calls(1, 2, "elevated");
+    let mut batch: Vec<_> = (0..40)
+        .map(|i| calls(1000 + i, 0, &format!("shed-{i}")))
+        .collect();
+    batch.insert(20, error.clone());
+    let r = send(&c, Signal::Traces, spans(batch)).unwrap();
+    assert_eq!(r["partialSuccess"]["rejectedSpans"], "40");
+
+    // A collector of the reserve's size sees only the elevated traffic.
+    let (alone, other, _) = setup(Config {
+        capacity: RESERVE,
+        priority_reserve: RESERVE - 1,
+        ..Config::default()
+    });
+    send(&alone, Signal::Traces, spans(vec![error])).unwrap();
+    let expected = fill(&alone);
+    let count = fill(&c);
+    assert!(expected > 0 && count >= expected, "{count} < {expected}");
+
+    w.shutdown().await.unwrap();
+    other.shutdown().await.unwrap();
+    let data = out.lock().concat();
+    assert!(!data.contains("shed-"));
+    assert!(data.contains("sec:calls <urn:sec:service:elevated>"));
+    // Each admitted edge is asserted once and reified once.
+    assert_eq!(
+        data.matches(" sec:calls ").count(),
+        2 * (admitted as usize + 1)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn elevated_record_pays_for_an_edge_shared_with_shed_records() {
+    let (c, w, out) = setup(Config {
+        capacity: 32_000,
+        priority_reserve: 31_999,
+        ..Config::default()
+    });
+    let batch = vec![span(1, 0), span(2, 2), span(3, 0)];
+    let r = send(&c, Signal::Traces, spans(batch)).unwrap();
+    assert_eq!(r["partialSuccess"]["rejectedSpans"], "2");
+    w.shutdown().await.unwrap();
+    let data = out.lock().concat();
+    assert!(data.contains("sec:count 1 ") && data.contains("[0, 1, 0, 0, 0, 0]"));
+}
+
+fn metric(name: &str, scope: &str, kind: &str, traces: &[u64]) -> Value {
+    let exemplars: Vec<_> = traces
+        .iter()
+        .map(|n| json!({"traceId":format!("{n:032x}"),"spanId":format!("{n:016x}"),"asDouble":1.0}))
+        .collect();
+    json!({"resourceMetrics":[{"scopeMetrics":[{"scope":{"name":scope},
+        "metrics":[{"name":name,kind:{"dataPoints":[{"exemplars":exemplars}]}}]}]}]})
+}
+
+#[tokio::test(start_paused = true)]
+async fn elevated_metrics_promote_exemplar_traces_in_both_orders() {
+    let (c, w, out) = setup(Config::default());
+    let trace = |n| send(&c, Signal::Traces, spans(vec![span(n, 0)])).unwrap();
+    let point = |v| send(&c, Signal::Metrics, v).unwrap();
+    // Traces first, including two named by one point.
+    (1..=3).for_each(|n| drop(trace(n)));
+    tick(8).await;
+    assert!(!out.lock().concat().contains("sec:Span"));
+    point(metric("anomaly.score", "app", "gauge", &[1, 2, 2]));
+    // The scope alone classifies this metric.
+    point(metric("rate", "falco", "sum", &[3]));
+    // Metrics first.
+    point(metric("anomaly.latency", "app", "histogram", &[4]));
+    point(metric("rate", "security", "exponentialHistogram", &[5]));
+    (4..=5).for_each(|n| drop(trace(n)));
+    // An ordinary metric does not promote its exemplar in either order.
+    trace(6);
+    point(metric("requests", "app", "sum", &[6, 7]));
+    trace(7);
+    tick(2).await;
+    let data = out.lock().concat();
+    for n in 1..=5 {
+        assert!(data.contains(&format!("\"call-{n}\"")), "{n}");
+        // The metric and the span both carry the trace ID.
+        let id = format!("sec:traceId \"{n:032x}\"");
+        assert_eq!(data.matches(&id).count(), 2, "{n}");
+    }
+    assert!(!data.contains("call-6") && !data.contains("call-7"));
+    assert_eq!(data.matches("a sec:Metric").count(), 5);
+    w.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn exemplars_without_a_trace_are_accepted_and_malformed_ids_refused() {
+    let (c, w, out) = setup(Config::default());
+    let mut m = metric("anomaly", "app", "gauge", &[0]);
+    let exemplars = "/resourceMetrics/0/scopeMetrics/0/metrics/0/gauge/dataPoints/0/exemplars";
+    let list = m.pointer_mut(exemplars).unwrap();
+    list.as_array_mut().unwrap().push(json!({"asDouble":1.0}));
+    send(&c, Signal::Metrics, m.clone()).unwrap();
+    *m.pointer_mut(exemplars).unwrap() = json!([{"traceId":"abcd"}]);
+    assert_eq!(send(&c, Signal::Metrics, m), Err(Error::Invalid));
+    w.shutdown().await.unwrap();
+    let data = out.lock().concat();
+    assert!(data.contains("a sec:Metric") && !data.contains("sec:traceId"));
+}
+
+fn assert_exited(c: &Collector, failures: u32) {
+    let high = logs(vec![json!({"severityNumber":17})]);
+    assert_eq!(send(c, Signal::Logs, high), Err(Error::Busy));
+    let metrics = c.prometheus();
+    assert!(metrics.contains("sparkles_otlp_worker_up 0\n"), "{metrics}");
+    assert!(
+        metrics.contains(&format!("sparkles_otlp_worker_failures_total {failures}\n")),
+        "{metrics}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn unexpected_writer_exit_closes_admission_and_is_reported() {
+    let high = logs(vec![json!({"severityNumber":17})]);
+    // The writer panics while it commits.
+    let (c, w) = Collector::start(Config::default(), |update| async move {
+        assert!(update.is_empty(), "simulated writer panic");
+        Ok(())
+    })
+    .unwrap();
+    send(&c, Signal::Logs, high.clone()).unwrap();
+    assert!(c.prometheus().contains("sparkles_otlp_worker_up 1\n"));
+    assert!(c.prometheus().contains("worker_failures_total 0\n"));
+    tick(2).await;
+    assert_exited(&c, 1);
+    assert_eq!(w.shutdown().await, Err(Error::Commit));
+
+    // The task is cancelled, both before and after its first poll.
+    for polled in [false, true] {
+        let (c, w, out) = setup(Config::default());
+        send(&c, Signal::Logs, high.clone()).unwrap();
+        if polled {
+            tokio::task::yield_now().await;
+        }
+        w.task.abort();
+        tokio::task::yield_now().await;
+        assert_exited(&c, 1);
+        assert_eq!(w.shutdown().await, Err(Error::Commit));
+        assert!(out.lock().is_empty());
+    }
+
+    // An orderly drain closes admission without a failure.
+    let (c, w, _) = setup(Config::default());
+    w.shutdown().await.unwrap();
+    assert_exited(&c, 0);
 }

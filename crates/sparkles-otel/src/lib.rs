@@ -67,20 +67,36 @@ struct Inner {
 /// Dropping this guard requests a drain. Await shutdown to observe the final commit.
 #[must_use]
 pub struct Worker {
+    collector: Collector,
     stop: oneshot::Sender<()>,
     task: JoinHandle<Result<(), Error>>,
 }
 impl Worker {
+    /// The collector that this worker drains, for metric registration.
+    pub fn collector(&self) -> &Collector {
+        &self.collector
+    }
     pub async fn shutdown(self) -> Result<(), Error> {
         let _ = self.stop.send(());
         self.task.await.map_err(|_| Error::Commit)?
     }
 }
 
+/// Closes admission however the worker ends, including a panic or an aborted task.
+struct Exit {
+    inner: Arc<Inner>,
+    failed: bool,
+}
+impl Drop for Exit {
+    fn drop(&mut self) {
+        self.inner.state.lock().exited(self.failed)
+    }
+}
+
 impl Collector {
     /// The callback receives one complete INSERT DATA update per durability fence.
     /// It must return success only after publication. Failed writes retry in order.
-    pub fn start<F, Fut>(config: Config, mut write: F) -> Result<(Self, Worker), Error>
+    pub fn start<F, Fut>(config: Config, write: F) -> Result<(Self, Worker), Error>
     where
         F: FnMut(String) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), Error>> + Send + 'static,
@@ -103,7 +119,15 @@ impl Collector {
             flush: Notify::new(),
         }));
         let inner = this.0.clone();
+        let exit = Exit {
+            inner: inner.clone(),
+            failed: true,
+        };
         let task = tokio::spawn(async move {
+            // Locals drop in reverse order, so the guard releases staged records
+            // before the callback releases any memory reservation it holds.
+            let mut write = write;
+            let mut exit = exit;
             let interval = inner.config.interval;
             let mut timer = tokio::time::interval_at(Instant::now() + interval, interval);
             timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -122,6 +146,7 @@ impl Collector {
                     .take(&inner.config, Instant::now(), closing);
                 let Some((update, charge)) = batch else {
                     if closing {
+                        exit.failed = false;
                         return Ok(());
                     }
                     continue;
@@ -145,7 +170,15 @@ impl Collector {
                 }
             }
         });
-        Ok((this, Worker { stop, task }))
+        let collector = this.clone();
+        Ok((
+            this,
+            Worker {
+                collector,
+                stop,
+                task,
+            },
+        ))
     }
 
     fn admit(&self, batch: mapping::Batch, signal: Signal) -> Result<i64, Error> {
@@ -155,6 +188,12 @@ impl Collector {
             self.0.flush.notify_one()
         }
         Ok(n)
+    }
+
+    /// Whether a writer remains to commit new exports. Receivers check this before
+    /// they read or decode a payload.
+    pub fn is_available(&self) -> bool {
+        !self.0.state.lock().closed()
     }
 
     pub fn prometheus(&self) -> String {

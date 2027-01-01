@@ -1,12 +1,42 @@
 use super::*;
 use crate::{auth_test_support::*, router};
-use axum::{body::Body, extract::ConnectInfo, http::Request};
+use axum::{
+    body::{Body, Bytes},
+    extract::ConnectInfo,
+    http::Request,
+};
+use futures_util::{StreamExt, stream};
+use http_body_util::BodyExt;
 use serde_json::json;
 use sparkles_otel::{Message, proto::collector::logs::v1::ExportLogsServiceRequest};
 use sparkles_runtime::state::DbType;
+use std::{
+    io::Write,
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 use tower::ServiceExt;
 
+/// Open a server with a query pool, so that the update layers read bodies ahead, and
+/// with a body transfer limit of `IDLE` milliseconds.
+fn open<const IDLE: u64>(dir: &Path, path: &Path, f: &Fixture) -> (Arc<AppState>, Router) {
+    open_state_with(
+        dir,
+        path,
+        f,
+        |d| {
+            let timeout = Duration::from_secs(30);
+            AppState::with_memory(d, Default::default(), timeout, Some(1 << 30)).unwrap()
+        },
+        |st, _| st.stream_idle_timeout = Duration::from_millis(IDLE),
+        router,
+    )
+}
 fn server(config: Config) -> (AuthServer, Router, Worker) {
+    server_with(config, open::<60_000>)
+}
+fn server_with(config: Config, reopen: OpenStateFn) -> (AuthServer, Router, Worker) {
     let s = build_with_dataset_and(
         format!(
             r#"
@@ -25,16 +55,7 @@ endpoints = ["update"]
         DbType::Persistent,
         "",
         oxrdfio::RdfFormat::TriG,
-        |dir, path, f| {
-            open_state_with(
-                dir,
-                path,
-                f,
-                |d| default_app_state(d, Default::default()),
-                |_, _| {},
-                router,
-            )
-        },
+        reopen,
     );
     let (routes, worker) = routes(
         s.state.clone(),
@@ -53,13 +74,49 @@ endpoints = ["update"]
 }
 
 async fn send(app: &Router, path: &str, media: &str, data: Vec<u8>) -> Response {
+    send_as(app, "collector", path, media, Body::from(data)).await
+}
+async fn send_as(app: &Router, user: &str, path: &str, media: &str, body: Body) -> Response {
     let req = Request::post(path)
         .extension(ConnectInfo(default_peer()))
-        .header(header::AUTHORIZATION, b("collector"))
+        .header(header::AUTHORIZATION, b(user))
         .header(header::CONTENT_TYPE, media)
-        .body(Body::from(data))
+        .body(body)
         .unwrap();
     app.clone().oneshot(req).await.unwrap()
+}
+const GRPC: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+fn encoded() -> Vec<u8> {
+    serde_json::from_value::<ExportLogsServiceRequest>(log())
+        .unwrap()
+        .encode_to_vec()
+}
+fn framed(bytes: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0];
+    frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    frame.extend_from_slice(bytes);
+    frame
+}
+/// A body of `data` in 512-byte chunks, and the number of bytes read from it.
+fn chunked(data: Vec<u8>) -> (Body, Arc<AtomicUsize>) {
+    let read = Arc::new(AtomicUsize::new(0));
+    let count = read.clone();
+    let chunks: Vec<_> = data.chunks(512).map(Bytes::copy_from_slice).collect();
+    let body = Body::from_stream(stream::iter(chunks).map(move |c| {
+        count.fetch_add(c.len(), Ordering::Relaxed);
+        Ok::<_, std::io::Error>(c)
+    }));
+    (body, read)
+}
+/// A body that declares its length, as a request with `Content-Length` does.
+fn declared(data: Vec<u8>) -> (Body, Arc<AtomicUsize>) {
+    let read = Arc::new(AtomicUsize::new(0));
+    let count = read.clone();
+    let body = Body::from(data).inspect_frame(move |f| {
+        let n = f.data_ref().map_or(0, |d| d.len());
+        count.fetch_add(n, Ordering::Relaxed);
+    });
+    (Body::new(body), read)
 }
 fn log() -> serde_json::Value {
     json!({"resourceLogs":[{"scopeLogs":[{"logRecords":[{"severityNumber":13,"traceId":"00000000000000000000000000000001",
@@ -69,7 +126,7 @@ fn log() -> serde_json::Value {
 #[tokio::test]
 async fn otel_protocols_publish_one_durable_commit_and_isolate_graphs() {
     let (s, app, worker) = server(Config {
-        interval: std::time::Duration::from_secs(5),
+        interval: Duration::from_secs(5),
         ..Config::default()
     });
     let start = head(&s.state, "signals");
@@ -89,22 +146,11 @@ async fn otel_protocols_publish_one_durable_commit_and_isolate_graphs() {
         assert_eq!(r.status(), StatusCode::OK, "{path}");
         assert_eq!(to_bytes(r.into_body(), 1024).await.unwrap(), "{}");
     }
-    let bytes = serde_json::from_value::<ExportLogsServiceRequest>(log())
-        .unwrap()
-        .encode_to_vec();
+    let bytes = encoded();
     let r = send(&app, "/v1/logs", "application/x-protobuf", bytes.clone()).await;
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.headers()[header::CONTENT_TYPE], "application/x-protobuf");
-    let mut frame = vec![0];
-    frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-    frame.extend(bytes);
-    let r = send(
-        &app,
-        "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
-        "application/grpc",
-        frame,
-    )
-    .await;
+    let r = send(&app, GRPC, "application/grpc", framed(&bytes)).await;
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(&to_bytes(r.into_body(), 1024).await.unwrap()[..], &[0; 5]);
     assert_eq!(head(&s.state, "signals"), start);
@@ -211,5 +257,159 @@ async fn otel_refuses_bad_payloads_untrusted_writers_and_full_priority_buffer() 
         assert!(accepted < 10);
     }
     assert!(accepted > 0);
+    worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn otel_refuses_oversized_bodies_before_reading_ahead() {
+    const PAYLOAD: usize = 4096;
+    let (_s, app, worker) = server(Config {
+        payload: PAYLOAD,
+        ..Config::default()
+    });
+    // Each message fits the limit, but the whole gRPC body does not.
+    let messages = framed(&encoded()).repeat(400);
+    for (path, media, data) in [
+        ("/v1/logs", "application/json", vec![b' '; 100_000]),
+        ("/v1/traces", "application/x-protobuf", vec![0; 100_000]),
+        (GRPC, "application/grpc", messages),
+        (GRPC, "application/grpc", framed(&[0; 100_000])),
+    ] {
+        let refused = |r: &Response| {
+            if path == GRPC {
+                r.status() == StatusCode::OK && r.headers()["grpc-status"] == "8"
+            } else {
+                r.status() == StatusCode::PAYLOAD_TOO_LARGE
+            }
+        };
+        let (body, read) = declared(data.clone());
+        let r = send_as(&app, "collector", path, media, body).await;
+        assert!(refused(&r), "{path} {r:?}");
+        assert_eq!(read.load(Ordering::Relaxed), 0, "{path}");
+
+        let (body, read) = chunked(data.clone());
+        let r = send_as(&app, "collector", path, media, body).await;
+        assert!(refused(&r), "{path} {r:?}");
+        let n = read.load(Ordering::Relaxed);
+        assert!((PAYLOAD..=PAYLOAD + 1024).contains(&n), "{path} {n}");
+
+        // A caller without the collector identity costs no body at all.
+        let (body, read) = chunked(data);
+        let r = send_as(&app, "alice", path, media, body).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert_eq!(read.load(Ordering::Relaxed), 0, "{path}");
+    }
+    // A message that fills the limit still has room for its prefix.
+    let mut fits = encoded();
+    // An unknown length-delimited field pads the message.
+    let pad = PAYLOAD - fits.len() - 3;
+    fits.extend([0x7a, (pad & 0x7f) as u8 | 0x80, (pad >> 7) as u8]);
+    fits.resize(PAYLOAD, 0);
+    let r = send(&app, GRPC, "application/grpc", framed(&fits)).await;
+    assert!(r.headers().get("grpc-status").is_none_or(|s| s == "0"));
+    assert_eq!(to_bytes(r.into_body(), 64).await.unwrap()[..], [0; 5]);
+    worker.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn otel_bounds_compressed_payloads_after_decoding() {
+    let (s, app, worker) = server(Config {
+        payload: 4096,
+        ..Config::default()
+    });
+    let start = head(&s.state, "signals");
+    let gzip = |data: &[u8]| {
+        let mut e = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    };
+    for (encoding, body, status) in [
+        ("gzip", gzip(log().to_string().as_bytes()), StatusCode::OK),
+        (
+            "gzip",
+            gzip(&vec![b' '; 1 << 20]),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        ("gzip", vec![1, 2, 3], StatusCode::BAD_REQUEST),
+        ("unknown", vec![], StatusCode::UNSUPPORTED_MEDIA_TYPE),
+    ] {
+        let req = Request::post("/v1/logs")
+            .extension(ConnectInfo(default_peer()))
+            .header(header::AUTHORIZATION, b("collector"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_ENCODING, encoding)
+            .header(header::CONTENT_LENGTH, body.len())
+            .body(Body::from(body))
+            .unwrap();
+        let r = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(r.status(), status, "{encoding}");
+    }
+    worker.shutdown().await.unwrap();
+    assert_eq!(head(&s.state, "signals"), start + 1);
+}
+
+#[tokio::test]
+async fn otel_slot_refuses_a_second_body_unread_and_times_out_a_stalled_one() {
+    let (_s, app, worker) = server(Config::default());
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+    let (started, polled) = tokio::sync::oneshot::channel();
+    let body = Body::from_stream(stream::unfold(
+        (rx, Some(started)),
+        |(mut rx, mut started)| async move {
+            if let Some(started) = started.take() {
+                started.send(()).unwrap();
+            }
+            let chunk = rx.recv().await?;
+            Some((Ok::<_, std::io::Error>(chunk), (rx, started)))
+        },
+    ));
+    let held = app.clone();
+    let first = tokio::spawn(async move {
+        send_as(
+            &held,
+            "collector",
+            "/v1/logs",
+            "application/x-protobuf",
+            body,
+        )
+        .await
+    });
+    polled.await.unwrap();
+    for (path, media) in [
+        ("/v1/logs", "application/x-protobuf"),
+        (GRPC, "application/grpc"),
+    ] {
+        let (body, read) = chunked(vec![0; 100_000]);
+        let r = send_as(&app, "collector", path, media, body).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(read.load(Ordering::Relaxed), 0);
+    }
+    tx.send(encoded().into()).await.unwrap();
+    drop(tx);
+    assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+
+    // The writer has gone, so a further body is refused unread.
+    worker.shutdown().await.unwrap();
+    let (body, read) = chunked(encoded());
+    let r = send_as(
+        &app,
+        "collector",
+        "/v1/logs",
+        "application/x-protobuf",
+        body,
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(read.load(Ordering::Relaxed), 0);
+
+    let (_s, app, worker) = server_with(Config::default(), open::<50>);
+    let stalled = || Body::from_stream(stream::pending::<Result<Bytes, std::io::Error>>());
+    let r = send_as(&app, "collector", "/v1/logs", "application/json", stalled()).await;
+    assert_eq!(r.status(), StatusCode::REQUEST_TIMEOUT);
+    let r = send_as(&app, "collector", GRPC, "application/grpc", stalled()).await;
+    assert_eq!(r.headers()["grpc-status"], "4");
+    let r = send(&app, "/v1/logs", "application/x-protobuf", encoded()).await;
+    assert_eq!(r.status(), StatusCode::OK);
     worker.shutdown().await.unwrap();
 }

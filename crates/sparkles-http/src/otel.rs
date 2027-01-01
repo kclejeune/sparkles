@@ -5,7 +5,7 @@ use axum::extract::MatchedPath;
 use axum::http::Uri;
 use axum::{
     Extension, Router,
-    body::to_bytes,
+    body::{Body, HttpBody, to_bytes},
     extract::Request,
     http::{HeaderMap, StatusCode, header},
     middleware::{Next, from_fn},
@@ -22,16 +22,25 @@ use sparkles_otel::{
         metrics::v1::metrics_service_server::MetricsServiceServer,
         trace::v1::trace_service_server::TraceServiceServer,
     },
+    tonic::Status,
 };
 pub use sparkles_otel::{Config, Worker};
 use sparkles_runtime::{
     auth::{Endpoint, Level, Principal},
+    compress::is_length_limit,
     replication::admin::write_fence_error,
     state::AppState,
 };
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
+use tower_http::decompression::RequestDecompressionLayer;
+
+/// Template of the catalogued SPARQL update operation whose policy covers exports.
+/// The private authorization router matches it but never serves a client update.
+const UPDATE: &str = "/{ds}/update";
+/// Compression flag and message length in front of a gRPC message.
+const GRPC_PREFIX: usize = 5;
 
 #[derive(Default)]
 pub struct Otlp {
@@ -62,7 +71,50 @@ fn busy() -> Response {
         .into_response()
 }
 
+/// Answer a body failure in the protocol that the exporter speaks.
+fn refuse(grpc: bool, code: StatusCode) -> Response {
+    if !grpc {
+        return code.into_response();
+    }
+    match code {
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            Status::resource_exhausted("OTLP request exceeds the payload limit")
+        }
+        StatusCode::REQUEST_TIMEOUT => {
+            Status::deadline_exceeded("OTLP request body transfer timed out")
+        }
+        _ => Status::invalid_argument("incomplete OTLP request body"),
+    }
+    .into_http::<Body>()
+}
+
+fn body_error(e: axum::Error) -> StatusCode {
+    if is_length_limit(&e) {
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else {
+        StatusCode::BAD_REQUEST
+    }
+}
+
 impl Receiver {
+    /// Collect the whole encoded body under the OTLP limit. A gRPC body may hold
+    /// several messages, so the limit covers one message and its prefix in total.
+    async fn body(&self, st: &AppState, grpc: bool, body: Body) -> Result<Body, StatusCode> {
+        let limit = self.payload + if grpc { GRPC_PREFIX } else { 0 };
+        if body.size_hint().lower() > limit as u64 {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        // The body bypasses the server's transfer timer, and it holds the only slot.
+        let wait = st
+            .stream_transfer_timeout
+            .map_or(st.stream_idle_timeout, |t| t.min(st.stream_idle_timeout));
+        match tokio::time::timeout(wait, to_bytes(body, limit)).await {
+            Ok(Ok(bytes)) => Ok(bytes.into()),
+            Ok(Err(e)) => Err(body_error(e)),
+            Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
+        }
+    }
+
     async fn guard(&self, st: &AppState, p: Principal, req: Request, next: Next) -> Response {
         if p.identity().is_none() {
             return StatusCode::UNAUTHORIZED.into_response();
@@ -87,12 +139,21 @@ impl Receiver {
         if !st.access_current(&p) || write_fence_error(st, &self.dataset).is_some() {
             return busy();
         }
+        // No writer remains, so do not read a payload that cannot be committed.
+        if !self.collector.is_available() {
+            return busy();
+        }
         // Bound concurrent body collection and decoding, including gRPC framing.
         let Ok(_slot) = self.decode.try_acquire() else {
             return busy();
         };
         *self.author.lock() = Some(p);
-        next.run(req).await
+        let grpc = req.uri().path().starts_with("/opentelemetry.proto.");
+        let (head, body) = req.into_parts();
+        match self.body(st, grpc, body).await {
+            Ok(body) => next.run(Request::from_parts(head, body)).await,
+            Err(code) => refuse(grpc, code),
+        }
     }
 
     async fn http(&self, signal: Signal, req: Request) -> Response {
@@ -109,8 +170,10 @@ impl Receiver {
             "application/x-protobuf" => false,
             _ => return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response(),
         };
-        let Ok(bytes) = to_bytes(req.into_body(), self.payload).await else {
-            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        // The decoded body has the same limit as the encoded one.
+        let bytes = match to_bytes(req.into_body(), self.payload).await {
+            Ok(bytes) => bytes,
+            Err(e) => return body_error(e).into_response(),
         };
         match self.collector.export(signal, json, &bytes) {
             Ok(response) => ([(header::CONTENT_TYPE, media)], response).into_response(),
@@ -222,6 +285,8 @@ pub fn routes(st: Arc<AppState>, opts: Otlp) -> anyhow::Result<(Router, Option<W
             post(move |req: Request| async move { rx.http(signal, req).await }),
         );
     }
+    // The body skips the server's decompression layer together with its read-ahead.
+    router = router.route_layer(RequestDecompressionLayer::new());
     if opts.grpc {
         router = router
             .route_service(
@@ -241,6 +306,8 @@ pub fn routes(st: Arc<AppState>, opts: Otlp) -> anyhow::Result<(Router, Option<W
     // writes to the fixed dataset through the catalogued update action, including
     // its CSRF, rate, memory, residency and replication checks. This private
     // router can only resume the selected OTLP handler, never execute client SPARQL.
+    // It sees the request head alone. The update layers would otherwise read ahead to
+    // the general update limit before the OTLP slot and payload limit apply.
     let target = format!(
         "/{}/update",
         percent_encoding::utf8_percent_encode(
@@ -251,16 +318,16 @@ pub fn routes(st: Arc<AppState>, opts: Otlp) -> anyhow::Result<(Router, Option<W
     .parse::<axum::http::uri::PathAndQuery>()?;
     let server = st.clone();
     let authorize = Router::new().route(
-        "/{ds}/update",
+        UPDATE,
         post(
             move |Extension(p): Extension<Principal>, mut req: Request| {
                 let rx = receiver.clone();
                 let st = server.clone();
                 async move {
-                    let Some(Export(uri, next)) = req.extensions_mut().remove::<Export>() else {
+                    let export = req.extensions_mut().remove::<Export>();
+                    let Some((req, next)) = export.and_then(|e| e.0.lock().take()) else {
                         return StatusCode::FORBIDDEN.into_response();
                     };
-                    *req.uri_mut() = uri;
                     rx.guard(&st, p, req, next).await
                 }
             },
@@ -268,24 +335,37 @@ pub fn routes(st: Arc<AppState>, opts: Otlp) -> anyhow::Result<(Router, Option<W
     );
     let cors = sparkles_runtime::auth::cors_layer(&st, vec![header::RETRY_AFTER]);
     let authorize = crate::server_layers(st, authorize, cors, false);
-    let router = router.route_layer(from_fn(move |mut req: Request, next: Next| {
+    let router = router.route_layer(from_fn(move |req: Request, next: Next| {
         let authorize = authorize.clone();
         let target = target.clone();
         async move {
-            let uri = req.uri().clone();
-            let mut parts = uri.clone().into_parts();
+            let (mut head, body) = req.into_parts();
+            let export = Request::from_parts(head.clone(), body);
+            let mut parts = head.uri.into_parts();
             parts.path_and_query = Some(target);
-            *req.uri_mut() = Uri::from_parts(parts).expect("valid dataset update path");
-            req.extensions_mut().remove::<MatchedPath>();
-            req.extensions_mut().insert(Export(uri, next));
-            authorize.oneshot(req).await.unwrap()
+            head.uri = Uri::from_parts(parts).expect("valid dataset update path");
+            for name in [
+                header::CONTENT_LENGTH,
+                header::CONTENT_ENCODING,
+                header::TRANSFER_ENCODING,
+            ] {
+                head.headers.remove(name);
+            }
+            head.extensions.remove::<MatchedPath>();
+            head.extensions
+                .insert(Export(Arc::new(Mutex::new(Some((export, next))))));
+            authorize
+                .oneshot(Request::from_parts(head, Body::empty()))
+                .await
+                .unwrap()
         }
     }));
     Ok((router, Some(worker)))
 }
 
+/// The original request, taken once the update policy admits its head.
 #[derive(Clone)]
-struct Export(Uri, Next);
+struct Export(Arc<Mutex<Option<(Request, Next)>>>);
 
 #[cfg(test)]
 mod tests;
