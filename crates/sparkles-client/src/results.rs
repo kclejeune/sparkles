@@ -185,7 +185,7 @@ impl Body {
 
 /// The error of a parser, telling cancellations, deadlines and transport failures apart
 /// from malformed data.
-fn io_or_parse(
+pub(crate) fn io_or_parse(
     e: io::Error,
     format: &str,
     url: &str,

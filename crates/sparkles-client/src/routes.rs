@@ -43,7 +43,8 @@ impl Op {
             | "recallFacts"
             | "classifyOntology"
             | "justifyFinding"
-            | "extractOntologyModule" => &[],
+            | "extractOntologyModule"
+            | "listCommunityMemberships" => &[],
             _ => &["admin"],
         }
     }
@@ -77,6 +78,8 @@ const GSP_WRITE_PARAMS: &[&str] = &[
 /// The body of the operations that take a JSON document.
 const JSON_BODY: &[&str] = &["application/json"];
 const WRITE_HEADERS: &[&str] = &["Sparkles-Commit-Message"];
+/// The header that proves a worker's lease of a job.
+const LEASE_HEADERS: &[&str] = &["Sparkles-Job-Lease"];
 const GSP_WRITE_HEADERS: &[&str] = &["Sparkles-Commit-Message", "If-Match", "If-None-Match"];
 
 macro_rules! op {
@@ -502,7 +505,7 @@ op!(
     "changes",
     GET,
     "/api/v1/datasets/{ds}/change-feed",
-    &["after", "limit", "wait"]
+    &["after", "limit", "wait", "graph"]
 );
 op!(
     CLONE_DATASET,
@@ -897,6 +900,304 @@ op!(
     &["async"]
 );
 
+// durable jobs, their recurring definitions and their deliveries
+op!(
+    LIST_JOBS,
+    "listJobs",
+    GET,
+    "/api/v1/datasets/{ds}/jobs",
+    &["state", "definition", "limit", "cursor"]
+);
+op!(
+    SUBMIT_JOB,
+    "submitJob",
+    POST,
+    "/api/v1/datasets/{ds}/jobs",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    CLAIM_JOB,
+    "claimJob",
+    POST,
+    "/api/v1/datasets/{ds}/jobs/claim",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    RECOVER_JOBS,
+    "recoverJobs",
+    POST,
+    "/api/v1/datasets/{ds}/jobs/recover",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    LIST_JOB_DELIVERIES,
+    "listJobDeliveries",
+    GET,
+    "/api/v1/datasets/{ds}/jobs/deliveries",
+    &["after", "limit"]
+);
+op!(
+    RESOLVE_JOB_DELIVERY,
+    "resolveJobDelivery",
+    POST,
+    "/api/v1/datasets/{ds}/jobs/deliveries/{id}",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    LIST_RECURRING_JOBS,
+    "listRecurringJobs",
+    GET,
+    "/api/v1/datasets/{ds}/jobs/recurring"
+);
+op!(
+    PUT_RECURRING_JOB,
+    "putRecurringJob",
+    PUT,
+    "/api/v1/datasets/{ds}/jobs/recurring/{name}",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    PAUSE_RECURRING_JOB,
+    "pauseRecurringJob",
+    POST,
+    "/api/v1/datasets/{ds}/jobs/recurring/{name}",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    DELETE_RECURRING_JOB,
+    "deleteRecurringJob",
+    DELETE,
+    "/api/v1/datasets/{ds}/jobs/recurring/{name}"
+);
+op!(GET_JOB, "getJob", GET, "/api/v1/datasets/{ds}/jobs/{id}");
+op!(
+    CANCEL_JOB,
+    "cancelJob",
+    POST,
+    "/api/v1/datasets/{ds}/jobs/{id}/cancel"
+);
+op!(
+    RETRY_JOB,
+    "retryJob",
+    POST,
+    "/api/v1/datasets/{ds}/jobs/{id}/retry",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    RENEW_JOB,
+    "renewJobLease",
+    POST,
+    "/api/v1/datasets/{ds}/jobs/{id}/renew",
+    &[],
+    LEASE_HEADERS,
+    JSON_BODY
+);
+op!(
+    PUBLISH_JOB,
+    "publishJob",
+    POST,
+    "/api/v1/datasets/{ds}/jobs/{id}/publish",
+    &[],
+    LEASE_HEADERS,
+    JSON_BODY
+);
+op!(
+    FAIL_JOB,
+    "failJob",
+    POST,
+    "/api/v1/datasets/{ds}/jobs/{id}/fail",
+    &[],
+    LEASE_HEADERS,
+    JSON_BODY
+);
+
+// GraphRAG: communities and their reports
+op!(
+    GET_GRAPHRAG,
+    "getGraphrag",
+    GET,
+    "/api/v1/datasets/{ds}/ai/graphrag",
+    &["config"]
+);
+op!(
+    BUILD_GRAPHRAG,
+    "buildGraphrag",
+    POST,
+    "/api/v1/datasets/{ds}/ai/graphrag/build",
+    &["config"],
+    &[],
+    JSON_BODY
+);
+op!(
+    REFRESH_GRAPHRAG,
+    "refreshGraphrag",
+    POST,
+    "/api/v1/datasets/{ds}/ai/graphrag/refresh",
+    &["config"],
+    &[],
+    JSON_BODY
+);
+op!(
+    CONFIRM_GRAPHRAG,
+    "confirmGraphrag",
+    POST,
+    "/api/v1/datasets/{ds}/ai/graphrag/confirm",
+    &["config"],
+    &[],
+    JSON_BODY
+);
+op!(
+    MIGRATE_GRAPHRAG,
+    "migrateGraphrag",
+    POST,
+    "/api/v1/datasets/{ds}/ai/graphrag/migrate"
+);
+op!(
+    LIST_COMMUNITIES,
+    "listCommunities",
+    GET,
+    "/api/v1/datasets/{ds}/ai/graphrag/communities",
+    &["config"]
+);
+op!(
+    GET_COMMUNITY,
+    "getCommunity",
+    GET,
+    "/api/v1/datasets/{ds}/ai/graphrag/community",
+    &["iri", "config"]
+);
+op!(
+    COMMUNITY_MEMBERSHIPS,
+    "listCommunityMemberships",
+    POST,
+    "/api/v1/datasets/{ds}/ai/graphrag/memberships",
+    &["config"],
+    &[],
+    JSON_BODY
+);
+op!(
+    REVIEW_COMMUNITY_REPORT,
+    "reviewCommunityReport",
+    POST,
+    "/api/v1/datasets/{ds}/ai/graphrag/review",
+    &["config"],
+    &[],
+    JSON_BODY
+);
+
+// change requests and merge requests
+op!(
+    LIST_CHANGE_REQUESTS,
+    "listChangeRequests",
+    GET,
+    "/api/v1/datasets/{ds}/change-requests",
+    &["vocabulary", "state", "limit", "after"]
+);
+op!(
+    CREATE_CHANGE_REQUEST,
+    "createChangeRequest",
+    POST,
+    "/api/v1/datasets/{ds}/change-requests",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    GET_CHANGE_REQUEST,
+    "getChangeRequest",
+    GET,
+    "/api/v1/datasets/{ds}/change-requests/{id}"
+);
+op!(
+    UPDATE_CHANGE_REQUEST,
+    "updateChangeRequest",
+    PATCH,
+    "/api/v1/datasets/{ds}/change-requests/{id}",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    REVIEW_CHANGE_REQUEST,
+    "reviewChangeRequest",
+    POST,
+    "/api/v1/datasets/{ds}/change-requests/{id}/reviews",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    MERGE_CHANGE_REQUEST,
+    "mergeChangeRequest",
+    POST,
+    "/api/v1/datasets/{ds}/change-requests/{id}/merge",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    LIST_MERGE_REQUESTS,
+    "listMergeRequests",
+    GET,
+    "/api/v1/datasets/{ds}/merge-requests"
+);
+op!(
+    CREATE_MERGE_REQUEST,
+    "createMergeRequest",
+    POST,
+    "/api/v1/datasets/{ds}/merge-requests",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    GET_MERGE_REQUEST,
+    "getMergeRequest",
+    GET,
+    "/api/v1/datasets/{ds}/merge-requests/{id}"
+);
+op!(
+    UPDATE_MERGE_REQUEST,
+    "updateMergeRequest",
+    PATCH,
+    "/api/v1/datasets/{ds}/merge-requests/{id}",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    REVIEW_MERGE_REQUEST,
+    "reviewMergeRequest",
+    POST,
+    "/api/v1/datasets/{ds}/merge-requests/{id}/reviews",
+    &[],
+    &[],
+    JSON_BODY
+);
+op!(
+    MERGE_MERGE_REQUEST,
+    "mergeMergeRequest",
+    POST,
+    "/api/v1/datasets/{ds}/merge-requests/{id}/merge",
+    &[],
+    &[],
+    JSON_BODY
+);
+
 /// Every operation above, for the contract test.
 #[cfg(test)]
 pub const ALL: &[&Op] = &[
@@ -991,6 +1292,43 @@ pub const ALL: &[&Op] = &[
     &ONTOLOGY_CLASSIFY,
     &JUSTIFY,
     &ONTOLOGY_MODULE,
+    &LIST_JOBS,
+    &SUBMIT_JOB,
+    &CLAIM_JOB,
+    &RECOVER_JOBS,
+    &LIST_JOB_DELIVERIES,
+    &RESOLVE_JOB_DELIVERY,
+    &LIST_RECURRING_JOBS,
+    &PUT_RECURRING_JOB,
+    &PAUSE_RECURRING_JOB,
+    &DELETE_RECURRING_JOB,
+    &GET_JOB,
+    &CANCEL_JOB,
+    &RETRY_JOB,
+    &RENEW_JOB,
+    &PUBLISH_JOB,
+    &FAIL_JOB,
+    &GET_GRAPHRAG,
+    &BUILD_GRAPHRAG,
+    &REFRESH_GRAPHRAG,
+    &CONFIRM_GRAPHRAG,
+    &MIGRATE_GRAPHRAG,
+    &LIST_COMMUNITIES,
+    &GET_COMMUNITY,
+    &COMMUNITY_MEMBERSHIPS,
+    &REVIEW_COMMUNITY_REPORT,
+    &LIST_CHANGE_REQUESTS,
+    &CREATE_CHANGE_REQUEST,
+    &GET_CHANGE_REQUEST,
+    &UPDATE_CHANGE_REQUEST,
+    &REVIEW_CHANGE_REQUEST,
+    &MERGE_CHANGE_REQUEST,
+    &LIST_MERGE_REQUESTS,
+    &CREATE_MERGE_REQUEST,
+    &GET_MERGE_REQUEST,
+    &UPDATE_MERGE_REQUEST,
+    &REVIEW_MERGE_REQUEST,
+    &MERGE_MERGE_REQUEST,
 ];
 
 /// Characters escaped in a path segment: everything but RFC 3986's unreserved ones.
@@ -1065,7 +1403,8 @@ impl Op {
             | "diffOntology"
             | "classifyOntology"
             | "justifyFinding"
-            | "extractOntologyModule" => true,
+            | "extractOntologyModule"
+            | "listCommunityMemberships" => true,
             _ => false,
         }
     }
@@ -1154,6 +1493,7 @@ mod tests {
                     ("kind", kind),
                     ("name", "item"),
                     ("reference", "7"),
+                    ("id", "item"),
                 ];
                 let result = op.fill(&params);
                 let selected = matches!(scope, "query" | "target-query")
@@ -1233,6 +1573,7 @@ mod tests {
             &ONTOLOGY_CLASSIFY,
             &JUSTIFY,
             &ONTOLOGY_MODULE,
+            &COMMUNITY_MEMBERSHIPS,
         ] {
             assert!(op.write_limit_classes().is_empty(), "{}", op.id);
         }
@@ -1476,6 +1817,255 @@ mod tests {
         check::<TieringStatus>(&doc, "TieringStatus");
     }
 
+    #[test]
+    fn handwritten_models_read_the_described_schemas() {
+        use crate::{graphrag::*, jobs::*, proposals::*, retention::*};
+        let doc = openapi();
+        check::<JobSubmitted>(&doc, "JobSubmitted");
+        check::<JobRuns>(&doc, "JobRuns");
+        check::<JobRun>(&doc, "JobRun");
+        check::<JobClaimed>(&doc, "JobClaimed");
+        check::<JobRenewed>(&doc, "JobRenewed");
+        check::<JobPublished>(&doc, "JobPublished");
+        check::<JobRecovery>(&doc, "JobRecovery");
+        check::<JobDelivery>(&doc, "JobDelivery");
+        check::<Vec<JobDelivery>>(&doc, "JobDeliveries");
+        check::<RecurringJob>(&doc, "RecurringJob");
+        check::<Vec<RecurringJob>>(&doc, "RecurringJobs");
+        check::<GraphragStatus>(&doc, "GraphragStatus");
+        check::<GraphragCommunities>(&doc, "GraphragCommunities");
+        check::<GraphragCommunity>(&doc, "GraphragCommunity");
+        check::<GraphragMemberships>(&doc, "GraphragMemberships");
+        check::<GraphragMigration>(&doc, "GraphragMigration");
+        check::<ReportReviewed>(&doc, "GraphragReviewResult");
+        check::<ChangeRequestList>(&doc, "ChangeRequestList");
+        check::<ChangeRequest>(&doc, "ChangeRequest");
+        check::<MergeProposalList>(&doc, "MergeProposalList");
+        check::<MergeProposal>(&doc, "MergeProposal");
+        check::<RetentionStatus>(&doc, "HistoryStatus");
+    }
+
+    /// Assert that a request body has the required members of its schema, no member the
+    /// schema does not name, and the described types.
+    fn fits(doc: &Value, schema: &Value, value: &Value, at: &str) -> Result<(), String> {
+        let s = resolve(doc, schema);
+        for key in ["oneOf", "anyOf"] {
+            if let Some(variants) = s[key].as_array() {
+                let fit = variants.iter().any(|v| fits(doc, v, value, at).is_ok());
+                return fit
+                    .then_some(())
+                    .ok_or_else(|| format!("{at}: {value} fits no variant"));
+            }
+        }
+        if let Some(values) = s["enum"].as_array()
+            && !values.contains(value)
+        {
+            return Err(format!("{at}: {value} is not one of {values:?}"));
+        }
+        let types: Vec<&str> = match &s["type"] {
+            Value::String(t) => vec![t],
+            Value::Array(ts) => ts.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        let fit = types.is_empty()
+            || types.iter().any(|t| match *t {
+                "string" => value.is_string(),
+                "integer" => value.is_u64() || value.is_i64(),
+                "number" => value.is_number(),
+                "boolean" => value.is_boolean(),
+                "array" => value.is_array(),
+                "object" => value.is_object(),
+                _ => value.is_null(),
+            });
+        if !fit {
+            return Err(format!("{at}: {value} is not of type {types:?}"));
+        }
+        for item in value.as_array().into_iter().flatten() {
+            fits(doc, &s["items"], item, &format!("{at}[]"))?;
+        }
+        if let (Some(object), Some(known)) = (value.as_object(), s["properties"].as_object()) {
+            for name in s["required"].as_array().into_iter().flatten() {
+                if !object.contains_key(name.as_str().unwrap()) {
+                    return Err(format!("{at}: {name} is missing"));
+                }
+            }
+            for (name, member) in object {
+                let schema = known
+                    .get(name)
+                    .ok_or_else(|| format!("{at}: {name} is not described"))?;
+                fits(doc, schema, member, &format!("{at}.{name}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sends(doc: &Value, name: &str, body: &impl serde::Serialize) {
+        let schema = &doc["components"]["schemas"][name];
+        assert!(schema.is_object(), "schema {name} is not described");
+        let value = serde_json::to_value(body).unwrap();
+        fits(doc, schema, &value, name).unwrap();
+    }
+
+    /// Every member of the handwritten request models, and their least forms.
+    #[test]
+    fn handwritten_requests_fit_the_described_schemas() {
+        use crate::{admin_types::GateOverride, graphrag::*, jobs::*, proposals::*, retention::*};
+        let doc = openapi();
+        let some = || Some("x".to_string());
+        let gate = || Some(GateOverride::new("urgent", vec!["shapes".into()]));
+
+        sends(&doc, "JobSubmission", &JobSubmission::new("d", "k"));
+        let job = JobSubmission {
+            payload: Some(Map::new()),
+            checkpoint: some(),
+            inputs: vec![JobInput {
+                branch_id: "b".into(),
+                seq: 1,
+            }],
+            expected_revision: some(),
+            expected_predecessor: some(),
+            message: some(),
+            ..JobSubmission::new("d", "k")
+        };
+        sends(&doc, "JobSubmission", &job);
+        sends(&doc, "JobClaim", &JobClaim::default());
+        let claim = JobClaim {
+            definitions: vec!["d".into()],
+        };
+        sends(&doc, "JobClaim", &claim);
+        sends(&doc, "JobRenew", &JobRenew::default());
+        let renew = JobRenew {
+            extend_ms: Some(1),
+            expected_version: Some(1),
+        };
+        sends(&doc, "JobRenew", &renew);
+        sends(&doc, "JobPublish", &JobPublish::new("u"));
+        let publish = JobPublish {
+            insert: vec!["q".into()],
+            delete: vec!["q".into()],
+            checkpoint: some(),
+            deliveries: vec![JobEvent {
+                destination: "d".into(),
+                event_type: "t".into(),
+                schema_version: 1,
+                payload: json!({}),
+                stream: some(),
+            }],
+            message: some(),
+            expected_version: Some(1),
+            ..JobPublish::new("u")
+        };
+        sends(&doc, "JobPublish", &publish);
+        sends(&doc, "JobFailure", &JobFailure::default());
+        let failure = JobFailure {
+            transient: true,
+            retry_after_ms: Some(1),
+            reason: some(),
+            expected_version: Some(1),
+        };
+        sends(&doc, "JobFailure", &failure);
+        for schedule in [
+            JobSchedule::Interval { every_ms: 1000 },
+            JobSchedule::Cron {
+                expression: "0 2 * * *".into(),
+            },
+        ] {
+            let definition = RecurringJobDefinition {
+                overlap: Some("skip".into()),
+                catch_up: Some(1),
+                payload: Some(json!({})),
+                ..RecurringJobDefinition::new("d", "p", schedule)
+            };
+            sends(&doc, "RecurringJobDefinition", &definition);
+        }
+
+        sends(&doc, "GraphragReviewRequest", &ReportReview::new("urn:r"));
+        let review = ReportReview {
+            status: Some("reviewed".into()),
+            title: some(),
+            summary: some(),
+            ..ReportReview::new("urn:r")
+        };
+        sends(&doc, "GraphragReviewRequest", &review);
+
+        let create = ChangeRequestCreate::new("v", "b", "t");
+        sends(&doc, "ChangeRequestCreate", &create);
+        let create = ChangeRequestCreate {
+            description: some(),
+            review: Some(true),
+            ..create
+        };
+        sends(&doc, "ChangeRequestCreate", &create);
+        let patch = ChangeRequestPatch {
+            title: some(),
+            description: some(),
+            status: Some("review".into()),
+        };
+        sends(&doc, "ChangeRequestPatch", &patch);
+        for review in [
+            ChangeRequestReview::approve(1),
+            ChangeRequestReview::request_changes("x"),
+            ChangeRequestReview::comment("x"),
+        ] {
+            sends(&doc, "ChangeRequestReview", &review);
+        }
+        sends(&doc, "ChangeRequestMerge", &ChangeRequestMerge::default());
+        let merge = ChangeRequestMerge {
+            message: some(),
+            expected_target: Some(1),
+            gate_override: gate(),
+        };
+        sends(&doc, "ChangeRequestMerge", &merge);
+
+        let create = MergeProposalCreate::new("b", "t");
+        sends(&doc, "MergeProposalCreate", &create);
+        let create = MergeProposalCreate {
+            target: some(),
+            description: some(),
+            review: Some(true),
+            ..create
+        };
+        sends(&doc, "MergeProposalCreate", &create);
+        for verdict in ["approve", "changes", "reject", "comment"] {
+            let review = MergeProposalReview {
+                body: some(),
+                ..MergeProposalReview::new(1, verdict)
+            };
+            sends(&doc, "MergeProposalReview", &review);
+        }
+        let publish = MergeProposalPublish {
+            gate_override: gate(),
+            timeout: Some(1.5),
+            ..MergeProposalPublish::new(1)
+        };
+        sends(&doc, "MergeProposalPublish", &publish);
+
+        sends(&doc, "HistoryRequest", &RetentionRequest::default());
+        let retention = RetentionRequest {
+            window: RetentionWindow {
+                keep_commits: Some(1),
+                keep_age: Some("7d".into()),
+                max_bytes: Some(1.into()),
+            },
+            schedules: Some(vec![PinSchedule {
+                prefix: "p".into(),
+                every: "1d".into(),
+                keep_last: 1,
+            }]),
+            catalog: Some(CatalogHorizon {
+                keep_commits: Some(1),
+                keep_age: Some(1.into()),
+            }),
+            change_log: Some(ChangeLogSettings {
+                enabled: Some(true),
+                keep_commits: Some(1),
+                keep_age: Some("7d".into()),
+                max_bytes: Some("1GiB".into()),
+            }),
+        };
+        sends(&doc, "HistoryRequest", &retention);
+    }
+
     /// The schema of an operation's first 2xx response, including each settings variant.
     fn response_schemas(doc: &Value, op: &Op) -> Vec<String> {
         let o = &doc["paths"][op.path][op.method.as_str().to_ascii_lowercase()];
@@ -1496,7 +2086,7 @@ mod tests {
         };
         if schema["type"] == "array" {
             vec![format!("[{}]", name(&schema["items"]))]
-        } else if let Some(variants) = schema["anyOf"].as_array() {
+        } else if let Some(variants) = schema["anyOf"].as_array().or(schema["oneOf"].as_array()) {
             variants.iter().map(name).collect()
         } else {
             vec![name(schema)]
@@ -1555,6 +2145,41 @@ mod tests {
             (&EXPLAIN_INFERENCE, "Explanation"),
             (&DATASET_SETTINGS, "DatasetSettings"),
             (&GET_TIERING, "TieringStatus"),
+            (&SUBMIT_JOB, "JobSubmitted"),
+            (&LIST_JOBS, "JobRuns"),
+            (&GET_JOB, "JobRun"),
+            (&CANCEL_JOB, "JobRun"),
+            (&RETRY_JOB, "JobSubmitted"),
+            (&RECOVER_JOBS, "JobRecovery"),
+            (&CLAIM_JOB, "JobClaimed"),
+            (&RENEW_JOB, "JobRenewed"),
+            (&PUBLISH_JOB, "JobPublished"),
+            (&FAIL_JOB, "JobRun"),
+            (&LIST_JOB_DELIVERIES, "JobDeliveries"),
+            (&RESOLVE_JOB_DELIVERY, "JobDelivery"),
+            (&LIST_RECURRING_JOBS, "RecurringJobs"),
+            (&PUT_RECURRING_JOB, "RecurringJob"),
+            (&PAUSE_RECURRING_JOB, "RecurringJob"),
+            (&GET_GRAPHRAG, "GraphragStatus"),
+            (&BUILD_GRAPHRAG, "Task"),
+            (&REFRESH_GRAPHRAG, "Task"),
+            (&MIGRATE_GRAPHRAG, "GraphragMigration"),
+            (&LIST_COMMUNITIES, "GraphragCommunities"),
+            (&GET_COMMUNITY, "GraphragCommunity"),
+            (&COMMUNITY_MEMBERSHIPS, "GraphragMemberships"),
+            (&REVIEW_COMMUNITY_REPORT, "GraphragReviewResult"),
+            (&LIST_CHANGE_REQUESTS, "ChangeRequestList"),
+            (&GET_CHANGE_REQUEST, "ChangeRequest"),
+            (&CREATE_CHANGE_REQUEST, "ChangeRequest"),
+            (&UPDATE_CHANGE_REQUEST, "ChangeRequest"),
+            (&REVIEW_CHANGE_REQUEST, "ChangeRequest"),
+            (&MERGE_CHANGE_REQUEST, "MergeResult"),
+            (&LIST_MERGE_REQUESTS, "MergeProposalList"),
+            (&GET_MERGE_REQUEST, "MergeProposal"),
+            (&CREATE_MERGE_REQUEST, "MergeProposal"),
+            (&UPDATE_MERGE_REQUEST, "MergeProposal"),
+            (&REVIEW_MERGE_REQUEST, "MergeProposal"),
+            (&MERGE_MERGE_REQUEST, "MergeResult"),
         ] {
             assert!(
                 response_schemas(&doc, op).iter().any(|s| s == schema),
@@ -1603,6 +2228,7 @@ mod tests {
             ),
             ("validation", "ValidationConfigRequest", "ValidationStatus"),
             ("index", "", "SettingsKind"),
+            ("retention", "HistoryRequest", "HistoryStatus"),
         ] {
             for op in [
                 &GET_SETTINGS,
@@ -1612,6 +2238,7 @@ mod tests {
             ] {
                 if (kind == "reason-auto" && op.method == Method::GET)
                     || (kind != "index" && op.method == Method::PATCH)
+                    || (kind == "retention" && op.method == Method::DELETE)
                 {
                     continue;
                 }
@@ -1706,6 +2333,29 @@ mod tests {
             (&RECALL, "RecallRequest"),
             (&REASON, "ReasonRequest"),
             (&EXPLAIN_INFERENCE, "InferenceExplainRequest"),
+            (&SUBMIT_JOB, "JobSubmission"),
+            (&CLAIM_JOB, "JobClaim"),
+            (&RENEW_JOB, "JobRenew"),
+            (&PUBLISH_JOB, "JobPublish"),
+            (&FAIL_JOB, "JobFailure"),
+            (&RETRY_JOB, "JobRetry"),
+            (&RECOVER_JOBS, "JobRecover"),
+            (&RESOLVE_JOB_DELIVERY, "JobDeliveryDecision"),
+            (&PUT_RECURRING_JOB, "RecurringJobRequest"),
+            (&PAUSE_RECURRING_JOB, "RecurringJobDecision"),
+            (&BUILD_GRAPHRAG, "GraphragBuildRequest"),
+            (&REFRESH_GRAPHRAG, "GraphragBuildRequest"),
+            (&CONFIRM_GRAPHRAG, "GraphragConfirmRequest"),
+            (&COMMUNITY_MEMBERSHIPS, "GraphragMembershipsRequest"),
+            (&REVIEW_COMMUNITY_REPORT, "GraphragReviewRequest"),
+            (&CREATE_CHANGE_REQUEST, "ChangeRequestCreate"),
+            (&UPDATE_CHANGE_REQUEST, "ChangeRequestPatch"),
+            (&REVIEW_CHANGE_REQUEST, "ChangeRequestReview"),
+            (&MERGE_CHANGE_REQUEST, "ChangeRequestMerge"),
+            (&CREATE_MERGE_REQUEST, "MergeProposalCreate"),
+            (&UPDATE_MERGE_REQUEST, "MergeProposalUpdate"),
+            (&REVIEW_MERGE_REQUEST, "MergeProposalReview"),
+            (&MERGE_MERGE_REQUEST, "MergeProposalPublish"),
         ] {
             let operation = &doc["paths"][op.path][op.method.as_str().to_ascii_lowercase()];
             let body = resolve(&doc, &operation["requestBody"]);
@@ -1726,7 +2376,13 @@ mod tests {
                 op.id
             );
         }
-        for op in [&DELETE_TEXT, &DELETE_VECTOR, &RESET_SETTINGS] {
+        for op in [
+            &DELETE_TEXT,
+            &DELETE_VECTOR,
+            &RESET_SETTINGS,
+            &CLAIM_JOB,
+            &DELETE_RECURRING_JOB,
+        ] {
             let operation = &doc["paths"][op.path][op.method.as_str().to_ascii_lowercase()];
             assert!(operation["responses"]["204"].is_object(), "{}", op.id);
         }

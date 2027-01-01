@@ -8,16 +8,17 @@ use crate::client::{CallOptions, Req, call_options};
 use crate::error::{Error, Result};
 use crate::operations::json_body;
 use crate::routes::Op;
-use crate::{AdminOptions, At, Dataset, Task, routes};
+use crate::{AdminOptions, At, Dataset, Graph, Task, routes};
 use std::time::Duration;
 
 /// Selectors and controls of one page of a dataset's change feed.
 #[derive(Clone, Debug, Default)]
 pub struct ChangesOptions {
-    after: Option<At>,
+    pub(crate) after: Option<At>,
     limit: Option<u32>,
-    wait: Option<Duration>,
-    call: CallOptions,
+    pub(crate) wait: Option<Duration>,
+    graph: Option<Graph>,
+    pub(crate) call: CallOptions,
 }
 
 impl ChangesOptions {
@@ -40,6 +41,37 @@ impl ChangesOptions {
     pub fn wait(mut self, wait: Duration) -> Self {
         self.wait = Some(wait);
         self
+    }
+    /// List only the commits that touch this graph, each with its changes there. The
+    /// union graph is not a graph of the feed.
+    pub fn graph(mut self, graph: impl Into<Graph>) -> Self {
+        self.graph = Some(graph.into());
+        self
+    }
+
+    pub(crate) fn apply(&self, request: &mut Req) -> Result<()> {
+        if let Some(after) = &self.after {
+            request.param("after", after.to_string());
+        }
+        if let Some(limit) = self.limit {
+            request.param("limit", limit.to_string());
+        }
+        if let Some(wait) = self.wait {
+            request.param("wait", wait.as_secs_f64().to_string());
+        }
+        match &self.graph {
+            None => {}
+            Some(Graph::Default) => {
+                request.param("graph", "default");
+            }
+            Some(Graph::Named(name)) => {
+                request.param("graph", name.as_str());
+            }
+            Some(Graph::Union) => {
+                return Err(Error::config("a change feed has no union graph"));
+            }
+        }
+        Ok(())
     }
 }
 call_options!(ChangesOptions);
@@ -157,15 +189,7 @@ impl Dataset {
     /// each with its net quads.
     pub async fn changes(&self, options: &ChangesOptions) -> Result<ChangeFeed> {
         let mut request = self.admin(&routes::CHANGES, &[], &options.call)?;
-        if let Some(after) = &options.after {
-            request.param("after", after.to_string());
-        }
-        if let Some(limit) = options.limit {
-            request.param("limit", limit.to_string());
-        }
-        if let Some(wait) = options.wait {
-            request.param("wait", wait.as_secs_f64().to_string());
-        }
+        options.apply(&mut request)?;
         self.admin_send(request).await
     }
 
@@ -224,7 +248,7 @@ impl Dataset {
         self.merge_preview(request, &body).await
     }
 
-    async fn merge_preview(
+    pub(crate) async fn merge_preview(
         &self,
         mut request: Req,
         body: &impl serde::Serialize,
@@ -273,7 +297,7 @@ impl Dataset {
         }
     }
 
-    fn merge_request(&self, body: &MergeRequest, options: &AdminOptions) -> Result<Req> {
+    fn write_merge(&self, body: &MergeRequest, options: &AdminOptions) -> Result<Req> {
         refuse_dry_run(body.dry_run)?;
         let mut request = self.admin(&routes::MERGE, &[], &options.call)?;
         request.body(json_body(body)?);
@@ -283,13 +307,13 @@ impl Dataset {
     /// Merge one branch into another and wait for the result. Conflicts are a `409` whose
     /// cells [`ConflictReport::from_error`] reads.
     pub async fn merge(&self, body: &MergeRequest, options: &AdminOptions) -> Result<MergeResult> {
-        let request = self.merge_request(body, options)?;
+        let request = self.write_merge(body, options)?;
         self.admin_send(request).await
     }
 
     /// Start a merge as a cancellable task, whose `detail` is the result.
     pub async fn merge_async(&self, body: &MergeRequest, options: &AdminOptions) -> Result<Task> {
-        let mut request = self.merge_request(body, options)?;
+        let mut request = self.write_merge(body, options)?;
         request.header("Prefer", RESPOND_ASYNC);
         self.admin_send(request).await
     }

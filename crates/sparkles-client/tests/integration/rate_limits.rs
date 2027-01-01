@@ -380,3 +380,113 @@ async fn a_hold_beyond_the_deadline_or_cap_is_an_error() {
     }
     assert_eq!(mock.hits(), 1);
 }
+
+#[tokio::test]
+async fn a_429_waits_until_the_date_of_retry_after() {
+    // An HTTP date has whole seconds, so this one is between one and two seconds away.
+    let date = httpdate::fmt_http_date(std::time::SystemTime::now() + Duration::from_secs(2));
+    let fields: Fields = Box::leak(Box::new([("retry-after", &*date.leak())]));
+    let (base, mock) = start(vec![(429, fields, "{}")]).await;
+    let ds = client(&base, reactive()).dataset("ds");
+    assert!(ds.ask("ASK {}").await.unwrap());
+    assert_eq!(mock.hits(), 2);
+    let gap = mock.gap();
+    assert!(
+        gap >= Duration::from_millis(700) && gap < Duration::from_secs(10),
+        "{gap:?}"
+    );
+
+    // a date in the past permits a retry at once
+    const PAST: Fields = &[("retry-after", "Sun, 06 Nov 1994 08:49:37 GMT")];
+    let (base, mock) = start(vec![(429, PAST, "{}")]).await;
+    let ds = client(&base, reactive()).dataset("ds");
+    assert!(ds.ask("ASK {}").await.unwrap());
+    assert_eq!(mock.hits(), 2);
+}
+
+const ANSWER: &str = r#"{"head":{},"boolean":true}"#;
+
+#[tokio::test]
+async fn a_burst_spends_what_the_server_reported_and_then_waits() {
+    // Two more requests are admitted, and the next one only after the window.
+    const LEFT: Fields = &[
+        ("ratelimit", "\"query\";r=2;t=1"),
+        ("ratelimit-policy", "\"query\";q=3;w=3"),
+    ];
+    let (base, mock) = start(vec![(200, LEFT, ANSWER)]).await;
+    let ds = client(&base, RateLimitPolicy::default()).dataset("ds");
+    assert!(ds.ask("ASK {}").await.unwrap());
+    let calls = (0..3).map(|_| ds.ask("ASK {}"));
+    for answer in futures_util::future::join_all(calls).await {
+        assert!(answer.unwrap());
+    }
+    let seen = mock.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 4);
+    assert!(seen[3] - seen[0] >= Duration::from_millis(900), "{seen:?}");
+    assert!(seen[3] - seen[2] >= Duration::from_millis(300), "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_held_request_ends_when_it_is_cancelled_or_dropped() {
+    const SPENT: Fields = &[("ratelimit", "\"query\";r=0;t=20")];
+    let (base, mock) = start(vec![(200, SPENT, ANSWER)]).await;
+    let ds = client(&base, RateLimitPolicy::default()).dataset("ds");
+    assert!(ds.ask("ASK {}").await.unwrap());
+
+    let begun = Instant::now();
+    let token = CancellationToken::new();
+    let options = QueryOptions::new().cancel(token.clone());
+    let (held, ()) = tokio::join!(ds.query_with("ASK {}", &options), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        token.cancel();
+    });
+    let error = held.map(|_| ()).unwrap_err();
+    assert!(matches!(error, Error::Cancelled), "{error:?}");
+
+    let dropped = tokio::time::timeout(Duration::from_millis(100), ds.ask("ASK {}")).await;
+    assert!(dropped.is_err());
+    assert!(begun.elapsed() < Duration::from_secs(10));
+    // neither was sent
+    assert_eq!(mock.hits(), 1);
+}
+
+#[tokio::test]
+async fn nothing_is_held_without_the_policy() {
+    const SPENT: Fields = &[
+        ("ratelimit", "\"query\";r=0;t=90"),
+        ("ratelimit-policy", "\"query\";q=1;w=90"),
+    ];
+    let reactive_only = |base: &str| client(base, reactive());
+    for connect in [&reactive_only as &dyn Fn(&str) -> Client, &|base| {
+        Client::new(base).unwrap()
+    }] {
+        let (base, mock) = start(vec![(200, SPENT, ANSWER); 3]).await;
+        let ds = connect(&base).dataset("ds");
+        for _ in 0..3 {
+            assert!(ds.ask("ASK {}").await.unwrap());
+        }
+        assert_eq!(mock.hits(), 3);
+    }
+}
+
+/// The typed administration methods go through the same pacing.
+#[tokio::test]
+async fn an_administration_call_is_paced_by_its_own_route() {
+    use sparkles_client::AdminOptions;
+    use sparkles_client::jobs::{JobClaim, JobsOptions};
+    const SPENT: Fields = &[("ratelimit", "\"admin\";r=0;t=90")];
+    let (base, mock) = start(vec![(204, SPENT, "")]).await;
+    let ds = client(&base, RateLimitPolicy::default()).dataset("ds");
+    let (claim, options) = (JobClaim::default(), AdminOptions::new());
+    assert!(ds.claim_job(&claim, &options).await.unwrap().is_none());
+    let error = ds.claim_job(&claim, &options).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::RateLimited { policy, .. } if policy == "admin"),
+        "{error:?}"
+    );
+    assert_eq!(mock.hits(), 1);
+    // a read is not charged to the limit of the writes
+    let listed = ds.jobs(&JobsOptions::new()).await.unwrap_err();
+    assert!(!matches!(listed, Error::RateLimited { .. }), "{listed:?}");
+    assert_eq!(mock.hits(), 2);
+}

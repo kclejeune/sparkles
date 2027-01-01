@@ -16,24 +16,40 @@
 
 use crate::admin_types::{
     AutoReasonRequest, BackupFiles, BackupList, Branch, BranchCreate, BranchList, BranchPatch,
-    BranchSettings, ChangeFeed, CloneRequest, CompactionPolicy, CompactionStatus, DatasetQuota,
-    DatasetSettings, DatasetStats, Diff, Explanation, FusekiStats, InferenceExplainRequest,
-    LinkEntitiesRequest, LinkEntitiesResult, MergeRequest, MergeResult, NamedSnapshot, PickRequest,
-    QueryReasoningSetting, QuotaRequest, RdfsRequest, RdfsStatus, ReasonRequest, ReasoningStatus,
-    RecallRequest, RecallResult, SchemaSummary, SettingsKind, ShexReport, SnapshotList,
-    SnapshotRequest, StoredQuery, StoredQueryList, TextConfig, TextHits, TextStatus, TieringStatus,
-    ValidationConfigRequest, ValidationStatus, VectorIndexConfig, VectorIndexCreated,
-    VectorIndexStatus, VectorStatus,
+    BranchSettings, ChangeFeed, ChangeFeedCommitsItem, CloneRequest, CompactionPolicy,
+    CompactionStatus, DatasetQuota, DatasetSettings, DatasetStats, Diff, Explanation, FusekiStats,
+    InferenceExplainRequest, LinkEntitiesRequest, LinkEntitiesResult, MergeRequest, MergeResult,
+    NamedSnapshot, PickRequest, QueryReasoningSetting, QuotaRequest, RdfsRequest, RdfsStatus,
+    ReasonRequest, ReasoningStatus, RecallRequest, RecallResult, SchemaSummary, SettingsKind,
+    ShexReport, SnapshotList, SnapshotRequest, StoredQuery, StoredQueryList, TextConfig, TextHits,
+    TextStatus, TieringStatus, ValidationConfigRequest, ValidationStatus, VectorIndexConfig,
+    VectorIndexCreated, VectorIndexStatus, VectorStatus,
 };
 use crate::error::{Error, Result};
+use crate::graphrag::{
+    GraphragCommunities, GraphragCommunity, GraphragMemberships, GraphragMigration,
+    GraphragOptions, GraphragStatus, ReportReview, ReportReviewed,
+};
+use crate::jobs::{
+    JobClaim, JobClaimed, JobDeliveriesOptions, JobDelivery, JobFailure, JobPublish, JobPublished,
+    JobRecovery, JobRenew, JobRenewed, JobRun, JobRuns, JobSubmission, JobSubmitted, JobsOptions,
+    LeaseToken, RecurringJob, RecurringJobDefinition,
+};
+use crate::proposals::{
+    ChangeRequest, ChangeRequestCreate, ChangeRequestList, ChangeRequestMerge, ChangeRequestPatch,
+    ChangeRequestReview, ChangeRequestsOptions, MergeProposal, MergeProposalCreate,
+    MergeProposalPublish, MergeProposalReview, MergeProposalSummary,
+};
+use crate::retention::{RetentionRequest, RetentionStatus};
 use crate::{
     AdminOptions, At, BranchDeleteOptions, ChangesOptions, CommitList, CommitsOptions, DatasetInfo,
-    DatasetType, DiffOptions, Graph, HistoryOptions, MergePreviewOptions, PickPreviewOptions,
-    QueryOptions, QuerySolution, RdfBody, ReadOptions, Receipt, ResponseMeta, ServerInfo,
-    SettingsOptions, ShaclReport, ShexRequest, Task, TextSearchOptions, UpdateOptions,
+    DatasetType, DiffOptions, Graph, HistoryOptions, MergePreviewOptions, PatchFormat,
+    PickPreviewOptions, QueryOptions, QuerySolution, RdfBody, ReadOptions, Receipt, ResponseMeta,
+    ServerInfo, SettingsOptions, ShaclReport, ShexRequest, Task, TextSearchOptions, UpdateOptions,
     UploadOptions, UploadPart, ValidationOptions, Whoami, WriteOptions,
 };
 use crate::{catalog, ontology};
+use bytes::Bytes;
 use oxrdf::{Quad, Triple, Variable};
 use serde_json::Value;
 use std::ops::Deref;
@@ -921,6 +937,119 @@ mirror! {
     fn set_compaction(body: &CompactionPolicy, options: &AdminOptions) -> CompactionStatus;
     fn clear_compaction(options: &AdminOptions) -> CompactionStatus;
     fn tiering(options: &AdminOptions) -> TieringStatus;
+    fn submit_job(body: &JobSubmission, options: &AdminOptions) -> JobSubmitted;
+    fn jobs(options: &JobsOptions) -> JobRuns;
+    fn job(run: &str, options: &AdminOptions) -> JobRun;
+    fn claim_job(body: &JobClaim, options: &AdminOptions) -> Option<JobClaimed>;
+    fn renew_job(run: &str, token: &LeaseToken, body: &JobRenew, options: &AdminOptions) -> JobRenewed;
+    fn publish_job(run: &str, token: &LeaseToken, body: &JobPublish, options: &AdminOptions) -> JobPublished;
+    fn fail_job(run: &str, token: &LeaseToken, body: &JobFailure, options: &AdminOptions) -> JobRun;
+    fn cancel_job(run: &str, options: &AdminOptions) -> JobRun;
+    fn retry_job(run: &str, idempotency_key: &str, options: &AdminOptions) -> JobSubmitted;
+    fn recover_jobs(resume: &[String], options: &AdminOptions) -> JobRecovery;
+    fn job_deliveries(options: &JobDeliveriesOptions) -> Vec<JobDelivery>;
+    fn resolve_job_delivery(id: &str, discard: bool, options: &AdminOptions) -> JobDelivery;
+    fn recurring_jobs(options: &AdminOptions) -> Vec<RecurringJob>;
+    fn put_recurring_job(name: &str, definition: &RecurringJobDefinition, options: &AdminOptions) -> RecurringJob;
+    fn pause_recurring_job(name: &str, paused: bool, options: &AdminOptions) -> RecurringJob;
+    fn delete_recurring_job(name: &str, options: &AdminOptions) -> ();
+    fn graphrag(options: &GraphragOptions) -> GraphragStatus;
+    fn build_graphrag(confirm: bool, options: &GraphragOptions) -> Task;
+    fn refresh_graphrag(confirm: bool, options: &GraphragOptions) -> Task;
+    fn confirm_graphrag(task: &str, confirm: bool, options: &GraphragOptions) -> ();
+    fn migrate_graphrag(options: &AdminOptions) -> GraphragMigration;
+    fn graphrag_communities(options: &GraphragOptions) -> GraphragCommunities;
+    fn graphrag_community(iri: &str, options: &GraphragOptions) -> GraphragCommunity;
+    fn graphrag_memberships(nodes: &[String], level: Option<u32>, options: &GraphragOptions) -> GraphragMemberships;
+    fn review_graphrag_report(body: &ReportReview, options: &GraphragOptions) -> ReportReviewed;
+    fn change_requests(options: &ChangeRequestsOptions) -> ChangeRequestList;
+    fn change_request(id: &str, options: &AdminOptions) -> ChangeRequest;
+    fn create_change_request(body: &ChangeRequestCreate, options: &AdminOptions) -> ChangeRequest;
+    fn update_change_request(id: &str, body: &ChangeRequestPatch, options: &AdminOptions) -> ChangeRequest;
+    fn review_change_request(id: &str, body: &ChangeRequestReview, options: &AdminOptions) -> ChangeRequest;
+    fn preview_change_request_merge(id: &str, body: &ChangeRequestMerge, changes: Option<u32>, options: &AdminOptions) -> MergeResult;
+    fn merge_change_request(id: &str, body: &ChangeRequestMerge, options: &AdminOptions) -> MergeResult;
+    fn merge_requests(options: &AdminOptions) -> Vec<MergeProposalSummary>;
+    fn merge_request(id: &str, options: &AdminOptions) -> MergeProposal;
+    fn create_merge_request(body: &MergeProposalCreate, options: &AdminOptions) -> MergeProposal;
+    fn update_merge_request(id: &str, revision: u64, status: &str, options: &AdminOptions) -> MergeProposal;
+    fn review_merge_request(id: &str, body: &MergeProposalReview, options: &AdminOptions) -> MergeProposal;
+    fn publish_merge_request(id: &str, body: &MergeProposalPublish, options: &AdminOptions) -> MergeResult;
+    fn retention(options: &AdminOptions) -> RetentionStatus;
+    fn set_retention(body: &RetentionRequest, options: &AdminOptions) -> RetentionStatus;
+}
+
+impl Dataset {
+    /// Waits for [`crate::Dataset::changes_stream`].
+    pub fn changes_stream(&self, options: &ChangesOptions) -> Result<ChangeStream> {
+        Ok(ChangeStream {
+            inner: self.wait(self.ds().changes_stream(options))?,
+            rt: self.rt.clone(),
+        })
+    }
+
+    /// Waits for [`crate::Dataset::changes_patch`].
+    pub fn changes_patch(
+        &self,
+        options: &ChangesOptions,
+        format: PatchFormat,
+    ) -> Result<ChangePatches> {
+        Ok(ChangePatches {
+            inner: self.wait(self.ds().changes_patch(options, format))?,
+            rt: self.rt.clone(),
+        })
+    }
+}
+
+/// The commits of a change feed as an `Iterator`, which blocks until the next one.
+#[derive(Debug)]
+pub struct ChangeStream {
+    inner: crate::ChangeStream,
+    rt: Arc<Runtime>,
+}
+
+impl ChangeStream {
+    /// The commit to continue after, as [`crate::ChangeStream::position`] has it.
+    pub fn position(&self) -> Option<u64> {
+        self.inner.position()
+    }
+    pub fn meta(&self) -> &ResponseMeta {
+        self.inner.meta()
+    }
+}
+
+impl Iterator for ChangeStream {
+    type Item = Result<ChangeFeedCommitsItem>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.rt.block_on(self.inner.next())
+    }
+}
+
+/// The bytes of a page of RDF Patches as an `Iterator` of chunks.
+#[derive(Debug)]
+pub struct ChangePatches {
+    inner: crate::ChangePatches,
+    rt: Arc<Runtime>,
+}
+
+impl ChangePatches {
+    /// The commit to continue after, as [`crate::ChangePatches::position`] has it.
+    pub fn position(&self) -> Option<u64> {
+        self.inner.position()
+    }
+    pub fn format(&self) -> PatchFormat {
+        self.inner.format()
+    }
+    pub fn meta(&self) -> &ResponseMeta {
+        self.inner.meta()
+    }
+}
+
+impl Iterator for ChangePatches {
+    type Item = Result<Bytes>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.rt.block_on(self.inner.next())
+    }
 }
 
 /// The blocking form of [`ontology::Ontology`].
@@ -933,6 +1062,15 @@ impl Ontology<'_> {
         query: &ontology::SearchRequest,
     ) -> Result<ontology::SearchResponse> {
         self.0.wait(self.0.inner.ontology().search(dataset, query))
+    }
+    pub fn search_with(
+        &self,
+        dataset: &str,
+        query: &ontology::SearchRequest,
+        options: &AdminOptions,
+    ) -> Result<ontology::SearchResponse> {
+        let ontology = self.0.inner.ontology();
+        self.0.wait(ontology.search_with(dataset, query, options))
     }
     pub fn diff(
         &self,

@@ -163,7 +163,7 @@ impl RdfBody {
 }
 
 /// The wire representation of one RDF Patch transaction.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PatchFormat {
     Text,
     Binary,

@@ -1,11 +1,17 @@
+mod admin_mock;
 mod catalog;
+mod change_streams;
 mod commit_visibility;
+#[cfg(unix)]
+mod credentials;
 mod cursors;
+mod durable_jobs;
 mod ontology;
 mod previews;
 mod progress;
 mod rate_limits;
 mod read_receipts;
+mod reports_and_requests;
 mod retries;
 mod truncated;
 mod typed_admin;

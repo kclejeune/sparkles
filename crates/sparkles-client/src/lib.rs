@@ -87,7 +87,29 @@
 //!
 //! [`Dataset`] has typed methods for change feeds, clones, merges, search, reasoning,
 //! validation, settings, quotas and compaction, with the models in [`admin_types`].
-//! [`Client::call_json`] reaches the routes without one.
+//! Durable [`jobs`], [`graphrag`], change and merge requests ([`proposals`]) and history
+//! [`retention`] have modules with their own models. [`Client::call_json`] reaches the
+//! routes without a typed method.
+//!
+//! [`Dataset::changes`] reads the change feed by page, and [`Dataset::changes_stream`]
+//! follows it as commits are made:
+//!
+//! ```no_run
+//! # async fn run(ds: sparkles_client::Dataset) -> sparkles_client::Result<()> {
+//! use sparkles_client::{At, ChangesOptions};
+//!
+//! let mut after = 41;
+//! loop {
+//!     let options = ChangesOptions::new().after(At::Commit(after));
+//!     let mut commits = ds.changes_stream(&options).await?;
+//!     while let Some(commit) = commits.next().await {
+//!         println!("commit {}", commit?.commit.seq);
+//!     }
+//!     // the server ends a stream after a few minutes
+//!     after = commits.position().unwrap_or(after);
+//! }
+//! # }
+//! ```
 //!
 //! # Cancellation
 //!
@@ -111,16 +133,21 @@ pub mod catalog;
 mod dataset;
 mod endpoint;
 mod error;
+mod feed;
+pub mod graphrag;
 mod history;
 mod input;
+pub mod jobs;
 mod merge;
 pub mod ontology;
 mod operations;
 mod pace;
 mod progress;
+pub mod proposals;
 pub use progress::{Index, IndexStatus, Observation, WaitOptions, WaitState};
 mod reasoning;
 mod results;
+pub mod retention;
 mod retry;
 mod routes;
 mod search;
@@ -146,6 +173,7 @@ pub use endpoint::{
     UpdateOptions, WriteOptions,
 };
 pub use error::{Error, Result, StatusCause, StatusError};
+pub use feed::{ChangePatches, ChangeStream};
 pub use history::{BranchDeleteOptions, DiffOptions, HistoryOptions};
 pub use merge::{ChangesOptions, MergePreviewOptions, PickPreviewOptions};
 pub use operations::AdminOptions;

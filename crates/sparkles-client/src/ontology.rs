@@ -17,7 +17,7 @@ use crate::admin_types::{AnalysisInputs, DiagnosticFindingEvidenceValue, RdfTerm
 pub use crate::admin_types::{JustificationReport, OntologyClassification};
 use crate::client::Req;
 use crate::operations::json_body;
-use crate::{At, Client, Result, routes};
+use crate::{AdminOptions, At, Client, Result, routes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -380,8 +380,20 @@ impl Client {
 impl Ontology<'_> {
     /// Find matching entities, ranked by labels, synonyms, IRIs and definitions.
     pub async fn search(&self, dataset: &str, query: &SearchRequest) -> Result<SearchResponse> {
+        self.search_with(dataset, query, &AdminOptions::default())
+            .await
+    }
+
+    /// [`Self::search`] with per-call controls. A typeahead cancels the token of a search
+    /// when the next key makes it stale, which also stops it on the server.
+    pub async fn search_with(
+        &self,
+        dataset: &str,
+        query: &SearchRequest,
+        options: &AdminOptions,
+    ) -> Result<SearchResponse> {
         let ds = self.0.dataset(dataset);
-        let mut req = ds.admin(&routes::ONTOLOGY_SEARCH, &[], &Default::default())?;
+        let mut req = ds.admin(&routes::ONTOLOGY_SEARCH, &[], &options.call)?;
         query.source.apply(&mut req);
         req.param("q", &query.q);
         for (key, values) in [("lang", &query.lang), ("kind", &query.kind)] {
