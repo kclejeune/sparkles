@@ -8,7 +8,10 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Value, json};
-use sparkles_runtime::config::launch::{Choice, Launch, Target, ipc};
+use sparkles_runtime::config::{
+    instances::Environment,
+    launch::{Choice, Launch, Target, ipc},
+};
 use tauri::{AppHandle, Manager};
 
 pub fn handoff(app: &AppHandle, pending: ipc::Pending) -> Result<()> {
@@ -29,13 +32,14 @@ fn current(app: &AppHandle, window: &server::Window) -> Result<Launch, StatusCod
         .ok_or(StatusCode::CONFLICT)
 }
 
-fn describe(choice: &Choice) -> Value {
-    let target = match &choice.target {
-        Target::Remote(base) => format!("{base}/ui/"),
-        Target::Catalog(_) => "Local workspace".into(),
-        Target::Store(_) => "Local store".into(),
+pub fn describe(choice: &Choice) -> Value {
+    // An explicit path has no configured environment, but it is always local.
+    let (target, environment) = match &choice.target {
+        Target::Remote(base) => (format!("{base}/ui/"), choice.environment),
+        Target::Catalog(_) => ("Local workspace".into(), Some(Environment::Local)),
+        Target::Store(_) => ("Local store".into(), Some(Environment::Local)),
     };
-    json!({"id":choice.name,"name":choice.name,"environment":choice.environment,"uiBase":target})
+    json!({"id":choice.name,"name":choice.name,"environment":environment,"uiBase":target})
 }
 
 #[derive(serde::Deserialize)]

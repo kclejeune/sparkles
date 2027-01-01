@@ -24,6 +24,8 @@ pub enum Target {
 pub struct Choice {
     pub target: Target,
     pub name: String,
+    /// `None` when the user gave a path or URL instead of an instance. `name`
+    /// is then a placeholder that a configured instance can also use.
     pub environment: Option<Environment>,
     pub dataset: Option<String>,
     pub alternative: Option<PathBuf>,
@@ -115,7 +117,7 @@ impl Launch {
             Choice {
                 target,
                 name: "local".into(),
-                environment: Some(Environment::Local),
+                environment: None,
                 dataset: None,
                 alternative: None,
             }

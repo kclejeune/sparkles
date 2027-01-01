@@ -347,8 +347,9 @@ fn managed_workspaces() -> Vec<PathBuf> {
 fn window_title(request: &Launch, managed: &[PathBuf]) -> String {
     let choice = &request.selected;
     // An unnamed choice carries a placeholder such as "local" or "remote",
-    // which an instance can also use as its name. Only an explicit URL has no
-    // environment, and it stays a URL even when an instance has the same one.
+    // which an instance can also use as its name. Only an explicit path or URL
+    // has no environment, and it stays unnamed even when an instance has the
+    // same target.
     let named = choice.environment.is_some()
         && request
             .choices
@@ -823,6 +824,32 @@ mod tests {
             "Sparkles — https://example.org/kg"
         );
         assert_eq!(window_title(&instance, &[]), "Sparkles — remote");
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_path_is_not_titled_as_an_instance_named_local() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let managed = dir.path().join("workspace");
+        let local = serde_json::json!({
+            "local": {"kind": "embedded", "environment": "local", "dataDir": managed},
+        });
+        let config = write_instances(dir.path(), local)?;
+        let path = Target::Catalog(managed.clone());
+        let explicit = Launch::resolve(config.clone(), None, None, Some(path))?;
+        let instance = Launch::resolve(config, Some("local".into()), None, None)?;
+        assert_eq!(explicit.selected.name, instance.selected.name);
+        assert_eq!(explicit.selected.target, instance.selected.target);
+        // The CLI hands its selection to a running desktop as JSON.
+        let explicit: Launch = serde_json::from_slice(&serde_json::to_vec(&explicit)?)?;
+        let managed = [managed];
+        assert_eq!(window_title(&explicit, &managed), "Sparkles");
+        assert_eq!(window_title(&instance, &managed), "Sparkles — local");
+        // The workbench still labels both as local.
+        for request in [&explicit, &instance] {
+            let current = launch::describe(&request.selected);
+            assert_eq!(current["environment"], "local");
+        }
         Ok(())
     }
 
