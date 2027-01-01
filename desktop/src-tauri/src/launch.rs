@@ -1,6 +1,6 @@
 //! The single-instance callback wakes the private launch channel. File
 //! associations stay on the separate document-open path.
-use crate::{open_request, report, server, workspaces};
+use crate::{open_request, open_titled, report, server, workspaces};
 use anyhow::{Context, Result};
 use axum::{
     Extension, Json, Router,
@@ -156,6 +156,10 @@ fn connect(app: &AppHandle, window: server::Window, select: Select) -> StatusCod
 
 pub fn sign_in(app: &AppHandle, label: &str) -> Result<()> {
     let request = request(app, label).context("No active instance")?;
+    let title = workspaces(app)
+        .views
+        .get(label)
+        .and_then(|view| view.title.clone());
     let Target::Remote(base) = &request.selected.target else {
         anyhow::bail!("Select a remote instance to sign in")
     };
@@ -169,5 +173,5 @@ pub fn sign_in(app: &AppHandle, label: &str) -> Result<()> {
         false,
         false,
     )?;
-    open_request(app, request)
+    open_titled(app, request, None, title)
 }

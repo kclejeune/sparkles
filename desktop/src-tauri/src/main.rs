@@ -6,7 +6,10 @@ mod launch;
 mod reset;
 mod transport;
 mod updates;
-use sparkles_runtime::config::launch::{Launch, Target, ipc};
+use sparkles_runtime::config::{
+    instances::Environment,
+    launch::{Launch, Target, ipc},
+};
 mod download;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -275,6 +278,17 @@ fn open_request_with_history(
     request: Launch,
     history: Option<Layout>,
 ) -> Result<()> {
+    open_titled(app, request, history, None)
+}
+
+// A window opened from another with the same request passes on its title, since
+// a request attached to a local server no longer names the workspace.
+fn open_titled(
+    app: &AppHandle,
+    request: Launch,
+    history: Option<Layout>,
+    carried: Option<String>,
+) -> Result<()> {
     let choice = &request.selected;
     choice.validate()?;
     let title = choice.display();
@@ -316,10 +330,8 @@ fn open_request_with_history(
                         matches!(discover(&error),Some(Running::Server(current)) if current==base),
                         "Local server changed"
                     );
-                    let mut attached = request;
-                    attached.selected.target = Target::Remote(base);
-                    attached.selected.alternative = None;
-                    return open_request(app, attached);
+                    let (attached, title) = attach(request, base, &managed_workspaces());
+                    return open_titled(app, attached, None, Some(title));
                 }
                 Running::Desktop(shared) => {
                     return open_shared(app, shared, choice.dataset.clone());
@@ -328,10 +340,23 @@ fn open_request_with_history(
         }
     };
     let dataset = choice.dataset.clone();
-    let title = window_title(&request, &managed_workspaces());
-    work.views.get_mut(&opened.0).unwrap().request = Some(WindowRequest::Launch(request, history));
+    let title = carried.unwrap_or_else(|| window_title(&request, &managed_workspaces()));
+    let view = work.views.get_mut(&opened.0).unwrap();
+    view.request = Some(WindowRequest::Launch(request, history));
+    view.title = Some(title.clone());
     drop(work);
     show_window(app, opened, title, dataset)
+}
+
+// The verified server runs on this machine, so the window stays local even when
+// an explicit path gave the request no environment. The title comes from the
+// workspace, before the server's URL and the environment replace its details.
+fn attach(mut request: Launch, base: String, managed: &[PathBuf]) -> (Launch, String) {
+    let title = window_title(&request, managed);
+    request.selected.target = Target::Remote(base);
+    request.selected.environment = Some(Environment::Local);
+    request.selected.alternative = None;
+    (request, title)
 }
 
 // Either layout can hold the workspace that opens without an explicit choice.
@@ -724,7 +749,7 @@ mod tests {
 
     #[test]
     fn window_titles_name_the_workspace_without_its_path() -> Result<()> {
-        use sparkles_runtime::config::{instances::Environment, launch::Choice};
+        use sparkles_runtime::config::launch::Choice;
 
         let dir = tempfile::tempdir()?;
         let managed = dir.path().join("Application Support/app/workspace");
@@ -849,6 +874,38 @@ mod tests {
         for request in [&explicit, &instance] {
             let current = launch::describe(&request.selected);
             assert_eq!(current["environment"], "local");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn attached_local_server_keeps_the_local_badge_and_workspace_title() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let managed = dir.path().join("workspace");
+        let custom = dir.path().join("my-kg");
+        let base = "http://127.0.0.1:3030";
+        // An instance named like the placeholder may even have the server's URL.
+        let instances = serde_json::json!({
+            "local": {"kind": "remote", "environment": "local", "url": base},
+            "desk": {"kind": "embedded", "environment": "local", "dataDir": custom},
+        });
+        let config = write_instances(dir.path(), instances)?;
+        let explicit = |path: &Path| {
+            let target = Target::Catalog(path.to_owned());
+            Launch::resolve(config.clone(), None, None, Some(target))
+        };
+        let desk = Launch::resolve(config.clone(), Some("desk".into()), None, None)?;
+        for (request, expected) in [
+            (explicit(&managed)?, "Sparkles"),
+            (explicit(&custom)?, "Sparkles — my-kg"),
+            (desk, "Sparkles — desk"),
+        ] {
+            let (attached, title) = attach(request, base.into(), std::slice::from_ref(&managed));
+            assert_eq!(title, expected);
+            assert_eq!(attached.selected.target, Target::Remote(base.into()));
+            let current = launch::describe(&attached.selected);
+            assert_eq!(current["environment"], "local");
+            assert_eq!(current["uiBase"], format!("{base}/ui/"));
         }
         Ok(())
     }

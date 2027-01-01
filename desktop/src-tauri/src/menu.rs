@@ -156,13 +156,13 @@ pub fn handle(app: &AppHandle, id: &str) -> Result<()> {
                     let request = workspaces(app)
                         .views
                         .get(window.label())
-                        .and_then(|view| view.request.clone());
-                    if let Some(request) = request {
+                        .and_then(|view| Some((view.request.clone()?, view.title.clone())));
+                    if let Some((request, title)) = request {
                         let handle = app.clone();
                         tauri::async_runtime::spawn_blocking(move || {
                             let result = match request {
                                 WindowRequest::Launch(req, history) => {
-                                    crate::open_request_with_history(&handle, req, history)
+                                    crate::open_titled(&handle, req, history, title)
                                 }
                                 WindowRequest::Shared { owner, dataset } => {
                                     crate::open_shared(&handle, owner, dataset)

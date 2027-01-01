@@ -87,6 +87,7 @@ pub(crate) fn effective_layout(req: &Launch) -> Result<Layout> {
 pub struct View {
     history: Option<PathBuf>,
     pub request: Option<WindowRequest>,
+    pub title: Option<String>,
     path: PathBuf,
     pub dataset: Option<String>,
     pub pending: Vec<PathBuf>,
@@ -101,6 +102,7 @@ impl View {
             path,
             history: None,
             request: None,
+            title: None,
             dataset: None,
             pending: vec![],
             zoom: 100,
