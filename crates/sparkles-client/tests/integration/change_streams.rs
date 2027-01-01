@@ -56,6 +56,7 @@ async fn an_error_event_is_a_status_error_that_ends_the_stream() {
     let ds = client.dataset("ds");
     for (code, status) in [
         ("access-changed", 409),
+        ("history-gone", 410),
         ("changes-too-large", 507),
         ("over-budget", 503),
         ("new", 500),
@@ -128,6 +129,38 @@ async fn cancellation_deadlines_and_idle_limits_end_an_open_stream() {
         matches!(error, Error::TransferIdle(d) if d == limit),
         "{error:?}"
     );
+}
+
+#[tokio::test]
+async fn cancellation_and_deadlines_hold_back_commits_that_have_arrived() {
+    let (client, mock) = start().await;
+    let ds = client.dataset("ds");
+    let both = format!("{}{}", commit(5), commit(6));
+
+    let token = CancellationToken::new();
+    mock.events(both.clone(), true);
+    let options = ChangesOptions::new().cancel(token.clone());
+    let mut stream = ds.changes_stream(&options).await.unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap().commit.seq, 5);
+    token.cancel();
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert!(matches!(error, Error::Cancelled), "{error:?}");
+    assert!(stream.next().await.is_none());
+    assert_eq!(stream.position(), Some(5));
+
+    let limit = Duration::from_millis(500);
+    mock.events(both, true);
+    let options = ChangesOptions::new().deadline(limit);
+    let mut stream = ds.changes_stream(&options).await.unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap().commit.seq, 5);
+    tokio::time::sleep(limit).await;
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert!(
+        matches!(error, Error::Deadline(d) if d == limit),
+        "{error:?}"
+    );
+    assert!(stream.next().await.is_none());
+    assert_eq!(stream.position(), Some(5));
 }
 
 #[tokio::test]

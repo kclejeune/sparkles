@@ -385,7 +385,8 @@ impl Ontology<'_> {
     }
 
     /// [`Self::search`] with per-call controls. A typeahead cancels the token of a search
-    /// when the next key makes it stale, which also stops it on the server.
+    /// when the next key makes it stale. Cancellation and a deadline end the call in the
+    /// client, and the server may still finish the work it has started.
     pub async fn search_with(
         &self,
         dataset: &str,

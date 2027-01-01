@@ -96,6 +96,33 @@ async fn runs_are_submitted_listed_and_ended() {
 }
 
 #[tokio::test]
+async fn a_claimed_payload_is_any_json_value() {
+    let (client, mock) = start().await;
+    let ds = client.dataset("ds");
+    let (claim, options) = (JobClaim::default(), AdminOptions::new());
+    // the server stores `null` for a submission without a payload
+    for payload in [
+        json!(null),
+        json!({"file": "a.ttl"}),
+        json!([1, "b"]),
+        json!("text"),
+        json!(3),
+    ] {
+        mock.json(
+            200,
+            json!({
+                "run": "r1", "attempt": "a1", "number": 1, "definition": "import", "kind": "sync",
+                "kindVersion": 1, "version": 2, "generation": 1, "token": "hush",
+                "leaseExpiresMs": 9, "graphs": [], "inputs": [], "payload": payload,
+            }),
+        );
+        let job = ds.claim_job(&claim, &options).await.unwrap().unwrap();
+        assert_eq!(job.payload, payload);
+        mock.request();
+    }
+}
+
+#[tokio::test]
 async fn a_worker_claims_renews_publishes_and_fails_under_its_lease() {
     let (client, mock) = start().await;
     let ds = client.dataset("ds");

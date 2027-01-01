@@ -221,6 +221,8 @@ pub(crate) struct Resp {
     pub response: reqwest::Response,
     pub cancel: Option<CancellationToken>,
     pub deadline: Option<Duration>,
+    /// When `deadline` passes.
+    pub end: Option<Instant>,
     pub idle: Option<Duration>,
 }
 
@@ -660,6 +662,7 @@ impl Client {
             response,
             cancel,
             deadline,
+            end,
             idle: r.call.idle,
         })
     }

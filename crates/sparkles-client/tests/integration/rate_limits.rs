@@ -408,10 +408,11 @@ const ANSWER: &str = r#"{"head":{},"boolean":true}"#;
 
 #[tokio::test]
 async fn a_burst_spends_what_the_server_reported_and_then_waits() {
-    // Two more requests are admitted, and the next one only after the window.
+    // Two more requests are admitted at once, and the next one only after the two seconds
+    // in which the server refills one.
     const LEFT: Fields = &[
-        ("ratelimit", "\"query\";r=2;t=1"),
-        ("ratelimit-policy", "\"query\";q=3;w=3"),
+        ("ratelimit", "\"query\";r=2;t=2"),
+        ("ratelimit-policy", "\"query\";q=3;w=6"),
     ];
     let (base, mock) = start(vec![(200, LEFT, ANSWER)]).await;
     let ds = client(&base, RateLimitPolicy::default()).dataset("ds");
@@ -422,7 +423,8 @@ async fn a_burst_spends_what_the_server_reported_and_then_waits() {
     }
     let seen = mock.seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 4);
-    assert!(seen[3] - seen[0] >= Duration::from_millis(900), "{seen:?}");
+    assert!(seen[2] - seen[0] < Duration::from_millis(1900), "{seen:?}");
+    assert!(seen[3] - seen[0] >= Duration::from_millis(1900), "{seen:?}");
     assert!(seen[3] - seen[2] >= Duration::from_millis(300), "{seen:?}");
 }
 

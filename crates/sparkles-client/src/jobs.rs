@@ -264,8 +264,9 @@ pub struct JobClaimed {
     /// The graphs the publication may change.
     pub graphs: Vec<String>,
     pub inputs: Vec<JobInput>,
-    /// The submitted payload.
-    pub payload: Map<String, Value>,
+    /// The submitted payload, which can be any JSON value. It is `null` when the
+    /// submission had none.
+    pub payload: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<String>,
     #[serde(flatten)]

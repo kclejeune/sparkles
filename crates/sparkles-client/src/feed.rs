@@ -12,10 +12,14 @@ use futures_util::{Stream, StreamExt};
 use reqwest::StatusCode;
 use serde_json::Value;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncBufReadExt;
+use tokio_util::sync::CancellationToken;
 
 const EVENT_STREAM: &str = "text/event-stream";
+
+/// The most bytes held for one event, over its fields and its unfinished line.
+const MAX_EVENT: usize = 64 << 20;
 
 /// The commits of a change feed as the server publishes them.
 ///
@@ -24,13 +28,39 @@ const EVENT_STREAM: &str = "text/event-stream";
 /// not reconnect by itself. Dropping the stream closes the connection.
 pub struct ChangeStream {
     body: Body,
+    controls: Controls,
     events: EventParser,
     position: Option<u64>,
     done: bool,
 }
 
+/// What ends a stream from the caller's side. The body checks it only when it waits for
+/// more bytes, and one chunk can hold several events.
+struct Controls {
+    cancel: Option<CancellationToken>,
+    end: Option<Instant>,
+    deadline: Option<Duration>,
+}
+
+impl Controls {
+    fn check(&self) -> Result<()> {
+        if self.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(Error::Cancelled);
+        }
+        if self.end.is_some_and(|end| Instant::now() >= end) {
+            return Err(Error::Deadline(self.deadline.unwrap_or_default()));
+        }
+        Ok(())
+    }
+}
+
 impl ChangeStream {
     fn from_response(resp: Resp, after: Option<u64>) -> Result<Self> {
+        let controls = Controls {
+            cancel: resp.cancel.clone(),
+            end: resp.end,
+            deadline: resp.deadline,
+        };
         let body = Body::new(resp);
         let media = body.meta.content_type.clone().unwrap_or_default();
         if media != EVENT_STREAM {
@@ -38,7 +68,8 @@ impl ChangeStream {
         }
         Ok(Self {
             body,
-            events: EventParser::default(),
+            controls,
+            events: EventParser::new(MAX_EVENT),
             position: after,
             done: false,
         })
@@ -73,7 +104,11 @@ impl ChangeStream {
             if chunk.is_empty() {
                 return Ok(None);
             }
-            let (used, event) = self.events.feed(chunk);
+            self.controls.check()?;
+            let (used, event) = match self.events.feed(chunk) {
+                Ok(fed) => fed,
+                Err(e) => return Err(self.malformed(e)),
+            };
             self.body.reader.consume(used);
             if let Some(event) = event
                 && let Some(commit) = self.dispatch(event)?
@@ -88,11 +123,7 @@ impl ChangeStream {
         let commit = match event.name.as_str() {
             _ if event.data.is_empty() => None,
             "commit" => {
-                let commit = serde_json::from_str(&event.data).map_err(|e| Error::Parse {
-                    format: "change feed event".into(),
-                    message: e.to_string(),
-                    request_id: self.body.meta.request_id.clone(),
-                })?;
+                let commit = serde_json::from_str(&event.data).map_err(|e| self.malformed(e))?;
                 Some(commit)
             }
             "error" => return Err(self.failure(&event.data)),
@@ -103,12 +134,21 @@ impl ChangeStream {
         Ok(commit)
     }
 
+    fn malformed(&self, e: impl fmt::Display) -> Error {
+        Error::Parse {
+            format: "change feed event".into(),
+            message: e.to_string(),
+            request_id: self.body.meta.request_id.clone(),
+        }
+    }
+
     /// The error that an `error` event describes. The response had already started with
     /// `200`, so the status is the one that the same refusal has on a plain request.
     fn failure(&self, data: &str) -> Error {
         let body: Value = serde_json::from_str(data).unwrap_or(Value::Null);
         let status = match body.get("code").and_then(Value::as_str) {
             Some("access-changed") => StatusCode::CONFLICT,
+            Some("history-gone") => StatusCode::GONE,
             Some("changes-too-large") => StatusCode::INSUFFICIENT_STORAGE,
             Some("over-budget") => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
@@ -259,6 +299,10 @@ impl Dataset {
     /// Name a commit to be sure that none is missed when the first connection fails.
     /// A deadline covers the whole stream. An idle timeout has to be longer than the 15
     /// seconds between the server's keep-alive comments.
+    ///
+    /// An event larger than 64 MiB ends the stream with [`Error::Parse`], and
+    /// [`ChangeStream::position`] stays at the commit before it. [`Self::changes`] and
+    /// [`Self::changes_patch`] read such a commit without this limit.
     pub async fn changes_stream(&self, options: &ChangesOptions) -> Result<ChangeStream> {
         if options.wait.is_some() {
             return Err(Error::config(
@@ -298,9 +342,22 @@ struct Event {
     data: String,
 }
 
+impl Event {
+    /// The bytes held by the fields.
+    fn size(&self) -> usize {
+        self.name.len() + self.id.as_ref().map_or(0, String::len) + self.data.len()
+    }
+}
+
+/// The refusal of an event that needs more than this many bytes.
+#[derive(Debug, PartialEq, thiserror::Error)]
+#[error("an event exceeds {0} bytes")]
+struct TooLarge(usize);
+
 /// An incremental parser of `text/event-stream`, as the HTML standard defines it.
-#[derive(Default)]
 struct EventParser {
+    /// The most bytes of `line` and `event` together.
+    max: usize,
     line: Vec<u8>,
     event: Event,
     started: bool,
@@ -309,9 +366,19 @@ struct EventParser {
 }
 
 impl EventParser {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            line: Vec::new(),
+            event: Event::default(),
+            started: false,
+            after_cr: false,
+        }
+    }
+
     /// Parse up to the end of the next event. Answers the bytes used and the event, if
-    /// `chunk` completes one.
-    fn feed(&mut self, chunk: &[u8]) -> (usize, Option<Event>) {
+    /// `chunk` completes one. The parser is not usable after an error.
+    fn feed(&mut self, chunk: &[u8]) -> Result<(usize, Option<Event>), TooLarge> {
         let mut at = 0;
         while at < chunk.len() {
             if std::mem::take(&mut self.after_cr) && chunk[at] == b'\n' {
@@ -319,18 +386,27 @@ impl EventParser {
                 continue;
             }
             let rest = &chunk[at..];
-            let Some(end) = rest.iter().position(|b| matches!(b, b'\n' | b'\r')) else {
-                self.line.extend_from_slice(rest);
-                return (chunk.len(), None);
+            let end = rest.iter().position(|b| matches!(b, b'\n' | b'\r'));
+            let text = &rest[..end.unwrap_or(rest.len())];
+            let held = self.line.len() + self.event.size();
+            if text.len() > self.max.saturating_sub(held) {
+                return Err(TooLarge(self.max));
+            }
+            self.line.extend_from_slice(text);
+            let Some(end) = end else {
+                return Ok((chunk.len(), None));
             };
-            self.line.extend_from_slice(&rest[..end]);
             self.after_cr = rest[end] == b'\r';
             at += end + 1;
             if let Some(event) = self.end_line() {
-                return (at, Some(event));
+                return Ok((at, Some(event)));
+            }
+            // Replacement characters make a line of invalid UTF-8 longer.
+            if self.event.size() > self.max {
+                return Err(TooLarge(self.max));
             }
         }
-        (at, None)
+        Ok((at, None))
     }
 
     fn end_line(&mut self) -> Option<Event> {
@@ -366,19 +442,26 @@ impl EventParser {
 mod tests {
     use super::*;
 
-    fn parse(chunks: &[&[u8]]) -> Vec<(String, Option<String>, String)> {
-        let mut parser = EventParser::default();
+    type Parsed = Vec<(String, Option<String>, String)>;
+
+    fn parse(chunks: &[&[u8]]) -> Parsed {
+        parse_within(MAX_EVENT, chunks).unwrap()
+    }
+
+    fn parse_within(max: usize, chunks: &[&[u8]]) -> Result<Parsed, TooLarge> {
+        let mut parser = EventParser::new(max);
         let mut out = Vec::new();
         for chunk in chunks {
             let mut rest = *chunk;
             while !rest.is_empty() {
-                let (used, event) = parser.feed(rest);
+                let (used, event) = parser.feed(rest)?;
+                assert!(parser.line.len() + parser.event.size() <= max);
                 assert!(used > 0);
                 rest = &rest[used..];
                 out.extend(event.map(|e| (e.name, e.id, e.data)));
             }
         }
-        out
+        Ok(out)
     }
 
     #[test]
@@ -404,5 +487,78 @@ mod tests {
     #[test]
     fn an_event_without_its_blank_line_is_not_reported() {
         assert!(parse(&[b"event: commit\nid: 4\ndata: {}\n"]).is_empty());
+    }
+
+    #[test]
+    fn the_size_of_an_event_is_limited_at_every_chunk_boundary() {
+        // The first event fills the limit. The count starts again with the next event, and
+        // finished comments are not held.
+        let fits = "data: 0123456789\n\n: comment\n: comment\ndata: 1\ndata: 3\ndata: \n\n";
+        let endless_line = "data: 0123456789A";
+        let many_fields = "data: 1\ndata: 2\ndata: 3\ndata: 4\ndata: 5\ndata: 6\n";
+        let bare_fields = "data\n".repeat(20);
+        let mixed_fields = "event: 12345\nid: 12345\ndata: 1\n";
+        let invalid = b"data: \xff\xff\xff\xff\xff\xff\n";
+        let want = vec![
+            (String::new(), None, "0123456789".into()),
+            (String::new(), None, "1\n3\n".into()),
+        ];
+        let split = |text: &[u8], cut: usize| {
+            let (a, b) = text.split_at(cut);
+            parse_within(16, &[a, b])
+        };
+        for cut in 0..=fits.len() {
+            assert_eq!(split(fits.as_bytes(), cut).as_ref(), Ok(&want), "{cut}");
+        }
+        for text in [
+            endless_line.as_bytes(),
+            many_fields.as_bytes(),
+            bare_fields.as_bytes(),
+            mixed_fields.as_bytes(),
+            invalid,
+        ] {
+            for cut in 0..=text.len() {
+                assert_eq!(split(text, cut), Err(TooLarge(16)), "{text:?} cut at {cut}");
+            }
+            let bytes: Vec<&[u8]> = text.chunks(1).collect();
+            assert_eq!(parse_within(16, &bytes), Err(TooLarge(16)), "{text:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_event_over_the_limit_ends_the_stream() {
+        for chunks in [
+            ["id: 4\n\ndata: 01234", "5678901234", "5678901234"],
+            [
+                "id: 4\n\ndata: 0123\n",
+                "data: 0123\ndata: 0123\n",
+                "data: 0123\n\n",
+            ],
+        ] {
+            let chunks = chunks.map(|c| Ok::<_, std::io::Error>(Bytes::from(c)));
+            let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
+            let response = axum::http::Response::builder()
+                .header("content-type", EVENT_STREAM)
+                .header("x-request-id", "r1")
+                .body(body)
+                .unwrap();
+            let resp = Resp {
+                response: response.into(),
+                cancel: None,
+                deadline: None,
+                end: None,
+                idle: None,
+            };
+            let mut stream = ChangeStream::from_response(resp, None).unwrap();
+            stream.events = EventParser::new(20);
+            let error = stream.next().await.unwrap().unwrap_err();
+            assert!(
+                matches!(&error, Error::Parse { message, .. } if message.contains("20 bytes")),
+                "{error:?}"
+            );
+            assert_eq!(error.request_id(), Some("r1"));
+            assert!(stream.next().await.is_none());
+            assert_eq!(stream.position(), Some(4));
+        }
     }
 }

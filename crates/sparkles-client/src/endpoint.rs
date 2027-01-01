@@ -1242,6 +1242,7 @@ mod tests {
             response,
             cancel: None,
             deadline: None,
+            end: None,
             idle: None,
         }
     }
@@ -1376,6 +1377,7 @@ mod tests {
             response: axum::http::Response::new(body).into(),
             cancel: None,
             deadline: Some(Duration::from_secs(1)),
+            end: None,
             idle: None,
         };
         let err = load_receipt(resp, "ds", false).await.unwrap_err();
