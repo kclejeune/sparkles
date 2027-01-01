@@ -98,12 +98,14 @@ open('a backup made on the dataset page restores into a new dataset', async ({ p
   expect(info.quads).toBe(2);
 });
 
-open('the policy editor previews runs from the server', async ({ page }) => {
-  const { DS, COPY, POLICY } = names();
+open('the policy editor previews runs from the server', async ({ page, request }) => {
+  const { DS, COPY, REPO, POLICY } = names();
   await page.goto('/ui/admin/backups?tab=policies');
   await page.getByRole('button', { name: 'New policy' }).click();
   const dialog = page.getByRole('dialog', { name: 'New backup policy' });
   await dialog.getByRole('textbox', { name: 'Name', exact: true }).fill(POLICY);
+  // the editor starts on the first writable repository, which a failed attempt may have left
+  await dialog.getByRole('combobox', { name: 'Repository' }).selectOption(REPO);
   await dialog.getByRole('textbox', { name: /Name patterns/ }).fill(`${DS}*`);
   await expect(dialog).toContainText(`Matches now: ${DS}, ${COPY}`);
   await dialog.getByRole('radio', { name: 'Weekly' }).check();
@@ -124,4 +126,7 @@ open('the policy editor previews runs from the server', async ({ page }) => {
   await dialog.getByRole('button', { name: 'Create policy' }).click();
   const row = page.getByRole('row', { name: new RegExp(`^${POLICY} `) });
   await expect(row).toContainText('every 12h', { timeout: 15_000 });
+  const saved = await request.get(`/api/v1/server/backups/policies/${POLICY}`);
+  expect(saved.ok(), await saved.text()).toBe(true);
+  expect((await saved.json()).repository).toBe(REPO);
 });

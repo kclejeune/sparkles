@@ -6,7 +6,7 @@
 // co-editing on and avoids only that read.
 
 import { setTimeout as delay } from 'node:timers/promises';
-import type { Page } from '@playwright/test';
+import type { Page, Request } from '@playwright/test';
 import { expect, open } from './fixtures';
 import { coeditAfterFrame, ontologyUrl } from '../helpers/workbench';
 
@@ -28,15 +28,22 @@ open.beforeAll(async ({ request }) => {
   expect(loaded.ok(), await loaded.text()).toBe(true);
 });
 
-/** The commits of the heads the page has read, in order. */
-function headsRead(page: Page) {
-  const commits: number[] = [];
-  page.on('response', async (r) => {
+/** The page's requests for the head, in order, each counted as it is sent. */
+function headRequests(page: Page) {
+  const requests: Request[] = [];
+  page.on('request', (r) => {
     const url = new URL(r.url());
     if (url.pathname !== `/api/v1/datasets/${DS}/ontology`) return;
-    if (url.searchParams.get('view') === 'head') commits.push((await r.json()).commit);
+    if (url.searchParams.get('view') === 'head') requests.push(r);
   });
-  return commits;
+  return requests;
+}
+
+/** The commit that a request for the head was answered with. */
+async function commitRead(request: Request): Promise<number> {
+  const response = await request.response();
+  expect(response?.status()).toBe(200);
+  return (await response!.json()).commit;
 }
 
 /** The first heartbeat, which the page sends as it handles the stream's opening snapshot. */
@@ -55,7 +62,7 @@ const holdFrame = (page: Page, until: () => Promise<unknown>) =>
 const frame = (page: Page) => page.locator(`.frame[data-iri="${COURSE}"]`);
 
 open('a snapshot that arrives before the frame reads the same head again', async ({ page }) => {
-  const heads = headsRead(page);
+  const heads = headRequests(page);
   const joined = snapshotHandled(page);
   await holdFrame(page, () => joined);
   await page.goto(ontologyUrl({ ds: DS, iri: COURSE }));
@@ -67,11 +74,14 @@ open('a snapshot that arrives before the frame reads the same head again', async
     })
     .toBe(2);
   await expect(frame(page)).toContainText('Course');
-  expect(heads).toEqual([heads[0], heads[0]]);
+  expect(heads).toHaveLength(2);
+  const [first, second] = await Promise.all(heads.map(commitRead));
+  expect(first).toEqual(expect.any(Number));
+  expect(second).toBe(first);
 });
 
 open('a snapshot that arrives after the frame reads nothing again', async ({ page }) => {
-  const heads = headsRead(page);
+  const heads = headRequests(page);
   const joined = snapshotHandled(page);
   await page.clock.install();
   await coeditAfterFrame(page);
