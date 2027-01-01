@@ -303,6 +303,92 @@ async fn defaults_import_keeps_removals_of_the_server_and_the_document() {
     assert!(answer["prefixes"].get("GO").is_none(), "{answer}");
 }
 
+#[tokio::test]
+async fn dataset_import_refuses_a_locked_removal() {
+    let lock = json!(["prefixes.GO"]);
+    for (config, runtime) in [
+        // the removal is in the runtime layer, in the dataset's entry or in the defaults
+        (json!({"datasets":{"ds":{"locked":lock}}}), true),
+        (json!({"defaults":{"locked":lock}}), true),
+        (json!({"datasets":{"ds":{"locked":["prefixes"]}}}), true),
+        (
+            json!({"datasets":{"ds":{"prefixes":{"GO":null},"locked":lock}}}),
+            false,
+        ),
+        (
+            json!({"defaults":{"prefixes":{"GO":null}}, "datasets":{"ds":{"locked":lock}}}),
+            true,
+        ),
+    ] {
+        let (_dir, st, app) = setup(config.clone(), false);
+        let store = &st.get("ds").unwrap().store;
+        if runtime {
+            store
+                .set_prefix_layer(Default::default(), ["GO".to_owned()].into())
+                .unwrap();
+        }
+        let (code, answer) = send(&app, "ds", "?pack=obo", Some(json!({}))).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{config}: {answer}");
+        assert_eq!(answer["code"], "locked-by-config", "{config}");
+        assert!(store.prefixes().is_empty(), "{config}");
+        assert_eq!(store.removed_prefixes().contains("GO"), runtime, "{config}");
+    }
+    // a locked binding is kept, also over a runtime removal that the lock overrides
+    let config = json!({"datasets":{"ds":{"prefixes":{"GO":"urn:go:"},"locked":lock}}});
+    let (_dir, st, app) = setup(config, false);
+    st.get("ds")
+        .unwrap()
+        .store
+        .set_prefix_layer(Default::default(), ["GO".to_owned()].into())
+        .unwrap();
+    let (code, answer) = send(&app, "ds", "?pack=obo", Some(json!({}))).await;
+    assert_eq!(code, StatusCode::OK, "{answer}");
+    assert_eq!(answer["prefixes"]["GO"], "urn:go:");
+    assert!(answer["prefixes"]["HP"].is_string());
+}
+
+#[tokio::test]
+async fn defaults_import_refuses_a_locked_removal() {
+    let lock = json!(["prefixes.GO"]);
+    let gone = json!({"GO":null});
+    let removed = json!({"defaults":{"prefixes":gone}});
+    let locked = [
+        json!({"defaults":{"prefixes":gone,"locked":lock}}),
+        json!({"defaults":{"prefixes":gone}, "datasets":{"ds":{"locked":lock}}}),
+        json!({"defaults":{"prefixes":{"GO":"urn:go:"}}, "datasets":{"ds":{"prefixes":gone,"locked":lock}}}),
+    ];
+    for config in &locked {
+        for (server, document) in [
+            (config.clone(), json!({})),
+            (json!({}), config.clone()),
+            // the server's own removal does not hide the lock of the document
+            (removed.clone(), config.clone()),
+            // nor does a limit of the document, whose prefixes are checked apart
+            (
+                json!({}),
+                json!({"version":1,"server":{"maxPrefixes":5000},"settings":config}),
+            ),
+        ] {
+            let (_dir, _st, app) = setup(server.clone(), false);
+            let body = json!({"settings":document});
+            let (code, answer) = send(&app, "ds", "?pack=obo&target=defaults", Some(body)).await;
+            let case = format!("{server} {document}: {answer}");
+            assert_eq!(code, StatusCode::CONFLICT, "{case}");
+            assert_eq!(answer["code"], "locked-by-config", "{case}");
+        }
+    }
+    // a locked binding of the defaults is kept, with and without a limit
+    let bound = json!({"defaults":{"prefixes":{"GO":"urn:go:"},"locked":lock}});
+    let entries = pack("obo").unwrap();
+    for limit in [json!(null), json!(5000)] {
+        let doc = json!({"version":1,"server":{"maxPrefixes":limit},"settings":bound});
+        let out = import_defaults(doc, &entries).unwrap();
+        let prefixes = &out["settings"]["defaults"]["prefixes"];
+        assert_eq!(prefixes["GO"], "urn:go:");
+        assert!(prefixes["HP"].is_string());
+    }
+}
+
 #[test]
 fn a_deployment_with_a_settings_file_gets_no_inline_settings() {
     let entries = pack("obo").unwrap();

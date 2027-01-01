@@ -108,7 +108,13 @@ pub fn import_pack(name: &str, refresh: Option<Bindings>) -> Result<Bindings, St
 
 // Defaults are operator declarations. Transform the supplied document and
 // return it to the owner. No HTTP request edits deployment files on disk.
-pub fn import_defaults(mut document: J, entries: &Bindings) -> Result<J, String> {
+pub fn import_defaults(document: J, entries: &Bindings) -> Result<J, String> {
+    import_allowed(document, entries, entries)
+}
+
+/// [`import_defaults`] for the `entries` of `pack` that the server's own
+/// declarations leave. The locks of the document are checked for all of `pack`.
+fn import_allowed(mut document: J, pack: &Bindings, entries: &Bindings) -> Result<J, String> {
     let locked = "locked-by-config";
     if !document.is_object() {
         return Err("expected a settings object".into());
@@ -161,8 +167,12 @@ pub fn import_defaults(mut document: J, entries: &Bindings) -> Result<J, String>
         *settings = json!({});
     }
     let declared = parse_declared(settings, limit)?;
-    let defaults = settings["defaults"]["prefixes"].clone();
-    let patch = defaults_patch(&declared, entries, |p| defaults.get(p).is_some())?;
+    let layers = &*settings;
+    let patch = defaults_patch(&declared, pack, entries, |ds, p| {
+        let own = layers["datasets"][ds]["prefixes"].get(p);
+        own.or_else(|| layers["defaults"]["prefixes"].get(p))
+            .map(J::is_string)
+    })?;
     for (p, ns) in patch {
         settings["defaults"]["prefixes"][p] = J::String(ns);
     }
@@ -225,35 +235,45 @@ fn parse_declared(settings: &J, limit: Option<usize>) -> Result<settings::Declar
     Ok(declared)
 }
 
-/// Whether a configured layer names `prefix`, either with a binding or with a
-/// `null` that removes it. `kept` is the answer of [`keeps`], which reads the
-/// layers before the merge drops a `null`. It is also true for a lock, which
-/// has to refuse the import instead of skipping the name.
-fn configured(r: &settings::Resolved, prefix: &str, kept: bool) -> bool {
-    r.base.get(prefix).is_some()
-        || r.runtime.get(prefix).is_some()
-        || (kept && !r.locked.iter().any(|l| l.is_empty() || l[0] == prefix))
+/// Whether the settings file locks `prefix`, by its name or with the whole kind.
+fn locks(r: &settings::Resolved, prefix: &str) -> bool {
+    r.locked.iter().any(|l| l.is_empty() || l[0] == prefix)
 }
 
-/// The entries that neither the well-known prefixes nor the declared defaults
-/// name. `named` reports the names of a document whose prefixes are not in
-/// `declared`, with its `null` entries.
+/// Whether an import skips `prefix` because a layer names it, either with a
+/// binding or with a `null` that removes it. `kept` is the answer of [`keeps`],
+/// which reads the layers before the merge drops a `null`. A lock on a name
+/// that the declared layers leave unbound has to refuse the import, so such a
+/// name is never skipped, whatever the runtime layer holds for it.
+fn configured(r: &settings::Resolved, prefix: &str, kept: bool) -> bool {
+    r.base.get(prefix).is_some() || (!locks(r, prefix) && (kept || r.runtime.get(prefix).is_some()))
+}
+
+/// The `entries` that neither the well-known prefixes nor the declared defaults
+/// name. It refuses a lock on a name of `pack` that the declared layers leave
+/// unbound, before it skips any name. `named` reads the layers of a document
+/// for a dataset, or for the defaults with an empty name: whether they bind a
+/// prefix, or `None` when they do not name it. `declared` can lack the prefixes
+/// of such a document.
 fn defaults_patch(
     declared: &settings::Declared,
+    pack: &Bindings,
     entries: &Bindings,
-    named: impl Fn(&str) -> bool,
+    named: impl Fn(&str, &str) -> Option<bool>,
 ) -> Result<Bindings, String> {
     let mut patch = entries.clone();
     for ds in std::iter::once("").chain(declared.dataset_names().map(String::as_str)) {
         let r = settings::resolve(&PREFIXES, declared, ds, json!({}), Providers::Unchecked);
-        if ds.is_empty() {
-            patch.retain(|p, _| !named(p) && !configured(&r, p, keeps(declared, ds, p)));
+        let bound = |p: &str| named(ds, p).unwrap_or_else(|| r.base.get(p).is_some());
+        if pack.keys().any(|p| locks(&r, p) && !bound(p)) {
+            return Err("locked-by-config".into());
         }
-        if r.locked
-            .iter()
-            .any(|path| path.is_empty() || patch.contains_key(&path[0]))
-            && !patch.is_empty()
-        {
+        if ds.is_empty() {
+            patch.retain(|p, _| {
+                named(ds, p).is_none() && !configured(&r, p, keeps(declared, ds, p))
+            });
+        }
+        if patch.keys().any(|p| locks(&r, p)) {
             return Err("locked-by-config".into());
         }
     }
@@ -342,16 +362,16 @@ pub(super) async fn handle(
                 return Err(err(StatusCode::FORBIDDEN, "defaults require server admin"));
             }
             let locked = || http::locked_error_of("prefixes", &[String::new()], "defaults");
-            let entries = defaults_patch(&st.settings.declared(), &entries, |_| false)
+            let allowed = defaults_patch(&st.settings.declared(), &entries, &entries, |_, _| None)
                 .map_err(|_| locked())?;
-            let doc = import_defaults(request.settings.unwrap_or_else(|| json!({})), &entries)
-                .map_err(|e| {
-                    if e == "locked-by-config" {
-                        locked()
-                    } else {
-                        bad(e)
-                    }
-                })?;
+            let document = request.settings.unwrap_or_else(|| json!({}));
+            let doc = import_allowed(document, &entries, &allowed).map_err(|e| {
+                if e == "locked-by-config" {
+                    locked()
+                } else {
+                    bad(e)
+                }
+            })?;
             json!({"settings":doc})
         } else {
             if target != "dataset" || request.settings.is_some() {
