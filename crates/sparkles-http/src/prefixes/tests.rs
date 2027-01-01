@@ -348,6 +348,55 @@ async fn dataset_import_refuses_a_locked_removal() {
 }
 
 #[tokio::test]
+async fn dataset_import_refuses_a_locked_removal_under_an_equal_runtime_binding() {
+    let bound = Bindings::from([("GO".to_owned(), pack("obo").unwrap()["GO"].clone())]);
+    let lock = json!(["prefixes.GO"]);
+    for config in [
+        json!({"datasets":{"ds":{"prefixes":{"GO":null},"locked":lock}}}),
+        json!({"defaults":{"prefixes":{"GO":null},"locked":lock}}),
+        json!({"datasets":{"ds":{"prefixes":{"GO":null},"locked":["prefixes"]}}}),
+        json!({"datasets":{"ds":{"locked":lock}}}),
+    ] {
+        let (_dir, st, app) = setup(config.clone(), false);
+        let ds = st.get("ds").unwrap();
+        // the pack restates this value, so the write itself changes no locked field
+        ds.store
+            .set_prefix_layer(bound.clone(), Default::default())
+            .unwrap();
+        let etag = settings::resolved(&st, &ds, &PREFIXES).etag;
+        // a stale tag is reported before the lock
+        for (tag, status, error) in [
+            (None, StatusCode::CONFLICT, "locked-by-config"),
+            (Some(&*etag), StatusCode::CONFLICT, "locked-by-config"),
+            (
+                Some("\"stale\""),
+                StatusCode::PRECONDITION_FAILED,
+                "precondition-failed",
+            ),
+        ] {
+            let mut req = Request::post("/api/v1/datasets/ds/prefixes?pack=obo")
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(tag) = tag {
+                req = req.header(header::IF_MATCH, tag);
+            }
+            let req = req.body(Body::from("{}")).unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            let code = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let answer: J = serde_json::from_slice(&bytes).unwrap();
+            let case = format!("{config} {tag:?}: {answer}");
+            assert_eq!(code, status, "{case}");
+            assert_eq!(answer["code"], error, "{case}");
+            // no other entry of the pack is installed
+            assert_eq!(ds.store.prefixes(), bound, "{case}");
+            assert!(ds.store.removed_prefixes().is_empty(), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn defaults_import_refuses_a_locked_removal() {
     let lock = json!(["prefixes.GO"]);
     let gone = json!({"GO":null});

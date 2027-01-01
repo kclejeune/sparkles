@@ -249,6 +249,30 @@ fn configured(r: &settings::Resolved, prefix: &str, kept: bool) -> bool {
     r.base.get(prefix).is_some() || (!locks(r, prefix) && (kept || r.runtime.get(prefix).is_some()))
 }
 
+/// Refuse a dataset import when a lock covers a name of `pack` that the declared
+/// layers leave unbound. [`http::plan`] compares the effective values before and
+/// after a write, so it accepts a locked name whose runtime binding the pack only
+/// restates. An `If-Match` that no longer holds is reported first, by planning a
+/// patch that changes nothing.
+fn refuse_locked_removals(
+    cur: &settings::Resolved,
+    pack: &Bindings,
+    if_match: Option<&str>,
+    owner: &str,
+) -> ApiResult<()> {
+    http::plan(cur, http::Op::Patch(json!({})), if_match, owner)?;
+    let refused: Vec<String> = pack
+        .keys()
+        .filter(|p| locks(cur, p) && cur.base.get(p.as_str()).is_none())
+        .cloned()
+        .collect();
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(http::locked_error(&refused, owner))
+    }
+}
+
 /// The `entries` that neither the well-known prefixes nor the declared defaults
 /// name. It refuses a lock on a name of `pack` that the declared layers leave
 /// unbound, before it skips any name. `named` reads the layers of a document
@@ -385,6 +409,8 @@ pub(super) async fn handle(
                     &owner,
                     &PREFIXES,
                     |cur| {
+                        let tag = tag.as_deref();
+                        refuse_locked_removals(cur, &entries, tag, &format!("/{}", owner.name))?;
                         // Both this filter and `cur` read the live declarations.
                         let admits = st.settings.prefix_filter(&owner.name);
                         let mut patch = entries;
