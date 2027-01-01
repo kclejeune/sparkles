@@ -163,6 +163,58 @@ class Packages(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "conflict"):
                     pub.missing("pypi", self.dist, VERSION)
 
+    def pypi_release(self):
+        self.python()
+        self.collect("pypi")
+        return [
+            {"filename": path.name, "digests": {"sha256": pub.digest(path).hexdigest()}, "yanked": False}
+            for path in self.dist.iterdir() if path.name != "SHA256SUMS"
+        ]
+
+    def test_pypi_verify_waits_for_every_wheel_and_sdist_on_simple(self):
+        entries = self.pypi_release()
+        wheel = next(self.dist.glob("*.whl")).name
+        sdist = next(self.dist.glob("*.tar.gz")).name
+        omissions = iter([wheel, sdist, None])
+
+        def registry(request, *, timeout):
+            if request == f"https://pypi.org/pypi/sparkles-db/{PYPI_VERSION}/json":
+                return io.BytesIO(json.dumps({"urls": entries}).encode())
+            self.assertEqual(request.full_url, "https://pypi.org/simple/sparkles-db/")
+            self.assertEqual(request.get_header("Accept"), "application/vnd.pypi.simple.v1+json")
+            omitted = next(omissions)
+            files = [{"filename": e["filename"]} for e in entries if e["filename"] != omitted]
+            files.append({"filename": "sparkles_db-0.0.0.tar.gz"})
+            return io.BytesIO(json.dumps({"files": files}).encode())
+
+        with (
+            contextlib.chdir(self.root),
+            patch.dict(os.environ, GITHUB_REF_NAME="v" + VERSION),
+            patch.object(sys, "argv", ["package_publish.py", "pypi", "verify"]),
+            patch.object(pub, "check_tag"),
+            patch.object(pub, "urlopen", side_effect=registry),
+            patch.object(pub.time, "sleep") as sleep,
+        ):
+            pub.main()
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(list(omissions), [])
+
+    def test_pypi_verify_fails_if_simple_keeps_returning_404(self):
+        entries = self.pypi_release()
+        with (
+            patch.object(pub, "remote", side_effect=[{"urls": entries}, None] * 13),
+            patch.object(pub.time, "sleep") as sleep,
+            self.assertRaisesRegex(ValueError, "missing packages"),
+        ):
+            pub.verify("pypi", self.dist, VERSION)
+        self.assertEqual(sleep.call_count, 12)
+
+    def test_pypi_publish_skips_uploaded_files_without_checking_simple(self):
+        entries = self.pypi_release()
+        with patch.object(pub, "remote", return_value={"urls": entries}) as remote:
+            self.assertEqual(pub.missing("pypi", self.dist, VERSION), [])
+        remote.assert_called_once_with(f"https://pypi.org/pypi/sparkles-db/{PYPI_VERSION}/json")
+
     def npm(self, version=VERSION, *, out=None, js=b"js"):
         for name in pub.NPM:
             pkg = name.split("/")[1]
@@ -279,6 +331,37 @@ class Packages(unittest.TestCase):
                         self.assertEqual(args[args.index("--tag") + 1], tag)
                         self.assertIn("--provenance", args)
                         self.assertIn("--ignore-scripts", args)
+
+    def test_npm_latest_accepts_prereleases_and_preserves_newer_stable(self):
+        for candidate, latest, expected in (
+            ("0.1.0", "0.1.0-rc.4", "latest"),
+            ("0.1.0", "0.1.0-beta-2.0+build.03", "latest"),
+            ("0.1.1", "0.2.0", "release-0.1.1"),
+            ("0.1.1", "0.2.0+build.03", "release-0.1.1"),
+        ):
+            with (
+                self.subTest(latest=latest),
+                patch.object(pub, "remote", return_value={"version": latest}),
+                patch.object(pub.subprocess, "run") as run,
+            ):
+                self.npm(candidate)
+                pub.publish_npm([self.build / f"sparkles-db-common-{candidate}.tgz"], candidate)
+                run.assert_called_once()
+                args = run.call_args.args[0]
+                self.assertEqual(args[args.index("--tag") + 1], expected)
+
+    def test_npm_rejects_malformed_latest_before_publishing(self):
+        self.npm("0.1.0")
+        paths = sorted(self.build.glob("*.tgz"))[:2]
+        for latest in ("bad", "01.0.0", "0.1.0-", "0.1.0-rc.04", "0.1.0-rc..4", "0.1.0+"):
+            with (
+                self.subTest(latest=latest),
+                patch.object(pub, "remote", side_effect=[None, {"version": latest}]),
+                patch.object(pub.subprocess, "run") as run,
+            ):
+                with self.assertRaisesRegex(ValueError, "unexpected npm latest version"):
+                    pub.publish_npm(paths, "0.1.0")
+                run.assert_not_called()
 
     def test_maven_checks_each_classifier_against_bundle(self):
         self.maven()

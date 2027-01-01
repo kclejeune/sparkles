@@ -16,7 +16,7 @@ import tempfile
 import time
 from urllib.error import HTTPError
 from urllib.parse import quote
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 import zipfile
 
 from server_preflight import ROOT, release_notes, versions, workspace_version
@@ -58,6 +58,13 @@ CENTRAL = "https://repo.maven.apache.org/maven2/"
 PORTAL = "https://central.sonatype.com/api/v1/publisher/"
 CENTRAL_LIMIT = 900_000_000
 DEPLOYMENT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+SEMVER_NUMBER = r"(?:0|[1-9][0-9]*)"
+SEMVER_PRERELEASE_ID = rf"(?:{SEMVER_NUMBER}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+NPM_VERSION = re.compile(
+    rf"{SEMVER_NUMBER}\.{SEMVER_NUMBER}\.{SEMVER_NUMBER}"
+    rf"(?:-{SEMVER_PRERELEASE_ID}(?:\.{SEMVER_PRERELEASE_ID})*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
 
 
 def require(condition, message):
@@ -302,6 +309,25 @@ def missing(registry, dist, version):
     return pending
 
 
+def verify(registry, dist, version):
+    for attempt in range(13):
+        if attempt:
+            time.sleep(10)
+        pending = missing(registry, dist, version)
+        if registry == "pypi" and not pending:
+            # pip's Simple index can lag the release API even after every upload succeeded.
+            request = Request(
+                "https://pypi.org/simple/sparkles-db/",
+                headers={"Accept": "application/vnd.pypi.simple.v1+json"},
+            )
+            index = remote(request)
+            listed = {entry["filename"] for entry in index["files"]} if index is not None else set()
+            pending = [p for p in dist.iterdir() if p.name != "SHA256SUMS" and p.name not in listed]
+        if not pending:
+            return
+    raise ValueError(f"missing packages {pending}")
+
+
 def publish_npm(pending, version):
     # Resolve every dist-tag before writing. Retrying an older patch must not
     # move latest away from a newer release, even on a partial publication.
@@ -311,8 +337,10 @@ def publish_npm(pending, version):
         latest = remote(f"https://registry.npmjs.org/{quote(name, safe='@')}/latest")
         published = []
         if latest is not None:
-            require(re.fullmatch(r"\d+\.\d+\.\d+", latest["version"]), "unexpected npm latest version")
-            published.append("v" + latest["version"])
+            current = latest.get("version")
+            require(isinstance(current, str) and NPM_VERSION.fullmatch(current), "unexpected npm latest version")
+            # Build metadata has no precedence and release_tags compares plain stable tags.
+            published.append("v" + current.partition("+")[0])
         tag = "latest" if "latest" in release_tags(version, "", published) else f"release-{version}"
         # npm can interpret dist/name.tgz as a GitHub owner/repository.
         plan.append((str(path.resolve()), tag))
@@ -549,15 +577,11 @@ def main():
         print(f"version={version}")
         return
     check_manifest(dist)
-    pending = missing(args.registry, dist, version)
     if args.action == "verify":
-        for _ in range(12):
-            if not pending:
-                return
-            time.sleep(10)
-            pending = missing(args.registry, dist, version)
-        require(not pending, f"missing packages {pending}")
-    elif args.registry == "pypi":
+        verify(args.registry, dist, version)
+        return
+    pending = missing(args.registry, dist, version)
+    if args.registry == "pypi":
         Path("upload").mkdir()
         for path in pending:
             shutil.copyfile(path, Path("upload") / path.name)
