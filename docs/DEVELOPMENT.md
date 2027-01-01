@@ -7,7 +7,7 @@ development, [specs/README.md](specs/README.md) for feature designs,
 [AGENTS.md](../AGENTS.md) for contributor house rules, and [ROADMAP.md](ROADMAP.md) for
 work priorities.
 
-Sparkles 0.1.1-rc.1 ships a versioned on-disk format and versioned
+Sparkles 0.1.1-rc.2 ships a versioned on-disk format and versioned
 HTTP, CLI, Rust, and language-binding interfaces. Readers verify format versions and
 refuse unknown versions cleanly, and minor `0.x` releases may still adjust interfaces or
 format defaults.
@@ -1759,8 +1759,8 @@ Docker execution, and receipts record the selected numeric user for both process
 
 ```sh
 mise run server:artifact:smoke -- \
-  .artifacts/server-candidate/sparkles-0.1.1-rc.1-x86_64-unknown-linux-gnu.tar.gz \
-  .artifacts/server-candidate/SHA256SUMS 0.1.1-rc.1 rocky8 .artifacts/server-smoke-rocky8
+  .artifacts/server-candidate/sparkles-0.1.1-rc.2-x86_64-unknown-linux-gnu.tar.gz \
+  .artifacts/server-candidate/SHA256SUMS 0.1.1-rc.2 rocky8 .artifacts/server-smoke-rocky8
 ```
 
 Repeat with `debian11` and a separate output directory. The Debian and Alpine
@@ -1805,8 +1805,8 @@ Replace the example version and target with the selected release.
 ```sh
 gh attestation verify SHA256SUMS --bundle SHA256SUMS.sigstore.json --repo kclejeune/sparkles
 sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify sparkles-0.1.1-rc.1-x86_64-unknown-linux-gnu.tar.gz --repo kclejeune/sparkles
-gh attestation verify oci://ghcr.io/kclejeune/sparkles:0.1.1-rc.1 --repo kclejeune/sparkles
+gh attestation verify sparkles-0.1.1-rc.2-x86_64-unknown-linux-gnu.tar.gz --repo kclejeune/sparkles
+gh attestation verify oci://ghcr.io/kclejeune/sparkles:0.1.1-rc.2 --repo kclejeune/sparkles
 ```
 
 ## Engineering invariants

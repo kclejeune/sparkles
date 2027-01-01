@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## [0.1.1-rc.2] - 2027-01-01
+
+### Fixes since 0.1.1-rc.1
+
+- The workspace and desktop builds use `zbus` and `zbus_macros` 5.19.3 to address RUSTSEC-2026-0752.
+- The Nix build includes `sparkles-otel` in the dependencies of the CLI.
+- The benchmark charts mark missing Nemo measurements and omit the ratio when the host has no matching run.
+
+### Format
+
+The store and catalog formats are unchanged from `0.1.1-rc.1`.
+
+### Compatibility
+
+The public interfaces are unchanged from `0.1.1-rc.1`. As in `0.1.0`, the Node.js type annotation for `Dataset.queries.run` imports `QueryOptions` from `@sparkles-db/common`. The earlier change from `@sparkles-rdf/common` did not affect runtime behavior.
+
 ## [0.1.1-rc.1] - 2027-01-01
 
 ### Configuration

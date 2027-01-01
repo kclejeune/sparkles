@@ -5,7 +5,7 @@ query data, run inference, and validate changes before commit. It ships as one b
 with a database, an OWL 2 reasoner, and an ontology workbench. The same pages are
 [published on the site](https://sparkles.kclj.io/).
 
-Sparkles 0.1.1-rc.1 ships a versioned on-disk format and versioned HTTP, CLI, and language-binding interfaces.
+Sparkles 0.1.1-rc.2 ships a versioned on-disk format and versioned HTTP, CLI, and language-binding interfaces.
 Readers verify format versions and refuse unknown versions cleanly. Take a backup or
 snapshot before upgrading across minor `0.x` versions. Run `sparkles tools version`
 to inspect the installed build.
