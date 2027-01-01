@@ -215,9 +215,9 @@ impl RdfXmlParser {
         }
     }
 
-    /// Sparkles patch: prepares to parse a document in fragments, such as on several
-    /// threads. `head` is the document up to the end of its `rdf:RDF` start tag, which must
-    /// not have an `rdf:ID` attribute, since every fragment reads it.
+    /// Sparkles patch: prepares to parse a document in `fragments` fragments, such as on
+    /// several threads. `head` is the document up to the end of its `rdf:RDF` start
+    /// tag, which must not have an `rdf:ID` attribute, since every fragment reads it.
     ///
     /// Each fragment is a document of its own that starts with `head`, continues with some
     /// of the children of the root and ends with the root's end tag. The fragments share
@@ -232,7 +232,29 @@ impl RdfXmlParser {
     /// [`RdfXmlFragments::repeated_id`] tells so once both are read. Then
     /// [`RdfXmlFragments::restart`] allows the caller to find the first error of the
     /// document.
-    pub fn for_fragments(self, head: &[u8]) -> Result<RdfXmlFragments, RdfXmlParseError> {
+    ///
+    /// [`RdfXmlParser::for_streamed_fragments`] is for a document whose number of fragments
+    /// is not known in advance.
+    pub fn for_fragments(
+        self,
+        head: &[u8],
+        fragments: usize,
+    ) -> Result<RdfXmlFragments, RdfXmlParseError> {
+        self.fragments_after(head, fragments)
+    }
+
+    /// Sparkles patch: prepares to parse a document in any number of fragments, such as one
+    /// that is cut as it is read. The rest is as for [`RdfXmlParser::for_fragments`].
+    pub fn for_streamed_fragments(self, head: &[u8]) -> Result<RdfXmlFragments, RdfXmlParseError> {
+        self.fragments_after(head, 0)
+    }
+
+    /// Sparkles patch: reads `head` for fragments of which `fragments` are expected.
+    fn fragments_after(
+        self,
+        head: &[u8],
+        fragments: usize,
+    ) -> Result<RdfXmlFragments, RdfXmlParseError> {
         let mut parser = self.clone().for_slice(head);
         while parser.parser.state.len() == 1 && !parser.parser.is_end {
             parser.parse_step()?;
@@ -249,7 +271,7 @@ impl RdfXmlParser {
         Ok(RdfXmlFragments {
             parser: self,
             entities,
-            expanded: Arc::new(Budget::new(expanded.total())),
+            expanded: Arc::new(Budget::new(fragments, expanded.total())),
             ids: Arc::default(),
         })
     }
@@ -266,7 +288,7 @@ impl RdfXmlParser {
                 base_iri: self.base.clone(),
             }],
             entities: Arc::default(),
-            expanded: Arc::new(Budget::new(0)),
+            expanded: Arc::new(Budget::new(1, 0)),
             fragment: None,
             in_literal_depth: 0,
             known_rdf_id: HashSet::new(),
@@ -282,7 +304,8 @@ impl RdfXmlParser {
 
 /// Sparkles patch: parses the fragments of one document.
 ///
-/// Can be built using [`RdfXmlParser::for_fragments`].
+/// Can be built using [`RdfXmlParser::for_fragments`] or
+/// [`RdfXmlParser::for_streamed_fragments`].
 #[must_use]
 pub struct RdfXmlFragments {
     parser: RdfXmlParser,
@@ -294,6 +317,10 @@ pub struct RdfXmlFragments {
 impl RdfXmlFragments {
     /// Parses the fragment at `index` in the document. The parsers of different fragments
     /// can run at the same time.
+    ///
+    /// A parser can be asked for more after an error, as any other parser of this crate. It
+    /// then goes on with the next event and uses the `rdf:ID` values that it finds there, so
+    /// drop it at its first error where the errors of the whole document matter.
     pub fn for_reader<R: Read>(&self, index: usize, reader: R) -> ReaderRdfXmlParser<R> {
         let mut reader = self.parser.clone().for_reader(reader);
         reader.parser.entities = Arc::clone(&self.entities);
@@ -302,6 +329,7 @@ impl RdfXmlFragments {
             index,
             ids: Arc::clone(&self.ids),
             used: 0,
+            past_head: false,
         });
         reader
     }
@@ -928,6 +956,8 @@ struct Fragment {
     ids: Arc<SharedIds>,
     /// how many of them this fragment has used
     used: usize,
+    /// whether the root start tag was read, and with it all that the fragments share
+    past_head: bool,
 }
 
 /// Sparkles patch: the error for an `rdf:ID` that an earlier element has
@@ -967,8 +997,8 @@ impl<R> InternalRdfXmlParser<R> {
             Event::Text(_) | Event::GeneralRef(_) => Ok(()),
             _ => self.end_text_run(),
         };
-        // Sparkles patch: a fragment stops at its first error, so that the other fragments
-        // do not get an `rdf:ID` that comes after it
+        // Sparkles patch: a fragment leaves an event at its first error, so that the other
+        // fragments do not get an `rdf:ID` of the same event that comes after the error
         if self.fragment.is_some() && text_run.is_err() {
             return text_run;
         }
@@ -985,6 +1015,10 @@ impl<R> InternalRdfXmlParser<R> {
                     return text_error;
                 }
                 let start_error = self.parse_start_event(&event, results);
+                // Sparkles patch: the first element of a fragment is the root of the document
+                if let Some(fragment) = &mut self.fragment {
+                    fragment.past_head = true;
+                }
                 text_error.and(start_error)
             }
             Event::End(event) => {
@@ -1049,10 +1083,13 @@ impl<R> InternalRdfXmlParser<R> {
     }
 
     fn parse_doctype(&mut self, dt: &BytesText<'_>) -> Result<(), RdfXmlParseError> {
-        // Sparkles patch: a fragment shares the entities of its document, already read
-        let Some(entities) = Arc::get_mut(&mut self.entities) else {
+        // Sparkles patch: a fragment has the entities of the prolog, which it reads again.
+        // A declaration after the root start tag is its own and is read as in the whole
+        // document, in a copy of the entities that the fragments share.
+        if self.repeats_head() {
             return Ok(());
-        };
+        }
+        let entities = Arc::make_mut(&mut self.entities);
         // we extract entities
         for input in dt.xml_content(self.xml_version).split('<').skip(1) {
             if let Some(input) = input.strip_prefix("!ENTITY") {
@@ -2383,19 +2420,26 @@ impl<R> InternalRdfXmlParser<R> {
         RdfVersion::V11
     }
 
+    /// Sparkles patch: whether this is a fragment that still reads the prolog or the root
+    /// start tag, which were read once for all fragments.
+    fn repeats_head(&self) -> bool {
+        self.fragment
+            .as_ref()
+            .is_some_and(|fragment| !fragment.past_head)
+    }
+
     /// Sparkles patch: counts the entity references of `raw`, which is about to be
     /// expanded, against the budget of the document. What a fragment repeats of the
     /// document, the prolog and the root start tag, was counted when it was first read.
     fn charge_expansion(&self, raw: &str) -> Result<(), RdfXmlSyntaxError> {
-        if self.fragment.is_some() && self.state.len() == 1 {
+        if self.repeats_head() {
             return Ok(());
         }
-        self.entities
-            .charge(
-                raw,
-                &self.expanded,
-                self.fragment.as_ref().map_or(0, |fragment| fragment.index),
-            )
+        self.entities.charge(
+            raw,
+            &self.expanded,
+            self.fragment.as_ref().map_or(0, |fragment| fragment.index),
+        )
     }
 
     /// Sparkles patch: counts what the canonical form of a start tag expands, which is
@@ -2469,6 +2513,112 @@ impl RdfVersion {
             _ => Err(RdfXmlSyntaxError::msg(format!(
                 "The rdf:version value '{value}' is not supported, allowed values are '1.1' and '1.2'"
             ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEAD: &str = "<!DOCTYPE rdf:RDF [<!ENTITY e \"head\">]>\
+        <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:x=\"urn:x:\">";
+
+    /// The objects of a parse up to its first error.
+    fn outcome<R: Read>(parser: ReaderRdfXmlParser<R>) -> Result<Vec<String>, String> {
+        parser
+            .map(|t| t.map(|t| t.object.to_string()).map_err(|e| e.to_string()))
+            .collect()
+    }
+
+    fn child(value: &str) -> String {
+        format!("<rdf:Description><x:p>{value}</x:p></rdf:Description>")
+    }
+
+    /// A document type declaration after the root start tag is read as in the whole document,
+    /// and its entities stay in the fragment.
+    #[test]
+    fn a_fragment_reads_a_misplaced_document_type() {
+        let bad = "<!DOCTYPE x [<!ENTITY bad unquoted>]>";
+        let good = "<!DOCTYPE x [<!ENTITY e \"late\"><!ENTITY f \"&e;r\">]>";
+        let (e, f) = (child("&e;"), child("&f;"));
+        for (rest, want) in [
+            (format!("{bad}{e}</rdf:RDF>"), None),
+            (format!("{e}{bad}</rdf:RDF>"), None),
+            (format!("{e}</rdf:RDF>{bad}"), None),
+            (
+                format!("<rdf:Description>{bad}</rdf:Description></rdf:RDF>"),
+                None,
+            ),
+            (
+                format!("{e}{good}{e}{f}</rdf:RDF>"),
+                Some(vec!["\"head\"", "\"late\"", "\"later\""]),
+            ),
+        ] {
+            let doc = format!("{HEAD}{rest}");
+            let whole = outcome(RdfXmlParser::new().for_reader(doc.as_bytes()));
+            match want {
+                Some(want) => assert_eq!(whole.as_ref().unwrap(), &want, "{rest}"),
+                None => assert!(whole.as_ref().unwrap_err().contains("quotes"), "{rest}"),
+            }
+            let fragments = RdfXmlParser::new()
+                .for_fragments(HEAD.as_bytes(), 2)
+                .unwrap();
+            assert_eq!(
+                outcome(fragments.for_reader(0, doc.as_bytes())),
+                whole,
+                "{rest}"
+            );
+            let other = format!("{HEAD}{e}</rdf:RDF>");
+            assert_eq!(
+                outcome(fragments.for_reader(1, other.as_bytes())).unwrap(),
+                ["\"head\""],
+                "{rest}"
+            );
+        }
+    }
+
+    /// What comes after the root counts against the budget like the rest of a fragment.
+    #[test]
+    fn a_fragment_counts_what_it_expands_after_the_root() {
+        let value = "e".repeat(crate::MAX_ENTITY_BYTES);
+        let head = HEAD.replace("head", &value);
+        let roots = "<rdf:RDF xml:base=\"urn:&e;\"/>".repeat(100);
+        let roots = roots.replace(
+            "<rdf:RDF",
+            "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"",
+        );
+        let doc = format!("{head}</rdf:RDF>{roots}");
+        let whole = outcome(RdfXmlParser::new().for_reader(doc.as_bytes())).unwrap_err();
+        assert!(whole.contains("expand to more than"), "{whole}");
+        let fragments = RdfXmlParser::new()
+            .for_fragments(head.as_bytes(), 1)
+            .unwrap();
+        let got = outcome(fragments.for_reader(0, doc.as_bytes())).unwrap_err();
+        assert_eq!(got, whole);
+    }
+
+    /// Both constructors take any number of fragments, which share one check of `rdf:ID`.
+    #[test]
+    fn fragments_can_be_counted_or_streamed() {
+        let doc =
+            |id: &str| format!("{HEAD}<rdf:Description rdf:ID=\"{id}\" x:p=\"v\"/></rdf:RDF>");
+        let parser = || RdfXmlParser::new().with_base_iri("http://ex.org/").unwrap();
+        for fragments in [
+            parser().for_fragments(HEAD.as_bytes(), 2).unwrap(),
+            parser().for_streamed_fragments(HEAD.as_bytes()).unwrap(),
+        ] {
+            for (i, id) in ["a", "b", "c"].into_iter().enumerate() {
+                assert_eq!(
+                    outcome(fragments.for_reader(i, doc(id).as_bytes()))
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+            let e = outcome(fragments.for_reader(3, doc("a").as_bytes())).unwrap_err();
+            assert!(e.contains("already been used"), "{e}");
+            assert_eq!(fragments.repeats_id_in(), Some(3));
         }
     }
 }

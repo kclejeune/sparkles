@@ -56,15 +56,23 @@ modules `src/canonical.rs`, `src/entities.rs` and `src/ids.rs`.
   several threads. They share the declared entities and one expansion budget, so cutting
   a document does not multiply its limits. A value is counted before
   it is expanded. `RdfXmlFragments::restart` gives back what later fragments counted, so
-  the first error of a document over the budget can be found in order. The number of
-  fragments does not have to be known in advance, so a document can be cut as it is read.
+  the first error of a document over the budget can be found in order.
+  `RdfXmlParser::for_streamed_fragments` does the same without the number of fragments, so
+  a document can be cut as it is read. A fragment skips the document type declaration of
+  the prolog, which was read before. A declaration after the root start tag is read by the
+  fragment that has it, as 0.2.6 does in a whole document. Its entities hold in that
+  fragment only, so a caller keeps what follows such a declaration in the same fragment.
 
 - **One `rdf:ID` check for all fragments.** 0.2.6 keeps the `rdf:ID` values of one parser.
   The parsers of the fragments share them (`ids.rs`), each with the place of its first use
   in the document. `RdfXmlFragments::repeated_id` gives the first use that repeats an
-  earlier one, even when the later of the two is read first. A fragment ends at its first
-  error and does not go on to the element after it, whose `rdf:ID` would otherwise count
-  for the other fragments. The values of the whole document are kept in memory, as in
+  earlier one, even when the later of the two is read first. When the text before a start
+  tag has an error, the parser of a fragment returns it without reading the start tag,
+  whose `rdf:ID` would otherwise count for the other fragments. The error does not end the
+  iterator. As in 0.2.6, a caller that asks for more gets what follows the error, and the
+  `rdf:ID` values there count for the other fragments too. A caller that needs the first
+  error of the document therefore drops the parser of a fragment at its first error. The
+  values of the whole document are kept in memory, as in
   0.2.6, with 16 bytes more for each.
 
 - **Text and references as one run.** `quick-xml` 0.42 gives each reference in text as an

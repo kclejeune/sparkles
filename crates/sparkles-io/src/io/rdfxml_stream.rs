@@ -11,8 +11,14 @@
 //! Where the document cannot be cut, the calling thread parses the rest of it as one last
 //! piece, straight from the reader and once all pieces before it are complete. That is
 //! so for a child of the root that is larger than half of the limit, for markup or text
-//! that does not belong between the children, and for an error of the reader. The last
-//! piece then gives the quads and the error that the whole document has there.
+//! that does not belong between the children, and for an error of the reader. It is also so
+//! for a document type declaration after the root start tag, whose entities hold from there
+//! on and lower the budget of the document. The last piece then gives the quads and the
+//! error that the whole document has there.
+//!
+//! A parse that failed stops reading before the next `read` of the reader, also when the
+//! reader was interrupted. A `read` that blocks cannot be interrupted from here, so the
+//! error is returned only once the reader gives bytes, its end or an error.
 //!
 //! Only the calling thread waits, never a Rayon task, so a sink may use the pool itself.
 
@@ -65,6 +71,19 @@ struct Piece {
     reserved: usize,
     last: bool,
     complete: bool,
+}
+
+impl Piece {
+    /// Free the bytes of the piece and return how many were counted for it. They may be
+    /// counted for others only after this.
+    fn free(self) -> usize {
+        let Piece { run, reserved, .. } = self;
+        let run = Arc::into_inner(run);
+        // the task of a complete piece has dropped its reference
+        debug_assert!(run.is_some(), "a complete piece is still in use");
+        drop(run);
+        reserved
+    }
 }
 
 fn piece_reader<'a>(head: &'a [u8], run: &'a [u8], last: bool) -> impl Read + use<'a> {
@@ -188,7 +207,9 @@ impl<E: FromIoError, S: QuadSink<E>> Shared<'_, E, S> {
     }
 
     /// Free the worker of the piece at `i`, and drop the pieces up to the first one that is
-    /// not complete or repeats an `rdf:ID`. The uses before it are all known by then.
+    /// not complete or repeats an `rdf:ID`. The uses before it are all known by then. The
+    /// pieces are freed without the lock, and the reader gets their bytes only after that,
+    /// so what is in memory stays within the limit.
     fn end(&self, i: usize, complete: bool) {
         let mut dropped = Vec::new();
         let mut window = self.window.lock();
@@ -202,12 +223,17 @@ impl<E: FromIoError, S: QuadSink<E>> Shared<'_, E, S> {
             && let Some(piece) = window.pieces.pop_front()
         {
             window.first += 1;
-            window.held -= piece.reserved;
             dropped.push(piece);
         }
+        // the worker is free
         self.ended.notify_all();
         drop(window);
-        drop(dropped);
+        if dropped.is_empty() {
+            return;
+        }
+        let freed: usize = dropped.into_iter().map(Piece::free).sum();
+        self.window.lock().held -= freed;
+        self.ended.notify_all();
     }
 }
 
@@ -230,6 +256,47 @@ impl<E: FromIoError, S: QuadSink<E>> Drop for Task<'_, '_, E, S> {
 /// The rest of a document that is not cut: bytes that were read and the error that the
 /// reader gave after them.
 type Rest = (Vec<u8>, Option<std::io::Error>);
+
+/// How [`fill`] ended.
+enum Filled {
+    Full,
+    /// the reader is at its end
+    End,
+    Failed(std::io::Error),
+    /// the parse failed, so nothing more is to be read
+    Stopped,
+}
+
+/// Read from `r` until `buf`, which has room for them, holds `target` bytes. `stopped` is
+/// asked before each `read`, also after one that was interrupted, where `read_to_end` would
+/// go on by itself.
+fn fill(r: &mut impl Read, buf: &mut Vec<u8>, target: usize, stopped: impl Fn() -> bool) -> Filled {
+    let mut len = buf.len();
+    buf.resize(target, 0);
+    let filled = loop {
+        if len >= target {
+            break Filled::Full;
+        }
+        if stopped() {
+            break Filled::Stopped;
+        }
+        let step = (target - len).min(INPUT_BUFFER_BYTES);
+        match r.read(&mut buf[len..len + step]) {
+            Ok(0) => break Filled::End,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => break Filled::Failed(e),
+        }
+    };
+    buf.truncate(len);
+    filled
+}
+
+/// Whether `bytes` may have a document type declaration, which the parser takes in any case
+/// of its letters. One in a comment or a CDATA section counts too.
+fn may_have_doctype(bytes: &[u8]) -> bool {
+    memchr::memmem::find_iter(bytes, b"<!").any(|i| matches!(bytes.get(i + 2), Some(b'D' | b'd')))
+}
 
 /// Read the children of the root from `r` and hand them to `spawn` in pieces, each with the
 /// bytes counted for it and whether it is the last one. Returns the rest of a document that
@@ -257,21 +324,17 @@ fn cut<E: FromIoError, S: QuadSink<E>>(
             reserved = target;
             buf.reserve_exact(target - buf.len());
         }
-        while buf.len() < target {
-            if shared.failed() {
+        match fill(r, &mut buf, target, || shared.failed()) {
+            Filled::Full => {}
+            Filled::Stopped => return None,
+            // the scanner has not seen all of it, or has passed the end of the root
+            Filled::End if is_cut && !may_have_doctype(&buf) => {
+                spawn(buf, reserved, true);
                 return None;
             }
-            let step = (target - buf.len()).min(INPUT_BUFFER_BYTES);
-            match r.by_ref().take(step as u64).read_to_end(&mut buf) {
-                Ok(n) if n == step => {}
-                Ok(_) if is_cut => {
-                    spawn(buf, reserved, true);
-                    return None;
-                }
-                // a document of one piece needs no task
-                Ok(_) => return Some((buf, None)),
-                Err(e) => return Some((buf, Some(e))),
-            }
+            // a document of one piece needs no task
+            Filled::End => return Some((buf, None)),
+            Filled::Failed(e) => return Some((buf, Some(e))),
         }
         let mut other = false;
         while !root_ended {
@@ -345,7 +408,7 @@ pub(super) fn parse<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     let head = rdfxml_split::head(&start).filter(|_| read.is_ok());
     let fragments = head.and_then(|head| {
         let parser = rdfxml_parser(src)?;
-        Some((head, parser.for_fragments(&start[..head]).ok()?))
+        Some((head, parser.for_streamed_fragments(&start[..head]).ok()?))
     });
     let Some((head, fragments)) = fragments else {
         let mut sink = make_sink();
@@ -439,4 +502,109 @@ pub(super) fn parse<E: FromIoError, S: QuadSink<E>, F: Fn() -> S + Sync>(
     }
     sinks.into_par_iter().try_for_each(QuadSink::finish)?;
     Ok(prefixes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Discard;
+    impl QuadSink for Discard {
+        fn quad(&mut self, _: Quad) -> Result<()> {
+            Ok(())
+        }
+
+        fn finish(self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Whenever the reader gets bytes of the limit, the pieces they were counted for are no
+    /// longer in memory.
+    #[test]
+    fn pieces_are_freed_before_their_bytes_are_given_back() {
+        const PIECES: usize = 32;
+        const BYTES: usize = 1 << 20;
+        let head = b"<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">";
+        let src = Source::from_bytes(Vec::new(), RdfFormat::RdfXml, None);
+        let src = src.as_source_ref();
+        let parser = rdfxml_parser(&src).unwrap();
+        let shared: Shared<'_, Error, Discard> = Shared {
+            src: &src,
+            head,
+            fragments: parser.for_streamed_fragments(head).unwrap(),
+            limits: Limits {
+                workers: PIECES,
+                chunk: BYTES,
+                in_flight: PIECES * BYTES,
+            },
+            stop_from: AtomicUsize::new(usize::MAX),
+            sink_error: Mutex::new(None),
+            sinks: Mutex::new(Vec::new()),
+            prefixes: Mutex::new(BTreeMap::new()),
+            window: Mutex::new(Window::default()),
+            ended: Condvar::new(),
+        };
+        for round in 0..50 {
+            let pieces: Vec<_> = (0..PIECES)
+                .map(|_| {
+                    assert!(shared.reserve(BYTES));
+                    let run = Arc::new(vec![1; BYTES]);
+                    let i = shared.admit(&run, BYTES, false).unwrap();
+                    (i, Arc::downgrade(&run))
+                })
+                .collect();
+            std::thread::scope(|scope| {
+                let (shared, pieces) = (&shared, &pieces);
+                scope.spawn(move || {
+                    // the first piece is the last to end, and gives back all the bytes
+                    for (i, _) in pieces.iter().rev() {
+                        shared.end(*i, true);
+                    }
+                });
+                assert!(shared.reserve(BYTES));
+                let kept = pieces.iter().filter(|(_, run)| run.strong_count() > 0);
+                assert_eq!(kept.count(), 0, "round {round}");
+            });
+            let mut window = shared.window.lock();
+            assert_eq!((window.held, window.active), (BYTES, 0));
+            window.held = 0;
+        }
+    }
+
+    #[test]
+    fn a_reader_is_asked_before_each_read_whether_to_go_on() {
+        // gives a byte, is interrupted and so on
+        struct Slow(usize);
+        impl Read for Slow {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                if self.0.is_multiple_of(2) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        for reads in 0..6 {
+            let asked = std::cell::Cell::new(0);
+            let (mut r, mut buf) = (Slow(0), b"ab".to_vec());
+            let filled = fill(&mut r, &mut buf, 100, || {
+                asked.set(asked.get() + 1);
+                asked.get() > reads
+            });
+            assert!(matches!(filled, Filled::Stopped));
+            assert_eq!(r.0, reads);
+            assert_eq!(buf.len(), 2 + reads.div_ceil(2));
+        }
+        let mut buf = Vec::new();
+        assert!(matches!(
+            fill(&mut Slow(0), &mut buf, 9, || false),
+            Filled::Full
+        ));
+        assert_eq!(buf, [b'x'; 9]);
+        let filled = fill(&mut &b"yz"[..], &mut buf, 20, || false);
+        assert!(matches!(filled, Filled::End));
+        assert_eq!(buf, b"xxxxxxxxxyz");
+    }
 }

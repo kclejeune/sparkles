@@ -38,7 +38,9 @@ impl<'a> Pieces<'a> {
     /// which includes a prolog or root start tag that `parser` refuses.
     pub(super) fn cut(parser: oxrdfxml::RdfXmlParser, doc: &'a [u8], n: usize) -> Option<Self> {
         let split = split(doc, n)?;
-        let fragments = parser.for_fragments(&doc[..split.head]).ok()?;
+        let fragments = parser
+            .for_fragments(&doc[..split.head], split.runs.len())
+            .ok()?;
         Some(Pieces {
             doc,
             split,

@@ -766,6 +766,214 @@ fn a_document_that_cannot_be_cut_to_its_end_is_parsed_as_the_whole() {
     }
 }
 
+/// The parser reads a document type declaration wherever it is. After the root start tag its
+/// errors are those of the document, and its entities hold from there on.
+#[test]
+fn a_misplaced_document_type_is_read_as_in_the_whole() {
+    let doc = document(60);
+    let invalid = "<!DOCTYPE x [<!ENTITY bad unquoted>]>";
+    let entities = "<!DOCTYPE x [<!ENTITY go \"http://late.org/\"><!ENTITY late \"&go;x\">]>";
+    let after = |i: usize, what: &str| doc.replacen(&format!("<!-- <rdfs:Class> {i} -->"), what, 1);
+    let inside = |i: usize, what: &str| {
+        let text = format!("inherited {i}<");
+        doc.replacen(&text, &format!("inherited {i}{what}<"), 1)
+    };
+    let end = |what: &str| doc.replacen("</rdf:RDF>", &format!("{what}</rdf:RDF>"), 1);
+    for (what, doc) in [
+        ("first", after(0, invalid)),
+        ("between children", after(30, invalid)),
+        (
+            "in lower case",
+            after(30, &invalid.replace("DOCTYPE", "doctype")),
+        ),
+        ("before the last child", after(59, invalid)),
+        ("in a child", inside(30, invalid)),
+        ("in the last child", inside(59, invalid)),
+        ("before the end of the root", end(invalid)),
+        ("after the root", format!("{doc}{invalid}")),
+        (
+            "long after the root",
+            format!("{doc}{}{invalid}", " ".repeat(20_000)),
+        ),
+    ] {
+        let e = assert_as_whole(&doc, what).expect_err(what);
+        assert!(e.contains("should be enclosed in quotes"), "{what}: {e}");
+    }
+    for (what, doc, late) in [
+        ("first", after(0, entities), 59),
+        ("between children", after(30, entities), 29),
+        ("in the last child", inside(59, entities), 0),
+        ("after the root", format!("{doc}{entities}"), 0),
+    ] {
+        let quads = assert_as_whole(&doc, what).expect(what).0;
+        let labels = quads
+            .iter()
+            .filter(|q| q.starts_with("<http://late.org/") && q.contains("inherited"));
+        assert_eq!(labels.count(), late, "{what}");
+    }
+    // an earlier error comes first
+    let doc = after(50, invalid).replacen("&go;20\"", "&nope;20\"", 1);
+    let e = assert_as_whole(&doc, "two errors").unwrap_err();
+    assert!(e.contains("nope"), "{e}");
+    // the values that a late declaration adds lower the budget of what is before it
+    let long = format!(
+        "<!DOCTYPE x [<!ENTITY long \"{}\">]>",
+        "l".repeat(MAX_ENTITY_BYTES)
+    );
+    for n in [MOST - 3, MOST - 2] {
+        let doc = expanding(n).replacen(
+            "</rdf:RDF>",
+            &format!("{long}<rdf:Description rdf:about=\"urn:end\" xmlns:x=\"urn:x:\"><x:p>&e;</x:p></rdf:Description></rdf:RDF>"),
+            1,
+        );
+        let want = assert_as_whole(&doc, "a late budget");
+        assert_eq!(want.is_ok(), n < MOST - 2, "{n}");
+    }
+}
+
+/// The end of a stream declares an entity, which leaves less of the budget than the pieces
+/// before it have used. It is parsed after them, so that it is refused as in the whole
+/// document, where a parse beside them would count its own value first.
+#[test]
+fn a_late_declaration_at_the_end_of_a_stream_waits_for_the_pieces_before_it() {
+    struct First<'a>(&'a Mutex<bool>, &'a Condvar);
+    impl QuadSink for First<'_> {
+        fn quad(&mut self, q: Quad) -> Result<()> {
+            let subject = q.subject.to_string();
+            let mut ended = self.0.lock();
+            if subject == "<urn:end>" {
+                *ended = true;
+                self.1.notify_all();
+            } else if subject == "<urn:s0>" && !*ended {
+                // time for a piece beside this one, which there is not to be
+                self.1
+                    .wait_for(&mut ended, std::time::Duration::from_millis(500));
+            }
+            Ok(())
+        }
+
+        fn finish(self) -> Result<()> {
+            Ok(())
+        }
+    }
+    let end = format!(
+        "<!DOCTYPE x [<!ENTITY long \"{}\">]>\
+         <rdf:Description rdf:about=\"urn:end\"><x:p>&e;</x:p></rdf:Description></rdf:RDF>",
+        "l".repeat(MAX_ENTITY_BYTES)
+    );
+    for n in [MOST - 3, MOST - 2] {
+        let doc = expanding(n).replacen("</rdf:RDF>", &end, 1);
+        let want = outcome(&whole(&doc), 1);
+        assert_eq!(want.is_ok(), n < MOST - 2, "{n}");
+        // the second buffer has the declaration and is not full at the end of the document
+        let limits = rdfxml_stream::Limits {
+            workers: 2,
+            chunk: 32 << 10,
+            in_flight: 1 << 20,
+        };
+        let (ended, wake) = (Mutex::new(false), Condvar::new());
+        let got = rdfxml_stream::parse::<Error, _, _>(
+            &source(&doc).as_source_ref(),
+            Cursor::new(doc.as_bytes()),
+            limits,
+            || First(&ended, &wake),
+        );
+        assert_eq!(got.map_err(|e| e.to_string()).err(), want.err(), "{n}");
+    }
+}
+
+/// A piece fails while the reader gives nothing or next to nothing. The reader is not asked
+/// again until it has a whole buffer.
+#[test]
+fn a_piece_that_fails_stops_a_slow_reader() {
+    use std::time::{Duration, Instant};
+    struct Slow<'a> {
+        doc: Cursor<Vec<u8>>,
+        interrupted: bool,
+        /// set once the document is used up
+        slow: &'a AtomicUsize,
+        since: Option<Instant>,
+    }
+    impl Read for Slow<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.doc.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            self.slow.store(1, Ordering::Relaxed);
+            let since = self.since.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_secs(20) {
+                return Err(std::io::Error::other("the reader was not left"));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            if self.interrupted {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            buf[0] = b' ';
+            Ok(1)
+        }
+    }
+    /// Waits for the reader to be slow.
+    struct Wait<'a> {
+        slow: &'a AtomicUsize,
+        fail: bool,
+    }
+    impl QuadSink for Wait<'_> {
+        fn quad(&mut self, _: Quad) -> Result<()> {
+            let since = Instant::now();
+            while self.slow.load(Ordering::Relaxed) == 0 {
+                assert!(since.elapsed() < Duration::from_secs(60));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if self.fail {
+                return Err(Error::Cancelled);
+            }
+            Ok(())
+        }
+
+        fn finish(self) -> Result<()> {
+            panic!("no sink is finished")
+        }
+    }
+    // longer than the head, which is read before there is a piece that can fail
+    let doc = document(400);
+    assert!(doc.len() > rdfxml_split::MAX_HEAD);
+    let doc = doc
+        .replacen("inherited 0</rdfs:label>", "&nope;</rdfs:label>", 1)
+        .replace("</rdf:RDF>", "");
+    let src = source(&doc);
+    // the reader is slow before the second buffer is full
+    let limits = rdfxml_stream::Limits {
+        workers: 2,
+        chunk: doc.len() * 2 / 3,
+        in_flight: 4 << 20,
+    };
+    for interrupted in [true, false] {
+        for fail in [true, false] {
+            let slow = AtomicUsize::new(0);
+            let reader = Slow {
+                doc: Cursor::new(doc.clone().into_bytes()),
+                interrupted,
+                slow: &slow,
+                since: None,
+            };
+            let started = Instant::now();
+            let e =
+                rdfxml_stream::parse::<Error, _, _>(&src.as_source_ref(), reader, limits, || {
+                    Wait { slow: &slow, fail }
+                })
+                .unwrap_err();
+            let what = format!("interrupted={interrupted} fail={fail}: {e}");
+            if fail {
+                assert!(matches!(e, Error::Cancelled), "{what}");
+            } else {
+                assert!(e.to_string().contains("nope"), "{what}");
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+        }
+    }
+}
+
 /// The reader's own error comes after the errors in what it has read.
 #[test]
 fn an_error_of_the_reader_is_the_last_one() {

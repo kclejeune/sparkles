@@ -41,6 +41,7 @@ const FREE_VALUE_BYTES: usize = 256;
 /// An expanded value of at most this many times its written length is not counted.
 const FREE_GROWTH: usize = 4;
 
+#[derive(Clone)]
 struct Entity {
     value: String,
     /// `value` with its whitespace characters as spaces, where that is different
@@ -54,7 +55,7 @@ struct Entity {
 pub struct Budget {
     /// what the fragments, and the part of the document before them, have reserved
     total: AtomicUsize,
-    /// what each fragment has reserved, up to the last one that reserved anything
+    /// what each fragment has reserved, where one without an entry has reserved nothing
     spent: Mutex<Vec<usize>>,
     /// whether a reservation was refused
     over: AtomicBool,
@@ -62,10 +63,11 @@ pub struct Budget {
 
 impl Budget {
     /// A budget for the fragments of a document that has reserved `used` bytes before them.
-    pub fn new(used: usize) -> Self {
+    /// There is room for `fragments` of them, and it grows when there are more.
+    pub fn new(fragments: usize, used: usize) -> Self {
         Self {
             total: AtomicUsize::new(used),
-            spent: Mutex::default(),
+            spent: Mutex::new(vec![0; fragments]),
             over: AtomicBool::new(false),
         }
     }
@@ -111,7 +113,7 @@ impl Budget {
 }
 
 /// The entities a document type declares.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Entities {
     values: HashMap<String, Entity>,
     declarations: usize,
