@@ -10,7 +10,9 @@ use super::*;
 use serde::Deserialize;
 use sparkles::access::{GraphAccess, Preparation};
 use sparkles_runtime::auth::Endpoint;
-use sparkles_runtime::settings::{self, Providers, http, prefixes::PREFIXES};
+use sparkles_runtime::server_memory;
+use sparkles_runtime::settings::prefixes::{PREFIXES, PrefixMap, keeps};
+use sparkles_runtime::settings::{self, Providers, http};
 
 mod catalog;
 pub use catalog::{Bindings, PACKS, pack, shorten};
@@ -54,14 +56,15 @@ fn discover(st: &AppState, ds: &Dataset, opts: QueryOptions, iri: Option<&str>) 
         }
         Ok(true)
     })?;
+    let declared = st.settings.declared();
     let current = settings::resolved(st, owner, &PREFIXES);
-    let mut prefixes = current
-        .typed::<settings::prefixes::PrefixMap>(&owner.name)
-        .0;
+    let mut prefixes = current.typed::<PrefixMap>(&owner.name).0;
+    // The merged layers lose a declared `null`. `keeps` reads the layers as
+    // they are written, so a removed name is not offered again.
     let discovered = discovery.finish(&prefixes, |name| {
         current.runtime.get(name).is_some()
             || current.base.get(name).is_some()
-            || current.locked.iter().any(|p| p.is_empty() || p[0] == name)
+            || keeps(&declared, &owner.name, name)
     });
     let mut sparql = String::new();
     let mut turtle = String::new();
@@ -120,6 +123,7 @@ pub fn import_defaults(mut document: J, entries: &Bindings) -> Result<J, String>
     {
         return Err(locked.into());
     }
+    let mut limit = None;
     let settings = if document.get("version").is_some() {
         if document["version"] != 1 || document.get("include").is_some() {
             return Err("expected a standalone version 1 deployment".into());
@@ -141,6 +145,14 @@ pub fn import_defaults(mut document: J, entries: &Bindings) -> Result<J, String>
         if document["server"]["lockConfig"] == true || document["server"]["readOnly"] == true {
             return Err(locked.into());
         }
+        // The serve loader refuses a document with both sources.
+        if !document["server"]["settings"].is_null() {
+            return Err(
+                "the deployment reads server.settings: import into that settings file".into(),
+            );
+        }
+        limit = serde_json::from_value::<Option<usize>>(document["server"]["maxPrefixes"].clone())
+            .map_err(|e| format!("server.maxPrefixes: {e}"))?;
         &mut document["settings"]
     } else {
         &mut document
@@ -148,22 +160,94 @@ pub fn import_defaults(mut document: J, entries: &Bindings) -> Result<J, String>
     if settings.is_null() {
         *settings = json!({});
     }
-    let parse = |v: &J| settings::Declared::parse(&v.to_string(), Providers::Unchecked);
-    let declared = parse(settings)?;
-    let patch = defaults_patch(&declared, entries)?;
+    let declared = parse_declared(settings, limit)?;
+    let defaults = settings["defaults"]["prefixes"].clone();
+    let patch = defaults_patch(&declared, entries, |p| defaults.get(p).is_some())?;
     for (p, ns) in patch {
         settings["defaults"]["prefixes"][p] = J::String(ns);
     }
-    parse(settings)?;
+    parse_declared(settings, limit)?;
     Ok(document)
 }
 
-fn defaults_patch(declared: &settings::Declared, entries: &Bindings) -> Result<Bindings, String> {
+/// Check a settings document against the `server.maxPrefixes` of its own
+/// deployment, or against the limit of this process when it sets none. The
+/// limit in [`settings::Declared::parse`] is always that of this process, so
+/// with a limit of its own the prefixes are checked here and the returned
+/// declarations hold none of them.
+fn parse_declared(settings: &J, limit: Option<usize>) -> Result<settings::Declared, String> {
+    let parse = |v: &J| settings::Declared::parse(&v.to_string(), Providers::Unchecked);
+    let Some(limit) = limit else {
+        return parse(settings);
+    };
+    let mut rest = settings.clone();
+    let strip = |entry: &mut J| {
+        if let Some(prefixes) = entry.get_mut("prefixes").filter(|p| p.is_object()) {
+            *prefixes = json!({});
+        }
+    };
+    if let Some(entry) = rest.get_mut("defaults") {
+        strip(entry);
+    }
+    if let Some(datasets) = rest.get_mut("datasets").and_then(J::as_object_mut) {
+        datasets.values_mut().for_each(strip);
+    }
+    let declared = parse(&rest)?;
+    let well_known = sparkles::io::well_known_prefixes();
+    let defaults = settings["defaults"].get("prefixes");
+    let datasets = declared.dataset_names().map(|ds| {
+        (
+            format!("datasets.{ds}"),
+            settings["datasets"][ds].get("prefixes"),
+        )
+    });
+    for (label, own) in std::iter::once(("defaults".to_owned(), None)).chain(datasets) {
+        let layers: Vec<&J> = defaults.into_iter().chain(own).collect();
+        let base =
+            settings::resolve_layers(&PREFIXES, &layers, vec![], json!({}), Providers::Unchecked)
+                .base;
+        let map: PrefixMap =
+            serde_json::from_value(base).map_err(|e| format!("{label}.prefixes: {e}"))?;
+        for (p, ns) in &map.0 {
+            sparkles::store::check_prefix(p, ns).map_err(|e| format!("{label}.prefixes: {e}"))?;
+        }
+        let count = map
+            .0
+            .iter()
+            .filter(|(p, ns)| well_known.get(*p) != Some(*ns))
+            .count();
+        if limit > 0 && count > limit {
+            return Err(format!(
+                "{label}.prefixes: {count} prefixes besides the well-known ones are more than the {limit} allowed (server.maxPrefixes)"
+            ));
+        }
+    }
+    Ok(declared)
+}
+
+/// Whether a configured layer names `prefix`, either with a binding or with a
+/// `null` that removes it. `kept` is the answer of [`keeps`], which reads the
+/// layers before the merge drops a `null`. It is also true for a lock, which
+/// has to refuse the import instead of skipping the name.
+fn configured(r: &settings::Resolved, prefix: &str, kept: bool) -> bool {
+    r.base.get(prefix).is_some()
+        || r.runtime.get(prefix).is_some()
+        || (kept && !r.locked.iter().any(|l| l.is_empty() || l[0] == prefix))
+}
+
+/// The entries that neither the well-known prefixes nor the declared defaults
+/// name. `named` reports the names of a document whose prefixes are not in
+/// `declared`, with its `null` entries.
+fn defaults_patch(
+    declared: &settings::Declared,
+    entries: &Bindings,
+    named: impl Fn(&str) -> bool,
+) -> Result<Bindings, String> {
     let mut patch = entries.clone();
     for ds in std::iter::once("").chain(declared.dataset_names().map(String::as_str)) {
         let r = settings::resolve(&PREFIXES, declared, ds, json!({}), Providers::Unchecked);
         if ds.is_empty() {
-            patch.retain(|p, _| r.base.get(p).is_none());
+            patch.retain(|p, _| !named(p) && !configured(&r, p, keeps(declared, ds, p)));
         }
         if r.locked
             .iter()
@@ -225,6 +309,11 @@ pub(super) async fn handle(
             let mut opts = CallerContext::for_caller(&st, &ds, &p).read_options();
             let (cancel, _guard) = cancel_on_drop();
             opts.cancel = Some(cancel);
+            // The route also serves plain lookups, which take no memory, so
+            // the admission layer gives it no grant. Wait here as a query does.
+            if opts.grant.is_none() {
+                opts.grant = server_memory::acquire(&st).await?.map(Arc::new);
+            }
             blocking(move || discover(&st, &ds, opts, params.get("iri"))).await?
         } else {
             return Err(bad("expected packs=true or discover=true"));
@@ -253,8 +342,8 @@ pub(super) async fn handle(
                 return Err(err(StatusCode::FORBIDDEN, "defaults require server admin"));
             }
             let locked = || http::locked_error_of("prefixes", &[String::new()], "defaults");
-            let entries =
-                defaults_patch(&st.settings.declared(), &entries).map_err(|_| locked())?;
+            let entries = defaults_patch(&st.settings.declared(), &entries, |_| false)
+                .map_err(|_| locked())?;
             let doc = import_defaults(request.settings.unwrap_or_else(|| json!({})), &entries)
                 .map_err(|e| {
                     if e == "locked-by-config" {
@@ -276,10 +365,10 @@ pub(super) async fn handle(
                     &owner,
                     &PREFIXES,
                     |cur| {
+                        // Both this filter and `cur` read the live declarations.
+                        let admits = st.settings.prefix_filter(&owner.name);
                         let mut patch = entries;
-                        patch.retain(|p, _| {
-                            cur.base.get(p).is_none() && cur.runtime.get(p).is_none()
-                        });
+                        patch.retain(|p, _| !configured(cur, p, !admits(p)));
                         Ok(http::Op::Patch(json!(patch)))
                     },
                     tag.as_deref(),

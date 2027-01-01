@@ -3,12 +3,21 @@ use axum::{body::Body, http::Request};
 use tower::ServiceExt;
 
 fn setup(config: J, frozen: bool) -> (tempfile::TempDir, Arc<AppState>, Router) {
+    setup_with(config, None, |st| st.config_registry.lock_config = frozen)
+}
+
+fn setup_with(
+    config: J,
+    pool: Option<u64>,
+    adjust: impl FnOnce(&mut AppState),
+) -> (tempfile::TempDir, Arc<AppState>, Router) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("settings.json");
     std::fs::write(&path, config.to_string()).unwrap();
-    let mut st = AppState::new(dir.path(), Default::default(), Duration::from_secs(30)).unwrap();
+    let timeout = Duration::from_secs(30);
+    let mut st = AppState::with_memory(dir.path(), Default::default(), timeout, pool).unwrap();
     st.settings = settings::Settings::load(&path, None).unwrap();
-    st.config_registry.lock_config = frozen;
+    adjust(&mut st);
     let st = Arc::new(st);
     for name in ["ds", "other"] {
         st.attach(name, DbType::Mem, None).unwrap();
@@ -190,4 +199,163 @@ fn explicit_refresh_validates_bindings_and_never_changes_the_catalog() {
         pack("obo").unwrap()["GO"],
         "http://purl.obolibrary.org/obo/GO_"
     );
+}
+
+const GO_DATA: &[u8] = br#"
+    <http://purl.obolibrary.org/obo/GO_1> <urn:p> <http://purl.obolibrary.org/obo/HP_1> .
+"#;
+
+fn load(st: &AppState, ds: &str) {
+    let source = Source::from_bytes(GO_DATA.to_vec(), RdfFormat::NTriples, None);
+    st.get(ds).unwrap().store.load(&[source]).unwrap();
+}
+
+#[tokio::test]
+async fn discovery_waits_for_query_memory_and_plain_lookups_do_not() {
+    const MB: u64 = 1 << 20;
+    let (_dir, st, app) = setup_with(json!({}), Some(64 * MB), |st| {
+        st.admission.wait = Duration::from_millis(100);
+    });
+    load(&st, "ds");
+    let pool = st.catalog.pool().unwrap();
+    // 8 MiB are left, and a query starts with 16 MiB
+    let held = pool.try_grant(56 * MB).unwrap();
+    let (code, answer) = send(&app, "ds", "?discover=true", None).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(answer["budget"], "server-memory");
+    assert_eq!(pool.stats().rejected, 1);
+    let admitted = pool.stats().admitted;
+    for operation in ["", "?packs=true", "?pack=obo"] {
+        let (code, answer) = send(&app, "ds", operation, None).await;
+        assert_eq!(code, StatusCode::OK, "{operation}: {answer}");
+    }
+    assert_eq!(pool.stats().admitted, admitted);
+    drop(held);
+    let (code, answer) = send(&app, "ds", "?discover=true", None).await;
+    assert_eq!(code, StatusCode::OK, "{answer}");
+    assert!(answer["discovered"]["GO"].is_string());
+    assert_eq!(pool.stats().admitted, admitted + 1);
+    assert_eq!(pool.granted(), 0);
+}
+
+#[tokio::test]
+async fn discovery_obeys_the_memory_budget_of_a_query() {
+    let (_dir, st, app) = setup_with(json!({}), None, |st| {
+        st.limits.query_memory_bytes = Some(1);
+    });
+    load(&st, "ds");
+    let (code, answer) = send(&app, "ds", "?discover=true", None).await;
+    assert_ne!(code, StatusCode::OK, "{answer}");
+    assert_eq!(answer["budget"], "memory", "{code} {answer}");
+    let (code, _) = send(&app, "ds", "", None).await;
+    assert_eq!(code, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_declared_removal_survives_discovery_and_import() {
+    let removed = json!({"prefixes":{"GO":null}});
+    for config in [
+        // over a binding of the defaults, on its own, and in the defaults
+        json!({"defaults":{"prefixes":{"GO":"urn:go:"}}, "datasets":{"ds":removed}}),
+        json!({"datasets":{"ds":removed}}),
+        json!({"defaults":removed}),
+    ] {
+        let (_dir, st, app) = setup(config.clone(), false);
+        load(&st, "ds");
+        let (code, answer) = send(&app, "ds", "?discover=true", None).await;
+        assert_eq!(code, StatusCode::OK, "{answer}");
+        assert!(answer["discovered"]["HP"].is_string(), "{answer}");
+        for map in ["discovered", "prefixes"] {
+            assert!(answer[map].get("GO").is_none(), "{config}: {answer}");
+        }
+        let (code, answer) = send(&app, "ds", "?pack=obo", Some(json!({}))).await;
+        assert_eq!(code, StatusCode::OK, "{answer}");
+        assert!(answer["prefixes"]["HP"].is_string());
+        assert!(answer["prefixes"].get("GO").is_none(), "{config}: {answer}");
+        let stored = st.get("ds").unwrap().store.prefixes();
+        assert!(stored.contains_key("HP") && !stored.contains_key("GO"));
+    }
+}
+
+#[tokio::test]
+async fn defaults_import_keeps_removals_of_the_server_and_the_document() {
+    let removed = json!({"defaults":{"prefixes":{"GO":null}}});
+    for (server, document) in [(removed.clone(), json!({})), (json!({}), removed)] {
+        let (_dir, _st, app) = setup(server, false);
+        let body = json!({"settings":document});
+        let (code, answer) = send(&app, "ds", "?pack=obo&target=defaults", Some(body)).await;
+        assert_eq!(code, StatusCode::OK, "{answer}");
+        let prefixes = &answer["settings"]["defaults"]["prefixes"];
+        assert!(prefixes["HP"].is_string());
+        assert!(!prefixes["GO"].is_string(), "{answer}");
+    }
+    // the runtime removal of a dataset is a removal too
+    let (_dir, st, app) = setup(json!({}), false);
+    load(&st, "ds");
+    let store = &st.get("ds").unwrap().store;
+    store
+        .set_prefix_layer(Default::default(), ["GO".to_owned()].into())
+        .unwrap();
+    let (_, answer) = send(&app, "ds", "?discover=true", None).await;
+    assert!(answer["discovered"].get("GO").is_none(), "{answer}");
+    let (code, answer) = send(&app, "ds", "?pack=obo", Some(json!({}))).await;
+    assert_eq!(code, StatusCode::OK, "{answer}");
+    assert!(answer["prefixes"].get("GO").is_none(), "{answer}");
+}
+
+#[test]
+fn a_deployment_with_a_settings_file_gets_no_inline_settings() {
+    let entries = pack("obo").unwrap();
+    for settings in [json!(null), json!({})] {
+        let doc = json!({"version":1,"server":{"settings":"settings.json"},"settings":settings});
+        let e = import_defaults(doc, &entries).unwrap_err();
+        assert!(e.contains("server.settings"), "{e}");
+    }
+    let doc = json!({"version":1,"server":{"settings":null,"data":"db"}});
+    let out = import_defaults(doc, &entries).unwrap();
+    assert_eq!(out["settings"]["defaults"]["prefixes"], json!(entries));
+    assert_eq!(out["server"], json!({"settings":null,"data":"db"}));
+}
+
+#[test]
+fn a_deployment_limit_replaces_the_limit_of_this_process() {
+    let entries = pack("obo").unwrap();
+    let n = entries.len();
+    let import = |limit: J, settings: J| {
+        let doc = json!({"version":1,"server":{"maxPrefixes":limit},"settings":settings});
+        import_defaults(doc, &entries)
+    };
+    assert!(import(json!(n), json!({})).is_ok());
+    let e = import(json!(n - 1), json!({})).unwrap_err();
+    assert!(e.contains("server.maxPrefixes"), "{e}");
+    // the limit holds for what each dataset ends up with
+    let own = json!({"datasets":{"ds":{"prefixes":{"ex":"urn:ex:"}}}});
+    let e = import(json!(n), own.clone()).unwrap_err();
+    assert!(e.contains("datasets.ds"), "{e}");
+    assert!(import(json!(n + 1), own).is_ok());
+    // a removal makes room, and a well-known binding takes none
+    let gone = json!({"datasets":{"ds":{"prefixes":{"ex":"urn:ex:","GO":null}}}});
+    assert!(import(json!(n), gone).is_ok());
+    // a limit above that of this process, or none, is honored as well
+    let many: Bindings = (0..sparkles::store::DEFAULT_MAX_PREFIXES)
+        .map(|i| (format!("p{i}"), format!("urn:p{i}:")))
+        .collect();
+    let many = json!({"defaults":{"prefixes":many}});
+    assert!(import(json!(null), many.clone()).is_err());
+    assert!(import(json!(5000), many.clone()).is_ok());
+    let out = import(json!(0), many).unwrap();
+    assert_eq!(out["settings"]["defaults"]["prefixes"]["p7"], "urn:p7:");
+    for bad in [json!("12"), json!(-1)] {
+        assert!(import(bad, json!({})).is_err());
+    }
+    // the other checks still hold under a limit of the document
+    for bad in [
+        json!({"defaults":{"prefixes":{"ex":"relative"}}}),
+        json!({"defaults":{"prefixes":{"ex":1}}}),
+        json!({"defaults":{"prefixes":[]}}),
+        json!({"defaults":{"unknown":{}}}),
+        json!({"datasets":{"ds":{"locked":["prefixes.GO"]}}}),
+    ] {
+        assert!(import(json!(5000), bad.clone()).is_err(), "{bad}");
+    }
 }
