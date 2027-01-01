@@ -11,16 +11,19 @@ const policy = vi.hoisted(() => ({
   writable: true as boolean | undefined,
   /** What the answer waits for; a rejection fails it. */
   gate: Promise.resolve(),
+  /** The age each read accepts from the cache; undefined is the default. */
+  ages: [] as (number | undefined)[],
 }));
 vi.mock('$lib/api', async (original) => ({
   ...(await original<typeof import('./api')>()),
-  cachedServerInfo: async () => {
-    await policy.gate;
+  cachedServerInfo: async (maxAgeMs?: number) => {
+    policy.ages.push(maxAgeMs);
+    // the answer is the one of the request, however long it takes
+    const { gate, writable } = policy;
+    await gate;
     return {
       capabilities: {
-        config: {
-          serverSettings: { models: { methods: { PATCH: { writable: policy.writable } } } },
-        },
+        config: { serverSettings: { models: { methods: { PATCH: { writable } } } } },
       },
     };
   },
@@ -96,6 +99,7 @@ function kind() {
 beforeEach(() => {
   policy.writable = true;
   policy.gate = Promise.resolve();
+  policy.ages = [];
   locked = [];
   configure = () => {};
   requests = [];
@@ -274,6 +278,45 @@ it('fills by the unsaved defaults, prices and cache lifetime of the provider', a
   expect(facts()?.textContent).toContain('1-hour');
 });
 
+it('does not fill over the declared value that a cleared override falls back to', async () => {
+  const answer = globalThis.fetch;
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    const res = await answer(url, init);
+    if (!url.endsWith('/settings/models')) return res;
+    const k = await res.json();
+    const layer = (options: JsonObject) => ({
+      providers: { claude: { models: { [MODEL]: options } } },
+    });
+    const at = (o: JsonObject) => {
+      const next = structuredClone(k.effective);
+      Object.assign(next.providers.claude.models[MODEL], o);
+      return next;
+    };
+    const runtime = { contextTokens: 7, pricing: { inputPerMTok: 2 } };
+    return new Response(
+      JSON.stringify({
+        ...k,
+        effective: at(runtime),
+        declared: at({ contextTokens: 5, pricing: { inputPerMTok: 1 } }),
+        runtime: layer(runtime),
+      }),
+    );
+  });
+  await open();
+  typeIn(option('Context tokens'), '');
+  typeIn(option('Input price'), '');
+  // also while another option of the same map does not read
+  for (const output of ['lots', '']) {
+    typeIn(option('Output tokens'), output);
+    expect(facts()?.querySelector('input[type="checkbox"]')).toBeNull();
+    fillButton().click();
+    flushSync();
+    expect(option('Context tokens').value).toBe('');
+    expect(option('Input price').value).toBe('');
+  }
+  expect(option('Output tokens').value).toBe(String(record.maxOutputTokens));
+});
+
 it('matches the catalog by the unsaved endpoint', async () => {
   configure = (p) => (p.gateway.models = { [MODEL]: { structuredOutput: 'auto' } });
   await open();
@@ -334,6 +377,8 @@ it('keeps an entry that holds a lock, and adds none under one', async () => {
     ...document.querySelectorAll<HTMLInputElement>(`${row('providers.gateway.headers')} li input`),
   ];
   expect(headers.map((x) => x.disabled)).toEqual([true, true, false, false]);
+  const rows = [...document.querySelectorAll(`${row('providers.gateway.headers')} li`)];
+  expect(rows.map((x) => !!x.querySelector('.lock[title*="locked"]'))).toEqual([true, false]);
 });
 
 it('offers a role only the models that the unsaved allowed models permit', async () => {
@@ -376,6 +421,98 @@ it('offers a role only the models that the unsaved allowed models permit', async
   typeIn(add, 'brand-new');
   key(add, 'Enter');
   expect(offered()).toEqual([MODEL, 'brand-new']);
+});
+
+it('suggests the models of unsaved role entries elsewhere', async () => {
+  const roles = {
+    draft: [
+      { provider: 'claude', model: '' },
+      { provider: 'gateway', model: '' },
+    ],
+    repair: [
+      { provider: 'claude', model: '' },
+      { provider: 'gateway', model: '' },
+    ],
+  };
+  configure = (p) => (p.gateway.allowedModels = ['gateway-custom', 'other']);
+  const answer = globalThis.fetch;
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    const res = await answer(url, init);
+    if (!url.endsWith('/settings/models')) return res;
+    const k = await res.json();
+    return new Response(JSON.stringify({ ...k, effective: { ...k.effective, roles } }));
+  });
+  await open();
+  const inputOf = (role: string, i: number) =>
+    document.querySelectorAll<HTMLInputElement>(
+      `${row(`roles.${role}`)} .members > :nth-child(2) input`,
+    )[i];
+  const offered = (el: HTMLInputElement) => {
+    el.dispatchEvent(new Event('focus'));
+    flushSync();
+    const ids = options().map((o) => o.querySelector('.mono')?.textContent);
+    el.dispatchEvent(new Event('blur'));
+    flushSync();
+    return ids;
+  };
+  const listed = (path: string) =>
+    [...document.querySelectorAll<HTMLOptionElement>(`${row(path)} datalist option`)].map(
+      (o) => o.value,
+    );
+  const addModel = () => one<HTMLInputElement>(`${row('providers.claude.models')} .add input`);
+  expect(offered(inputOf('repair', 0))).not.toContain('claude-custom');
+
+  typeIn(inputOf('draft', 0), 'claude-custom');
+  typeIn(inputOf('draft', 1), 'gateway-blocked');
+  expect(offered(inputOf('repair', 0))).toContain('claude-custom');
+  expect(offered(addModel())).toContain('claude-custom');
+  // the other provider's entry, and the allowed models of its own
+  expect(listed('providers.gateway.models')).toContain('gateway-blocked');
+  expect(listed('providers.gateway.models')).not.toContain('claude-custom');
+  expect(listed('roles.repair')).toEqual(['gateway-custom', 'other']);
+  // the list a model is typed in does not suggest it back
+  typeIn(inputOf('draft', 0), 'claude-cust');
+  expect(offered(inputOf('draft', 0))).not.toContain('claude-cust');
+
+  // allowed models that are not saved yet decide as well
+  const allow = one<HTMLInputElement>(`${row('providers.claude.allowedModels')} .add input`);
+  typeIn(allow, MODEL);
+  key(allow, 'Enter');
+  expect(offered(inputOf('repair', 0))).toEqual([MODEL]);
+});
+
+it('is read-only from the start of a reload, which asks the server anew', async () => {
+  await open();
+  expect(policy.ages).toEqual([undefined]);
+  const disabled = () => {
+    flushSync();
+    return [...form().querySelectorAll<HTMLInputElement>('input, select')].every((c) => c.disabled);
+  };
+  const reload = () => one<HTMLButtonElement>('[aria-label="Reload models"]').click();
+  typeIn(field('providers.claude.contextTokens'), '5000');
+
+  let late = () => {};
+  policy.gate = new Promise((resolve) => (late = resolve));
+  reload();
+  expect(disabled()).toBe(true);
+  expect(policy.ages).toEqual([undefined, 0]);
+  // a second reload is refused, and the late answer of the first does not undo that
+  policy.gate = Promise.resolve();
+  policy.writable = false;
+  reload();
+  await vi.waitFor(() => {
+    flushSync();
+    expect(document.querySelector('[data-testid="models-read-only"]')).toBeTruthy();
+  });
+  late();
+  await new Promise((resolve) => setTimeout(resolve));
+  expect(disabled()).toBe(true);
+
+  policy.writable = true;
+  reload();
+  await vi.waitFor(() => expect(disabled()).toBe(false));
+  // the reload keeps what was typed
+  expect(field('providers.claude.contextTokens').value).toBe('5000');
 });
 
 it('stays read-only until the policy is read, and when it cannot be', async () => {

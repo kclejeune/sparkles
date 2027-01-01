@@ -196,10 +196,11 @@ let serverInfoCache: { at: number; info: Promise<ServerInfo> } | null = null;
 
 /**
  * `GET /api/v1/server` for callers that need only its settled parts (read-only mode, the map
- * style): one request serves every caller for `maxAgeMs`.
+ * style): one request serves every caller for `maxAgeMs`. With 0 it always asks the server,
+ * and the answer replaces the one later callers share.
  */
 export function cachedServerInfo(maxAgeMs = 60_000): Promise<ServerInfo> {
-  if (!serverInfoCache || Date.now() - serverInfoCache.at > maxAgeMs) {
+  if (!serverInfoCache || maxAgeMs <= 0 || Date.now() - serverInfoCache.at > maxAgeMs) {
     const info = serverInfo();
     serverInfoCache = { at: Date.now(), info };
     info.catch(() => {

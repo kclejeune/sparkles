@@ -179,6 +179,31 @@ describe('filling unset options', () => {
     expect(now({ promptCaching: { ttl: '1h' } }, {}).pricing).toEqual(flat);
   });
 
+  it('keeps a declared value that an option cleared in the form falls back to', () => {
+    const model = 'claude-opus-5.6';
+    const layer = (options: JsonObject): JsonObject => ({
+      providers: { claude: { kind: 'anthropic', models: { [model]: options } } },
+    });
+    const declared = layer({ contextTokens: 5, pricing: { inputPerMTok: 1 } });
+    const k = (runtime: JsonObject): SettingsKind => ({
+      ...kind(),
+      effective: declared,
+      declared,
+      runtime,
+    });
+    const cleared = { structuredOutput: 'auto' };
+    const now = (effective: JsonObject, runtime: JsonObject = {}) =>
+      catalogFill(k(runtime), effective, 'claude', model, cleared, opus);
+    expect(now(declared)).toEqual({ limits: { maxOutputTokens: 128_000 } });
+    // an option elsewhere in the map that does not read leaves the form's own map
+    expect(now(layer(cleared))).toEqual({ limits: { maxOutputTokens: 128_000 } });
+    // a runtime null removes the declared value, so nothing sets the option
+    expect(now(layer(cleared), layer({ contextTokens: null })).limits).toEqual({
+      contextTokens: 1_000_000,
+      maxOutputTokens: 128_000,
+    });
+  });
+
   it('skips locked members, at, above and below the member', () => {
     expect(fill(kind({}, [at('.contextTokens')])).limits).toEqual({ maxOutputTokens: 128_000 });
     expect(fill(kind({}, [at('.pricing.inputPerMTok')]))).not.toHaveProperty('pricing');

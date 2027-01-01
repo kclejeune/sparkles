@@ -1,7 +1,8 @@
 <script lang="ts">
   // An object of strings as a settings field, such as a provider's extra headers: a row
   // of name and value per member, a button to remove it, and a row that adds one. A
-  // renamed member keeps its place. A member that the operator locked is read-only.
+  // renamed member keeps its place. A member that the operator locked is read-only and
+  // says so.
   import Icon from './Icon.svelte';
   import { pathString, type FieldDef, type JsonObject } from '$lib/settings';
 
@@ -97,17 +98,25 @@
     <ul class="rows" aria-label={def.label}>
       {#each pairs as [n, v], i (i)}
         {@const e = renameError[n] ?? errors[pathString([n])]}
-        {@const fixed = disabled || isLocked(n)}
+        {@const locked = isLocked(n)}
+        {@const fixed = disabled || locked}
         <li>
           <div class="row">
-            <input
-              class="input mono"
-              value={n}
-              disabled={fixed}
-              aria-label="{def.label} {what} {i + 1}"
-              aria-invalid={e ? 'true' : undefined}
-              onchange={(ev) => rename(i, ev.currentTarget.value.trim(), ev.currentTarget)}
-            />
+            <span class="name">
+              <input
+                class="input mono"
+                value={n}
+                disabled={fixed}
+                aria-label="{def.label} {what} {i + 1}"
+                aria-invalid={e ? 'true' : undefined}
+                onchange={(ev) => rename(i, ev.currentTarget.value.trim(), ev.currentTarget)}
+              />
+              {#if locked}<span
+                  class="lock"
+                  title="This {what} is locked in the server's configuration and cannot be changed here."
+                  ><Icon name="lock" size={10} /></span
+                >{/if}
+            </span>
             <input
               class="input mono"
               value={String(v ?? '')}
@@ -119,6 +128,9 @@
               type="button"
               class="btn ghost icon sm"
               disabled={fixed}
+              title={locked
+                ? `This ${what} is locked in the server's configuration, so it cannot be removed here.`
+                : undefined}
               aria-label="Remove {n}"
               onclick={() => onchange(Object.fromEntries(pairs.filter((_, j) => j !== i)))}
               ><Icon name="x" size={13} /></button
@@ -189,6 +201,20 @@
     grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto;
     gap: 4px;
     align-items: center;
+  }
+  .name {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-1);
+    min-width: 0;
+  }
+  .name .input {
+    flex: 1 1 0;
+    width: 0;
+    min-width: 0;
+  }
+  .lock {
+    color: var(--text-3);
   }
   .input[aria-invalid='true'] {
     border-color: var(--danger);

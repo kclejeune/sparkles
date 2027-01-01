@@ -122,12 +122,14 @@
     return matchEndpoint(catalog, String(p?.kind ?? ''), String(p?.endpoint ?? ''));
   }
   /**
-   * The models to suggest for a provider: those its options in the form name, then those of
-   * the saved configuration. The form's role entries are left out, since a model being typed
-   * there would suggest itself.
+   * The models to suggest for a provider: those its options and the role entries in the form
+   * name, then those of the saved configuration. The form's entries of `role`, the role list
+   * that asks, are left out, since a model being typed there would suggest itself.
    */
-  function suggestionsOf(name: string, effective: JsonObject): string[] {
-    const form = kind && { ...kind, effective: { providers: effective.providers } };
+  function suggestionsOf(name: string, effective: JsonObject, role?: string): string[] {
+    const roles = { ...(effective.roles as JsonObject | undefined) };
+    if (role !== undefined) delete roles[role];
+    const form = kind && { ...kind, effective: { providers: effective.providers, roles } };
     return [
       ...new Set([...modelSuggestions(form, null, name), ...modelSuggestions(kind, status, name)]),
     ];
@@ -137,10 +139,11 @@
     name: string,
     effective: JsonObject,
     allowed?: unknown,
+    role?: string,
   ): ModelChoice[] | undefined {
     const c = catalogOf(name, effective);
     if (!catalog || !c) return undefined;
-    return modelChoices(catalog, c, suggestionsOf(name, effective), allowed);
+    return modelChoices(catalog, c, suggestionsOf(name, effective, role), allowed);
   }
   const addChoices = $derived(
     modelChoices(catalog, matchEndpoint(catalog, addKind, addEndpoint), []),
@@ -158,10 +161,10 @@
       return {
         suggest: ({ provider: name }) =>
           typeof name === 'string'
-            ? suggestionsOf(name, effective).filter((m) => permits(allowedOf(name), m))
+            ? suggestionsOf(name, effective, p[1]).filter((m) => permits(allowedOf(name), m))
             : [],
         entryChoices: ({ provider: name }) =>
-          typeof name === 'string' ? choicesOf(name, effective, allowedOf(name)) : undefined,
+          typeof name === 'string' ? choicesOf(name, effective, allowedOf(name), p[1]) : undefined,
       };
     }
     if (p[0] !== 'providers' || p.length < 3) return {};
@@ -200,17 +203,24 @@
     } else secretsError = api.errorMessage(s.reason);
   }
 
+  /** The latest read of the policy; the answer of an earlier one is dropped. */
+  let policyRead = 0;
   /**
-   * Read whether `--lock-config`, a configuration file or read-only mode refuses changes. An
-   * answer that does not say, or none, leaves the section read-only.
+   * Read whether `--lock-config`, a configuration file or read-only mode refuses changes. The
+   * section is read-only until the answer is there, and stays so when it does not say or
+   * there is none. With `fresh` the server is asked again, whatever answer is cached.
    */
-  async function loadPolicy() {
+  async function loadPolicy(fresh = false) {
+    const read = ++policyRead;
+    writable = false;
+    policy = 'loading';
     try {
-      const { capabilities } = await api.cachedServerInfo();
+      const { capabilities } = await (fresh ? api.cachedServerInfo(0) : api.cachedServerInfo());
+      if (read !== policyRead) return;
       writable = capabilities?.config?.serverSettings.models?.methods.PATCH?.writable === true;
       policy = 'read';
     } catch {
-      writable = false;
+      if (read !== policyRead) return;
       policy = 'failed';
     }
   }
@@ -415,7 +425,7 @@
         onclick={() => {
           void loadKind();
           void loadStatus();
-          void loadPolicy();
+          void loadPolicy(true);
         }}><Icon name="refresh" size={13} /></button
       >
     </div>

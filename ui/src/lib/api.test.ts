@@ -57,6 +57,19 @@ describe('errors', () => {
   });
 });
 
+it('asks for the server information anew with a maximum age of 0', async () => {
+  let version = 0;
+  const calls = stubFetch(() => jsonResponse({ version: String(++version) }));
+  const read = async (maxAgeMs?: number) => (await api.cachedServerInfo(maxAgeMs)).version;
+  const first = await read(0);
+  expect(await read()).toBe(first);
+  // in the same millisecond as well, and later callers share the new answer
+  const again = await read(0);
+  expect(again).not.toBe(first);
+  expect(await read()).toBe(again);
+  expect(calls).toHaveLength(2);
+});
+
 describe('format', () => {
   it('posts the text, language and cursor and returns the result', async () => {
     const result = {

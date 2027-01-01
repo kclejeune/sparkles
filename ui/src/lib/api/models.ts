@@ -4,7 +4,7 @@
 // values that fill a model's unset options. Nothing here reads a network or writes a
 // setting, and a model ID that the catalog lacks is as good as one it holds.
 
-import { fieldInfo, pathString, type JsonObject, type SettingsKind } from '../settings';
+import { fieldInfo, getAt, pathString, type JsonObject, type SettingsKind } from '../settings';
 
 /** Prices per million tokens. A rate the source leaves out is absent, never derived. */
 type Rates = {
@@ -154,11 +154,13 @@ export type CatalogFill = {
 const LIMITS = ['contextTokens', 'maxOutputTokens'] as const;
 
 /**
- * The values of `record` for the options of `model` that neither its `entry` nor the
- * provider's defaults set and that no lock covers. `entry` and `effective` are those of the
- * form, unsaved changes included, and `k` gives the locks. Prices fill a model without any price,
- * and only as a whole block: an operator's block is never completed from the catalog, and
- * prices that are tiered or lack a cache rate the provider bills are not offered.
+ * The values of `record` for the options of `model` that neither its `entry`, the
+ * configuration below it nor the provider's defaults set and that no lock covers. `entry` and
+ * `effective` are those of the form, unsaved changes included, and `k` gives the locks and the
+ * declared layer. An option cleared in `entry` falls back to its declared value, which counts
+ * as set, since a fill would override it. Prices fill a model without any price, and only as
+ * a whole block: an operator's block is never completed from the catalog, and prices that are
+ * tiered or lack a cache rate the provider bills are not offered.
  */
 export function catalogFill(
   k: SettingsKind,
@@ -171,8 +173,13 @@ export function catalogFill(
   const defaults = ((effective.providers as JsonObject | undefined)?.[provider] ??
     {}) as JsonObject;
   const open = (member: string) => {
+    const path = ['providers', provider, 'models', model, member];
     if (entry[member] !== undefined || defaults[member] !== undefined) return false;
-    const f = fieldInfo(k, pathString(['providers', provider, 'models', model, member]));
+    if (getAt(effective, path) !== undefined) return false;
+    // while another option of the map does not read, `effective` holds the form's map, which
+    // lacks the declared values; a runtime `null` is what removes one of those
+    if (getAt(k.declared, path) !== undefined && getAt(k.runtime, path) !== null) return false;
+    const f = fieldInfo(k, pathString(path));
     return !f.locked && !f.partlyLocked;
   };
   const limits: JsonObject = {};
