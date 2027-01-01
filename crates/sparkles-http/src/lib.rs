@@ -120,6 +120,8 @@ mod ontology {
     pub(super) use self::summary as edit;
     pub(super) use self::summary as diff;
 }
+#[cfg(feature = "otlp")]
+pub mod otel;
 mod patch;
 pub mod queries;
 mod read_receipt;
@@ -867,6 +869,15 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
     let app = app.merge(format::routes(&state));
     // extension routes supplied by the caller (web UI, MCP, Ask, Explain, Ingest, GraphRAG)
     let app = app.merge(extra.router);
+    server_layers(state, app, cors, mcp_mounted)
+}
+
+fn server_layers(
+    state: Arc<AppState>,
+    app: Router<Arc<AppState>>,
+    cors: tower_http::cors::CorsLayer,
+    mcp_mounted: bool,
+) -> Router {
     let app = app
         // the JSON-LD form that a request selects, next to the handlers so that every
         // other layer sees the finished response

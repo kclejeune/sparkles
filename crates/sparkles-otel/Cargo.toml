@@ -1,0 +1,29 @@
+[package]
+name = "sparkles-otel"
+description = "OTLP ingestion and deferred trace sampling for the Sparkles security graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "trace", "logs", "metrics", "with-serde"] }
+prost = "0.14"
+tonic = { version = "0.14", default-features = false, features = ["codegen"] }
+oxrdf.workspace = true
+oxrdfio.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+percent-encoding.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

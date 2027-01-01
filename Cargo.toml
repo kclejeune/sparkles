@@ -54,6 +54,7 @@ sparkles-openapi = { path = "crates/sparkles-openapi" }
 sparkles-lsp = { path = "crates/sparkles-lsp", default-features = false }
 sparkles-runtime = { path = "crates/sparkles-runtime", default-features = false }
 sparkles-http = { path = "crates/sparkles-http", default-features = false }
+sparkles-otel = { path = "crates/sparkles-otel" }
 sparkles-mcp = { path = "crates/sparkles-mcp", default-features = false }
 sparkles-assist = { path = "crates/sparkles-assist", default-features = false }
 sparkles-alloc = { path = "crates/sparkles-alloc" }

@@ -1,0 +1,15 @@
+@prefix sec: <urn:x-sparkles:security:> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+sec:ComponentShape a sh:NodeShape ;
+    sh:targetClass sec:Component ;
+    sh:property [ sh:path sec:purl ; sh:minCount 1 ; sh:pattern "^pkg:[a-z][a-z0-9.+-]*/[^\\s]+$" ] .
+sec:AdvisoryShape a sh:NodeShape ;
+    sh:targetClass sec:Advisory ;
+    sh:property [ sh:path sec:cve ; sh:minCount 1 ; sh:pattern "^CVE-[0-9]{4}-[0-9]{4,}$" ] .
+sec:SourceShape a sh:NodeShape ;
+    sh:targetClass sec:Component, sec:Advisory ;
+    sh:property [ sh:path sec:sourceAgent ; sh:minCount 1 ; sh:nodeKind sh:IRI ] ;
+    sh:property [ sh:path sec:observedAt ; sh:minCount 1 ; sh:datatype xsd:dateTime ;
+        sh:minInclusive "1970-01-01T00:00:00Z"^^xsd:dateTime ] .
