@@ -567,10 +567,20 @@ class Packages(unittest.TestCase):
         ):
             plan = pub.central_plan(self.dist, VERSION)
             self.assertEqual(list(plan.values()), [list(pub.jvm_paths(VERSION))])
-            pub.central_bundle(self.dist, next(iter(plan.values())), bundle)
-        with zipfile.ZipFile(bundle) as archive:
+            files = next(iter(plan.values()))
+            pub.central_bundle(self.dist, files, bundle)
+            tight = self.root / "tight.zip"
+            with patch.object(pub, "CENTRAL_LIMIT", pub.central_size(self.dist, files) + 1):
+                self.assertEqual(pub.central_plan(self.dist, VERSION), plan)
+                pub.central_bundle(self.dist, files, tight)
+        with zipfile.ZipFile(bundle) as archive, zipfile.ZipFile(tight) as stored:
+            self.assertLess(bundle.stat().st_size, tight.stat().st_size)
+            self.assertEqual(archive.namelist(), stored.namelist())
             for relative in pub.jvm_paths(VERSION):
                 data = (self.dist / Path(relative).name).read_bytes()
+                self.assertEqual(archive.getinfo(relative).compress_type, zipfile.ZIP_DEFLATED)
+                self.assertEqual(stored.getinfo(relative).compress_type, zipfile.ZIP_STORED)
+                self.assertEqual(stored.read(relative), data)
                 self.assertEqual(archive.read(relative), data)
                 self.assertEqual(archive.read(relative + ".asc"), b"signature")
                 for algo in ("md5", "sha1", "sha256", "sha512"):

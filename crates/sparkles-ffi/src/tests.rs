@@ -1236,6 +1236,49 @@ fn automatic_batches_restart_a_full_shared_dictionary() {
 }
 
 #[test]
+fn prepared_bindings_validate_names_before_decoding_and_consume_the_batch() {
+    let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
+    let plan = ds.prepare_plan("ASK { ?s ?p ?o }".into(), qopts()).unwrap();
+    let failure = |names: &[&str], bytes| {
+        plan.bind(
+            names.iter().map(|s| s.to_string()).collect(),
+            bytes,
+            None,
+            None,
+        )
+        .err()
+        .unwrap()
+    };
+    // Neither an unknown nor a duplicate name should consume the missing value.
+    assert_eq!(failure(&["unknown"], vec![]).kind(), ErrorKind::Invalid);
+    assert_eq!(
+        failure(&["?s", "$s"], vec![NONE]).to_string(),
+        "Invalid: duplicate binding for '?s'"
+    );
+    assert_eq!(failure(&["s"], vec![]).kind(), ErrorKind::Malformed);
+    assert_eq!(
+        failure(&["s"], vec![DEFAULT_GRAPH]).kind(),
+        ErrorKind::Invalid
+    );
+    assert_eq!(failure(&[], vec![NONE]).kind(), ErrorKind::Malformed);
+    assert_eq!(
+        failure(&["s"], vec![NONE, NONE]).kind(),
+        ErrorKind::Malformed
+    );
+
+    let mut bytes = vec![NONE];
+    write_term(&mut bytes, &iri("value"), &|_| None);
+    bytes.extend([encode::REPEAT, 0]);
+    plan.bind(
+        vec!["p".into(), "?s".into(), "$o".into()],
+        bytes,
+        None,
+        None,
+    )
+    .unwrap();
+}
+
+#[test]
 fn prepared_plan_reuses_parse_validates_bindings_and_supports_all_forms() {
     let ds = FfiDataset::memory(opts(BlankNodeMode::Dataset));
     let data = concat!(

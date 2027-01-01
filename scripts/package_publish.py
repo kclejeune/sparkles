@@ -377,19 +377,23 @@ def publish_npm(pending, version):
         )
 
 
+def central_size(dist, files):
+    # Reserve 8 KiB per artifact for its signature, checksums and ZIP headers
+    # so the plan is independent of the signing key and timestamp.
+    return sum((dist / Path(f).name).stat().st_size + 8192 for f in files)
+
+
 def central_plan(dist, version):
     """Keep each Maven coordinate intact and make the split reproducible on retry."""
     coordinates = {}
     for relative in jvm_paths(version):
         coordinates.setdefault(Path(relative).parent, []).append(relative)
 
-    # The JARs already deflate the native libraries. Budget 8 KiB per file
-    # for its signature, checksums and ZIP headers so the plan is independent
-    # of the signing key and timestamp. Check the finished ZIPs as well.
+    # Plan against the stored size and check the finished ZIPs as well.
     parts = []
     used = 0
     for coordinate, files in coordinates.items():
-        size = sum((dist / Path(f).name).stat().st_size + 8192 for f in files)
+        size = central_size(dist, files)
         require(
             size < CENTRAL_LIMIT,
             f"{coordinate} needs {size} bytes including reserve, limit {CENTRAL_LIMIT}",
@@ -408,7 +412,12 @@ def central_plan(dist, version):
 
 def central_bundle(dist, files, bundle):
     """Sign the exact artifacts used by the staged smoke, without rebuilding them."""
-    with tempfile.TemporaryDirectory() as home, zipfile.ZipFile(bundle, "x", zipfile.ZIP_STORED) as archive:
+    # Each classifier, the natives JAR and the standalone Fuseki JAR must carry
+    # their own libraries. Compress only the transport ZIP. Keep the original
+    # stored layout near the limit, where DEFLATE can expand incompressible data.
+    size = central_size(dist, files)
+    compression = zipfile.ZIP_DEFLATED if size + size // 100 < CENTRAL_LIMIT else zipfile.ZIP_STORED
+    with tempfile.TemporaryDirectory() as home, zipfile.ZipFile(bundle, "x") as archive:
         gpg = ["gpg", "--homedir", home, "--batch"]
         subprocess.run([*gpg, "--import"], input=os.environ["MAVEN_SIGNING_KEY"].encode(), check=True)
         for relative in files:
@@ -431,7 +440,7 @@ def central_bundle(dist, files, bundle):
                 check=True,
             )
             subprocess.run([*gpg, "--verify", signature, path], check=True)
-            archive.write(path, relative)
+            archive.write(path, relative, compress_type=compression)
             archive.write(signature, relative + ".asc")
             for algorithm in ("md5", "sha1", "sha256", "sha512"):
                 archive.writestr(relative + "." + algorithm, digest(path, algorithm).hexdigest())

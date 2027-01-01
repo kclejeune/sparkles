@@ -39,6 +39,8 @@ mod typed;
 pub(crate) const ABI_VERSION: jint = 9;
 
 /// The message of a panic, as UniFFI reports it.
+#[cold]
+#[inline(never)]
 pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> String {
     if let Some(s) = panic.downcast_ref::<&'static str>() {
         (*s).to_string()
@@ -50,6 +52,8 @@ pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> String {
 }
 
 /// Drop a panic's payload, whose destructor may panic too, as a foreign callback's can.
+#[cold]
+#[inline(never)]
 pub(crate) fn discard_panic(panic: Box<dyn Any + Send>) {
     if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(panic))) {
         std::mem::forget(nested);

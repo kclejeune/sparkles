@@ -110,6 +110,8 @@ impl std::fmt::Display for Malformed {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn bad(m: impl Into<String>) -> Malformed {
     Malformed(m.into())
 }

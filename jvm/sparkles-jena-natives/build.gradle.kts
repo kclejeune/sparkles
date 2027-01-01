@@ -1,3 +1,4 @@
+import java.security.DigestInputStream
 import java.security.MessageDigest
 
 plugins { `java-library`; `maven-publish`; signing }
@@ -23,9 +24,11 @@ abstract class PackNatives : DefaultTask() {
             val dir = root.resolve("io/github/kclejeune/sparkles/native/$p").also { it.mkdirs() }
             val target = dir.resolve(lib.name)
             require(!target.exists()) { "duplicate native $p/${lib.name}" }
-            lib.copyTo(target)
-            val digest = MessageDigest.getInstance("SHA-256").digest(target.readBytes())
-            dir.resolve("${lib.name}.sha256").writeText(digest.joinToString("") { "%02x".format(it) } + "\n")
+            val digest = MessageDigest.getInstance("SHA-256")
+            DigestInputStream(lib.inputStream(), digest).use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            }
+            dir.resolve("${lib.name}.sha256").writeText(digest.digest().joinToString("") { "%02x".format(it) } + "\n")
         }
     }
 }
@@ -44,7 +47,9 @@ val packNative = tasks.register<PackNatives>("packNative") {
         else rootProject.file(nativeLibrary.get()))
     output = layout.buildDirectory.dir("natives")
 }
-sourceSets.main { resources.srcDir(packNative) }
+// The generated tree already has the runtime resource paths. Share it with
+// the classifiers without copying every library through processResources.
+sourceSets.main { output.dir(packNative) }
 tasks.jar {
     from(repoRoot.resolve("LICENSE")) { into("META-INF") }
     from(rootDir.resolve("sparkles-jena/THIRD_PARTY_LICENSES.md")) { into("META-INF") }

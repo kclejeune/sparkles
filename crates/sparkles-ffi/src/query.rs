@@ -756,6 +756,8 @@ impl FfiPlan {
             .ok_or_else(|| FfiError::new(ErrorKind::Invalid, "the dataset is closed"))
     }
 
+    // Share the prepared options and binding decoder across head, read and write calls.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn bind_on(
         &self,

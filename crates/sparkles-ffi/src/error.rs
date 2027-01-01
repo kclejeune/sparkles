@@ -64,6 +64,8 @@ impl std::fmt::Display for FfiError {
 impl std::error::Error for FfiError {}
 
 impl FfiError {
+    #[cold]
+    #[inline(never)]
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> FfiError {
         FfiError::Engine {
             kind,
@@ -82,12 +84,16 @@ impl FfiError {
 }
 
 impl From<Malformed> for FfiError {
+    #[cold]
+    #[inline(never)]
     fn from(m: Malformed) -> FfiError {
         FfiError::new(ErrorKind::Malformed, m.to_string())
     }
 }
 
 impl From<sparkles::Error> for FfiError {
+    #[cold]
+    #[inline(never)]
     fn from(e: sparkles::Error) -> FfiError {
         use sparkles::{Error as E, ErrorCategory as C, ErrorExt};
         let message = e.to_string();
