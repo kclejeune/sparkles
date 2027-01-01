@@ -757,7 +757,7 @@ pub fn routes(app: AppHandle, router: Router) -> Router {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::server::Server;
 
@@ -800,13 +800,13 @@ mod tests {
 
     // Keep changes to the working directory and home out of parallel tests.
     #[cfg(target_os = "linux")]
-    fn in_test_home(test: &str) -> Result<bool> {
+    pub(crate) fn in_test_home(test: &str) -> Result<bool> {
         if std::env::var("SPARKLES_RESET_HOME_TEST").as_deref() == Ok(test) {
             return Ok(true);
         }
         let home = tempfile::tempdir()?;
         let result = std::process::Command::new(std::env::current_exe()?)
-            .args(["--exact", &format!("reset::tests::{test}"), "--nocapture"])
+            .args(["--exact", test, "--nocapture"])
             .current_dir(home.path())
             .env("SPARKLES_RESET_HOME_TEST", test)
             .env("HOME", home.path())
@@ -824,7 +824,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn deployment_protects_working_directory_storage_and_policy() -> Result<()> {
-        if !in_test_home("deployment_protects_working_directory_storage_and_policy")? {
+        if !in_test_home("reset::tests::deployment_protects_working_directory_storage_and_policy")?
+        {
             return Ok(());
         }
         let cwd = std::env::current_dir()?;
@@ -868,7 +869,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn wipe_expiring_during_final_validation_never_publishes() -> Result<()> {
-        if !in_test_home("wipe_expiring_during_final_validation_never_publishes")? {
+        if !in_test_home("reset::tests::wipe_expiring_during_final_validation_never_publishes")? {
             return Ok(());
         }
         let req = Launch::resolve(vec![], None, None, None)?;
@@ -906,7 +907,7 @@ mod tests {
     #[test]
     fn history_follows_instance_overrides_in_both_directions() -> Result<()> {
         use crate::workspace::{View, WindowRequest, effective_layout};
-        if !in_test_home("history_follows_instance_overrides_in_both_directions")? {
+        if !in_test_home("reset::tests::history_follows_instance_overrides_in_both_directions")? {
             return Ok(());
         }
         let file = std::env::home_dir().unwrap().join("site.json");
@@ -1088,7 +1089,7 @@ mod tests {
     fn reset_preserves_triples_and_revokes_all_windows() -> Result<()> {
         use crate::workspace::WindowRequest;
         use sparkles_runtime::config::session::{Connection, select};
-        if !in_test_home("reset_preserves_triples_and_revokes_all_windows")? {
+        if !in_test_home("reset::tests::reset_preserves_triples_and_revokes_all_windows")? {
             return Ok(());
         }
         let req = Launch::resolve(vec![], None, None, None)?;

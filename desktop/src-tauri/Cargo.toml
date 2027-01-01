@@ -42,6 +42,7 @@ tokio-util = { version = "0.7", features = ["io"] }
 dispatch2 = "0.3"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
+xattr = "1"
 
 [profile.dev]
 debug = 0

@@ -5620,6 +5620,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
+ "xattr",
 ]
 
 [[package]]

@@ -439,7 +439,7 @@ fn launch(app: &AppHandle, request: Launch, pending: Option<ipc::Pending>) -> Re
     let layout = workspace::effective_layout(&request)?;
     reset::config::recover(&layout.config()?)?;
     let history = layout.desktop()?.history;
-    updates::setup(app, &history);
+    updates::setup(app)?;
     app.manage(Mutex::new(Workspaces::new(history)?));
     if let Some(pending) = pending {
         launch::handoff(app, pending)?;

@@ -478,12 +478,9 @@ jobs:
         if: steps.signing.outputs.enabled == 'true'
         with:
           install_args: node pnpm
-      - name: Install the locked signer and signature verifier
+      - name: Install the locked signer
         if: steps.signing.outputs.enabled == 'true'
-        run: |
-          pnpm -C desktop install --frozen-lockfile
-          sudo apt-get update
-          sudo apt-get install -y minisign
+        run: pnpm -C desktop install --frozen-lockfile
       - name: Sign installers and update manifest
         if: steps.signing.outputs.enabled == 'true'
         env:
@@ -498,5 +495,23 @@ jobs:
         run: |
           set -euo pipefail
           archive="desktop-dist/sparkles-desktop-macos-latest/macos/Sparkles_${TAG#v}_aarch64.app.tar.gz"
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" "$archive" desktop-dist/latest.json.sig
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" desktop-dist/latest.json
+          name=$(basename "$archive")
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets > release.json
+          # Each attempt signs again with a new timestamp, so files from two
+          # attempts cannot be mixed. Withdraw any earlier manifest first and
+          # publish the new one last. Clients see no update in between.
+          if jq -e '.assets | any(.name == "latest.json")' release.json >/dev/null; then
+            gh release delete-asset "$TAG" latest.json -R "$GITHUB_REPOSITORY" --yes
+          fi
+          # Keep a matching archive. A failed upload can leave an unreadable
+          # asset behind, which --clobber replaces along with a stale one.
+          mkdir -p existing-assets
+          if jq -e --arg name "$name" '.assets | any(.name == $name)' release.json >/dev/null &&
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p "$name" -D existing-assets &&
+            cmp -s "$archive" "existing-assets/$name"; then
+            echo "Skipping $name: release asset already matches."
+          else
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber "$archive"
+          fi
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber desktop-dist/latest.json.sig
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber desktop-dist/latest.json

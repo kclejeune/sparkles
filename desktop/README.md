@@ -15,8 +15,10 @@ catalog and keeps its normal writer lock until shutdown.
 Update checks start off. In a standalone release with an update key, choose
 **Help → Enable Update Checks at Startup** to check GitHub now and on each
 launch. **Check for Updates** checks again. **Disable Update Checks** cancels
-an active check and removes the `update-checks-v1` consent file beside
-`recent.json` in the selected layout. Setting `SPARKLES_AIR_GAPPED=1` or
+an active check and removes the `update-checks-v1` consent file. The choice
+applies to the whole application. Windows from either storage layout share
+the file, which stays in the native application config directory.
+**Reset Config** keeps it. Setting `SPARKLES_AIR_GAPPED=1` or
 `SPARKLES_DESKTOP_AIR_GAPPED=1` before launch suppresses all updater traffic
 even with saved consent. Unset the variable to restore the saved choice.
 
@@ -27,11 +29,18 @@ window for pending work, closes the workspaces and starts installation.
 when offline. A manual check reports connection and verification failures.
 
 Homebrew Cask and Debian installations show the upgrade command in **Help**
-and leave installation to the package manager. Homebrew detection checks
-the standard Caskroom directories and the `HOMEBREW_CASKROOM` and
-`HOMEBREW_PREFIX` overrides. A Sparkles cask receipt also protects an app
-moved to Applications. Nix store installations have no updater controls.
-None of these installations contact the update service.
+and leave installation to the package manager. Nix store installations have
+no updater controls. None of these installations contact the update service.
+
+Homebrew detection applies to the running app. Desktop looks for a
+`Caskroom/sparkles` link that resolves to this bundle, or for the quarantine
+attribute that Homebrew sets on its downloads. It searches the standard
+prefixes, `~/homebrew`, the `HOMEBREW_PREFIX` and `HOMEBREW_CASKROOM`
+variables, and the prefix of any `bin/brew` path in the shell startup files
+under the home directory. A separate copy from the DMG keeps its own updates
+even when a cask is installed. If Desktop cannot read a Caskroom it finds,
+updates stay off. A cask in a custom prefix that no startup file names looks
+like a DMG copy once its quarantine attributes are removed from every file.
 
 ## Remote instances
 
@@ -188,11 +197,14 @@ uses the matching `TAURI_SIGNING_PRIVATE_KEY` secret and optional
 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Without either key the workflow skips
 update publication and still distributes the ordinary installers.
 
-The signing job verifies each versioned signature against the public key.
+The signing job verifies each signature and its signed version against the
+public key.
 It publishes the macOS app as an additional `.app.tar.gz` for DMG installs
 and references the existing AppImage, MSI and NSIS assets. It attaches
-`latest.json.sig` before `latest.json`. These updater signatures are separate
-from Apple Developer ID signing and notarization.
+`latest.json.sig` before `latest.json`. Rerunning a failed job withdraws any
+earlier manifest, keeps a matching app archive and replaces the signature and
+manifest together. These updater signatures are separate from Apple Developer
+ID signing and notarization.
 
 The icons come from
 [the workbench favicon](../ui/static/favicon.svg). Regenerate the icons with the
