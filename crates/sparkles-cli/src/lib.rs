@@ -12,6 +12,7 @@
 mod cli;
 mod cli_docs;
 mod openapi;
+mod prefixes;
 mod tools;
 mod ui;
 mod version;
@@ -447,6 +448,7 @@ fn run_command(
         #[cfg(any(feature = "shacl", feature = "shex"))]
         Cmd::Validation(args) => commands::validation::run(args, opts),
         Cmd::Quota(args) => commands::quota::run(args, opts),
+        Cmd::Prefixes(args) => prefixes::run(args),
         Cmd::Settings(args) => commands::settings::run(
             args,
             #[cfg(any(feature = "shacl", feature = "shex"))]

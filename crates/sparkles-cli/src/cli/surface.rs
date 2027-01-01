@@ -568,7 +568,7 @@ mod tests {
                             .count(),
                         22
                     );
-                    assert_eq!(leaves(&cmd), 280);
+                    assert_eq!(leaves(&cmd), 284);
                     for path in super::super::routes::REMOTE_DATASET {
                         let leaf = path
                             .split_whitespace()

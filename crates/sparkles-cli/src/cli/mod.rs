@@ -446,6 +446,8 @@ pub(crate) enum Cmd {
     /// Layered dataset settings: read and change them on a server, apply or check a
     /// settings file of serve --settings
     Settings(commands::settings::SettingsArgs),
+    /// Inspect offline prefix packs and import bindings or discover used namespaces
+    Prefixes(crate::prefixes::Args),
     /// Runtime values of model secrets on a running server: list them, store one from
     /// standard input or a prompt that does not echo, or remove one
     Secrets(commands::secrets::SecretsArgs),

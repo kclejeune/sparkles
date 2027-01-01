@@ -113,7 +113,8 @@ fn serve(
         encoding,
         docs: HashMap::new(),
         stale: BTreeSet::new(),
-        sources: sources::Sources::new(well_known_prefixes),
+        sources: sources::Sources::new(well_known_prefixes)
+            .with_discovery(params["initializationOptions"]["discoverPrefixes"] == true),
     };
     loop {
         // diagnostics wait until the client has nothing more queued, so a burst of

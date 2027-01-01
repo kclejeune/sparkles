@@ -123,6 +123,7 @@ mod ontology {
 #[cfg(feature = "otlp")]
 pub mod otel;
 mod patch;
+pub mod prefixes;
 pub mod queries;
 mod read_receipt;
 mod temporal;
@@ -764,8 +765,8 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
         .route("/api/v1/datasets/{ds}/validation/shex", post(shex::shex))
         .route(
             "/api/v1/datasets/{ds}/prefixes",
-            get(dataset_prefixes)
-                .post(dataset_prefixes)
+            get(prefixes::handle)
+                .post(prefixes::handle)
                 .put(dataset_prefixes)
                 .delete(dataset_prefixes),
         )

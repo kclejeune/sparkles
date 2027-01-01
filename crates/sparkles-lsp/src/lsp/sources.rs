@@ -25,6 +25,7 @@ enum Fetch {
 pub struct Sources {
     well_known: fn() -> BTreeMap<String, String>,
     servers: Arc<Mutex<HashMap<ServerSource, Fetch>>>,
+    discover: bool,
 }
 
 impl Sources {
@@ -32,7 +33,15 @@ impl Sources {
         Self {
             well_known,
             servers: Arc::new(Mutex::new(HashMap::new())),
+            discover: false,
         }
+    }
+
+    /// The client opts into a visible-data scan through the LSP initialization
+    /// option `discoverPrefixes`. It still needs a configured dataset.
+    pub fn with_discovery(mut self, discover: bool) -> Self {
+        self.discover = discover;
+        self
     }
 
     /// The prefixes known with the config file's tables `editor`. A server named there
@@ -62,9 +71,10 @@ impl Sources {
 
     #[cfg(feature = "auth")]
     fn start(&self, src: ServerSource) {
+        let discover = self.discover;
         let servers = self.servers.clone();
         std::thread::spawn(move || {
-            let f = match read(&src) {
+            let f = match read(&src, discover) {
                 Ok(p) => {
                     eprintln!(
                         "sparkles lsp: {} prefixes from /{} at {}",
@@ -130,7 +140,7 @@ fn load_credentials() -> anyhow::Result<sparkles_client::credentials::Credential
 /// login. Plain `http` is refused for hosts other than loopback, as in every remote
 /// command.
 #[cfg(feature = "auth")]
-fn read(src: &ServerSource) -> anyhow::Result<BTreeMap<String, String>> {
+fn read(src: &ServerSource, discover: bool) -> anyhow::Result<BTreeMap<String, String>> {
     use anyhow::Context;
     let base = sparkles_client::credentials::normalize(&src.server, false)?;
     let token = std::env::var("SPARKLES_TOKEN")
@@ -149,17 +159,28 @@ fn read(src: &ServerSource) -> anyhow::Result<BTreeMap<String, String>> {
         .build()?;
     let ds =
         percent_encoding::utf8_percent_encode(&src.dataset, percent_encoding::NON_ALPHANUMERIC);
-    let mut req = http.get(format!("{base}/api/v1/datasets/{ds}/settings/prefixes"));
-    if let Some(t) = token {
-        req = req.bearer_auth(t);
-    }
-    let r = req.send().with_context(|| format!("cannot reach {base}"))?;
-    let status = r.status();
-    if !status.is_success() {
-        anyhow::bail!("{status}");
-    }
-    let body: serde_json::Value =
-        serde_json::from_slice(&r.bytes()?).context("the server did not answer JSON")?;
+    let fetch = |suffix: &str| -> anyhow::Result<serde_json::Value> {
+        let mut req = http.get(format!("{base}/api/v1/datasets/{ds}/{suffix}"));
+        if let Some(t) = &token {
+            req = req.bearer_auth(t);
+        }
+        let r = req.send().with_context(|| format!("cannot reach {base}"))?;
+        let status = r.status();
+        if !status.is_success() {
+            anyhow::bail!("{status}");
+        }
+        serde_json::from_slice(&r.bytes()?).context("the server did not answer JSON")
+    };
+    // An older server ignores the selector and returns only stored bindings.
+    // Keep C20 completion on such servers and when the scan is refused.
+    let body = if discover
+        && let Ok(answer) = fetch("prefixes?discover=true")
+        && answer["discovered"].is_object()
+    {
+        answer
+    } else {
+        fetch("settings/prefixes")?
+    };
     let p = body["prefixes"]
         .as_object()
         .context("the answer has no prefixes")?;
@@ -191,6 +212,62 @@ mod tests {
         assert_eq!(k["kclj"], "https://kclj.io/sparkles/");
         assert_eq!(k["mem"], "https://example.org/mem#");
         assert_eq!(k["rdf"], "http://www.w3.org/1999/02/22-rdf-syntax-ns#");
+    }
+
+    #[cfg(feature = "auth")]
+    #[test]
+    fn discovered_bindings_complete_both_languages_in_the_selected_dataset() {
+        use sparkles_fmt::Language;
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let src = ServerSource {
+            server: format!("http://{}", listener.local_addr().unwrap()),
+            dataset: "genes".into(),
+        };
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut input = BufReader::new(&stream).lines();
+            assert_eq!(
+                input.next().unwrap().unwrap(),
+                "GET /api/v1/datasets/genes/prefixes?discover=true HTTP/1.1"
+            );
+            for line in input {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let body = r#"{"prefixes":{"GO":"http://purl.obolibrary.org/obo/GO_"},"discovered":{"GO":"http://purl.obolibrary.org/obo/GO_"}}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let sources = Sources::new(test_prefixes).with_discovery(true);
+        let editor = Editor {
+            server: Some(src),
+            ..Editor::default()
+        };
+        sources.known(&editor);
+        sources.settle();
+        server.join().unwrap();
+        let known = sources.known(&editor);
+        for (lang, text) in [
+            (Language::Sparql, "SELECT * { ?s G"),
+            (Language::Turtle, "<urn:s> G"),
+        ] {
+            let items = super::super::complete::complete(text, text.len(), lang, &known);
+            let go = items.iter().find(|i| i.label == "GO:").unwrap();
+            assert!(
+                go.declare
+                    .as_ref()
+                    .unwrap()
+                    .insert
+                    .contains("GO: <http://purl.obolibrary.org/obo/GO_>")
+            );
+        }
+        assert!(!sources.known(&Editor::default()).contains_key("GO"));
     }
 
     #[test]
