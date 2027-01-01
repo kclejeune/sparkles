@@ -201,6 +201,23 @@ queries while completing all 31 cold queries.
 | sameas-subjects | **8.0** | 38.2 | 772.8 |
 | top-linked | **1640.3** | 6538.4 | 57624.6 |
 
+#### Cold reads on a partitioned store
+
+On the reference Core i5-13500, `geo-box` took less time in all six pairs on
+`cd7a5d64d1` than on `v0.1.0` at `2c792011d5`. Both builds returned 4,009 matches.
+The two builds traded places on `outlink-classes-2` and returned the same ten ordered
+rows. Both medians met the 34.9 ms target.
+
+| First request | Delay after readiness | v0.1.0 median | `cd7a5d64d1` median |
+|---|---:|---:|---:|
+| `geo-box` | None | 182.666 ms | 132.868 ms |
+| `outlink-classes-2` | 1 s | 24.178 ms | 25.348 ms |
+
+The [paired measurements](runs/sha256-a39ad7b50cb2de8de312bd2ab41168d9b47181df101ad841707dac61233f9679/record.json) alternate the order of the builds, evict the store
+files before each restart and time the HTTP request through the last TSV byte.
+They exclude the initial same-binary pair and use a 14 GiB memory cap.
+The comparison covers both revisions in full. It does not rerun the peer engines.
+
 #### Difference in `count-all` and `predicate-counts`
 
 QLever folds distinct lexical forms of equal `xsd:float` and `xsd:double` values (two pairs

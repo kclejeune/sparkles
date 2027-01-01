@@ -391,6 +391,24 @@ On a quiet `forge` Intel host (Intel Core i5-13500, Linux 7.3.3, release builds 
 
 Wide intersection probing lowers step 0 retraction time on large GO batches from 90.57 to 60.98 ms at four threads (`go-t4-b2000`) and from 89.19 to 58.23 ms at eight threads (`go-t8-b2000`), cutting total removal medians by 23.3% and 23.7% respectively. On ChEBI lite batch 2,000, removals improve by 11.8% at eight threads and 3.7% at one thread. Sparkles stays ahead of ELK 0.6.0 on all GO batches of 100 to 2,000 across every thread count, all single-thread cells except `b1`, and ChEBI lite batch 2,000 at every thread count, while ELK 0.6.0 remains faster on `b1` single-axiom edits and on multi-thread ChEBI lite batches of 100 and 500. Two GO batch 2,000 cells remain above the earlier `e50990dc8` baseline of 114.1 ms at four threads and 93.7 ms at eight threads.
 
+### Removing 2,000 EL axioms
+
+On the reference Core i5-13500, removing 2,000 axioms changed median classification
+time by less than 0.4% on two ORE 2015 files. The synthetic case has 50,000
+independent pairs of named classes. The edit cleared 1,983 contexts there,
+and the new build ran faster in all six pairs.
+
+| Input | v0.1.0 median | `cd7a5d64d1` median | Classes after removal | Direct edges |
+|---|---:|---:|---:|---:|
+| GO, `ore_ont_10175` | 159.418 ms | 158.866 ms | 39,007 | 64,220 |
+| BioChEBI, `ore_ont_13224` | 178.361 ms | 178.542 ms | 44,354 | 68,485 |
+| Synthetic | 61.726 ms | 56.974 ms | 100,001 | 100,001 |
+
+The [paired runs](runs/sha256-0930b0d778494b8bc2ce8e3c4c86ea7a0bda1b21728291e616eb06b9b756d5e4/record.json) alternate `2c792011d5` and `cd7a5d64d1` on one
+performance core. Each process used seed 7 for the first batch. The timer
+covers classification after removal. The retained classifier matched fresh
+classification after both removal and restoration on every run.
+
 ## Rooted classification by default
 
 On Boat (206 readable ORE 2015 DL dev files, 3,040 generated/hand DL cases, 302 EL parity

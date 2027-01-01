@@ -1366,19 +1366,31 @@ and 16 clients had 0.4% to 2.7% less throughput. With the hints off in both buil
 requests still took 1.0% to 2.4% longer, and the base against itself differed by up to
 2.1%, so this host cannot tell a small warm cost from noise. Item 1779 settles it.
 
-These runs do not show whether the targets on the 1.24B DBpedia store are met. That store
-does not fit on atlas, and the published 43.8 ms predates both `stats.bin` and the
-partitioned default, so it held neither cost. Items 1776 and 572 stay open for that run.
+The 1.24B DBpedia store did not fit on that host. The published 43.8 ms predates
+both `stats.bin` and the partitioned default, so it held neither cost.
 
 Numeric read hints now reach each vocabulary partition that holds a requested number.
 Sparkles requests the mapped pages for kinds and ranks across all partitions before
 locating the values and requesting their pages. The planner uses fixed-size batches
 on the stack to prefetch sampled values.
 
+### Cold reads on the reference Intel host
+
+Six alternating pairs on the Core i5-13500 met both targets of item 1776.
+One second after readiness, `cd7a5d64d1` took a median of 25.348 ms for
+[`outlink-classes-2` on partitioned DBpedia](../benchmarks/dbpedia/RESULTS.md#cold-reads-on-a-partitioned-store)
+against a 34.9 ms target and 1.0245 ms for
+[`count-all` at 1.05M triples](../benchmarks/synthetic/RESULTS.md#cold-count-on-a-shared-store)
+against a 2.8 ms target. The corresponding medians on `v0.1.0` were 24.178
+and 1.258 ms. Both builds returned the same answers.
+
+At readiness, the median for `geo-box` fell from 182.666 to 132.868 ms.
+All six pairs favoured the new build and every request found 4,009 matches.
+This comparison spans all changes between the revisions.
+
 ### Not done
 
-Item 1776 still requires cold measurements on a quiet Intel host for the partitioned
-1.24B DBpedia store and the 1.05M synthetic store.
+Item 1779 still covers the peer comparisons, warm requests and concurrent throughput.
 The first query after an idle start, dense exports at 1.01B and the warm cost of the
 build that added the warm-up are roadmap items 572 to 574. The full
 counter-cost gate A2 is not isolated. The rest of the follow-ups from the earlier phases

@@ -2611,6 +2611,32 @@
           "host": "forge (Intel Core i5-13500, 20 logical CPUs, 15.6 GiB RAM, Linux 7.3.3)"
         }
       }
+    },
+    {
+      "run_id": "sha256-0930b0d778494b8bc2ce8e3c4c86ea7a0bda1b21728291e616eb06b9b756d5e4",
+      "path": "runs/sha256-0930b0d778494b8bc2ce8e3c4c86ea7a0bda1b21728291e616eb06b9b756d5e4/record.json",
+      "sha256": "0930b0d778494b8bc2ce8e3c4c86ea7a0bda1b21728291e616eb06b9b756d5e4",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "el-classification",
+        "scale": "2000 removals",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "host": {
+            "cpu": "Intel Core i5-13500",
+            "ram_mib": 15614,
+            "kernel": "Linux 7.3.3",
+            "isolation": "Exclusive benchmark and heavy locks, uptime and process snapshot before each arm, no other heavy work",
+            "memory_max_gib": 12,
+            "swap_max": 0
+          },
+          "base_commit": "2c792011d57a3389407f6db3229925fce184bf77",
+          "candidate_commit": "cd7a5d64d14de7f76ed14f6704ed7e09fdc6d3ef",
+          "assessment_version": 1
+        }
+      }
     }
   ]
 }

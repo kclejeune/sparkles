@@ -1,0 +1,509 @@
+{
+  "assessment_version": 1,
+  "suite": "spatial",
+  "scale": "100k",
+  "base_commit": "2c792011d57a3389407f6db3229925fce184bf77",
+  "candidate_commit": "cd7a5d64d14de7f76ed14f6704ed7e09fdc6d3ef",
+  "host": {
+    "cpu": "Intel Core i5-13500",
+    "ram_mib": 15614,
+    "kernel": "Linux 7.3.3",
+    "isolation": "Exclusive benchmark and heavy locks, uptime and process snapshot before each arm, no other heavy work",
+    "memory_max_gib": 12,
+    "swap_max": 0
+  },
+  "build": {
+    "cpu": "Intel Core i7-12800H",
+    "os": "Linux 7.3.8",
+    "toolchain": "nix develop, Rust 1.99.1 (58cf8f9c3), GCC 15.3.0, Boxington 2.4.0",
+    "profile": "release",
+    "CARGO_PROFILE_RELEASE_DEBUG": 0,
+    "MBX_LEARNED_INCREMENTAL": false,
+    "command": "mbx build --release --locked -p sparkles-server --no-default-features --features geo,text,mimalloc",
+    "sha256": {
+      "A": "2fa739a11b236bed4d4b91a24f63a7ddcbdde12cea252e0eb4cd2c828481e05e",
+      "B": "d3833b5f678acbf6cc497a7882b9b6fade5720f45879d25fe31ee88b23cf00c3"
+    }
+  },
+  "inputs": {
+    "generator": "python3 scripts/gen-geo.py 100000 --admin 3 --seed 42 --queries queries",
+    "nt_sha256": "11d70dfa1591230d8efed73a91c5d819b62f6871fb69cd085a622d468d1447bd",
+    "triples": 808938,
+    "geometry_literals": 180640
+  },
+  "protocol": {
+    "A": "base_commit",
+    "B": "candidate_commit",
+    "order": "Odd pairs run A then B. Even pairs run B then A. Pair zero, where present, is an excluded A/A control.",
+    "units": "ms per request or operation, peak_kib is per-process peak RSS in KiB",
+    "aggregation": "Median of process medians for each revision",
+    "details": "A loaded the data and built the default geo index for both builds. One warmup per process, three requests for Q5 and one for Q6. Q5 returns 562 groups. Q6 counts both directions of side and corner adjacency on a 512 by 125 grid.",
+    "http": "One client on CPU 11, fresh unpinned server per arm, default execution, result cache disabled, TSV via curl time_total, 4096 MiB response limit, 600 s timeout. Warmup is in ms when present. VmHWM sampled before shutdown.",
+    "sha256": "SHA-256 over the TSV header and solution lines joined by LF without a trailing LF. Multisets sorted by row bytes except ordered results.",
+    "queries": {
+      "geo-q5-points-per-state": {
+        "sha256": "68a3d40404257dbde9fd5d8c7e8082175a95da8cb6934790b2fd132002d76f8f",
+        "text": "PREFIX geo: <http://www.opengis.net/ont/geosparql#> PREFIX geof: <http://www.opengis.net/def/function/geosparql/> PREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/> PREFIX spatial: <http://jena.apache.org/spatial#> PREFIX sf: <http://www.opengis.net/ont/sf#> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> PREFIX ex: <http://example.org/> SELECT ?s (COUNT(?g) AS ?n) WHERE { ?s a ex:State ; geo:hasDefaultGeometry ?sg . ?sg geo:asWKT ?sw . ?g a sf:Point ; geo:asWKT ?w FILTER(geof:sfContains(?sw, ?w)) } GROUP BY ?s\n"
+      },
+      "geo-q6-touching-counties": {
+        "sha256": "0e17324e7105c573da4c3d88cba26d6bb4c56cbafdfb3f5de8602b11d502197a",
+        "text": "PREFIX geo: <http://www.opengis.net/ont/geosparql#> PREFIX geof: <http://www.opengis.net/def/function/geosparql/> PREFIX uom: <http://www.opengis.net/def/uom/OGC/1.0/> PREFIX spatial: <http://jena.apache.org/spatial#> PREFIX sf: <http://www.opengis.net/ont/sf#> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> PREFIX ex: <http://example.org/> SELECT (COUNT(*) AS ?n) WHERE { ?a a ex:County ; geo:hasDefaultGeometry ?ga . ?ga geo:asWKT ?wa . ?b a ex:County ; geo:hasDefaultGeometry ?gb . ?gb geo:asWKT ?wb FILTER(geof:sfTouches(?wa, ?wb)) }\n"
+      }
+    },
+    "exact_checks": {}
+  },
+  "samples": {
+    "geo-q5-points-per-state": [
+      {
+        "utc": "2027-01-01T04:41:32.512713+00:00",
+        "name": "geo-q5-points-per-state",
+        "pair": 0,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          126.084,
+          113.784,
+          113.001
+        ],
+        "warmup": 230.164,
+        "peak_kib": 311824,
+        "rows": 562,
+        "scalar": null,
+        "sha256": "6203868fab2f281454659b86b4a59e7557d95d81b9f7f5592561c63d05782503"
+      },
+      {
+        "utc": "2027-01-01T04:41:33.662404+00:00",
+        "name": "geo-q5-points-per-state",
+        "pair": 0,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          131.363,
+          114.108,
+          112.948
+        ],
+        "warmup": 231.426,
+        "peak_kib": 312832,
+        "rows": 562,
+        "scalar": null,
+        "sha256": "6203868fab2f281454659b86b4a59e7557d95d81b9f7f5592561c63d05782503"
+      },
+      {
+        "utc": "2027-01-01T04:41:34.820458+00:00",
+        "name": "geo-q5-points-per-state",
+        "pair": 1,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          125.964,
+          114.016,
+          113.227
+        ],
+        "warmup": 231.938,
+        "peak_kib": 306872,
+        "rows": 562,
+        "scalar": null,
+        "sha256": "6203868fab2f281454659b86b4a59e7557d95d81b9f7f5592561c63d05782503"
+      },
+      {
+        "utc": "2027-01-01T04:41:35.964692+00:00",
+        "name": "geo-q5-points-per-state",
+        "pair": 1,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          124.639,
+          111.828,
+          111.255
+        ],
+        "warmup": 231.406,
+        "peak_kib": 314072,
+        "rows": 562,
+        "scalar": null,
+        "sha256": "6203868fab2f281454659b86b4a59e7557d95d81b9f7f5592561c63d05782503"
+      },
+      {
+        "utc": "2027-01-01T04:41:37.108931+00:00",
+        "name": "geo-q5-points-per-state",
+        "pair": 2,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          124.933,
+          111.367,
+          110.795
+        ],
+        "warmup": 229.481,
+        "peak_kib": 314040,
+        "rows": 562,
+        "scalar": null,
+        "sha256": "6203868fab2f281454659b86b4a59e7557d95d81b9f7f5592561c63d05782503"
+      },
+      {
+        "utc": "2027-01-01T04:41:38.251426+00:00",
+        "name": "geo-q5-points-per-state",
+        "pair": 2,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          126.026,
+          114.153,
+          111.833
+        ],
+        "warmup": 233.145,
+        "peak_kib": 311992,
+        "rows": 562,
+        "scalar": null,
+        "sha256": "6203868fab2f281454659b86b4a59e7557d95d81b9f7f5592561c63d05782503"
+      },
+      {
+        "utc": "2027-01-01T04:41:39.401707+00:00",
+        "name": "geo-q5-points-per-state",
+        "pair": 3,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          127.237,
+          113.398,
+          112.624
+        ],
+        "warmup": 234.267,
+        "peak_kib": 307768,
+        "rows": 562,
+        "scalar": null,
+        "sha256": "6203868fab2f281454659b86b4a59e7557d95d81b9f7f5592561c63d05782503"
+      },
+      {
+        "utc": "2027-01-01T04:41:40.532250+00:00",
+        "name": "geo-q5-points-per-state",
+        "pair": 3,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          122.769,
+          110.944,
+          111.488
+        ],
+        "warmup": 231.163,
+        "peak_kib": 310732,
+        "rows": 562,
+        "scalar": null,
+        "sha256": "6203868fab2f281454659b86b4a59e7557d95d81b9f7f5592561c63d05782503"
+      },
+      {
+        "utc": "2027-01-01T04:41:41.721063+00:00",
+        "name": "geo-q5-points-per-state",
+        "pair": 4,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          123.688,
+          111.03,
+          110.33
+        ],
+        "warmup": 287.178,
+        "peak_kib": 313052,
+        "rows": 562,
+        "scalar": null,
+        "sha256": "6203868fab2f281454659b86b4a59e7557d95d81b9f7f5592561c63d05782503"
+      },
+      {
+        "utc": "2027-01-01T04:41:42.862129+00:00",
+        "name": "geo-q5-points-per-state",
+        "pair": 4,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          126.865,
+          114.507,
+          113.591
+        ],
+        "warmup": 231.508,
+        "peak_kib": 311540,
+        "rows": 562,
+        "scalar": null,
+        "sha256": "6203868fab2f281454659b86b4a59e7557d95d81b9f7f5592561c63d05782503"
+      },
+      {
+        "utc": "2027-01-01T04:41:43.995694+00:00",
+        "name": "geo-q5-points-per-state",
+        "pair": 5,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          126.488,
+          113.875,
+          113.611
+        ],
+        "warmup": 230.774,
+        "peak_kib": 311560,
+        "rows": 562,
+        "scalar": null,
+        "sha256": "6203868fab2f281454659b86b4a59e7557d95d81b9f7f5592561c63d05782503"
+      },
+      {
+        "utc": "2027-01-01T04:41:45.142113+00:00",
+        "name": "geo-q5-points-per-state",
+        "pair": 5,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          125.81,
+          111.557,
+          111.755
+        ],
+        "warmup": 234.616,
+        "peak_kib": 313028,
+        "rows": 562,
+        "scalar": null,
+        "sha256": "6203868fab2f281454659b86b4a59e7557d95d81b9f7f5592561c63d05782503"
+      },
+      {
+        "utc": "2027-01-01T04:41:46.299960+00:00",
+        "name": "geo-q5-points-per-state",
+        "pair": 6,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          124.308,
+          110.321,
+          110.647
+        ],
+        "warmup": 232.692,
+        "peak_kib": 319152,
+        "rows": 562,
+        "scalar": null,
+        "sha256": "6203868fab2f281454659b86b4a59e7557d95d81b9f7f5592561c63d05782503"
+      },
+      {
+        "utc": "2027-01-01T04:41:47.461783+00:00",
+        "name": "geo-q5-points-per-state",
+        "pair": 6,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          127.816,
+          113.554,
+          113.294
+        ],
+        "warmup": 229.904,
+        "peak_kib": 312492,
+        "rows": 562,
+        "scalar": null,
+        "sha256": "6203868fab2f281454659b86b4a59e7557d95d81b9f7f5592561c63d05782503"
+      }
+    ],
+    "geo-q6-touching-counties": [
+      {
+        "utc": "2027-01-01T04:41:53.365636+00:00",
+        "name": "geo-q6-touching-counties",
+        "pair": 0,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          2572.48
+        ],
+        "warmup": 2770.191,
+        "peak_kib": 365012,
+        "rows": 1,
+        "scalar": 508182,
+        "sha256": "f1f18d3102abaa9277512e76c63536ee564ca97f058da1367fbf857d9939d127"
+      },
+      {
+        "utc": "2027-01-01T04:41:59.101344+00:00",
+        "name": "geo-q6-touching-counties",
+        "pair": 0,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          2587.379
+        ],
+        "warmup": 2583.057,
+        "peak_kib": 310992,
+        "rows": 1,
+        "scalar": 508182,
+        "sha256": "f1f18d3102abaa9277512e76c63536ee564ca97f058da1367fbf857d9939d127"
+      },
+      {
+        "utc": "2027-01-01T04:42:05.042826+00:00",
+        "name": "geo-q6-touching-counties",
+        "pair": 1,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          2613.179
+        ],
+        "warmup": 2770.761,
+        "peak_kib": 363516,
+        "rows": 1,
+        "scalar": 508182,
+        "sha256": "f1f18d3102abaa9277512e76c63536ee564ca97f058da1367fbf857d9939d127"
+      },
+      {
+        "utc": "2027-01-01T04:42:06.093375+00:00",
+        "name": "geo-q6-touching-counties",
+        "pair": 1,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          167.391
+        ],
+        "warmup": 342.065,
+        "peak_kib": 367264,
+        "rows": 1,
+        "scalar": 508182,
+        "sha256": "f1f18d3102abaa9277512e76c63536ee564ca97f058da1367fbf857d9939d127"
+      },
+      {
+        "utc": "2027-01-01T04:42:07.165643+00:00",
+        "name": "geo-q6-touching-counties",
+        "pair": 2,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          167.3
+        ],
+        "warmup": 340.533,
+        "peak_kib": 371112,
+        "rows": 1,
+        "scalar": 508182,
+        "sha256": "f1f18d3102abaa9277512e76c63536ee564ca97f058da1367fbf857d9939d127"
+      },
+      {
+        "utc": "2027-01-01T04:42:13.093125+00:00",
+        "name": "geo-q6-touching-counties",
+        "pair": 2,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          2573.862
+        ],
+        "warmup": 2786.892,
+        "peak_kib": 364976,
+        "rows": 1,
+        "scalar": 508182,
+        "sha256": "f1f18d3102abaa9277512e76c63536ee564ca97f058da1367fbf857d9939d127"
+      },
+      {
+        "utc": "2027-01-01T04:42:18.975904+00:00",
+        "name": "geo-q6-touching-counties",
+        "pair": 3,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          2552.732
+        ],
+        "warmup": 2776.829,
+        "peak_kib": 364204,
+        "rows": 1,
+        "scalar": 508182,
+        "sha256": "f1f18d3102abaa9277512e76c63536ee564ca97f058da1367fbf857d9939d127"
+      },
+      {
+        "utc": "2027-01-01T04:42:20.041257+00:00",
+        "name": "geo-q6-touching-counties",
+        "pair": 3,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          167.86
+        ],
+        "warmup": 352.119,
+        "peak_kib": 375196,
+        "rows": 1,
+        "scalar": 508182,
+        "sha256": "f1f18d3102abaa9277512e76c63536ee564ca97f058da1367fbf857d9939d127"
+      },
+      {
+        "utc": "2027-01-01T04:42:20.926536+00:00",
+        "name": "geo-q6-touching-counties",
+        "pair": 4,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          161.433
+        ],
+        "warmup": 174.146,
+        "peak_kib": 317384,
+        "rows": 1,
+        "scalar": 508182,
+        "sha256": "f1f18d3102abaa9277512e76c63536ee564ca97f058da1367fbf857d9939d127"
+      },
+      {
+        "utc": "2027-01-01T04:42:26.879161+00:00",
+        "name": "geo-q6-touching-counties",
+        "pair": 4,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          2627.076
+        ],
+        "warmup": 2786.615,
+        "peak_kib": 362952,
+        "rows": 1,
+        "scalar": 508182,
+        "sha256": "f1f18d3102abaa9277512e76c63536ee564ca97f058da1367fbf857d9939d127"
+      },
+      {
+        "utc": "2027-01-01T04:42:32.788542+00:00",
+        "name": "geo-q6-touching-counties",
+        "pair": 5,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          2570.445
+        ],
+        "warmup": 2781.333,
+        "peak_kib": 363004,
+        "rows": 1,
+        "scalar": 508182,
+        "sha256": "f1f18d3102abaa9277512e76c63536ee564ca97f058da1367fbf857d9939d127"
+      },
+      {
+        "utc": "2027-01-01T04:42:33.866678+00:00",
+        "name": "geo-q6-touching-counties",
+        "pair": 5,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          169.263
+        ],
+        "warmup": 337.947,
+        "peak_kib": 367916,
+        "rows": 1,
+        "scalar": 508182,
+        "sha256": "f1f18d3102abaa9277512e76c63536ee564ca97f058da1367fbf857d9939d127"
+      },
+      {
+        "utc": "2027-01-01T04:42:34.760426+00:00",
+        "name": "geo-q6-touching-counties",
+        "pair": 6,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          163.318
+        ],
+        "warmup": 176.366,
+        "peak_kib": 324796,
+        "rows": 1,
+        "scalar": 508182,
+        "sha256": "f1f18d3102abaa9277512e76c63536ee564ca97f058da1367fbf857d9939d127"
+      },
+      {
+        "utc": "2027-01-01T04:42:40.656027+00:00",
+        "name": "geo-q6-touching-counties",
+        "pair": 6,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          2557.512
+        ],
+        "warmup": 2765.712,
+        "peak_kib": 358484,
+        "rows": 1,
+        "scalar": 508182,
+        "sha256": "f1f18d3102abaa9277512e76c63536ee564ca97f058da1367fbf857d9939d127"
+      }
+    ]
+  }
+}

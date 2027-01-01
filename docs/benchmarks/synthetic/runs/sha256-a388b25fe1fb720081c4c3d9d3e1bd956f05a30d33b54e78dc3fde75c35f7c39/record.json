@@ -1,0 +1,264 @@
+{
+  "assessment_version": 1,
+  "suite": "synthetic",
+  "scale": "1.05M",
+  "base_commit": "2c792011d57a3389407f6db3229925fce184bf77",
+  "candidate_commit": "cd7a5d64d14de7f76ed14f6704ed7e09fdc6d3ef",
+  "host": {
+    "cpu": "Intel Core i5-13500",
+    "ram_mib": 15614,
+    "kernel": "Linux 7.3.3",
+    "isolation": "Exclusive benchmark and heavy locks, uptime and process snapshot before each arm, no other heavy work",
+    "memory_max_gib": 12,
+    "swap_max": 0
+  },
+  "build": {
+    "cpu": "Intel Core i7-12800H",
+    "os": "Linux 7.3.8",
+    "toolchain": "nix develop, Rust 1.99.1 (58cf8f9c3), GCC 15.3.0, Boxington 2.4.0",
+    "profile": "release",
+    "CARGO_PROFILE_RELEASE_DEBUG": 0,
+    "MBX_LEARNED_INCREMENTAL": false,
+    "command": "mbx build --release --locked -p sparkles-server --no-default-features --features geo,text,mimalloc",
+    "sha256": {
+      "A": "2fa739a11b236bed4d4b91a24f63a7ddcbdde12cea252e0eb4cd2c828481e05e",
+      "B": "d3833b5f678acbf6cc497a7882b9b6fade5720f45879d25fe31ee88b23cf00c3"
+    }
+  },
+  "inputs": {
+    "description": "scripts/gen-data.py 100000, shared reference store",
+    "nt_sha256": "c2d387f07a0717fdcd1d001081507b5ac09608961f562f0102d971c36e36edd8",
+    "store_manifest_sha256": "31f483749df8cb85c98ee24a0af76b2fbe33fb5a7cc1dbd441724cd2c6619719"
+  },
+  "protocol": {
+    "A": "base_commit",
+    "B": "candidate_commit",
+    "order": "Odd pairs run A then B. Even pairs run B then A. Pair zero, where present, is an excluded A/A control.",
+    "units": "ms per request or operation, peak_kib is per-process peak RSS in KiB",
+    "aggregation": "Median of process medians for each revision",
+    "details": "Every cold request follows POSIX_FADV_DONTNEED on all store files and a fresh process. The client waits one second after readiness. The expected count is 1,052,801.",
+    "http": "One client on CPU 11, fresh unpinned server per arm, default execution, result cache disabled, TSV via curl time_total, 4096 MiB response limit, 600 s timeout. Warmup is in ms when present. VmHWM sampled before shutdown.",
+    "sha256": "SHA-256 over the TSV header and solution lines joined by LF without a trailing LF. Multisets sorted by row bytes except ordered results.",
+    "queries": {
+      "count-all": {
+        "sha256": "920525f60d268d48728aa85cafd97b0a52cd584a3a137834696f8d82308cb8ef",
+        "text": "PREFIX ex: <http://example.org/> PREFIX foaf: <http://xmlns.com/foaf/0.1/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o }"
+      }
+    },
+    "exact_checks": {}
+  },
+  "samples": {
+    "count-all": [
+      {
+        "utc": "2027-01-01T04:41:10.762580+00:00",
+        "name": "count-all",
+        "pair": 0,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          1.954
+        ],
+        "warmup": null,
+        "peak_kib": 153048,
+        "rows": 1,
+        "scalar": 1052801,
+        "sha256": "dc5f9dfa1cade98ab510fbfe429852a83f6719f3c17c4825a35f2f416de3e23d"
+      },
+      {
+        "utc": "2027-01-01T04:41:12.356527+00:00",
+        "name": "count-all",
+        "pair": 0,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          1.746
+        ],
+        "warmup": null,
+        "peak_kib": 149624,
+        "rows": 1,
+        "scalar": 1052801,
+        "sha256": "dc5f9dfa1cade98ab510fbfe429852a83f6719f3c17c4825a35f2f416de3e23d"
+      },
+      {
+        "utc": "2027-01-01T04:41:13.928984+00:00",
+        "name": "count-all",
+        "pair": 1,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          1.037
+        ],
+        "warmup": null,
+        "peak_kib": 147036,
+        "rows": 1,
+        "scalar": 1052801,
+        "sha256": "dc5f9dfa1cade98ab510fbfe429852a83f6719f3c17c4825a35f2f416de3e23d"
+      },
+      {
+        "utc": "2027-01-01T04:41:15.502746+00:00",
+        "name": "count-all",
+        "pair": 1,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          1.762
+        ],
+        "warmup": null,
+        "peak_kib": 152440,
+        "rows": 1,
+        "scalar": 1052801,
+        "sha256": "dc5f9dfa1cade98ab510fbfe429852a83f6719f3c17c4825a35f2f416de3e23d"
+      },
+      {
+        "utc": "2027-01-01T04:41:17.084394+00:00",
+        "name": "count-all",
+        "pair": 2,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          0.887
+        ],
+        "warmup": null,
+        "peak_kib": 148700,
+        "rows": 1,
+        "scalar": 1052801,
+        "sha256": "dc5f9dfa1cade98ab510fbfe429852a83f6719f3c17c4825a35f2f416de3e23d"
+      },
+      {
+        "utc": "2027-01-01T04:41:18.665259+00:00",
+        "name": "count-all",
+        "pair": 2,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          1.487
+        ],
+        "warmup": null,
+        "peak_kib": 143792,
+        "rows": 1,
+        "scalar": 1052801,
+        "sha256": "dc5f9dfa1cade98ab510fbfe429852a83f6719f3c17c4825a35f2f416de3e23d"
+      },
+      {
+        "utc": "2027-01-01T04:41:20.250661+00:00",
+        "name": "count-all",
+        "pair": 3,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          1.587
+        ],
+        "warmup": null,
+        "peak_kib": 146796,
+        "rows": 1,
+        "scalar": 1052801,
+        "sha256": "dc5f9dfa1cade98ab510fbfe429852a83f6719f3c17c4825a35f2f416de3e23d"
+      },
+      {
+        "utc": "2027-01-01T04:41:21.835282+00:00",
+        "name": "count-all",
+        "pair": 3,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          0.784
+        ],
+        "warmup": null,
+        "peak_kib": 149604,
+        "rows": 1,
+        "scalar": 1052801,
+        "sha256": "dc5f9dfa1cade98ab510fbfe429852a83f6719f3c17c4825a35f2f416de3e23d"
+      },
+      {
+        "utc": "2027-01-01T04:41:23.417851+00:00",
+        "name": "count-all",
+        "pair": 4,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          0.906
+        ],
+        "warmup": null,
+        "peak_kib": 151416,
+        "rows": 1,
+        "scalar": 1052801,
+        "sha256": "dc5f9dfa1cade98ab510fbfe429852a83f6719f3c17c4825a35f2f416de3e23d"
+      },
+      {
+        "utc": "2027-01-01T04:41:25.006880+00:00",
+        "name": "count-all",
+        "pair": 4,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          1.479
+        ],
+        "warmup": null,
+        "peak_kib": 146172,
+        "rows": 1,
+        "scalar": 1052801,
+        "sha256": "dc5f9dfa1cade98ab510fbfe429852a83f6719f3c17c4825a35f2f416de3e23d"
+      },
+      {
+        "utc": "2027-01-01T04:41:26.602437+00:00",
+        "name": "count-all",
+        "pair": 5,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          0.886
+        ],
+        "warmup": null,
+        "peak_kib": 149068,
+        "rows": 1,
+        "scalar": 1052801,
+        "sha256": "dc5f9dfa1cade98ab510fbfe429852a83f6719f3c17c4825a35f2f416de3e23d"
+      },
+      {
+        "utc": "2027-01-01T04:41:28.181090+00:00",
+        "name": "count-all",
+        "pair": 5,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          1.143
+        ],
+        "warmup": null,
+        "peak_kib": 148032,
+        "rows": 1,
+        "scalar": 1052801,
+        "sha256": "dc5f9dfa1cade98ab510fbfe429852a83f6719f3c17c4825a35f2f416de3e23d"
+      },
+      {
+        "utc": "2027-01-01T04:41:29.772408+00:00",
+        "name": "count-all",
+        "pair": 6,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          1.768
+        ],
+        "warmup": null,
+        "peak_kib": 149812,
+        "rows": 1,
+        "scalar": 1052801,
+        "sha256": "dc5f9dfa1cade98ab510fbfe429852a83f6719f3c17c4825a35f2f416de3e23d"
+      },
+      {
+        "utc": "2027-01-01T04:41:31.352869+00:00",
+        "name": "count-all",
+        "pair": 6,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          0.937
+        ],
+        "warmup": null,
+        "peak_kib": 147828,
+        "rows": 1,
+        "scalar": 1052801,
+        "sha256": "dc5f9dfa1cade98ab510fbfe429852a83f6719f3c17c4825a35f2f416de3e23d"
+      }
+    ]
+  }
+}

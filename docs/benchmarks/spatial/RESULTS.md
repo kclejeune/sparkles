@@ -22,6 +22,19 @@ Spatial benchmarks measure how R-tree indexing speeds up GeoSPARQL containment, 
 | geo-q8-area | 1 | **41.5 ± 0.8** | 657.4 ± 69.5 | 15.8× | — |
 | geo-q9-star | 1374 | **36.3 ± 0.3** | 1270.9 ± 97.0 | 35.0× | — |
 
+### Indexed rectangle joins
+
+On the reference Core i5-13500, the indexed county join counted 508,182
+ordered pairs of touching counties. Its median fell from 2,572.154 ms on
+`v0.1.0` at `2c792011d5` to 167.346 ms on `cd7a5d64d1`, a 15.37× speedup.
+Peak server RSS rose from 356.4 to 366.4 MiB. The points per state query
+returned the same 562 groups and took 113.946 and 111.428 ms respectively.
+
+The [six alternating pairs](runs/sha256-5ba4981ffd791f49cd4c12bed83ec750be1e19dff8bd57326809c5f2151385c3/record.json) used one spatial index over the 100,000-point
+fixture. Each server ran one warm-up request under a 12 GiB cap. The comparison
+takes the median across processes, using three timed requests per process for
+points per state and one for touching counties. It excludes the same-binary control.
+
 ### GeoSPARQL Compliance Benchmark
 
 On the 206-query GeoSPARQL 1.0 benchmark (Jovanovik, Homburg and Spasić, 2021,

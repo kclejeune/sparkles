@@ -1,0 +1,904 @@
+{
+  "assessment_version": 1,
+  "suite": "el-classification",
+  "scale": "2000 removals",
+  "base_commit": "2c792011d57a3389407f6db3229925fce184bf77",
+  "candidate_commit": "cd7a5d64d14de7f76ed14f6704ed7e09fdc6d3ef",
+  "host": {
+    "cpu": "Intel Core i5-13500",
+    "ram_mib": 15614,
+    "kernel": "Linux 7.3.3",
+    "isolation": "Exclusive benchmark and heavy locks, uptime and process snapshot before each arm, no other heavy work",
+    "memory_max_gib": 12,
+    "swap_max": 0
+  },
+  "build": {
+    "cpu": "Intel Core i7-12800H",
+    "os": "Linux 7.3.8",
+    "toolchain": "nix develop, Rust 1.99.1 (58cf8f9c3), GCC 15.3.0, Boxington 2.4.0",
+    "profile": "release",
+    "CARGO_PROFILE_RELEASE_DEBUG": 0,
+    "MBX_LEARNED_INCREMENTAL": false,
+    "command": "mbx build --release --locked -p sparkles-owl --example incremental_classify",
+    "sha256": {
+      "A": "3f8bf4853e1b7184466df358fdc894ee4e0795a7663209e30056ab60eabb3180",
+      "B": "7002e3a9de5068197d2d87e7368e451311d4d00557e754ddc04fcea52e903998"
+    }
+  },
+  "inputs": {
+    "el-10175": {
+      "source": "ORE 2015 ore_ont_10175.owl",
+      "sha256": "995199e9e55bde95733d42598ea0218444fbbe6a8086285a0a31378e9d2624c1",
+      "after_removal": "removed 2000 classes 39007 nodes 39009 direct_edges 64220 complete true incomplete 0",
+      "taxonomy_sha256": "2b2258786245fe73e6fbcedef12df37bbb3dbf5916abdebc8ebe804db49d00aa"
+    },
+    "el-13224": {
+      "source": "ORE 2015 ore_ont_13224.owl",
+      "sha256": "3781d34ddb6fb4b98ff32c5a1be2b78d5a2b3cf3d57efb00f8b915a761be9add",
+      "after_removal": "removed 2000 classes 44354 nodes 44356 direct_edges 68485 complete true incomplete 0",
+      "taxonomy_sha256": "3df33b9c18519aa6f22d6a5a2aef59e22a06ea02640dbbf335eb52400ff60e48"
+    },
+    "el-sparse": {
+      "source": "# Independent components preserve declarations and named bounds through each edit.\nwith open('sparse.owl','w') as f:\n print('Prefix(:=<urn:sparse:>)\\nOntology(',file=f)\n for i in range(50000):\n  print(f'Declaration(Class(:U{i})) Declaration(Class(:V{i}))',file=f)\n  print(f'SubClassOf(:U{i} ObjectSomeValuesFrom(:r :V{i})) SubClassOf(:U{i} :Parent)',file=f)\n print(')',file=f)\n",
+      "sha256": "7fb275ec8bfb83f871233aab5ef9546ec9c61581da0c0d4a85b3deeef6302b41",
+      "after_removal": "removed 2000 classes 100001 nodes 100003 direct_edges 100001 complete true incomplete 0",
+      "taxonomy_sha256": "c96d9c4ac5d60dd4d236617fbdc86e98dec5eeff0be7374d71b37de1080bae08"
+    }
+  },
+  "protocol": {
+    "A": "base_commit",
+    "B": "candidate_commit",
+    "order": "Odd pairs run A then B. Even pairs run B then A. Pair zero, where present, is an excluded A/A control.",
+    "units": "ms per request or operation, peak_kib is per-process peak RSS in KiB",
+    "aggregation": "Median of process medians for each revision",
+    "details": "incremental_classify --el-only --threads 1 --batch 2000 --edits 1 --seed 7 --check on CPU 2. Removal time is classification after remove. The process peak includes fresh checks. first_rss is bytes at the first edit peak. Every retained process classified incrementally twice and agreed with fresh classification on removal and restoration. After-removal counts and matching hashes are from separate untimed runs of both revisions on the build host. The hashed UTF-8 text starts with the count line, then sorted EQ node and SUB direct parent lines with LF endings. The sparse case used a complete retry after the idle check stopped an earlier attempt before pair three."
+  },
+  "samples": {
+    "el-10175": [
+      {
+        "utc": "2027-01-01T04:45:30.483244+00:00",
+        "name": "el-10175",
+        "pair": 0,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          156.82
+        ],
+        "peak_kib": 436968,
+        "classes": 39007,
+        "axioms": 128846,
+        "contexts": 39008,
+        "cleared": [
+          6920,
+          0,
+          6920
+        ],
+        "first_rss": 276512768
+      },
+      {
+        "utc": "2027-01-01T04:45:32.212137+00:00",
+        "name": "el-10175",
+        "pair": 0,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          160.387
+        ],
+        "peak_kib": 436540,
+        "classes": 39007,
+        "axioms": 128846,
+        "contexts": 39008,
+        "cleared": [
+          6920,
+          0,
+          6920
+        ],
+        "first_rss": 276271104
+      },
+      {
+        "utc": "2027-01-01T04:45:33.960005+00:00",
+        "name": "el-10175",
+        "pair": 1,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          159.394
+        ],
+        "peak_kib": 437412,
+        "classes": 39007,
+        "axioms": 128846,
+        "contexts": 39008,
+        "cleared": [
+          6920,
+          0,
+          6920
+        ],
+        "first_rss": 276664320
+      },
+      {
+        "utc": "2027-01-01T04:45:35.673167+00:00",
+        "name": "el-10175",
+        "pair": 1,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          158.833
+        ],
+        "peak_kib": 436236,
+        "classes": 39007,
+        "axioms": 128846,
+        "contexts": 39008,
+        "cleared": [
+          6920,
+          0,
+          6920
+        ],
+        "first_rss": 276058112
+      },
+      {
+        "utc": "2027-01-01T04:45:37.381212+00:00",
+        "name": "el-10175",
+        "pair": 2,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          158.896
+        ],
+        "peak_kib": 436656,
+        "classes": 39007,
+        "axioms": 128846,
+        "contexts": 39008,
+        "cleared": [
+          6920,
+          0,
+          6920
+        ],
+        "first_rss": 276430848
+      },
+      {
+        "utc": "2027-01-01T04:45:39.089043+00:00",
+        "name": "el-10175",
+        "pair": 2,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          159.081
+        ],
+        "peak_kib": 436760,
+        "classes": 39007,
+        "axioms": 128846,
+        "contexts": 39008,
+        "cleared": [
+          6920,
+          0,
+          6920
+        ],
+        "first_rss": 276262912
+      },
+      {
+        "utc": "2027-01-01T04:45:40.811101+00:00",
+        "name": "el-10175",
+        "pair": 3,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          160.223
+        ],
+        "peak_kib": 437028,
+        "classes": 39007,
+        "axioms": 128846,
+        "contexts": 39008,
+        "cleared": [
+          6920,
+          0,
+          6920
+        ],
+        "first_rss": 276619264
+      },
+      {
+        "utc": "2027-01-01T04:45:42.519334+00:00",
+        "name": "el-10175",
+        "pair": 3,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          159.262
+        ],
+        "peak_kib": 437412,
+        "classes": 39007,
+        "axioms": 128846,
+        "contexts": 39008,
+        "cleared": [
+          6920,
+          0,
+          6920
+        ],
+        "first_rss": 276017152
+      },
+      {
+        "utc": "2027-01-01T04:45:44.202844+00:00",
+        "name": "el-10175",
+        "pair": 4,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          159.483
+        ],
+        "peak_kib": 436756,
+        "classes": 39007,
+        "axioms": 128846,
+        "contexts": 39008,
+        "cleared": [
+          6920,
+          0,
+          6920
+        ],
+        "first_rss": 275996672
+      },
+      {
+        "utc": "2027-01-01T04:45:45.904258+00:00",
+        "name": "el-10175",
+        "pair": 4,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          159.75
+        ],
+        "peak_kib": 436436,
+        "classes": 39007,
+        "axioms": 128846,
+        "contexts": 39008,
+        "cleared": [
+          6920,
+          0,
+          6920
+        ],
+        "first_rss": 275890176
+      },
+      {
+        "utc": "2027-01-01T04:45:47.608820+00:00",
+        "name": "el-10175",
+        "pair": 5,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          159.323
+        ],
+        "peak_kib": 437100,
+        "classes": 39007,
+        "axioms": 128846,
+        "contexts": 39008,
+        "cleared": [
+          6920,
+          0,
+          6920
+        ],
+        "first_rss": 276467712
+      },
+      {
+        "utc": "2027-01-01T04:45:49.321738+00:00",
+        "name": "el-10175",
+        "pair": 5,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          158.836
+        ],
+        "peak_kib": 436656,
+        "classes": 39007,
+        "axioms": 128846,
+        "contexts": 39008,
+        "cleared": [
+          6920,
+          0,
+          6920
+        ],
+        "first_rss": 276226048
+      },
+      {
+        "utc": "2027-01-01T04:45:51.072672+00:00",
+        "name": "el-10175",
+        "pair": 6,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          158.675
+        ],
+        "peak_kib": 436740,
+        "classes": 39007,
+        "axioms": 128846,
+        "contexts": 39008,
+        "cleared": [
+          6920,
+          0,
+          6920
+        ],
+        "first_rss": 276267008
+      },
+      {
+        "utc": "2027-01-01T04:45:52.778187+00:00",
+        "name": "el-10175",
+        "pair": 6,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          159.442
+        ],
+        "peak_kib": 437132,
+        "classes": 39007,
+        "axioms": 128846,
+        "contexts": 39008,
+        "cleared": [
+          6920,
+          0,
+          6920
+        ],
+        "first_rss": 276520960
+      }
+    ],
+    "el-13224": [
+      {
+        "utc": "2027-01-01T04:45:54.802242+00:00",
+        "name": "el-13224",
+        "pair": 0,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          183.624
+        ],
+        "peak_kib": 667056,
+        "classes": 44354,
+        "axioms": 192934,
+        "contexts": 44355,
+        "cleared": [
+          8447,
+          0,
+          8447
+        ],
+        "first_rss": 390594560
+      },
+      {
+        "utc": "2027-01-01T04:45:56.844188+00:00",
+        "name": "el-13224",
+        "pair": 0,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          175.935
+        ],
+        "peak_kib": 667176,
+        "classes": 44354,
+        "axioms": 192934,
+        "contexts": 44355,
+        "cleared": [
+          8447,
+          0,
+          8447
+        ],
+        "first_rss": 390799360
+      },
+      {
+        "utc": "2027-01-01T04:45:58.841138+00:00",
+        "name": "el-13224",
+        "pair": 1,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          181.249
+        ],
+        "peak_kib": 667016,
+        "classes": 44354,
+        "axioms": 192934,
+        "contexts": 44355,
+        "cleared": [
+          8447,
+          0,
+          8447
+        ],
+        "first_rss": 390418432
+      },
+      {
+        "utc": "2027-01-01T04:46:00.852999+00:00",
+        "name": "el-13224",
+        "pair": 1,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          176.3
+        ],
+        "peak_kib": 667000,
+        "classes": 44354,
+        "axioms": 192934,
+        "contexts": 44355,
+        "cleared": [
+          8447,
+          0,
+          8447
+        ],
+        "first_rss": 390598656
+      },
+      {
+        "utc": "2027-01-01T04:46:02.855801+00:00",
+        "name": "el-13224",
+        "pair": 2,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          187.904
+        ],
+        "peak_kib": 666832,
+        "classes": 44354,
+        "axioms": 192934,
+        "contexts": 44355,
+        "cleared": [
+          8447,
+          0,
+          8447
+        ],
+        "first_rss": 390709248
+      },
+      {
+        "utc": "2027-01-01T04:46:04.891265+00:00",
+        "name": "el-13224",
+        "pair": 2,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          175.58
+        ],
+        "peak_kib": 667572,
+        "classes": 44354,
+        "axioms": 192934,
+        "contexts": 44355,
+        "cleared": [
+          8447,
+          0,
+          8447
+        ],
+        "first_rss": 390492160
+      },
+      {
+        "utc": "2027-01-01T04:46:06.921676+00:00",
+        "name": "el-13224",
+        "pair": 3,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          182.756
+        ],
+        "peak_kib": 667696,
+        "classes": 44354,
+        "axioms": 192934,
+        "contexts": 44355,
+        "cleared": [
+          8447,
+          0,
+          8447
+        ],
+        "first_rss": 390672384
+      },
+      {
+        "utc": "2027-01-01T04:46:08.941353+00:00",
+        "name": "el-13224",
+        "pair": 3,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          175.5
+        ],
+        "peak_kib": 667004,
+        "classes": 44354,
+        "axioms": 192934,
+        "contexts": 44355,
+        "cleared": [
+          8447,
+          0,
+          8447
+        ],
+        "first_rss": 390627328
+      },
+      {
+        "utc": "2027-01-01T04:46:10.931127+00:00",
+        "name": "el-13224",
+        "pair": 4,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          180.783
+        ],
+        "peak_kib": 668740,
+        "classes": 44354,
+        "axioms": 192934,
+        "contexts": 44355,
+        "cleared": [
+          8447,
+          0,
+          8447
+        ],
+        "first_rss": 390705152
+      },
+      {
+        "utc": "2027-01-01T04:46:12.940169+00:00",
+        "name": "el-13224",
+        "pair": 4,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          175.356
+        ],
+        "peak_kib": 668024,
+        "classes": 44354,
+        "axioms": 192934,
+        "contexts": 44355,
+        "cleared": [
+          8447,
+          0,
+          8447
+        ],
+        "first_rss": 392273920
+      },
+      {
+        "utc": "2027-01-01T04:46:14.916624+00:00",
+        "name": "el-13224",
+        "pair": 5,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          181.142
+        ],
+        "peak_kib": 670784,
+        "classes": 44354,
+        "axioms": 192934,
+        "contexts": 44355,
+        "cleared": [
+          8447,
+          0,
+          8447
+        ],
+        "first_rss": 392249344
+      },
+      {
+        "utc": "2027-01-01T04:46:16.882032+00:00",
+        "name": "el-13224",
+        "pair": 5,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          174.749
+        ],
+        "peak_kib": 669524,
+        "classes": 44354,
+        "axioms": 192934,
+        "contexts": 44355,
+        "cleared": [
+          8447,
+          0,
+          8447
+        ],
+        "first_rss": 394170368
+      },
+      {
+        "utc": "2027-01-01T04:46:19.036503+00:00",
+        "name": "el-13224",
+        "pair": 6,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          182.837
+        ],
+        "peak_kib": 675148,
+        "classes": 44354,
+        "axioms": 192934,
+        "contexts": 44355,
+        "cleared": [
+          8447,
+          0,
+          8447
+        ],
+        "first_rss": 404504576
+      },
+      {
+        "utc": "2027-01-01T04:46:21.034501+00:00",
+        "name": "el-13224",
+        "pair": 6,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          173.803
+        ],
+        "peak_kib": 675236,
+        "classes": 44354,
+        "axioms": 192934,
+        "contexts": 44355,
+        "cleared": [
+          8447,
+          0,
+          8447
+        ],
+        "first_rss": 404307968
+      }
+    ],
+    "el-sparse": [
+      {
+        "utc": "2027-01-01T05:08:47.404748+00:00",
+        "name": "el-sparse",
+        "pair": 0,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          61.496
+        ],
+        "peak_kib": 525924,
+        "classes": 100001,
+        "axioms": 200000,
+        "contexts": 100002,
+        "cleared": [
+          1983,
+          0,
+          1983
+        ],
+        "first_rss": 307408896
+      },
+      {
+        "utc": "2027-01-01T05:08:48.476543+00:00",
+        "name": "el-sparse",
+        "pair": 0,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          62.112
+        ],
+        "peak_kib": 525872,
+        "classes": 100001,
+        "axioms": 200000,
+        "contexts": 100002,
+        "cleared": [
+          1983,
+          0,
+          1983
+        ],
+        "first_rss": 307519488
+      },
+      {
+        "utc": "2027-01-01T05:08:49.548581+00:00",
+        "name": "el-sparse",
+        "pair": 1,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          61.441
+        ],
+        "peak_kib": 526096,
+        "classes": 100001,
+        "axioms": 200000,
+        "contexts": 100002,
+        "cleared": [
+          1983,
+          0,
+          1983
+        ],
+        "first_rss": 307695616
+      },
+      {
+        "utc": "2027-01-01T05:08:50.614395+00:00",
+        "name": "el-sparse",
+        "pair": 1,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          57.607
+        ],
+        "peak_kib": 526044,
+        "classes": 100001,
+        "axioms": 200000,
+        "contexts": 100002,
+        "cleared": [
+          1983,
+          0,
+          1983
+        ],
+        "first_rss": 307732480
+      },
+      {
+        "utc": "2027-01-01T05:08:51.681407+00:00",
+        "name": "el-sparse",
+        "pair": 2,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          57.617
+        ],
+        "peak_kib": 526048,
+        "classes": 100001,
+        "axioms": 200000,
+        "contexts": 100002,
+        "cleared": [
+          1983,
+          0,
+          1983
+        ],
+        "first_rss": 307736576
+      },
+      {
+        "utc": "2027-01-01T05:08:52.759072+00:00",
+        "name": "el-sparse",
+        "pair": 2,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          62.196
+        ],
+        "peak_kib": 526064,
+        "classes": 100001,
+        "axioms": 200000,
+        "contexts": 100002,
+        "cleared": [
+          1983,
+          0,
+          1983
+        ],
+        "first_rss": 307679232
+      },
+      {
+        "utc": "2027-01-01T05:08:53.836974+00:00",
+        "name": "el-sparse",
+        "pair": 3,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          61.743
+        ],
+        "peak_kib": 526116,
+        "classes": 100001,
+        "axioms": 200000,
+        "contexts": 100002,
+        "cleared": [
+          1983,
+          0,
+          1983
+        ],
+        "first_rss": 307634176
+      },
+      {
+        "utc": "2027-01-01T05:08:54.909995+00:00",
+        "name": "el-sparse",
+        "pair": 3,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          56.774
+        ],
+        "peak_kib": 525756,
+        "classes": 100001,
+        "axioms": 200000,
+        "contexts": 100002,
+        "cleared": [
+          1983,
+          0,
+          1983
+        ],
+        "first_rss": 307376128
+      },
+      {
+        "utc": "2027-01-01T05:08:55.977239+00:00",
+        "name": "el-sparse",
+        "pair": 4,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          56.97
+        ],
+        "peak_kib": 525988,
+        "classes": 100001,
+        "axioms": 200000,
+        "contexts": 100002,
+        "cleared": [
+          1983,
+          0,
+          1983
+        ],
+        "first_rss": 307568640
+      },
+      {
+        "utc": "2027-01-01T05:08:57.049100+00:00",
+        "name": "el-sparse",
+        "pair": 4,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          61.354
+        ],
+        "peak_kib": 525872,
+        "classes": 100001,
+        "axioms": 200000,
+        "contexts": 100002,
+        "cleared": [
+          1983,
+          0,
+          1983
+        ],
+        "first_rss": 307519488
+      },
+      {
+        "utc": "2027-01-01T05:08:58.120548+00:00",
+        "name": "el-sparse",
+        "pair": 5,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          61.708
+        ],
+        "peak_kib": 525868,
+        "classes": 100001,
+        "axioms": 200000,
+        "contexts": 100002,
+        "cleared": [
+          1983,
+          0,
+          1983
+        ],
+        "first_rss": 307511296
+      },
+      {
+        "utc": "2027-01-01T05:08:59.185048+00:00",
+        "name": "el-sparse",
+        "pair": 5,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          56.977
+        ],
+        "peak_kib": 525976,
+        "classes": 100001,
+        "axioms": 200000,
+        "contexts": 100002,
+        "cleared": [
+          1983,
+          0,
+          1983
+        ],
+        "first_rss": 307552256
+      },
+      {
+        "utc": "2027-01-01T05:09:00.247012+00:00",
+        "name": "el-sparse",
+        "pair": 6,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          56.861
+        ],
+        "peak_kib": 526176,
+        "classes": 100001,
+        "axioms": 200000,
+        "contexts": 100002,
+        "cleared": [
+          1983,
+          0,
+          1983
+        ],
+        "first_rss": 307650560
+      },
+      {
+        "utc": "2027-01-01T05:09:01.319597+00:00",
+        "name": "el-sparse",
+        "pair": 6,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          62.076
+        ],
+        "peak_kib": 526036,
+        "classes": 100001,
+        "axioms": 200000,
+        "contexts": 100002,
+        "cleared": [
+          1983,
+          0,
+          1983
+        ],
+        "first_rss": 307519488
+      }
+    ]
+  }
+}

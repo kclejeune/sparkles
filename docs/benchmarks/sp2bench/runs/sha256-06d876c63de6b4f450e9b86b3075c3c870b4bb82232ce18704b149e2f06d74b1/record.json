@@ -1,0 +1,421 @@
+{
+  "assessment_version": 1,
+  "suite": "sp2bench",
+  "scale": "10m",
+  "base_commit": "2c792011d57a3389407f6db3229925fce184bf77",
+  "candidate_commit": "cd7a5d64d14de7f76ed14f6704ed7e09fdc6d3ef",
+  "host": {
+    "cpu": "Intel Core i5-13500",
+    "ram_mib": 15614,
+    "kernel": "Linux 7.3.3",
+    "isolation": "Exclusive benchmark and heavy locks, uptime and process snapshot before each arm, no other heavy work",
+    "memory_max_gib": 12,
+    "swap_max": 0
+  },
+  "build": {
+    "cpu": "Intel Core i7-12800H",
+    "os": "Linux 7.3.8",
+    "toolchain": "nix develop, Rust 1.99.1 (58cf8f9c3), GCC 15.3.0, Boxington 2.4.0",
+    "profile": "release",
+    "CARGO_PROFILE_RELEASE_DEBUG": 0,
+    "MBX_LEARNED_INCREMENTAL": false,
+    "command": "mbx build --release --locked -p sparkles-server --no-default-features --features geo,text,mimalloc",
+    "sha256": {
+      "A": "2fa739a11b236bed4d4b91a24f63a7ddcbdde12cea252e0eb4cd2c828481e05e",
+      "B": "d3833b5f678acbf6cc497a7882b9b6fade5720f45879d25fe31ee88b23cf00c3"
+    }
+  },
+  "inputs": {
+    "description": "SP²Bench v1.01, shared 10,000,091-triple store from 27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+    "nt_sha256": "4486653f3ea16825923eb8a5410137df7ba712aa918442531c33cbeb854eb814",
+    "store_manifest_sha256": "1ee24f0093ab6cdef7c0753440a2552ff948e8e793bb0cd2ffe9396cab44d336"
+  },
+  "protocol": {
+    "A": "base_commit",
+    "B": "candidate_commit",
+    "order": "Odd pairs run A then B. Even pairs run B then A. Pair zero, where present, is an excluded A/A control.",
+    "units": "ms per request or operation, peak_kib is per-process peak RSS in KiB",
+    "aggregation": "Median of process medians for each revision",
+    "details": "One warmup and one timed request per process. Both result multisets must agree with the archived source oracle for q5a. Every TSV response is checked, with additional SPARQL JSON checks after timing in pair 1.",
+    "http": "One client on CPU 11, fresh unpinned server per arm, default execution, result cache disabled, TSV via curl time_total, 4096 MiB response limit, 600 s timeout. Warmup is in ms when present. VmHWM sampled before shutdown.",
+    "sha256": "SHA-256 over the TSV header and solution lines joined by LF without a trailing LF. Multisets sorted by row bytes except ordered results.",
+    "queries": {
+      "q5a": {
+        "sha256": "a78215b8611dcf9ccd19e7c8dcf1e5e77fbb64f39b98cbc7b7dbb33ac3097136",
+        "text": "PREFIX rdf:   <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX foaf:  <http://xmlns.com/foaf/0.1/>\nPREFIX bench: <http://localhost/vocabulary/bench/>\nPREFIX dc:    <http://purl.org/dc/elements/1.1/>\n\nSELECT DISTINCT ?person ?name\nWHERE {\n  ?article rdf:type bench:Article .\n  ?article dc:creator ?person .\n  ?inproc rdf:type bench:Inproceedings .\n  ?inproc dc:creator ?person2 .\n  ?person foaf:name ?name .\n  ?person2 foaf:name ?name2\n  FILTER (?name=?name2)\n}\n"
+      },
+      "q5b": {
+        "sha256": "4338ea2d67cc5200e5be1cb9a85e1ab580018ac4ecffbd11427743205f64b61b",
+        "text": "PREFIX rdf:   <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX foaf:  <http://xmlns.com/foaf/0.1/>\nPREFIX bench: <http://localhost/vocabulary/bench/>\nPREFIX dc:    <http://purl.org/dc/elements/1.1/>\n\nSELECT DISTINCT ?person ?name\nWHERE {\n  ?article rdf:type bench:Article .\n  ?article dc:creator ?person .\n  ?inproc rdf:type bench:Inproceedings .\n  ?inproc dc:creator ?person .\n  ?person foaf:name ?name\n}\n"
+      }
+    },
+    "exact_checks": {
+      "q5a": {
+        "A": {
+          "rows": 385208,
+          "exact": "1fd785a006f901a9",
+          "value": "1fd785a006f901a9",
+          "first_row": {
+            "name": "\"Aaarti Arvelo\"",
+            "person": "_:b2a7e6"
+          },
+          "last_row": {
+            "name": "\"ris-Nisus Speyer\"",
+            "person": "_:b8ba1"
+          },
+          "query_sha256": "a78215b8611dcf9ccd19e7c8dcf1e5e77fbb64f39b98cbc7b7dbb33ac3097136"
+        },
+        "B": {
+          "rows": 385208,
+          "exact": "1fd785a006f901a9",
+          "value": "1fd785a006f901a9",
+          "first_row": {
+            "name": "\"Aaarti Arvelo\"",
+            "person": "_:b2a7e6"
+          },
+          "last_row": {
+            "name": "\"ris-Nisus Speyer\"",
+            "person": "_:b8ba1"
+          },
+          "query_sha256": "a78215b8611dcf9ccd19e7c8dcf1e5e77fbb64f39b98cbc7b7dbb33ac3097136"
+        }
+      },
+      "q5b": {
+        "A": {
+          "rows": 385208,
+          "exact": "1fd785a006f901a9",
+          "value": "1fd785a006f901a9",
+          "first_row": {
+            "name": "\"Aaarti Arvelo\"",
+            "person": "_:b2a7e6"
+          },
+          "last_row": {
+            "name": "\"ris-Nisus Speyer\"",
+            "person": "_:b8ba1"
+          },
+          "query_sha256": "4338ea2d67cc5200e5be1cb9a85e1ab580018ac4ecffbd11427743205f64b61b"
+        },
+        "B": {
+          "rows": 385208,
+          "exact": "1fd785a006f901a9",
+          "value": "1fd785a006f901a9",
+          "first_row": {
+            "name": "\"Aaarti Arvelo\"",
+            "person": "_:b2a7e6"
+          },
+          "last_row": {
+            "name": "\"ris-Nisus Speyer\"",
+            "person": "_:b8ba1"
+          },
+          "query_sha256": "4338ea2d67cc5200e5be1cb9a85e1ab580018ac4ecffbd11427743205f64b61b"
+        }
+      }
+    }
+  },
+  "samples": {
+    "q5a": [
+      {
+        "utc": "2027-01-01T04:42:51.552782+00:00",
+        "name": "q5a",
+        "pair": 0,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          4471.921
+        ],
+        "warmup": 5643.094,
+        "peak_kib": 415996,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:43:01.487766+00:00",
+        "name": "q5a",
+        "pair": 0,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          4576.311
+        ],
+        "warmup": 4642.827,
+        "peak_kib": 421024,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:43:34.922332+00:00",
+        "name": "q5a",
+        "pair": 1,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          4350.974
+        ],
+        "warmup": 4497.434,
+        "peak_kib": 416148,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:43:55.186411+00:00",
+        "name": "q5a",
+        "pair": 1,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          418.542
+        ],
+        "warmup": 504.329,
+        "peak_kib": 369620,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:43:56.928593+00:00",
+        "name": "q5a",
+        "pair": 2,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          535.512
+        ],
+        "warmup": 486.136,
+        "peak_kib": 371652,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:44:06.668186+00:00",
+        "name": "q5a",
+        "pair": 2,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          4543.938
+        ],
+        "warmup": 4494.351,
+        "peak_kib": 417024,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:44:16.625428+00:00",
+        "name": "q5a",
+        "pair": 3,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          4501.486
+        ],
+        "warmup": 4736.87,
+        "peak_kib": 434060,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:44:18.258639+00:00",
+        "name": "q5a",
+        "pair": 3,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          435.652
+        ],
+        "warmup": 489.279,
+        "peak_kib": 379052,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:44:19.908780+00:00",
+        "name": "q5a",
+        "pair": 4,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          427.683
+        ],
+        "warmup": 516.605,
+        "peak_kib": 366736,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:44:29.519732+00:00",
+        "name": "q5a",
+        "pair": 4,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          4374.0
+        ],
+        "warmup": 4536.122,
+        "peak_kib": 407324,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      }
+    ],
+    "q5b": [
+      {
+        "utc": "2027-01-01T04:44:30.594419+00:00",
+        "name": "q5b",
+        "pair": 0,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          145.216
+        ],
+        "warmup": 223.619,
+        "peak_kib": 391732,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:44:31.664758+00:00",
+        "name": "q5b",
+        "pair": 0,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          137.702
+        ],
+        "warmup": 225.545,
+        "peak_kib": 406936,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:44:52.181136+00:00",
+        "name": "q5b",
+        "pair": 1,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          153.16
+        ],
+        "warmup": 199.494,
+        "peak_kib": 405924,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:45:12.123512+00:00",
+        "name": "q5b",
+        "pair": 1,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          118.59
+        ],
+        "warmup": 202.922,
+        "peak_kib": 400620,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:45:13.183668+00:00",
+        "name": "q5b",
+        "pair": 2,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          136.767
+        ],
+        "warmup": 223.284,
+        "peak_kib": 419764,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:45:14.231178+00:00",
+        "name": "q5b",
+        "pair": 2,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          131.139
+        ],
+        "warmup": 210.65,
+        "peak_kib": 428092,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:45:15.260888+00:00",
+        "name": "q5b",
+        "pair": 3,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          133.886
+        ],
+        "warmup": 183.761,
+        "peak_kib": 421296,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:45:16.297148+00:00",
+        "name": "q5b",
+        "pair": 3,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          135.718
+        ],
+        "warmup": 197.052,
+        "peak_kib": 427692,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:45:17.341508+00:00",
+        "name": "q5b",
+        "pair": 4,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          128.91
+        ],
+        "warmup": 215.873,
+        "peak_kib": 436036,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      },
+      {
+        "utc": "2027-01-01T04:45:18.369123+00:00",
+        "name": "q5b",
+        "pair": 4,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          121.656
+        ],
+        "warmup": 181.622,
+        "peak_kib": 437588,
+        "rows": 385208,
+        "scalar": null,
+        "sha256": "57fd6dc38276c31cf94d5f8344552b44c63f1fd715e7bddd79c82aa4f524ce1a"
+      }
+    ]
+  }
+}

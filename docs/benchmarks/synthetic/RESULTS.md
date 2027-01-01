@@ -161,6 +161,16 @@ for Fluree.
 | `values-star` | Oxigraph | 1.51× (8.0 against 5.3 ms) | 1.50× (8.1 against 5.4 ms) |
 | `employee-docs` | Oxigraph at 10.5M | — | 1.07× (14.7 against 13.7 ms) |
 
+#### Cold count on a shared store
+
+One second after readiness, `count-all` took a median of 1.258 ms on `v0.1.0`
+at `2c792011d5` and 1.0245 ms on `cd7a5d64d1`. Each request counted 1,052,801
+triples. Both builds met the 2.8 ms target, and neither led in every pair.
+
+The [six pairs](runs/sha256-a388b25fe1fb720081c4c3d9d3e1bd956f05a30d33b54e78dc3fde75c35f7c39/record.json) alternate build order on the reference Core i5-13500
+under a 12 GiB cap. Each HTTP request ran on a fresh server after eviction of
+the store files. The medians exclude the same-binary control.
+
 #### Cold against Fluree at 1.05M
 
 Three alternating rounds (21 restarts per query and engine, answers identical) timed the

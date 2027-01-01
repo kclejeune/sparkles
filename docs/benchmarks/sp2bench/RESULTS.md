@@ -64,6 +64,18 @@ for exact sample counts and records.
   stops after 120 rows instead of ranking all 603,577 strings, matching the retained
   ordered ten-row reference.
 
+### Paired DISTINCT joins at 10M triples
+
+On the reference Core i5-13500, `q5a` took a median of 4,437.743 ms on
+`v0.1.0` at `2c792011d5` and 431.668 ms on `cd7a5d64d1`, a 10.28× speedup.
+Peak server RSS fell from 423.9 to 370.2 MiB. The equivalent `q5b` query took
+132.513 and 132.314 ms respectively. Both queries returned the same 385,208
+rows on each build and matched the source oracle for `q5a`.
+
+The [four alternating pairs](runs/sha256-06d876c63de6b4f450e9b86b3075c3c870b4bb82232ce18704b149e2f06d74b1/record.json) ran against one store under a 12 GiB cap.
+Each fresh server handled one warm-up request and one timed HTTP request
+with TSV output. The medians exclude the same-binary control.
+
 ## Separate Wally memory profile
 
 This separate higher-memory run on Wally (24 GiB cap, no swap, QLever 20 GiB budget, Jena

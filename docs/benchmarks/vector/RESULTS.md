@@ -23,6 +23,23 @@ Client and CPU idle-state noise dominates mean latencies below roughly 0.7 ms, s
 
 Index load took 1.42 s (1,292.4 MB peak RSS), HNSW build (`M=16`, `efConstruction=128`) took 6.38 s (655.0 MB peak RSS, 211.3 MB mapped files), and post-run server RSS was 399.6 MB.
 
+## Hybrid ranking on 50,000 documents
+
+A synthetic query fused the first 10,000 text hits and 10,000 vector hits by
+reciprocal rank fusion. Both builds returned the same 100 documents in the
+same order with identical scores and component ranks.
+
+On the reference Core i5-13500, six pairs with default scheduling gave medians
+of 8.091 ms on `v0.1.0` at `2c792011d5` and 6.595 ms on `cd7a5d64d1`.
+The two control processes running the same binary differed by 3.393 ms.
+With the server pinned to one performance core, the medians across ten pairs
+were 6.701 and 4.230 ms respectively, a 1.58× speedup. Peak server RSS in
+the pinned run rose from 204.0 to 208.7 MiB.
+
+The [two runs](runs/sha256-dd62d333e7480326d1fa87201e9cf2d649e639309cd890494b556b5876b26a2e/record.json) alternate build order and use a fresh server per arm.
+After one warm-up, each process contributed the median of seven requests
+with default scheduling or fifteen with the server pinned.
+
 ## Run environment
 
 | Run | Host | Commit / Build | Record |

@@ -1,0 +1,554 @@
+{
+  "assessment_version": 1,
+  "suite": "dbpedia",
+  "scale": "1.24B",
+  "base_commit": "2c792011d57a3389407f6db3229925fce184bf77",
+  "candidate_commit": "cd7a5d64d14de7f76ed14f6704ed7e09fdc6d3ef",
+  "host": {
+    "cpu": "Intel Core i5-13500",
+    "ram_mib": 15614,
+    "kernel": "Linux 7.3.3",
+    "isolation": "Exclusive benchmark and heavy locks, uptime and process snapshot before each arm, no other heavy work",
+    "memory_max_gib": 14,
+    "swap_max": 0
+  },
+  "build": {
+    "cpu": "Intel Core i7-12800H",
+    "os": "Linux 7.3.8",
+    "toolchain": "nix develop, Rust 1.99.1 (58cf8f9c3), GCC 15.3.0, Boxington 2.4.0",
+    "profile": "release",
+    "CARGO_PROFILE_RELEASE_DEBUG": 0,
+    "MBX_LEARNED_INCREMENTAL": false,
+    "command": "mbx build --release --locked -p sparkles-server --no-default-features --features geo,text,mimalloc",
+    "sha256": {
+      "A": "2fa739a11b236bed4d4b91a24f63a7ddcbdde12cea252e0eb4cd2c828481e05e",
+      "B": "d3833b5f678acbf6cc497a7882b9b6fade5720f45879d25fe31ee88b23cf00c3"
+    }
+  },
+  "inputs": {
+    "description": "English DBpedia 2022.12.01, 1,237,418,025 input lines, 1,014,683,275 distinct triples, shared partitioned store from 27b2cd3aaa2c44c412de06d94f51e8ede3aa3305",
+    "shards_sha256": {
+      "anchor-text_lang=en.nt.zst": "dd3e9cdaee1f6b643386994886c283d20fbfd0a3b376ce25aca2f297b7f4fbdc",
+      "article-templates_lang=en_nested.nt.zst": "efe7a3048137c93a0525f9ed19462c3a2be5a7f4d5b0bd92cc67fef9d1436eb7",
+      "article-templates_lang=en.nt.zst": "fa17b5cf93e69efb9061332f95e55e4dccbb4bc921e56a9e9b71f14972156e35",
+      "categories_lang=en_articles.nt.zst": "2dca7cc8b7837d0ad4752618873c3bebaa76965151427f0e09809268bacdb228",
+      "categories_lang=en_labels.nt.zst": "5bd140f48df95183523dcc51e897cff5c16a165df490024f093e7e5e76d3d029",
+      "categories_lang=en_skos.nt.zst": "a7e6319fefd0f78255248f01c30e658111481db5c827db18b1244fb587299e84",
+      "citations_lang=en_data.nt.zst": "694eb0f95740f126ef3d0e812b07385eb3f1966beacc7402959d6765ca06d901",
+      "citations_lang=en_links.nt.zst": "1d4fe34bf087c908d2cd5d324d5c2018202d66616cd141d5b28a244423df063e",
+      "commons-sameas-links_lang=en.nt.zst": "b6b03769b5e3a0b8a1ed9d2f41b67c4960e39e868bf6d45059d1e735a33526ff",
+      "disambiguations_lang=en.nt.zst": "e2008c4184db6a6d7939b6ad7f78f3317351ee98ad1a2939ca4e1ee79a9dd219",
+      "external-links_lang=en.nt.zst": "ead8efb129c5b123b6af4929d258d9d3c59e4f67eb1addaabf63561ac6aa6429",
+      "geo-coordinates_lang=en.nt.zst": "71dbef2c6024f71e61d27d407185da6765d54b984fd5399ad4bb2c5077df6f99",
+      "geo-coordinates-mappingbased_lang=en.nt.zst": "53415f1b4c5840c84f49a64a4f6fd99c58dc906b85bdcd08f8ce27d20f4fe59e",
+      "homepages_lang=en.nt.zst": "f64105056976cee5d579bdeb10ffcd35bc87f18be6e828e1c848aa40ad422879",
+      "images_lang=en.nt.zst": "29e966841c81beb5d487f643725b46df27b0ec9a2f9b227eb9f37072d1aabfcd",
+      "infobox-properties_lang=en.nt.zst": "b7f8f5d200a11e1dc481002cfe2c1555f66a6c907cfdf1618685f4951b60305f",
+      "infobox-property-definitions_lang=en.nt.zst": "3884c8ec1683100338b2346b6127560c4988fb6337d3b0f1705d5339860a01a1",
+      "instance-types_lang=en_specific.nt.zst": "54cfcc674002ba3bf23761749b9d6dedd322138f86ff567447e2e58b83113981",
+      "instance-types_lang=en_transitive.nt.zst": "91d9899e139616de6992713d0be4b931a8a8c800ddbeeb70ff7bb2c7dda3aeef",
+      "interlanguage-links_lang=en.nt.zst": "ddba2ba1140ddb06bed1bb73ff7e4b6c5d6ce888a3173941a1809f8ac6b6f32b",
+      "labels_lang=en.nt.zst": "edae3df6b0329d017eb2cf481e6dcbf4d19d00562836570fd5f319c2ec180d42",
+      "long-abstracts_lang=en.nt.zst": "f3a1446cd83e5836440cbf5ba539ec9dc62743bc64d4d53963351e95812af592",
+      "mappingbased-literals_lang=en.nt.zst": "8e5e1ff65f85de203db5e757ca813ef88ab97d040166fb6f772e6865a8429700",
+      "mappingbased-objects_lang=en_disjointDomain.nt.zst": "511ce1d09b8d7f1d7f58072a6224f72a06e6dd3586eea31bd9a98f1592ac60f3",
+      "mappingbased-objects_lang=en_disjointRange.nt.zst": "fd9b3c750f589c71f04906c1fc3b9f44a40f55b1c7e2c520394aca360fde6f48",
+      "mappingbased-objects_lang=en.nt.zst": "9113bf1155cc849ee2a23f6bcd2e50ce2eb268d405737fe81bfd03ba85198389",
+      "ontology--DEV_type=parsed.nt.zst": "6c2b7cd22e095c29f6c9e2d32adc51754e0d551995b5ae3e542631ccffb4a86b",
+      "page_lang=en_ids.nt.zst": "3deecc4641dbcbd209f11f94f2c8e5b71a77d5fb8509015b36a92798829c23d5",
+      "page_lang=en_length.nt.zst": "5dd5904e736c886883defc82b43453db4ba915a0be5d63d7611181584ad7a536",
+      "persondata_lang=en.nt.zst": "f96deff1816083fdff8bc3e46c3fe6ca46a6bb49f4d5a00627616c13237a512c",
+      "redirects_lang=en.nt.zst": "9d98abc2978d94904cbf30d657a1f3f48a625f72e5bc9d604c9d5b4cd5cd874e",
+      "redirects_lang=en_transitive.nt.zst": "7c74e4e767d87aceef0d26b01fd10c0e04c8add3be0e7602acebf5a6afb2c3c5",
+      "revisions_lang=en_ids.nt.zst": "f39f27d93a271254b5b8b8001eb39faeb18cd709a6507bbfbfaad4ef901a20d8",
+      "revisions_lang=en_uris.nt.zst": "a416cd96259d322d5ea842987ce1491baaddd2a449a2b2e2d906123ae1cf58cf",
+      "short-abstracts_lang=en.nt.zst": "ea87e1cdddb065b62a9180a2edf18c014a0df3be79e01305bbcef5f2047f74dc",
+      "specific-mappingbased-properties_lang=en.nt.zst": "c5c6e480504474496a8d28434bfab6121e76a2280c54d82a103b7b3a370e50b4",
+      "wikilinks_lang=en.nt.zst": "e8dcb14aa35b55dcb602c843074532cc14a2f7dfcc6d87ea41109e6592dedabe",
+      "wikipedia-links_lang=en.nt.zst": "7227fb1442f349b3776495aa7c890e217645323d0dcd76302dc8cf60fa4cf8a6"
+    },
+    "store_manifest_sha256": "97391c88436aeb3e089f19296922b11fbe5c8320567a79ec9b44e6815ec121a4"
+  },
+  "protocol": {
+    "A": "base_commit",
+    "B": "candidate_commit",
+    "order": "Odd pairs run A then B. Even pairs run B then A. Pair zero, where present, is an excluded A/A control.",
+    "units": "ms per request or operation, peak_kib is per-process peak RSS in KiB",
+    "aggregation": "Median of process medians for each revision",
+    "details": "Every cold request follows POSIX_FADV_DONTNEED on all store files and a fresh process. The client starts geo-box at readiness and outlink-classes-2 one second after readiness. The numeric filter must match 4,009 subjects. The outlink query must return 10 ordered rows with the archived exact digest.",
+    "http": "One client on CPU 11, fresh unpinned server per arm, default execution, result cache disabled, TSV via curl time_total, 4096 MiB response limit, 600 s timeout. Warmup is in ms when present. VmHWM sampled before shutdown.",
+    "sha256": "SHA-256 over the TSV header and solution lines joined by LF without a trailing LF. Multisets sorted by row bytes except ordered results.",
+    "queries": {
+      "geo-box": {
+        "sha256": "c5452eb88392888b8b5f896af774acf4fc6ec61a50b938b25bb7ef677d17a13a",
+        "text": "PREFIX dbo: <http://dbpedia.org/ontology/>\nPREFIX dbr: <http://dbpedia.org/resource/>\nPREFIX dct: <http://purl.org/dc/terms/>\nPREFIX foaf: <http://xmlns.com/foaf/0.1/>\nPREFIX geo: <http://www.w3.org/2003/01/geo/wgs84_pos#>\nPREFIX owl: <http://www.w3.org/2002/07/owl#>\nPREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nPREFIX skos: <http://www.w3.org/2004/02/skos/core#>\nPREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\nSELECT (COUNT(*) AS ?n) WHERE { ?s geo:lat ?lat ; geo:long ?long FILTER(?lat > 48.0 && ?lat < 49.0 && ?long > 2.0 && ?long < 3.0) }\n"
+      },
+      "outlink-classes-2": {
+        "sha256": "4128f908585a504fb56c7298677a4e3442ef333a2e44010d74f14ab2b55936a5",
+        "text": "# outlink-classes, seed 42, from 355 candidates\nPREFIX dbo: <http://dbpedia.org/ontology/>\nPREFIX dbr: <http://dbpedia.org/resource/>\nPREFIX dct: <http://purl.org/dc/terms/>\nPREFIX foaf: <http://xmlns.com/foaf/0.1/>\nPREFIX geo: <http://www.w3.org/2003/01/geo/wgs84_pos#>\nPREFIX owl: <http://www.w3.org/2002/07/owl#>\nPREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nPREFIX skos: <http://www.w3.org/2004/02/skos/core#>\nPREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\nSELECT ?c (COUNT(?o) AS ?n) WHERE { <http://dbpedia.org/resource/Carole_Jordan> dbo:wikiPageWikiLink ?o . ?o a ?c } GROUP BY ?c ORDER BY DESC(?n) ?c LIMIT 10\n"
+      }
+    },
+    "exact_checks": {
+      "outlink-classes-2": {
+        "A": {
+          "rows": 10,
+          "order": "2f7d55843a94d8ff",
+          "boundary_rows": 0,
+          "exact": "8071b0d2828ad2a5",
+          "value": "9c6dec00891b5f24",
+          "first_row": {
+            "c": "<http://www.w3.org/2002/07/owl#Thing>",
+            "n": "\"30\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+          },
+          "last_row": {
+            "c": "<http://www.wikidata.org/entity/Q43229>",
+            "n": "\"9\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+          },
+          "query_sha256": "4128f908585a504fb56c7298677a4e3442ef333a2e44010d74f14ab2b55936a5"
+        },
+        "B": {
+          "rows": 10,
+          "order": "2f7d55843a94d8ff",
+          "boundary_rows": 0,
+          "exact": "8071b0d2828ad2a5",
+          "value": "9c6dec00891b5f24",
+          "first_row": {
+            "c": "<http://www.w3.org/2002/07/owl#Thing>",
+            "n": "\"30\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+          },
+          "last_row": {
+            "c": "<http://www.wikidata.org/entity/Q43229>",
+            "n": "\"9\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+          },
+          "query_sha256": "4128f908585a504fb56c7298677a4e3442ef333a2e44010d74f14ab2b55936a5"
+        }
+      }
+    }
+  },
+  "samples": {
+    "geo-box": [
+      {
+        "utc": "2027-01-01T04:38:58.652090+00:00",
+        "name": "geo-box",
+        "pair": 0,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          267.262
+        ],
+        "warmup": null,
+        "peak_kib": 978588,
+        "rows": 1,
+        "scalar": 4009,
+        "sha256": "31cf943e0adbc9454ff1e403188917856163c2d6e0a9cdcfc4d03d1881415ea7"
+      },
+      {
+        "utc": "2027-01-01T04:39:02.834580+00:00",
+        "name": "geo-box",
+        "pair": 0,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          186.213
+        ],
+        "warmup": null,
+        "peak_kib": 985076,
+        "rows": 1,
+        "scalar": 4009,
+        "sha256": "31cf943e0adbc9454ff1e403188917856163c2d6e0a9cdcfc4d03d1881415ea7"
+      },
+      {
+        "utc": "2027-01-01T04:39:07.109624+00:00",
+        "name": "geo-box",
+        "pair": 1,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          185.283
+        ],
+        "warmup": null,
+        "peak_kib": 989364,
+        "rows": 1,
+        "scalar": 4009,
+        "sha256": "31cf943e0adbc9454ff1e403188917856163c2d6e0a9cdcfc4d03d1881415ea7"
+      },
+      {
+        "utc": "2027-01-01T04:39:11.347707+00:00",
+        "name": "geo-box",
+        "pair": 1,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          134.615
+        ],
+        "warmup": null,
+        "peak_kib": 992516,
+        "rows": 1,
+        "scalar": 4009,
+        "sha256": "31cf943e0adbc9454ff1e403188917856163c2d6e0a9cdcfc4d03d1881415ea7"
+      },
+      {
+        "utc": "2027-01-01T04:39:15.521039+00:00",
+        "name": "geo-box",
+        "pair": 2,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          126.561
+        ],
+        "warmup": null,
+        "peak_kib": 992032,
+        "rows": 1,
+        "scalar": 4009,
+        "sha256": "31cf943e0adbc9454ff1e403188917856163c2d6e0a9cdcfc4d03d1881415ea7"
+      },
+      {
+        "utc": "2027-01-01T04:39:19.632566+00:00",
+        "name": "geo-box",
+        "pair": 2,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          231.449
+        ],
+        "warmup": null,
+        "peak_kib": 984160,
+        "rows": 1,
+        "scalar": 4009,
+        "sha256": "31cf943e0adbc9454ff1e403188917856163c2d6e0a9cdcfc4d03d1881415ea7"
+      },
+      {
+        "utc": "2027-01-01T04:39:23.686982+00:00",
+        "name": "geo-box",
+        "pair": 3,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          180.049
+        ],
+        "warmup": null,
+        "peak_kib": 989452,
+        "rows": 1,
+        "scalar": 4009,
+        "sha256": "31cf943e0adbc9454ff1e403188917856163c2d6e0a9cdcfc4d03d1881415ea7"
+      },
+      {
+        "utc": "2027-01-01T04:39:27.791167+00:00",
+        "name": "geo-box",
+        "pair": 3,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          139.162
+        ],
+        "warmup": null,
+        "peak_kib": 995664,
+        "rows": 1,
+        "scalar": 4009,
+        "sha256": "31cf943e0adbc9454ff1e403188917856163c2d6e0a9cdcfc4d03d1881415ea7"
+      },
+      {
+        "utc": "2027-01-01T04:39:31.922127+00:00",
+        "name": "geo-box",
+        "pair": 4,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          120.293
+        ],
+        "warmup": null,
+        "peak_kib": 991324,
+        "rows": 1,
+        "scalar": 4009,
+        "sha256": "31cf943e0adbc9454ff1e403188917856163c2d6e0a9cdcfc4d03d1881415ea7"
+      },
+      {
+        "utc": "2027-01-01T04:39:36.110584+00:00",
+        "name": "geo-box",
+        "pair": 4,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          187.21
+        ],
+        "warmup": null,
+        "peak_kib": 991904,
+        "rows": 1,
+        "scalar": 4009,
+        "sha256": "31cf943e0adbc9454ff1e403188917856163c2d6e0a9cdcfc4d03d1881415ea7"
+      },
+      {
+        "utc": "2027-01-01T04:39:40.294502+00:00",
+        "name": "geo-box",
+        "pair": 5,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          165.622
+        ],
+        "warmup": null,
+        "peak_kib": 988824,
+        "rows": 1,
+        "scalar": 4009,
+        "sha256": "31cf943e0adbc9454ff1e403188917856163c2d6e0a9cdcfc4d03d1881415ea7"
+      },
+      {
+        "utc": "2027-01-01T04:39:44.468329+00:00",
+        "name": "geo-box",
+        "pair": 5,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          147.619
+        ],
+        "warmup": null,
+        "peak_kib": 989504,
+        "rows": 1,
+        "scalar": 4009,
+        "sha256": "31cf943e0adbc9454ff1e403188917856163c2d6e0a9cdcfc4d03d1881415ea7"
+      },
+      {
+        "utc": "2027-01-01T04:39:48.653213+00:00",
+        "name": "geo-box",
+        "pair": 6,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          131.121
+        ],
+        "warmup": null,
+        "peak_kib": 988028,
+        "rows": 1,
+        "scalar": 4009,
+        "sha256": "31cf943e0adbc9454ff1e403188917856163c2d6e0a9cdcfc4d03d1881415ea7"
+      },
+      {
+        "utc": "2027-01-01T04:39:52.890222+00:00",
+        "name": "geo-box",
+        "pair": 6,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          153.773
+        ],
+        "warmup": null,
+        "peak_kib": 989304,
+        "rows": 1,
+        "scalar": 4009,
+        "sha256": "31cf943e0adbc9454ff1e403188917856163c2d6e0a9cdcfc4d03d1881415ea7"
+      }
+    ],
+    "outlink-classes-2": [
+      {
+        "utc": "2027-01-01T04:39:57.972276+00:00",
+        "name": "outlink-classes-2",
+        "pair": 0,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          22.706
+        ],
+        "warmup": null,
+        "peak_kib": 903008,
+        "rows": 10,
+        "scalar": null,
+        "sha256": "c460fdb33451304d34819fef19ce91dabb0ec7a15777f837451d07e4a4c44a33"
+      },
+      {
+        "utc": "2027-01-01T04:40:03.097367+00:00",
+        "name": "outlink-classes-2",
+        "pair": 0,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          22.895
+        ],
+        "warmup": null,
+        "peak_kib": 908100,
+        "rows": 10,
+        "scalar": null,
+        "sha256": "c460fdb33451304d34819fef19ce91dabb0ec7a15777f837451d07e4a4c44a33"
+      },
+      {
+        "utc": "2027-01-01T04:40:08.137438+00:00",
+        "name": "outlink-classes-2",
+        "pair": 1,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          22.123
+        ],
+        "warmup": null,
+        "peak_kib": 902680,
+        "rows": 10,
+        "scalar": null,
+        "sha256": "c460fdb33451304d34819fef19ce91dabb0ec7a15777f837451d07e4a4c44a33"
+      },
+      {
+        "utc": "2027-01-01T04:40:13.327242+00:00",
+        "name": "outlink-classes-2",
+        "pair": 1,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          24.384
+        ],
+        "warmup": null,
+        "peak_kib": 907388,
+        "rows": 10,
+        "scalar": null,
+        "sha256": "c460fdb33451304d34819fef19ce91dabb0ec7a15777f837451d07e4a4c44a33"
+      },
+      {
+        "utc": "2027-01-01T04:40:18.381633+00:00",
+        "name": "outlink-classes-2",
+        "pair": 2,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          28.114
+        ],
+        "warmup": null,
+        "peak_kib": 905804,
+        "rows": 10,
+        "scalar": null,
+        "sha256": "c460fdb33451304d34819fef19ce91dabb0ec7a15777f837451d07e4a4c44a33"
+      },
+      {
+        "utc": "2027-01-01T04:40:23.528272+00:00",
+        "name": "outlink-classes-2",
+        "pair": 2,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          26.62
+        ],
+        "warmup": null,
+        "peak_kib": 904828,
+        "rows": 10,
+        "scalar": null,
+        "sha256": "c460fdb33451304d34819fef19ce91dabb0ec7a15777f837451d07e4a4c44a33"
+      },
+      {
+        "utc": "2027-01-01T04:40:28.643102+00:00",
+        "name": "outlink-classes-2",
+        "pair": 3,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          23.579
+        ],
+        "warmup": null,
+        "peak_kib": 900092,
+        "rows": 10,
+        "scalar": null,
+        "sha256": "c460fdb33451304d34819fef19ce91dabb0ec7a15777f837451d07e4a4c44a33"
+      },
+      {
+        "utc": "2027-01-01T04:40:33.753900+00:00",
+        "name": "outlink-classes-2",
+        "pair": 3,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          26.312
+        ],
+        "warmup": null,
+        "peak_kib": 902228,
+        "rows": 10,
+        "scalar": null,
+        "sha256": "c460fdb33451304d34819fef19ce91dabb0ec7a15777f837451d07e4a4c44a33"
+      },
+      {
+        "utc": "2027-01-01T04:40:38.833605+00:00",
+        "name": "outlink-classes-2",
+        "pair": 4,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          17.495
+        ],
+        "warmup": null,
+        "peak_kib": 905912,
+        "rows": 10,
+        "scalar": null,
+        "sha256": "c460fdb33451304d34819fef19ce91dabb0ec7a15777f837451d07e4a4c44a33"
+      },
+      {
+        "utc": "2027-01-01T04:40:43.910094+00:00",
+        "name": "outlink-classes-2",
+        "pair": 4,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          27.271
+        ],
+        "warmup": null,
+        "peak_kib": 906488,
+        "rows": 10,
+        "scalar": null,
+        "sha256": "c460fdb33451304d34819fef19ce91dabb0ec7a15777f837451d07e4a4c44a33"
+      },
+      {
+        "utc": "2027-01-01T04:40:48.948848+00:00",
+        "name": "outlink-classes-2",
+        "pair": 5,
+        "slot": 0,
+        "arm": "A",
+        "ms": [
+          21.179
+        ],
+        "warmup": null,
+        "peak_kib": 904768,
+        "rows": 10,
+        "scalar": null,
+        "sha256": "c460fdb33451304d34819fef19ce91dabb0ec7a15777f837451d07e4a4c44a33"
+      },
+      {
+        "utc": "2027-01-01T04:40:53.984261+00:00",
+        "name": "outlink-classes-2",
+        "pair": 5,
+        "slot": 1,
+        "arm": "B",
+        "ms": [
+          27.547
+        ],
+        "warmup": null,
+        "peak_kib": 906732,
+        "rows": 10,
+        "scalar": null,
+        "sha256": "c460fdb33451304d34819fef19ce91dabb0ec7a15777f837451d07e4a4c44a33"
+      },
+      {
+        "utc": "2027-01-01T04:40:59.069022+00:00",
+        "name": "outlink-classes-2",
+        "pair": 6,
+        "slot": 0,
+        "arm": "B",
+        "ms": [
+          20.954
+        ],
+        "warmup": null,
+        "peak_kib": 904044,
+        "rows": 10,
+        "scalar": null,
+        "sha256": "c460fdb33451304d34819fef19ce91dabb0ec7a15777f837451d07e4a4c44a33"
+      },
+      {
+        "utc": "2027-01-01T04:41:04.037322+00:00",
+        "name": "outlink-classes-2",
+        "pair": 6,
+        "slot": 1,
+        "arm": "A",
+        "ms": [
+          24.777
+        ],
+        "warmup": null,
+        "peak_kib": 904392,
+        "rows": 10,
+        "scalar": null,
+        "sha256": "c460fdb33451304d34819fef19ce91dabb0ec7a15777f837451d07e4a4c44a33"
+      }
+    ]
+  }
+}

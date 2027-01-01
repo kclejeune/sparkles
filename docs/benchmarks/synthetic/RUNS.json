@@ -5265,6 +5265,32 @@
           }
         }
       }
+    },
+    {
+      "run_id": "sha256-a388b25fe1fb720081c4c3d9d3e1bd956f05a30d33b54e78dc3fde75c35f7c39",
+      "path": "runs/sha256-a388b25fe1fb720081c4c3d9d3e1bd956f05a30d33b54e78dc3fde75c35f7c39/record.json",
+      "sha256": "a388b25fe1fb720081c4c3d9d3e1bd956f05a30d33b54e78dc3fde75c35f7c39",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "synthetic",
+        "scale": "1.05M",
+        "manifest": null,
+        "settings": null,
+        "durability_classes": [],
+        "legacy_metadata": {
+          "host": {
+            "cpu": "Intel Core i5-13500",
+            "ram_mib": 15614,
+            "kernel": "Linux 7.3.3",
+            "isolation": "Exclusive benchmark and heavy locks, uptime and process snapshot before each arm, no other heavy work",
+            "memory_max_gib": 12,
+            "swap_max": 0
+          },
+          "base_commit": "2c792011d57a3389407f6db3229925fce184bf77",
+          "candidate_commit": "cd7a5d64d14de7f76ed14f6704ed7e09fdc6d3ef",
+          "assessment_version": 1
+        }
+      }
     }
   ]
 }
