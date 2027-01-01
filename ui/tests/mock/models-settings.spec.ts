@@ -216,3 +216,47 @@ test('the form fits a phone and works from the keyboard', async ({ page }) => {
     row('providers.claude.allowedModels').getByLabel('Allowed models entry 3'),
   ).toHaveValue('claude-opus-5-5');
 });
+
+test('the catalog fills a model picked from it, and a gateway takes any ID', async ({ page }) => {
+  const { row, save } = await openPanel(page);
+  const allowed = row('providers.claude.allowedModels');
+  const input = allowed.getByRole('combobox', { name: 'Allowed models', exact: true });
+  await input.fill('opus 5.6');
+  const option = allowed.getByRole('option', { name: 'claude-opus-5-6' });
+  await expect(option).toContainText('1M context · 128K output');
+  await option.click();
+  await expect(input).toHaveValue('claude-opus-5-6');
+  await input.press('Enter');
+  await expect(allowed.getByLabel('Allowed models entry 3')).toHaveValue('claude-opus-5-6');
+
+  const models = row('providers.claude.models');
+  const add = models.getByPlaceholder('Add options for a model');
+  await add.fill('claude-opus-5-6');
+  await add.press('Enter');
+  const card = models.locator('[data-entry="claude-opus-5-6"]');
+  await expect(card.getByTestId('catalog-facts')).toContainText('Claude Opus 5.6');
+  await card.getByRole('button', { name: 'Fill unset fields of claude-opus-5-6' }).click();
+  await expect(card.getByLabel('Context tokens')).toHaveValue('1000000');
+
+  // the gateway's endpoint matches no catalog provider, so its field stays a plain input
+  await expect(row('providers.gateway.models').getByTestId('catalog-facts')).toHaveCount(0);
+  await expect(
+    row('providers.gateway.models').getByPlaceholder('Add options for a model'),
+  ).not.toHaveAttribute('role', 'combobox');
+  await save();
+  await expect(page.getByText('Saved the model configuration settings')).toBeVisible();
+  expect(await runtime(page)).toEqual({
+    providers: {
+      claude: {
+        allowedModels: ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-6'],
+        models: {
+          'claude-opus-5-6': {
+            structuredOutput: 'auto',
+            contextTokens: 1000000,
+            maxOutputTokens: 128000,
+          },
+        },
+      },
+    },
+  });
+});

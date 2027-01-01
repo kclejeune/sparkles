@@ -7,6 +7,7 @@
 // 400 with `bad-settings` and the `field` it names. `DELETE /$/server/settings/models`
 // clears the runtime layer, which the tests use to start from the declared state.
 
+import { readFileSync } from 'node:fs';
 import { channelSecretUsers } from './notifications.mjs';
 import {
   Refused,
@@ -61,6 +62,35 @@ const DECLARED = {
 const LOCKED = ['providers.claude.endpoint'];
 /** Models a provider reports, beyond those the configuration names. */
 const REPORTED = { local: ['llama3.3:70b', 'qwen3:8b'], gateway: ['gpt-5-mini', 'gpt-5'] };
+
+/** The catalog the server bundles, in the form its route returns. */
+const CATALOG = JSON.parse(
+  readFileSync(
+    new URL('../../crates/sparkles-runtime/src/models/catalog/bundled.json', import.meta.url),
+    'utf8',
+  ),
+);
+CATALOG.endpoints = [
+  { kind: 'anthropic', endpoint: 'https://api.anthropic.com', provider: 'anthropic' },
+  { kind: 'openai', endpoint: 'https://api.openai.com/v1', provider: 'openai' },
+  {
+    kind: 'openai',
+    endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    provider: 'google',
+  },
+  { kind: 'openai', endpoint: 'https://openrouter.ai/api/v1', provider: 'openrouter' },
+];
+for (const p of Object.values(CATALOG.providers))
+  for (const m of Object.values(p.models)) {
+    m.mode ??= 'chat';
+    m.pricingStatus = !m.pricing
+      ? 'unknown'
+      : m.pricing.tiers
+        ? 'unsupported'
+        : m.pricing.cacheReadPerMTok === undefined || m.pricing.cacheWritePerMTok === undefined
+          ? 'incomplete'
+          : 'complete';
+  }
 
 let runtime = {};
 let version = 1;
@@ -183,17 +213,21 @@ function status() {
         : secret === 'anthropic'
           ? 'declared'
           : 'missing';
+    const catalogProvider = CATALOG.endpoints.find(
+      (e) => e.kind === p.kind && e.endpoint === p.endpoint,
+    )?.provider;
     return {
       name,
       kind: p.kind,
       endpoint: p.endpoint ?? '',
+      ...(catalogProvider ? { catalogProvider } : {}),
       status: source === 'missing' ? 'secret-missing' : 'ok',
       concurrency: p.concurrency ?? 4,
       ...(secret ? { apiKey: { secret, source } } : {}),
       models: [...models].map((m) => ({ name: m, status: { state: 'untested' } })),
     };
   });
-  return { configured: true, providers, roles: eff.roles ?? {} };
+  return { configured: true, providers, roles: eff.roles ?? {}, catalog: CATALOG };
 }
 
 /** `GET /$/server/secrets`. */

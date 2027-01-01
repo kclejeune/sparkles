@@ -5,10 +5,13 @@
   // API keys. Keys are write-only. A key typed in Replace is read from the form when it is
   // sent and never kept in the component's state. The Add form starts from a preset or from
   // nothing. Turning a provider's certificate checks off needs an acknowledgement before
-  // the change is sent (C19 §11.6).
+  // the change is sent (C19 §11.6). Model fields offer the server's bundled catalog (C38)
+  // beside the models the configuration names, and the section is read-only when the
+  // server's policy refuses configuration writes.
   import { onMount } from 'svelte';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
+  import { catalogModel, matchEndpoint, modelChoices, type ModelChoice } from '$lib/api/models';
   import { fmtTime } from '$lib/format';
   import {
     MODELS_URL,
@@ -50,6 +53,8 @@
   import Modal from './Modal.svelte';
   import RemovedSettingsEntries from './RemovedSettingsEntries.svelte';
   import SettingsAddForm from './SettingsAddForm.svelte';
+  import SettingsModelFacts from './SettingsModelFacts.svelte';
+  import SettingsModelPicker from './SettingsModelPicker.svelte';
   import SettingsKindPanel, { type FieldExtras } from './SettingsKindPanel.svelte';
 
   let status = $state<ModelsStatus | null>(null);
@@ -64,6 +69,8 @@
   let kind = $state<SettingsKind | null>(null);
   let kindError = $state<string | null>(null);
   let busy = $state(false);
+  /** Whether the server accepts changes of the configuration; it has the last word. */
+  let writable = $state(true);
 
   let addOpen = $state(false);
   /** The preset the Add form started from, or '' for Custom. */
@@ -93,6 +100,22 @@
   /** The checks of the role lists against the providers and their allowed models. */
   const checkRoles = (form: FormValues, effective: JsonObject) => roleErrors(effective, form);
 
+  const catalog = $derived(status?.catalog);
+  /** The catalog provider of a configured provider, as the server matched it. */
+  const catalogOf = (name: unknown) =>
+    status?.providers.find((p) => p.name === name)?.catalogProvider;
+  /** The models the field of a provider offers, or undefined without a catalog match. */
+  function choicesOf(name: unknown, allowed?: unknown): ModelChoice[] | undefined {
+    const c = catalogOf(name);
+    if (typeof name !== 'string' || !catalog || !c) return undefined;
+    return modelChoices(catalog, c, modelSuggestions(kind, status, name), allowed);
+  }
+  const allowedOf = (name: unknown) =>
+    getAt(kind?.effective, ['providers', String(name), 'allowedModels']);
+  const addChoices = $derived(
+    modelChoices(catalog, matchEndpoint(catalog, addKind, addEndpoint), []),
+  );
+
   /** Suggestions, inherited values and declared names for the structured fields. */
   function extras(d: FieldDef): FieldExtras {
     const p = parsePath(d.path);
@@ -100,11 +123,13 @@
       return {
         suggest: (entry) =>
           typeof entry.provider === 'string' ? modelSuggestions(kind, status, entry.provider) : [],
+        entryChoices: (entry) => choicesOf(entry.provider, allowedOf(entry.provider)),
       };
     if (p[0] !== 'providers' || p.length < 3) return {};
     const name = p[1];
     const suggestions = modelSuggestions(kind, status, name);
-    if (d.type !== 'map') return { suggestions };
+    const choices = choicesOf(name);
+    if (d.type !== 'map') return { suggestions, choices };
     const provider = getAt(kind?.effective, ['providers', name]);
     const inherited: Record<string, unknown> = {};
     for (const f of d.entry ?? []) {
@@ -114,7 +139,7 @@
     const declared = Object.keys(
       (getAt(kind?.declared, ['providers', name, 'models']) as JsonObject | undefined) ?? {},
     );
-    return { suggestions, inherited, declared };
+    return { suggestions, choices, inherited, declared };
   }
 
   /** The keys the API key fields name, masked, and a way to store one. */
@@ -136,6 +161,16 @@
     } else secretsError = api.errorMessage(s.reason);
   }
 
+  /** Read whether `--lock-config`, a configuration file or read-only mode refuses changes. */
+  async function loadPolicy() {
+    try {
+      const { capabilities } = await api.cachedServerInfo();
+      writable = capabilities?.config?.serverSettings.models?.methods.PATCH?.writable ?? true;
+    } catch {
+      // the server still refuses a change it does not accept, and says why
+    }
+  }
+
   async function loadKind() {
     try {
       kind = await readKind(MODELS_URL);
@@ -148,6 +183,7 @@
   onMount(() => {
     void loadKind();
     void loadStatus();
+    void loadPolicy();
   });
 
   /** After a change of the kind: the providers' status and the keys follow it. */
@@ -324,8 +360,10 @@
         >
       {/if}
       <span class="spacer"></span>
-      <button class="btn sm" disabled={busy || !kind} onclick={() => (addOpen = !addOpen)}
-        ><Icon name="plus" size={13} /> Add provider</button
+      <button
+        class="btn sm"
+        disabled={busy || !kind || !writable}
+        onclick={() => (addOpen = !addOpen)}><Icon name="plus" size={13} /> Add provider</button
       >
       <button
         class="btn ghost icon sm"
@@ -340,6 +378,19 @@
       <p class="faint intro">
         Changes apply to the next request and override the server's model configuration until reset.
       </p>
+      {#if !writable}
+        <p class="faint intro" data-testid="models-read-only">
+          <Icon name="lock" size={12} /> This server does not accept changes to the model configuration,
+          so it is shown read-only.
+        </p>
+      {/if}
+      {#if catalog}
+        <p class="faint intro" data-testid="models-catalog">
+          Model fields suggest entries of the catalog {catalog.source}, revision {catalog.snapshotRevision},
+          read on {catalog.retrievedAt.slice(0, 10)}. Any other model ID can be typed. The catalog
+          is part of the server and is not fetched.
+        </p>
+      {/if}
       {#if addOpen}
         <SettingsAddForm
           label="Add a provider"
@@ -383,9 +434,16 @@
               placeholder="optional"
             /></label
           >
-          <label class="field"
-            >Model <input class="input mono" bind:value={addModel} placeholder="optional" /></label
-          >
+          <div class="field">
+            <label for="add-provider-model">Model</label>
+            <SettingsModelPicker
+              id="add-provider-model"
+              value={addModel}
+              choices={addChoices}
+              placeholder="optional"
+              onchange={(v) => (addModel = v)}
+            />
+          </div>
         </SettingsAddForm>
       {/if}
       {#if statusError}
@@ -443,7 +501,10 @@
                         class="mono"
                         class:bad={m.status?.state === 'failing'}
                         title={m.status?.message ?? m.status?.state}>{m.name}</span
-                      >{:else}<span class="faint">—</span>{/each}
+                      >{#if catalogModel(catalog, p.catalogProvider, m.name)?.status === 'deprecated'}
+                        <span class="badge warn" title="The catalog lists this model as deprecated"
+                          >deprecated</span
+                        >{/if}{:else}<span class="faint">—</span>{/each}
                   </td>
                 </tr>
               {/each}
@@ -456,7 +517,7 @@
         entityLabel="Provider"
         entityNoun="provider"
         sourceLabel="the server config"
-        {busy}
+        busy={busy || !writable}
         onrestore={restoreProvider}
       />
     </div>
@@ -474,7 +535,7 @@
         text="Providers, per-model options, role lists and routing."
         url={MODELS_URL}
         {fields}
-        canEdit
+        canEdit={writable}
         declaredName="the server's model configuration"
         forbiddenText="Changing the model configuration requires the server-admin permission on a server that is not read-only."
         onchange={onKind}
@@ -492,7 +553,7 @@
               <button
                 type="button"
                 class="btn danger sm"
-                disabled={busy || lock}
+                disabled={busy || lock || !writable}
                 title={lock
                   ? 'This provider, or some of its fields, is locked in the settings file'
                   : 'Remove this provider'}
@@ -500,6 +561,21 @@
                 aria-label="Remove provider {name}"><Icon name="trash" size={12} /> Remove</button
               >
             </div>
+          {/if}
+        {/snippet}
+        {#snippet entryExtra(d, model, entry, set, disabled)}
+          {@const name = parsePath(d.path)[1]}
+          {@const record = catalogModel(catalog, catalogOf(name), model)}
+          {#if kind && record}
+            <SettingsModelFacts
+              {kind}
+              provider={name}
+              {model}
+              {entry}
+              {record}
+              {disabled}
+              onfill={set}
+            />
           {/if}
         {/snippet}
       </SettingsKindPanel>

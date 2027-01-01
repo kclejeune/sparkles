@@ -4,6 +4,8 @@
   // entry and suggests known values, and the suggestions not in the list as buttons. An
   // unset list and an empty one mean different things, so each says what it means.
   import Icon from './Icon.svelte';
+  import SettingsModelPicker from './SettingsModelPicker.svelte';
+  import type { ModelChoice } from '$lib/api/models';
   import type { FieldDef } from '$lib/settings';
 
   let {
@@ -13,6 +15,7 @@
     disabled = false,
     errors = {},
     suggestions = [],
+    choices,
     onchange,
   }: {
     def: FieldDef;
@@ -23,6 +26,8 @@
     /** Errors by entry index. */
     errors?: Record<string, string>;
     suggestions?: readonly string[];
+    /** The models the input offers, in place of a datalist of the suggestions. */
+    choices?: readonly ModelChoice[];
     onchange: (v: unknown) => void;
   } = $props();
 
@@ -118,28 +123,42 @@
   {/if}
   {#if !disabled}
     <div class="add">
-      <input
-        {id}
-        class="input mono"
-        list="{id}-options"
-        placeholder="Add a {def.keyLabel ?? 'model'}"
-        autocomplete="off"
-        spellcheck="false"
-        bind:value={draft}
-        aria-invalid={addError ? 'true' : undefined}
-        onkeydown={(e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault();
-            add(draft);
-          }
-        }}
-      />
+      {#if choices}
+        <SettingsModelPicker
+          {id}
+          value={draft}
+          choices={choices.filter((c) => !(items ?? []).includes(c.id))}
+          placeholder="Add a {def.keyLabel ?? 'model'}"
+          invalid={!!addError}
+          onchange={(v) => (draft = v)}
+          onenter={() => add(draft)}
+        />
+      {:else}
+        <input
+          {id}
+          class="input mono"
+          list="{id}-options"
+          placeholder="Add a {def.keyLabel ?? 'model'}"
+          autocomplete="off"
+          spellcheck="false"
+          bind:value={draft}
+          aria-invalid={addError ? 'true' : undefined}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              add(draft);
+            }
+          }}
+        />
+      {/if}
       <button type="button" class="btn sm" disabled={!draft.trim()} onclick={() => add(draft)}
         ><Icon name="plus" size={12} /> Add</button
       >
-      <datalist id="{id}-options">
-        {#each missing as s (s)}<option value={s}></option>{/each}
-      </datalist>
+      {#if !choices}
+        <datalist id="{id}-options">
+          {#each missing as s (s)}<option value={s}></option>{/each}
+        </datalist>
+      {/if}
     </div>
     {#if addError}<p class="error">{addError}</p>{/if}
     {#if missing.length}

@@ -723,6 +723,64 @@ async fn runtime_providers_without_a_model_configuration() {
     assert!(f.st.models().is_none());
 }
 
+/// Spec C38: the bundled catalog is listed with and without a configuration, names the
+/// catalog provider of an official endpoint only, and is advice. Listing it changes no
+/// setting, and a value taken from it is refused like any other on a locked path or with
+/// a stale `If-Match`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_model_catalog_is_advisory() {
+    let f = fixture(Value::Null, None, true);
+    let (s, v, _) = send(&f.app, "GET", "/api/v1/server/models", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["configured"], false);
+    assert_eq!(v["catalog"]["formatVersion"], 1);
+    let bundled = v["catalog"].clone();
+
+    let mut models = declared_models("http://127.0.0.1:9/v1");
+    models["models"]["providers"]["claude"]["allowedModels"] = json!(["claude-opus-5-5"]);
+    let locked = "providers.claude.models.claude-opus-5-5.contextTokens";
+    let settings = json!({"server": {"locked": [format!("models.{locked}")]}});
+    let f = fixture(models, Some(settings), true);
+    let (_, before, etag) = send(&f.app, "GET", MODELS_URI, None).await;
+    let (_, v, _) = send(&f.app, "GET", "/api/v1/server/models", None).await;
+    assert_eq!(v["catalog"], bundled);
+    assert_eq!(v["providers"][0]["name"], "claude");
+    assert_eq!(v["providers"][0]["catalogProvider"], "anthropic");
+    assert!(v["providers"][1].get("catalogProvider").is_none(), "{v}");
+    let (_, after, _) = send(&f.app, "GET", MODELS_URI, None).await;
+    assert_eq!(after, before);
+
+    let record = &bundled["providers"]["anthropic"]["models"]["claude-opus-5-5"];
+    let fill = |member: &str| {
+        json!({"providers": {"claude": {"models": {"claude-opus-5-5": {
+            member: record[member]
+        }}}}})
+    };
+    let (s, v, _) = send(&f.app, "PATCH", MODELS_URI, Some(fill("contextTokens"))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["code"], "locked-by-config");
+    assert_eq!(v["fields"], json!([locked]));
+    // an unlocked member of the same model is written
+    let (s, v, _) = send(&f.app, "PATCH", MODELS_URI, Some(fill("maxOutputTokens"))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let claude = &v["effective"]["providers"]["claude"];
+    assert_eq!(
+        claude["models"]["claude-opus-5-5"],
+        json!({"maxOutputTokens": record["maxOutputTokens"]})
+    );
+    assert_eq!(claude["allowedModels"], json!(["claude-opus-5-5"]));
+    // the ETag read before that write is stale
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(MODELS_URI)
+        .header("content-type", "application/json")
+        .header("if-match", etag)
+        .body(Body::from(fill("maxOutputTokens").to_string()))
+        .unwrap();
+    let res = f.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::PRECONDITION_FAILED);
+}
+
 fn key_mock() -> MockModel {
     MockModel::start(|_, _| (200, mock::openai(r#"{"answer": "ok"}"#)))
 }

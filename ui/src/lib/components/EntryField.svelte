@@ -3,7 +3,9 @@
   // tokens or a role entry's provider: its label with the unit, a control that follows the
   // member's type and the member's error under it. An empty input unsets the member. Text
   // that does not read as a number is kept, so the check can say what is wrong with it.
+  import type { ModelChoice } from '$lib/api/models';
   import { inputValue, type FieldDef } from '$lib/settings';
+  import SettingsModelPicker from './SettingsModelPicker.svelte';
 
   let {
     def,
@@ -13,6 +15,7 @@
     error,
     placeholder,
     list,
+    choices,
     onchange,
   }: {
     def: FieldDef;
@@ -24,6 +27,8 @@
     placeholder?: string;
     /** The id of a datalist of suggestions. */
     list?: string;
+    /** The models a model's field offers, in place of a datalist. */
+    choices?: readonly ModelChoice[];
     onchange: (v: unknown) => void;
   } = $props();
 
@@ -70,6 +75,18 @@
       checked={value === true}
       {disabled}
       onchange={(e) => onchange(e.currentTarget.checked)}
+    />
+  {:else if choices}
+    <SettingsModelPicker
+      {id}
+      value={text}
+      {choices}
+      {disabled}
+      placeholder={shown}
+      title={def.help}
+      invalid={!!error}
+      describedby={error ? errId : undefined}
+      onchange={(v) => onchange(inputValue(def, v))}
     />
   {:else}
     <input

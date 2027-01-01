@@ -4,6 +4,7 @@
 // nothing here ever holds one after it is sent.
 
 import { json } from './api';
+import type { ModelCatalog } from './api/models';
 import schemas from './models-schema.json';
 import presets from './provider-presets.json';
 import {
@@ -92,6 +93,8 @@ export type ProviderStatus = {
   concurrency?: number;
   apiKey?: { secret: string; source: 'declared' | 'runtime' | 'missing' };
   models: { name: string; status?: { state: string; message?: string } }[];
+  /** The catalog provider its official endpoint matches; absent for a gateway. */
+  catalogProvider?: string;
   /** Certificate checks are off (`tls.insecureSkipVerify`). */
   unverified?: boolean;
   tls?: {
@@ -111,6 +114,8 @@ export type ModelsStatus = {
   configured: boolean;
   providers: ProviderStatus[];
   roles: Record<string, { provider: string; model: string }[]>;
+  /** The bundled model catalog (absent from older servers). */
+  catalog?: ModelCatalog;
 };
 
 export const modelsStatus = (signal?: AbortSignal) =>

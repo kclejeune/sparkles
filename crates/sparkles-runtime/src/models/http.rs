@@ -22,9 +22,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/v1/server/models/{name}/test", post(test))
 }
 
-/// The providers and role lists; an empty listing without `--model-config`.
+/// The providers and role lists, which are empty without `--model-config`, and the bundled
+/// model catalog (spec C38), which an administrator may pick models from in either case.
 async fn list(State(st): St) -> Json<Value> {
-    Json(match st.models() {
+    let mut out = match st.models() {
         Some(m) => {
             let mut v = m.describe();
             v["configured"] = true.into();
@@ -36,7 +37,9 @@ async fn list(State(st): St) -> Json<Value> {
             v
         }
         None => json!({ "configured": false, "providers": [], "roles": {} }),
-    })
+    };
+    out["catalog"] = super::catalog::description().clone();
+    Json(out)
 }
 
 #[derive(Deserialize, Default)]

@@ -22,6 +22,7 @@
 //! (`crate::settings::server`).
 
 pub mod admission;
+pub mod catalog;
 #[doc(hidden)]
 pub mod client;
 mod config;
@@ -1324,6 +1325,9 @@ impl Models {
                     "concurrency": p.concurrency.unwrap_or(config::DEFAULT_CONCURRENCY),
                     "models": models,
                 });
+                if let Some(c) = catalog::matching(p.kind, &p.endpoint) {
+                    j["catalogProvider"] = c.into();
+                }
                 if let Some(k) = &p.api_key {
                     j["apiKey"] = json!({
                         "secret": k.secret,

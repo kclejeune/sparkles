@@ -1,4 +1,5 @@
 <script lang="ts" module>
+  import type { ModelChoice } from '$lib/api/models';
   import type { JsonObject as Obj } from '$lib/settings';
 
   /** What a structured field's editor needs beyond its value, from the caller. */
@@ -7,6 +8,10 @@
     suggestions?: readonly string[];
     /** The models to suggest for a role entry. */
     suggest?: (entry: Obj) => readonly string[];
+    /** The models a list's or a map's input offers, with what the catalog says of each. */
+    choices?: readonly ModelChoice[];
+    /** The same for a role entry, or undefined to keep its suggestions. */
+    entryChoices?: (entry: Obj) => readonly ModelChoice[] | undefined;
     /** A map's inherited values, by member path. */
     inherited?: Record<string, unknown>;
     /** A map's names that the declared layer holds. */
@@ -78,6 +83,7 @@
     forbiddenText = 'Changing these settings requires admin on the dataset.',
     declaredName = "the server's settings file",
     groupExtra,
+    entryExtra: mapEntryExtra,
     confirmWrite,
     onchange,
     check,
@@ -99,6 +105,11 @@
     forbiddenText?: string;
     /** Shown after the fields of a group, by the group's name. */
     groupExtra?: Snippet<[string]>;
+    /**
+     * Shown above the options of a map's entry: the field, the entry's name and value, how to
+     * replace the value in the form, and whether the field is read-only.
+     */
+    entryExtra?: Snippet<[FieldDef, string, JsonObject, (next: JsonObject) => void, boolean]>;
     /** The kind after a load or a write. */
     onchange?: (k: SettingsKind) => void;
     /**
@@ -492,23 +503,27 @@
                     {#each d.options ?? [] as o (o)}<option value={o}>{o}</option>{/each}
                   </select>
                 {:else if d.type === 'list'}
+                  {@const x = extras?.(d)}
                   <ListEditor
                     def={d}
                     {value}
                     {id}
                     {disabled}
                     errors={errorsBelow(d)}
-                    suggestions={extras?.(d).suggestions}
+                    suggestions={x?.suggestions}
+                    choices={x?.choices}
                     onchange={(v) => setValue(d.path, v)}
                   />
                 {:else if d.type === 'records'}
+                  {@const x = extras?.(d)}
                   <RecordsEditor
                     def={d}
                     {value}
                     {id}
                     {disabled}
                     errors={errorsBelow(d)}
-                    suggest={extras?.(d).suggest}
+                    suggest={x?.suggest}
+                    choices={x?.entryChoices}
                     onchange={(v) => setValue(d.path, v)}
                   />
                 {:else if d.type === 'map'}
@@ -522,8 +537,13 @@
                     suggestions={x?.suggestions}
                     inherited={x?.inherited}
                     declared={x?.declared}
+                    choices={x?.choices}
                     onchange={(v) => setValue(d.path, v)}
-                  />
+                  >
+                    {#snippet entryExtra(name, entry, set)}
+                      {@render mapEntryExtra?.(d, name, entry, set, disabled)}
+                    {/snippet}
+                  </MapEditor>
                 {:else if d.type === 'pairs'}
                   <PairsEditor
                     def={d}

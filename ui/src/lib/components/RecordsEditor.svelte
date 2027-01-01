@@ -7,6 +7,7 @@
   // know stay as they are.
   import EntryField from './EntryField.svelte';
   import Icon from './Icon.svelte';
+  import type { ModelChoice } from '$lib/api/models';
   import {
     getAt,
     parsePath,
@@ -23,6 +24,7 @@
     disabled = false,
     errors = {},
     suggest,
+    choices,
     onchange,
   }: {
     def: FieldDef;
@@ -34,6 +36,8 @@
     errors?: Record<string, string>;
     /** The models to suggest for an entry's provider. */
     suggest?: (entry: JsonObject) => readonly string[];
+    /** The catalog's choices for an entry's provider, which replace the suggestions. */
+    choices?: (entry: JsonObject) => readonly ModelChoice[] | undefined;
     onchange: (v: unknown) => void;
   } = $props();
 
@@ -88,7 +92,8 @@
     <ol class="entries" aria-label={def.label}>
       {#each entries as x, i (i)}
         {@const entry = asObject(x)}
-        {@const options = suggest?.(entry) ?? []}
+        {@const offered = choices?.(entry)}
+        {@const options = offered ? [] : (suggest?.(entry) ?? [])}
         <li class="entry" aria-label="{def.label} {label(x, i)}">
           <span class="n">{i + 1}</span>
           <div class="members">
@@ -101,6 +106,7 @@
                 {disabled}
                 error={err(i, f)}
                 list={f.path === 'model' && options.length ? `${fid}-options` : undefined}
+                choices={f.path === 'model' ? offered : undefined}
                 onchange={(v) => setMember(i, f, v)}
               />
               {#if f.path === 'model' && options.length}

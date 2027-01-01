@@ -5,8 +5,11 @@
   // card lists the options it sets. An input adds a name and suggests known ones. A name
   // that the server's configuration declares cannot be removed here, since the runtime
   // layer cannot remove it, and options the form does not know are listed and kept.
+  import type { Snippet } from 'svelte';
   import EntryField from './EntryField.svelte';
   import Icon from './Icon.svelte';
+  import SettingsModelPicker from './SettingsModelPicker.svelte';
+  import type { ModelChoice } from '$lib/api/models';
   import {
     getAt,
     parsePath,
@@ -27,6 +30,8 @@
     suggestions = [],
     inherited = {},
     declared = [],
+    choices,
+    entryExtra,
     onchange,
   }: {
     def: FieldDef;
@@ -41,6 +46,10 @@
     inherited?: Record<string, unknown>;
     /** The names the server's configuration declares. */
     declared?: readonly string[];
+    /** The models the input offers, in place of a datalist of the suggestions. */
+    choices?: readonly ModelChoice[];
+    /** Shown above an entry's options: its name, its value and how to replace the value. */
+    entryExtra?: Snippet<[string, JsonObject, (next: JsonObject) => void]>;
     onchange: (v: unknown) => void;
   } = $props();
 
@@ -61,12 +70,11 @@
     );
   const err = (name: string, f: FieldDef) => errors[pathString([name, ...parsePath(f.path)])];
 
-  function setMember(name: string, f: FieldDef, v: unknown) {
-    const next: JsonObject = {};
-    for (const [n, x] of entries)
-      next[n] = n === name ? withAt(asObject(x), parsePath(f.path), v) : x;
-    onchange(next);
-  }
+  const setEntry = (name: string, entry: JsonObject) =>
+    onchange(Object.fromEntries(entries.map(([n, x]) => [n, n === name ? entry : x])));
+
+  const setMember = (name: string, f: FieldDef, v: unknown) =>
+    setEntry(name, withAt(asObject(asObject(value)[name]), parsePath(f.path), v));
 
   function add(text: string) {
     const t = text.trim();
@@ -142,6 +150,7 @@
             </summary>
             <div class="body">
               {#if errors[pathString([name])]}<p class="error">{errors[pathString([name])]}</p>{/if}
+              {@render entryExtra?.(name, asObject(x), (next) => setEntry(name, next))}
               <div class="members">
                 {#each fields as f (f.path)}
                   <EntryField
@@ -188,28 +197,42 @@
   {#if errors['']}<p class="error">{errors['']}</p>{/if}
   {#if !disabled}
     <div class="add">
-      <input
-        {id}
-        class="input mono"
-        list="{id}-options"
-        placeholder="Add options for a {def.keyLabel ?? 'name'}"
-        autocomplete="off"
-        spellcheck="false"
-        bind:value={draft}
-        aria-invalid={addError ? 'true' : undefined}
-        onkeydown={(e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault();
-            add(draft);
-          }
-        }}
-      />
+      {#if choices}
+        <SettingsModelPicker
+          {id}
+          value={draft}
+          choices={choices.filter((c) => !(c.id in asObject(value)))}
+          placeholder="Add options for a {def.keyLabel ?? 'name'}"
+          invalid={!!addError}
+          onchange={(v) => (draft = v)}
+          onenter={() => add(draft)}
+        />
+      {:else}
+        <input
+          {id}
+          class="input mono"
+          list="{id}-options"
+          placeholder="Add options for a {def.keyLabel ?? 'name'}"
+          autocomplete="off"
+          spellcheck="false"
+          bind:value={draft}
+          aria-invalid={addError ? 'true' : undefined}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              add(draft);
+            }
+          }}
+        />
+      {/if}
       <button type="button" class="btn sm" disabled={!draft.trim()} onclick={() => add(draft)}
         ><Icon name="plus" size={12} /> Add {def.keyLabel ?? 'entry'}</button
       >
-      <datalist id="{id}-options">
-        {#each missing as s (s)}<option value={s}></option>{/each}
-      </datalist>
+      {#if !choices}
+        <datalist id="{id}-options">
+          {#each missing as s (s)}<option value={s}></option>{/each}
+        </datalist>
+      {/if}
     </div>
     {#if addError}<p class="error">{addError}</p>{/if}
   {/if}
