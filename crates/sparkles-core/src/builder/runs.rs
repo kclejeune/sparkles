@@ -115,6 +115,19 @@ pub(super) fn write_run(path: &Path, keys: &[Key], group: usize) -> Result<u64> 
     })
 }
 
+/// Read the logical columns directly from packed sort rows, without
+/// staging a full-width block of keys before delta encoding.
+pub(super) fn write_packed<R: Sync>(
+    path: &Path,
+    rows: &[R],
+    group: usize,
+    column: impl Fn(&R, usize) -> u64 + Sync,
+) -> Result<u64> {
+    write_blocks(path, rows.len(), group, &Default::default(), |r| {
+        encode_rows(&rows[r], &column)
+    })
+}
+
 /// Write a run file of `len` keys whose blocks `fill` produces: it puts the keys of a
 /// range of rows into the buffer it is given.
 pub(super) fn write_run_from(
@@ -282,7 +295,7 @@ fn write_encoded_block(
     raw: &mut Vec<u8>,
     cols: &mut [Vec<u8>; 4],
 ) -> Result<u64> {
-    let head = encode_columns(rows, raw, cols, |bytes| codec.compress(bytes))?;
+    let head = encode_columns(rows, raw, cols, |k, c| k[c], |bytes| codec.compress(bytes))?;
     let block_bytes = HEADER + cols.iter().map(Vec::len).sum::<usize>();
     let next = charged_size(already_written, block_bytes, disk_budget)?;
     w.write_all(&head)?;
@@ -340,9 +353,13 @@ pub(super) fn run_writer_working_set_bytes(block_rows: usize, io_buf_bytes: usiz
 /// One block of a run file. Its buffer is allocated at its final size, because a group of
 /// encoded blocks waits in memory until it is written.
 fn encode_block(rows: &[Key]) -> Result<Vec<u8>> {
+    encode_rows(rows, |k, c| k[c])
+}
+
+fn encode_rows<R>(rows: &[R], column: impl Fn(&R, usize) -> u64) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
     let mut cols: [Vec<u8>; 4] = Default::default();
-    let head = encode_columns(rows, &mut raw, &mut cols, codec::compress)?;
+    let head = encode_columns(rows, &mut raw, &mut cols, column, codec::compress)?;
     let mut out = Vec::with_capacity(HEADER + cols.iter().map(Vec::len).sum::<usize>());
     out.extend_from_slice(&head);
     for c in &cols {
@@ -352,10 +369,11 @@ fn encode_block(rows: &[Key]) -> Result<Vec<u8>> {
 }
 
 /// Both the parallel and bounded writers use the same block representation.
-fn encode_columns(
-    rows: &[Key],
+fn encode_columns<R>(
+    rows: &[R],
     raw: &mut Vec<u8>,
     cols: &mut [Vec<u8>; 4],
+    column: impl Fn(&R, usize) -> u64,
     mut compress: impl FnMut(&[u8]) -> Result<Vec<u8>>,
 ) -> Result<[u8; HEADER]> {
     if !(1..=RUN_BLOCK).contains(&rows.len()) {
@@ -365,7 +383,7 @@ fn encode_columns(
     head[..4].copy_from_slice(&(rows.len() as u32).to_le_bytes());
     for (c, out) in cols.iter_mut().enumerate() {
         raw.clear();
-        encode_deltas(rows.iter().map(|k| k[c]), raw);
+        encode_deltas(rows.iter().map(|k| column(k, c)), raw);
         let comp = compress(raw)?;
         // At most RUN_BLOCK ten-byte varints, compressed by the selected backend.
         out.clear();

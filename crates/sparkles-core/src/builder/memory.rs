@@ -33,6 +33,7 @@ pub(super) struct BuildPlan {
     pub sort_mem_quads: usize,
     pub hot_key_bytes: usize,
     pub workers: usize,
+    pub sort_workers: usize,
     pub flush_group: usize,
     pub remappers: usize,
     pub fan_in: usize,
@@ -76,10 +77,14 @@ impl BuildPlan {
         // A full slot has 16 MiB of quads, 8 wide, 32 key bytes, 8 offsets,
         // 10 hash table, 8 rank/order and 8 hot pairs. Leave growth room,
         // plus 24 MiB of flush scratch. Scale down a lone slot on small hosts.
-        let workers = opts
+        // Keep parser slots and vocabulary sampling unchanged. Once parsing
+        // and vocabulary merge release their buffers the sort pool can use
+        // the entire CPU grant, still limited by the per-worker allowance.
+        let sort_workers = opts
             .worker_limit(false)
-            .min(12)
+            .min(rayon::max_num_threads())
             .min((bytes / (235 * MIB)).max(1));
+        let workers = sort_workers.min(12);
         let share = |mib: usize| bytes / (BASE_BYTES / MIB) * mib;
         let remappers = (bytes / (224 * MIB)).clamp(1, 12);
         // Budget at most half the plan for parser slots at 120 bytes per
@@ -174,8 +179,11 @@ impl BuildPlan {
             hot_key_bytes,
             workers,
             flush_group,
-            remappers: remappers.min(workers),
-            fan_in: (bytes / (176 * MIB)).clamp(2, 16),
+            sort_workers,
+            // Maps need eight bytes per rank and a pair of 64 KiB tiles.
+            // Bound concurrent block encoders by the same worker allowance.
+            remappers: sort_workers.min((share(192) / (entries * 8 + 2 * 65536)).max(1)),
+            fan_in: (bytes / (176 * MIB)).clamp(2, super::ranges::MAX_RUNS),
             orders: (bytes / (640 * MIB)).clamp(1, workers.min(4)),
         };
         opts.threads = workers;
@@ -207,6 +215,27 @@ impl BuildPlan {
             .saturating_sub(self.change_tap_bytes())
             .saturating_sub(crate::format6::LIMIT as usize)
             .saturating_sub(metadata)
+    }
+
+    /// Each final merge may reuse the unused resident-order allowance.
+    /// Keep the full writer, regroup and queue reserves even for orders
+    /// with no derived permutation. One reader needs an inline decoder,
+    /// three queued/active blocks and its share of the merged window.
+    pub(super) fn range_merge(&self, runs: usize, orders: usize, patterns: usize) -> bool {
+        // Narrow merges already decode each run on its own thread.
+        // Partition only wider merges, whose serial cursor would have to
+        // both decode all blocks and play the tournament.
+        if runs <= super::runs::MAX_READERS || self.sort_workers < 2 * orders || orders < 2 {
+            return false;
+        }
+        let room = self
+            .bytes
+            .saturating_sub(self.share(512 + 128 + 384 + 2 * 192))
+            .saturating_sub(patterns.min(self.share(1024)))
+            .saturating_sub(self.change_tap_bytes())
+            .saturating_sub(crate::format6::LIMIT as usize)
+            .saturating_sub(orders * 160 * MIB);
+        room / orders / (7 * MIB) >= runs
     }
 
     /// Captured source keys can outlive parsing through generation publication.
@@ -854,6 +883,28 @@ mod tests {
                     + plan.change_tap_bytes()
                     <= plan.bytes
             );
+        }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn extra_sort_workers_preserve_parser_slots_and_fit_map_reads() {
+        for mib in [128, 235, 512, 2816, 3055, 4096, 5120, 7168, 16384] {
+            let plan = |threads| {
+                BuildPlan::for_bytes(&mut BuildOptions::new().with_threads(threads), mib * MIB)
+                    .unwrap()
+            };
+            let old = plan(12);
+            let new = plan(64);
+            assert_eq!(old.workers, new.workers);
+            assert_eq!(old.entries, new.entries);
+            assert_eq!(old.batch_quads, new.batch_quads);
+            assert_eq!(old.hot_key_bytes, new.hot_key_bytes);
+            assert_eq!(new.sort_workers, (mib / 235).clamp(1, 64));
+            assert!(new.remappers <= new.sort_workers);
+            assert!(new.remappers * (new.entries * 8 + 2 * 65536) <= new.share(192));
+            assert!(!new.range_merge(8, 3, 0));
+            assert_eq!(new.range_merge(11, 4, 1 << 30), mib >= 5120);
         }
     }
 

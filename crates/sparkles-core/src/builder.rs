@@ -11,12 +11,12 @@
 //!    front-coded base vocabulary; per-batch `rank → global id` maps are written
 //!    along the way as delta-coded records (see [`vocabmerge::Maps`]).
 //! 3. **Remap and sort**: the batches are read once, in chunks of `sort_mem_quads`
-//!    quads, and remapped to global ids in parallel. Each chunk is sorted in place in the
-//!    order of SPO, OSP and PSO (and GSPO when there are named graphs) and written as a
+//!    quads, and remapped to global ids in parallel. Each chunk gives SPO, OSP and PSO
+//!    (and GSPO with named graphs). PSO can reuse the SPO sort. Each is written as a
 //!    compressed sorted run per order (see [`runs`]). Input that fits into the budget is
 //!    one chunk, kept in memory.
-//! 4. **Permutations**: the runs of each order are merged, one order per thread, and
-//!    streamed into its permutation. The order's partner permutation (SOP from SPO, OPS
+//! 4. **Permutations**: the runs of each order are merged in bounded key ranges
+//!    and streamed into its permutation. The order's partner permutation (SOP from SPO, OPS
 //!    from OSP, POS from PSO) shares its first column and is produced from the same
 //!    stream by sorting each run of that column (QLever builds its permutations in
 //!    these pairs). Without named graphs GSPO is SPO behind the one graph. Writers run
@@ -34,8 +34,12 @@ mod lines;
 pub(crate) mod memory;
 #[doc(hidden)]
 pub use memory::{capacity as memory_capacity, headroom as memory_headroom};
+#[cfg(test)]
+mod equivalence;
 mod positional;
+mod predicate;
 pub mod quad_runs;
+mod ranges;
 mod runs;
 mod sort;
 pub(crate) mod stats_collector;
@@ -1013,6 +1017,7 @@ impl Builder {
                 requested: minimum,
             })
         })?;
+        opts.threads = host.sort_workers;
         let plan = BuildPlan::for_bytes(opts, minimum as usize)?;
         Ok((plan, Some(grant)))
     }
@@ -1938,6 +1943,9 @@ impl Builder {
             && batches.iter().all(|b| b.triple && !b.has_vocab_id);
         tracing::debug!(target: "sparkles::builder", partitioned = self.full.is_some(),
             virtual_gspo, named, narrow, triple, "bulk index plan");
+        if total_in >= runs::PAR_SORT_MIN as u64 && self.memory.sort_workers > self.memory.workers {
+            self.workers = BulkWorkers::new(self.memory.sort_workers);
+        }
         self.begin(LoadPhase::Sorting);
         let mut resident = None;
         let in_mem_limit = if narrow || triple {
@@ -1983,7 +1991,13 @@ impl Builder {
             })?;
             drop(hot);
             self.phase_done("chunk sorts");
-            let built = self.merge_runs(runs, &plan, rdf_type)?;
+            let built = if narrow {
+                self.merge_runs::<sort::Compact>(runs, &plan, rdf_type)?
+            } else if triple {
+                self.merge_runs::<sort::Triple>(runs, &plan, rdf_type)?
+            } else {
+                self.merge_runs::<Key>(runs, &plan, rdf_type)?
+            };
             self.phase_done("permutations");
             built
         };
@@ -2292,6 +2306,11 @@ impl Builder {
             .unwrap_or(0);
         let mut buf: Vec<R> = Vec::with_capacity(largest);
         let loaded = AtomicU64::new(0);
+        let pso = plan
+            .orders
+            .iter()
+            .position(|&(p, _)| p == Perm::Pso)
+            .unwrap();
         for (c, chunk) in chunks.iter().enumerate() {
             self.interrupted()?;
             self.report(&format!(
@@ -2302,7 +2321,13 @@ impl Builder {
             ));
             self.load_chunk(chunk, &maps, hot, &mut buf, &loaded)?;
             let mut cur = Perm::Spo;
+            let shift = self.full.as_ref().map(|f| f.shift);
+            let group = self.memory.remappers * 2;
+            let mut derived_pso = false;
             for (o, (first, _)) in plan.orders.iter().enumerate() {
+                if *first == Perm::Pso && derived_pso {
+                    continue;
+                }
                 let start = debug_start();
                 R::sort_as(&mut buf, cur, *first);
                 cur = *first;
@@ -2312,13 +2337,7 @@ impl Builder {
                 let timing = start.map(|start| (start, Instant::now()));
                 let p = self.tmp.path().join(format!("run-{}-{c}", first.name()));
                 let p = tempfile::TempPath::try_from_path(p)?;
-                let n = R::write(
-                    &p,
-                    &buf,
-                    self.memory.remappers * 2,
-                    self.full.as_ref().map(|f| f.shift),
-                    *first,
-                )?;
+                let n = R::write(&p, &buf, group, shift, *first)?;
                 if let Some((start, sorted)) = timing {
                     tracing::debug!(target: "sparkles::builder", order = first.name(), rows = buf.len(),
                         sort_dedup_us = sorted.duration_since(start).as_micros(),
@@ -2326,6 +2345,24 @@ impl Builder {
                 }
                 self.tmp_bytes.add(iostat::Tmp::Runs, n);
                 runs[o].push(p);
+                if *first == Perm::Spo
+                    && let Some(dist) =
+                        predicate::Distribution::scatter(&mut buf, self.memory.share(192))
+                {
+                    let p = tempfile::TempPath::try_from_path(
+                        self.tmp.path().join(format!("run-pso-{c}")),
+                    )?;
+                    let n = runs::write_run_from(
+                        &p,
+                        buf.len(),
+                        group,
+                        &Default::default(),
+                        |range, out| dist.fill(&buf, range, shift, out),
+                    )?;
+                    self.tmp_bytes.add(iostat::Tmp::Runs, n);
+                    runs[pso].push(p);
+                    derived_pso = true;
+                }
             }
         }
         maps.remove()?;
@@ -2334,7 +2371,7 @@ impl Builder {
 
     /// Phase 4 for input larger than the sort budget: the runs of each order are merged
     /// in a thread of their own.
-    fn merge_runs(
+    fn merge_runs<R: sort::Row>(
         &self,
         mut runs: Vec<Vec<tempfile::TempPath>>,
         plan: &Plan,
@@ -2344,6 +2381,13 @@ impl Builder {
         self.report(&format!("building permutations {}", plan.names()));
         self.begin_index(plan);
         let mut out = Vec::new();
+        let patterns = if self.opts.patterns {
+            self.opts.pattern_bytes
+        } else {
+            0
+        };
+        let concurrent = self.memory.orders.min(plan.orders.len());
+        let shift = self.full.as_ref().map(|f| f.shift);
         for (orders, paths) in plan
             .orders
             .chunks(self.memory.orders)
@@ -2358,21 +2402,26 @@ impl Builder {
                             let bytes =
                                 runs::compact(files, self.memory.fan_in, self.interrupt.as_ref())?;
                             self.tmp_bytes.add(iostat::Tmp::Runs, bytes);
-                            let built = std::thread::scope(|rs| {
-                                let mut cursors =
-                                    runs::cursors(rs, files, self.memory.orders > 1)?;
-                                // Each order merges its runs while feeding its writers.
-                                // The resulting wall times can overlap across orders.
-                                let start = debug_start();
-                                let built = self.build_perms(*first, derived, rdf_type, |emit| {
-                                    runs::merge(&mut cursors, emit)
-                                })?;
-                                if let Some(start) = start {
-                                    tracing::debug!(target: "sparkles::builder", order = first.name(),
-                                        write_us = start.elapsed().as_micros(), "bulk merged permutations");
+                            let parallel = self.input_quads() >= runs::PAR_SORT_MIN as u64
+                                && self.memory.range_merge(files.len(), concurrent, patterns);
+                            let start = debug_start();
+                            let built = self.build_perms(*first, derived, rdf_type, |emit| {
+                                if parallel {
+                                    ranges::merge::<R>(
+                                        self.workers.get()?, files, *first, shift, emit,
+                                    )
+                                } else {
+                                    std::thread::scope(|rs| {
+                                        let mut cursors =
+                                            runs::cursors(rs, files, self.memory.orders > 1)?;
+                                        runs::merge(&mut cursors, emit)
+                                    })
                                 }
-                                Ok(built)
                             });
+                            if let Some(start) = start {
+                                tracing::debug!(target: "sparkles::builder", order = first.name(),
+                                    parallel, write_us = start.elapsed().as_micros(), "bulk merged permutations");
+                            }
                             files.clear();
                             built
                         })

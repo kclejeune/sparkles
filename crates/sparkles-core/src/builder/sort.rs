@@ -1,13 +1,36 @@
-//! In-memory sort rows. Only the sort representation changes. Spill files
-//! and permutation writers always receive logical 64-bit keys.
+//! In-memory sort and merge rows. Spill files and permutation
+//! writers always receive logical 64-bit keys.
 use super::{Key, Perm, Result, runs};
 use crate::id::{Id, Tag};
 use rayon::prelude::*;
 use std::path::Path;
 
-pub(super) trait Row: Copy + Default + Eq + Send + Sync {
+pub(super) trait Row: Copy + Default + Ord + Send + Sync {
     const COMPACT: bool;
     fn pack(key: Key) -> Result<Self>;
+    // Run files carry logical keys, even on the partitioned grid. Undo
+    // the expansion only for the in-memory merge comparison.
+    fn from_run(mut key: Key, shift: Option<u8>, order: Perm) -> Result<Self> {
+        if Self::COMPACT
+            && let Some(bits) = shift
+        {
+            for x in &mut key {
+                if Id(*x).tag() == Tag::Vocab {
+                    let payload = Id(*x).payload();
+                    if payload == 0 || payload.trailing_zeros() < u32::from(bits) {
+                        return Err(crate::Error::Corrupt(
+                            "off-grid vocabulary id in run".into(),
+                        ));
+                    }
+                    *x = Id::new(Tag::Vocab, (payload >> bits) - 1).0;
+                }
+            }
+        }
+        Self::pack_ordered(key, order)
+    }
+    fn pack_ordered(key: Key, _order: Perm) -> Result<Self> {
+        Self::pack(key)
+    }
     fn retained_spo(_rows: Vec<Self>) -> Option<Vec<Compact>> {
         None
     }
@@ -78,6 +101,20 @@ pub(super) fn fits(id: u64) -> bool {
     id & crate::id::PAYLOAD_MASK <= MASK
 }
 
+fn expand_slot(id: u32, shift: Option<u8>) -> u64 {
+    let value = u64::from(id);
+    let tag = (value & !MASK) << 32;
+    let payload = value & MASK;
+    // Only vocabulary ranks use the grid, in any column.
+    if let Some(shift) = shift
+        && tag == (Tag::Vocab as u64) << crate::id::PAYLOAD_BITS
+    {
+        tag | ((payload + 1) << shift)
+    } else {
+        tag | payload
+    }
+}
+
 impl Row for Compact {
     const COMPACT: bool = true;
     fn retained_spo(rows: Vec<Self>) -> Option<Vec<Compact>> {
@@ -94,20 +131,17 @@ impl Row for Compact {
     }
 
     fn expand(self, shift: Option<u8>, _order: Perm) -> Key {
-        self.map(|id| {
-            let value = u64::from(id);
-            let tag = (value & !MASK) << 32;
-            let payload = value & MASK;
-            // Full `partitioned` grids start at one. Only vocabulary ranks use
-            // the grid, regardless of the column after reordering.
-            if let Some(shift) = shift
-                && tag == (crate::id::Tag::Vocab as u64) << crate::id::PAYLOAD_BITS
-            {
-                tag | ((payload + 1) << shift)
-            } else {
-                tag | payload
-            }
-        })
+        self.map(|id| expand_slot(id, shift))
+    }
+
+    fn write(
+        path: &Path,
+        rows: &[Self],
+        group: usize,
+        shift: Option<u8>,
+        _order: Perm,
+    ) -> Result<u64> {
+        runs::write_packed(path, rows, group, |row, c| expand_slot(row[c], shift))
     }
 
     fn sort_as(rows: &mut [Self], from: Perm, to: Perm) {
@@ -148,6 +182,16 @@ impl Row for Triple {
             return Err(crate::Error::Corrupt("named graph in packed triple".into()));
         }
         Ok(Self((Self::resource(s)? << 32) | Self::resource(p)?, o))
+    }
+
+    fn pack_ordered(key: Key, order: Perm) -> Result<Self> {
+        if order == Perm::Osp {
+            let [o, s, p, g] = key;
+            let Self(pair, object) = Self::pack([s, p, o, g])?;
+            Ok(Self(object, pair))
+        } else {
+            Self::pack(key)
+        }
     }
 
     fn expand(self, shift: Option<u8>, order: Perm) -> Key {
@@ -310,9 +354,48 @@ mod tests {
                     })
                     .collect();
                 expected.sort_unstable();
-                assert!(rows.iter().map(|row| row.expand(shift, to)).eq(expected));
+                for (row, key) in rows.iter().zip(expected) {
+                    assert_eq!(row.expand(shift, to), key);
+                    assert!(Triple::from_run(key, shift, to).unwrap() == *row);
+                }
             }
             from = to;
+        }
+    }
+
+    #[test]
+    fn packed_run_preserves_the_full_width_block_encoding() {
+        let original = tempfile::NamedTempFile::new().unwrap();
+        let packed = tempfile::NamedTempFile::new().unwrap();
+        let rows = (0..=runs::RUN_BLOCK as u64)
+            .map(|rank| {
+                Compact::pack([
+                    Id::new(Tag::Vocab, rank).0,
+                    Id::bnode(8).0,
+                    Id::new(Tag::Int, rank % 103).0,
+                    Id::DEFAULT_GRAPH.0,
+                ])
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        for shift in [None, Some(31)] {
+            let keys: Vec<_> = rows
+                .iter()
+                .map(|row| row.expand(shift, Perm::Spo))
+                .collect();
+            runs::write_run(original.path(), &keys, 2).unwrap();
+            Compact::write(packed.path(), &rows, 2, shift, Perm::Spo).unwrap();
+            assert_eq!(
+                std::fs::read(original.path()).unwrap(),
+                std::fs::read(packed.path()).unwrap()
+            );
+            for (&key, &row) in keys.iter().zip(&rows) {
+                assert_eq!(Compact::from_run(key, shift, Perm::Spo).unwrap(), row);
+            }
+        }
+        for bad in [0, 1, 1 << 30] {
+            let key = [Id::new(Tag::Vocab, bad).0; 4];
+            assert!(Compact::from_run(key, Some(31), Perm::Spo).is_err());
         }
     }
 
