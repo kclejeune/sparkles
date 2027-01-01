@@ -18,9 +18,15 @@ use std::{
 };
 use tower::ServiceExt;
 
-/// Open a server with a query pool, so that the update layers read bodies ahead, and
-/// with a body transfer limit of `IDLE` milliseconds.
-fn open<const IDLE: u64>(dir: &Path, path: &Path, f: &Fixture) -> (Arc<AppState>, Router) {
+/// The default server limit on decompressed bodies.
+const DECODED: u64 = 64 << 30;
+/// Open a server with a query pool, so that the update layers read bodies ahead, with
+/// a body transfer limit of `IDLE` milliseconds and a decompressed limit of `MAX` bytes.
+fn open<const IDLE: u64, const MAX: u64>(
+    dir: &Path,
+    path: &Path,
+    f: &Fixture,
+) -> (Arc<AppState>, Router) {
     open_state_with(
         dir,
         path,
@@ -29,12 +35,15 @@ fn open<const IDLE: u64>(dir: &Path, path: &Path, f: &Fixture) -> (Arc<AppState>
             let timeout = Duration::from_secs(30);
             AppState::with_memory(d, Default::default(), timeout, Some(1 << 30)).unwrap()
         },
-        |st, _| st.stream_idle_timeout = Duration::from_millis(IDLE),
+        |st, _| {
+            st.stream_idle_timeout = Duration::from_millis(IDLE);
+            st.limits.max_decompressed_bytes = Some(MAX);
+        },
         router,
     )
 }
 fn server(config: Config) -> (AuthServer, Router, Worker) {
-    server_with(config, open::<60_000>)
+    server_with(config, open::<60_000, DECODED>)
 }
 fn server_with(config: Config, reopen: OpenStateFn) -> (AuthServer, Router, Worker) {
     let s = build_with_dataset_and(
@@ -77,13 +86,30 @@ async fn send(app: &Router, path: &str, media: &str, data: Vec<u8>) -> Response 
     send_as(app, "collector", path, media, Body::from(data)).await
 }
 async fn send_as(app: &Router, user: &str, path: &str, media: &str, body: Body) -> Response {
-    let req = Request::post(path)
+    send_with(app, user, path, media, &[], body).await
+}
+async fn send_with(
+    app: &Router,
+    user: &str,
+    path: &str,
+    media: &str,
+    headers: &[(header::HeaderName, &str)],
+    body: Body,
+) -> Response {
+    let mut req = Request::post(path)
         .extension(ConnectInfo(default_peer()))
         .header(header::AUTHORIZATION, b(user))
-        .header(header::CONTENT_TYPE, media)
-        .body(body)
-        .unwrap();
+        .header(header::CONTENT_TYPE, media);
+    for (name, value) in headers {
+        req = req.header(name, *value);
+    }
+    let req = req.body(body).unwrap();
     app.clone().oneshot(req).await.unwrap()
+}
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut e = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+    e.write_all(data).unwrap();
+    e.finish().unwrap()
 }
 const GRPC: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
 fn encoded() -> Vec<u8> {
@@ -291,7 +317,20 @@ async fn otel_refuses_oversized_bodies_before_reading_ahead() {
         let r = send_as(&app, "collector", path, media, body).await;
         assert!(refused(&r), "{path} {r:?}");
         let n = read.load(Ordering::Relaxed);
-        assert!((PAYLOAD..=PAYLOAD + 1024).contains(&n), "{path} {n}");
+        if path == GRPC && data[1..5] == 100_000_u32.to_be_bytes() {
+            // The message length in the first chunk is already past the limit.
+            assert_eq!(n, 512);
+        } else {
+            assert!((PAYLOAD..=PAYLOAD + 1024).contains(&n), "{path} {n}");
+        }
+
+        // A declared length refuses a body of unknown size before its first chunk.
+        let (body, read) = chunked(data.clone());
+        let length = data.len().to_string();
+        let headers = [(header::CONTENT_LENGTH, length.as_str())];
+        let r = send_with(&app, "collector", path, media, &headers, body).await;
+        assert!(refused(&r), "{path} {r:?}");
+        assert_eq!(read.load(Ordering::Relaxed), 0, "{path}");
 
         // A caller without the collector identity costs no body at all.
         let (body, read) = chunked(data);
@@ -305,7 +344,10 @@ async fn otel_refuses_oversized_bodies_before_reading_ahead() {
     let pad = PAYLOAD - fits.len() - 3;
     fits.extend([0x7a, (pad & 0x7f) as u8 | 0x80, (pad >> 7) as u8]);
     fits.resize(PAYLOAD, 0);
-    let r = send(&app, GRPC, "application/grpc", framed(&fits)).await;
+    let (body, _) = chunked(framed(&fits));
+    let length = (PAYLOAD + 5).to_string();
+    let headers = [(header::CONTENT_LENGTH, length.as_str())];
+    let r = send_with(&app, "collector", GRPC, "application/grpc", &headers, body).await;
     assert!(r.headers().get("grpc-status").is_none_or(|s| s == "0"));
     assert_eq!(to_bytes(r.into_body(), 64).await.unwrap()[..], [0; 5]);
     worker.shutdown().await.unwrap();
@@ -318,11 +360,6 @@ async fn otel_bounds_compressed_payloads_after_decoding() {
         ..Config::default()
     });
     let start = head(&s.state, "signals");
-    let gzip = |data: &[u8]| {
-        let mut e = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
-        e.write_all(data).unwrap();
-        e.finish().unwrap()
-    };
     for (encoding, body, status) in [
         ("gzip", gzip(log().to_string().as_bytes()), StatusCode::OK),
         (
@@ -333,19 +370,49 @@ async fn otel_bounds_compressed_payloads_after_decoding() {
         ("gzip", vec![1, 2, 3], StatusCode::BAD_REQUEST),
         ("unknown", vec![], StatusCode::UNSUPPORTED_MEDIA_TYPE),
     ] {
-        let req = Request::post("/v1/logs")
-            .extension(ConnectInfo(default_peer()))
-            .header(header::AUTHORIZATION, b("collector"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::CONTENT_ENCODING, encoding)
-            .header(header::CONTENT_LENGTH, body.len())
-            .body(Body::from(body))
-            .unwrap();
-        let r = app.clone().oneshot(req).await.unwrap();
+        let length = body.len().to_string();
+        let headers = [
+            (header::CONTENT_ENCODING, encoding),
+            (header::CONTENT_LENGTH, length.as_str()),
+        ];
+        let json = "application/json";
+        let r = send_with(&app, "collector", "/v1/logs", json, &headers, body.into()).await;
         assert_eq!(r.status(), status, "{encoding}");
     }
     worker.shutdown().await.unwrap();
     assert_eq!(head(&s.state, "signals"), start + 1);
+}
+
+#[tokio::test]
+async fn otel_holds_compressed_payloads_to_a_lower_server_limit() {
+    const MAX: usize = 1024;
+    let config = Config {
+        payload: 4096,
+        ..Config::default()
+    };
+    let (_s, app, worker) = server_with(config, open::<60_000, { MAX as u64 }>);
+    let padded = |len: usize| {
+        let mut data = log().to_string().into_bytes();
+        assert!(data.len() <= len);
+        data.resize(len, b' ');
+        data
+    };
+    for (encoding, body, status) in [
+        ("gzip", gzip(&padded(MAX)), StatusCode::OK),
+        (
+            "gzip",
+            gzip(&padded(MAX + 1)),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        // The server limit covers compressed bodies only.
+        ("identity", padded(MAX + 1), StatusCode::OK),
+    ] {
+        let headers = [(header::CONTENT_ENCODING, encoding)];
+        let json = "application/json";
+        let r = send_with(&app, "collector", "/v1/logs", json, &headers, body.into()).await;
+        assert_eq!(r.status(), status, "{encoding}");
+    }
+    worker.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -403,12 +470,25 @@ async fn otel_slot_refuses_a_second_body_unread_and_times_out_a_stalled_one() {
     assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(read.load(Ordering::Relaxed), 0);
 
-    let (_s, app, worker) = server_with(Config::default(), open::<50>);
+    let (_s, app, worker) = server_with(Config::default(), open::<50, DECODED>);
     let stalled = || Body::from_stream(stream::pending::<Result<Bytes, std::io::Error>>());
     let r = send_as(&app, "collector", "/v1/logs", "application/json", stalled()).await;
     assert_eq!(r.status(), StatusCode::REQUEST_TIMEOUT);
     let r = send_as(&app, "collector", GRPC, "application/grpc", stalled()).await;
     assert_eq!(r.headers()["grpc-status"], "4");
+    // An oversized message is refused from its prefix, which may arrive in parts and
+    // may follow a complete message, without waiting for the rest of the body.
+    let mut prefix = vec![0];
+    prefix.extend((2_u32 << 20).to_be_bytes());
+    for chunks in [
+        [prefix[..2].to_vec(), prefix[2..].to_vec()],
+        [framed(&encoded()), prefix.clone()],
+    ] {
+        let chunks = chunks.map(|c| Ok::<_, std::io::Error>(Bytes::from(c)));
+        let body = Body::from_stream(stream::iter(chunks).chain(stream::pending()));
+        let r = send_as(&app, "collector", GRPC, "application/grpc", body).await;
+        assert_eq!(r.headers()["grpc-status"], "8");
+    }
     let r = send(&app, "/v1/logs", "application/x-protobuf", encoded()).await;
     assert_eq!(r.status(), StatusCode::OK);
     worker.shutdown().await.unwrap();

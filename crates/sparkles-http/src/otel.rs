@@ -8,10 +8,11 @@ use axum::{
     body::{Body, HttpBody, to_bytes},
     extract::Request,
     http::{HeaderMap, StatusCode, header},
-    middleware::{Next, from_fn},
+    middleware::{Next, from_fn, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::post,
 };
+use futures_util::StreamExt;
 use parking_lot::Mutex;
 use sparkles::access::Graphs;
 use sparkles_otel::{
@@ -27,7 +28,7 @@ use sparkles_otel::{
 pub use sparkles_otel::{Config, Worker};
 use sparkles_runtime::{
     auth::{Endpoint, Level, Principal},
-    compress::is_length_limit,
+    compress::{is_length_limit, limit_decompressed, mark_encoded},
     replication::admin::write_fence_error,
     state::AppState,
 };
@@ -96,23 +97,56 @@ fn body_error(e: axum::Error) -> StatusCode {
     }
 }
 
+/// Collect a body of at most `limit` bytes. A gRPC body is refused as soon as the
+/// length in front of a message shows that the message would end past the limit.
+async fn collect(grpc: bool, limit: usize, body: Body) -> Result<Body, StatusCode> {
+    let mut chunks = body.into_data_stream();
+    let mut bytes = Vec::new();
+    // Offset of the next gRPC message prefix.
+    let mut prefix = 0;
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(body_error)?;
+        if chunk.len() > limit - bytes.len() {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        bytes.extend_from_slice(&chunk);
+        while grpc && let Some(&[_, a, b, c, d]) = bytes.get(prefix..prefix + GRPC_PREFIX) {
+            let message = u32::from_be_bytes([a, b, c, d]) as usize;
+            prefix = (prefix + GRPC_PREFIX).saturating_add(message);
+            if prefix > limit {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+        }
+    }
+    Ok(bytes.into())
+}
+
 impl Receiver {
     /// Collect the whole encoded body under the OTLP limit. A gRPC body may hold
     /// several messages, so the limit covers one message and its prefix in total.
-    async fn body(&self, st: &AppState, grpc: bool, body: Body) -> Result<Body, StatusCode> {
+    async fn body(
+        &self,
+        st: &AppState,
+        grpc: bool,
+        headers: &HeaderMap,
+        body: Body,
+    ) -> Result<Body, StatusCode> {
         let limit = self.payload + if grpc { GRPC_PREFIX } else { 0 };
-        if body.size_hint().lower() > limit as u64 {
+        // A body of unknown size can still carry a declared length.
+        let declared = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+            .unwrap_or(0);
+        if declared.max(body.size_hint().lower()) > limit as u64 {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         // The body bypasses the server's transfer timer, and it holds the only slot.
         let wait = st
             .stream_transfer_timeout
             .map_or(st.stream_idle_timeout, |t| t.min(st.stream_idle_timeout));
-        match tokio::time::timeout(wait, to_bytes(body, limit)).await {
-            Ok(Ok(bytes)) => Ok(bytes.into()),
-            Ok(Err(e)) => Err(body_error(e)),
-            Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
-        }
+        tokio::time::timeout(wait, collect(grpc, limit, body))
+            .await
+            .unwrap_or(Err(StatusCode::REQUEST_TIMEOUT))
     }
 
     async fn guard(&self, st: &AppState, p: Principal, req: Request, next: Next) -> Response {
@@ -150,7 +184,7 @@ impl Receiver {
         *self.author.lock() = Some(p);
         let grpc = req.uri().path().starts_with("/opentelemetry.proto.");
         let (head, body) = req.into_parts();
-        match self.body(st, grpc, body).await {
+        match self.body(st, grpc, &head.headers, body).await {
             Ok(body) => next.run(Request::from_parts(head, body)).await,
             Err(code) => refuse(grpc, code),
         }
@@ -170,7 +204,8 @@ impl Receiver {
             "application/x-protobuf" => false,
             _ => return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response(),
         };
-        // The decoded body has the same limit as the encoded one.
+        // The decoded body has the same limit as the encoded one. A compressed body is
+        // also held to the server's limit by the layer inside the decompression.
         let bytes = match to_bytes(req.into_body(), self.payload).await {
             Ok(bytes) => bytes,
             Err(e) => return body_error(e).into_response(),
@@ -286,7 +321,15 @@ pub fn routes(st: Arc<AppState>, opts: Otlp) -> anyhow::Result<(Router, Option<W
         );
     }
     // The body skips the server's decompression layer together with its read-ahead.
-    router = router.route_layer(RequestDecompressionLayer::new());
+    // A decoded body stops at the smaller of the OTLP and server limits.
+    let decoded = st
+        .limits
+        .max_decompressed_bytes
+        .map_or(payload as u64, |max| max.min(payload as u64));
+    router = router
+        .route_layer(from_fn_with_state(Some(decoded), limit_decompressed))
+        .route_layer(RequestDecompressionLayer::new())
+        .route_layer(from_fn(mark_encoded));
     if opts.grpc {
         router = router
             .route_service(
