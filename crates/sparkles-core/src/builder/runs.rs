@@ -137,10 +137,25 @@ pub(super) fn write_run_from(
     disk: &super::ParseDisk,
     fill: impl Fn(Range<usize>, &mut Vec<Key>) + Sync,
 ) -> Result<u64> {
+    try_write_run_from(path, len, group, disk, |r, keys| {
+        fill(r, keys);
+        Ok(())
+    })
+}
+
+/// [`write_run_from`] with a `fill` that can fail, such as on an interrupt. The first
+/// error ends the write and leaves an unusable file.
+pub(super) fn try_write_run_from(
+    path: &Path,
+    len: usize,
+    group: usize,
+    disk: &super::ParseDisk,
+    fill: impl Fn(Range<usize>, &mut Vec<Key>) -> Result<()> + Sync,
+) -> Result<u64> {
     write_blocks(path, len, group, disk, |r| {
         let expected = r.len();
         let mut keys = Vec::with_capacity(expected);
-        fill(r, &mut keys);
+        fill(r, &mut keys)?;
         if keys.len() != expected {
             return Err(Error::invalid("wrong number of rows in batch block"));
         }

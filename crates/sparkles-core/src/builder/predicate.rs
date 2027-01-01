@@ -3,10 +3,10 @@
 //! Distribute small stripes independently and visit a predicate's spans in
 //! stripe order, so the scatter never needs a second copy of the chunk.
 
-use super::{Perm, runs, sort::Row};
+use super::{Perm, Result, runs, sort::Row};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use std::ops::Range;
+use std::{ops::Range, sync::OnceLock};
 
 const STRIPE: usize = 1 << 16;
 
@@ -21,8 +21,29 @@ pub(super) struct Distribution(Vec<Span>);
 impl Distribution {
     /// Use only the remap allowance, released before sorting. Fall back to
     /// the ordinary sort for small chunks or high predicate cardinality.
-    /// Even on failure the rows still have SPO column layout, ready for OSP.
-    pub(super) fn scatter<R: Row>(rows: &mut [R], bytes: usize) -> Option<Self> {
+    /// Even then the rows still have SPO column layout, ready for OSP. Each
+    /// stripe polls `interrupted`, whose error is never taken for a fallback.
+    pub(super) fn scatter<R: Row>(
+        rows: &mut [R],
+        bytes: usize,
+        interrupted: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<Option<Self>> {
+        let stopped = OnceLock::new();
+        let dist = Self::stripes(rows, bytes, &|| {
+            interrupted().map_err(|e| drop(stopped.set(e))).is_ok()
+        });
+        match stopped.into_inner() {
+            Some(error) => Err(error),
+            None => Ok(dist),
+        }
+    }
+
+    /// Gives up when a stripe does not suit the distribution or `proceed` is false.
+    fn stripes<R: Row>(
+        rows: &mut [R],
+        bytes: usize,
+        proceed: &(dyn Fn() -> bool + Sync),
+    ) -> Option<Self> {
         if rows.len() < runs::PAR_SORT_MIN {
             return None;
         }
@@ -40,6 +61,9 @@ impl Distribution {
             .par_chunks_mut(STRIPE)
             .enumerate()
             .map(|(i, stripe)| {
+                if !proceed() {
+                    return None;
+                }
                 let mut offsets = FxHashMap::default();
                 offsets.reserve(limit);
                 for row in stripe.iter() {
@@ -116,7 +140,35 @@ impl Distribution {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::Key;
+    use crate::{Error, index::Key};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn an_interrupt_is_an_error_and_not_a_fallback() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        for distinct in [16, u64::MAX] {
+            // Few predicates derive PSO, and distinct ones would fall back.
+            let mut rows: Vec<Key> = (0..4 * STRIPE as u64)
+                .map(|i| [i, i % distinct, 17, 0])
+                .collect();
+            let calls = AtomicUsize::new(0);
+            let stop_at = if distinct == 16 { 2 } else { 1 };
+            let result = pool.install(|| {
+                Distribution::scatter(&mut rows, 32 << 20, &|| {
+                    if calls.fetch_add(1, Ordering::Relaxed) + 1 >= stop_at {
+                        return Err(Error::Cancelled);
+                    }
+                    Ok(())
+                })
+            });
+            assert!(matches!(result, Err(Error::Cancelled)));
+            // The remaining stripes are not scattered.
+            assert_eq!(calls.into_inner(), stop_at);
+        }
+    }
 
     #[test]
     fn stripes_keep_graph_ties_and_reject_unbounded_tables() {
@@ -128,8 +180,14 @@ mod tests {
             k.swap(0, 1);
         }
         expected.sort_unstable();
-        assert!(Distribution::scatter(&mut rows, 1).is_none());
-        let dist = Distribution::scatter(&mut rows, 32 << 20).unwrap();
+        assert!(
+            Distribution::scatter(&mut rows, 1, &|| Ok(()))
+                .unwrap()
+                .is_none()
+        );
+        let dist = Distribution::scatter(&mut rows, 32 << 20, &|| Ok(()))
+            .unwrap()
+            .unwrap();
         let mut out = Vec::new();
         for start in (0..rows.len()).step_by(7777) {
             dist.fill(&rows, start..(start + 7777).min(rows.len()), None, &mut out);
@@ -141,7 +199,11 @@ mod tests {
             row[1] = i as u64;
         }
         let mut expected = rows.clone();
-        assert!(Distribution::scatter(&mut rows, 32 << 20).is_none());
+        assert!(
+            Distribution::scatter(&mut rows, 32 << 20, &|| Ok(()))
+                .unwrap()
+                .is_none()
+        );
         rows.sort_unstable();
         expected.sort_unstable();
         assert_eq!(rows, expected);

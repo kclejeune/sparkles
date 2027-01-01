@@ -766,6 +766,23 @@ impl BulkWorkers {
     }
 }
 
+/// The bulk paths a build took, which its output cannot show.
+#[cfg(test)]
+#[derive(Default)]
+struct Dispatch {
+    /// threads of the pool that sorted the chunks
+    sort_pool: AtomicUsize,
+    /// full sorts of a chunk
+    sorts: AtomicUsize,
+    /// PSO derivations started and finished
+    scatters: AtomicUsize,
+    derived: AtomicUsize,
+    /// merges by key range, their windows split on the pool, and its threads
+    range_merges: AtomicUsize,
+    range_splits: AtomicUsize,
+    merge_pool: AtomicUsize,
+}
+
 pub struct Builder {
     /// Rows the sorts hold at once, when they are to stay below the plan's share.
     run_quads: Option<usize>,
@@ -786,6 +803,8 @@ pub struct Builder {
     // Only fast_prefix submits multiple records together for object IRI probes.
     #[cfg(test)]
     window_iri_probes: AtomicUsize,
+    #[cfg(test)]
+    dispatch: Arc<Dispatch>,
     prefixes: Mutex<BTreeMap<String, String>>,
     input_quads: AtomicU64,
     // Includes the rows staged before parsing, shared by all parser workers.
@@ -1040,6 +1059,8 @@ impl Builder {
             next_bnode: AtomicU64::new(opts.first_bnode),
             #[cfg(test)]
             window_iri_probes: AtomicUsize::new(0),
+            #[cfg(test)]
+            dispatch: Default::default(),
             hot: hotkeys::HotKeys::new(memory.hot_key_bytes as u64),
             opts,
             memory,
@@ -2311,6 +2332,10 @@ impl Builder {
             .iter()
             .position(|&(p, _)| p == Perm::Pso)
             .unwrap();
+        #[cfg(test)]
+        self.dispatch
+            .sort_pool
+            .store(rayon::current_num_threads(), Ordering::Relaxed);
         for (c, chunk) in chunks.iter().enumerate() {
             self.interrupted()?;
             self.report(&format!(
@@ -2328,7 +2353,10 @@ impl Builder {
                 if *first == Perm::Pso && derived_pso {
                     continue;
                 }
+                self.interrupted()?;
                 let start = debug_start();
+                #[cfg(test)]
+                self.dispatch.sorts.fetch_add(1, Ordering::Relaxed);
                 R::sort_as(&mut buf, cur, *first);
                 cur = *first;
                 if o == 0 {
@@ -2345,23 +2373,37 @@ impl Builder {
                 }
                 self.tmp_bytes.add(iostat::Tmp::Runs, n);
                 runs[o].push(p);
-                if *first == Perm::Spo
-                    && let Some(dist) =
-                        predicate::Distribution::scatter(&mut buf, self.memory.share(192))
+                if *first != Perm::Spo {
+                    continue;
+                }
+                #[cfg(test)]
+                self.dispatch.scatters.fetch_add(1, Ordering::Relaxed);
+                // An interrupt ends the build here. Only a chunk that does not
+                // suit the distribution goes on to the ordinary PSO sort.
+                if let Some(dist) =
+                    predicate::Distribution::scatter(&mut buf, self.memory.share(192), &|| {
+                        self.interrupted()
+                    })?
                 {
                     let p = tempfile::TempPath::try_from_path(
                         self.tmp.path().join(format!("run-pso-{c}")),
                     )?;
-                    let n = runs::write_run_from(
+                    let n = runs::try_write_run_from(
                         &p,
                         buf.len(),
                         group,
                         &Default::default(),
-                        |range, out| dist.fill(&buf, range, shift, out),
+                        |range, out| {
+                            self.interrupted()?;
+                            dist.fill(&buf, range, shift, out);
+                            Ok(())
+                        },
                     )?;
                     self.tmp_bytes.add(iostat::Tmp::Runs, n);
                     runs[pso].push(p);
                     derived_pso = true;
+                    #[cfg(test)]
+                    self.dispatch.derived.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -2407,9 +2449,20 @@ impl Builder {
                             let start = debug_start();
                             let built = self.build_perms(*first, derived, rdf_type, |emit| {
                                 if parallel {
-                                    ranges::merge::<R>(
-                                        self.workers.get()?, files, *first, shift, emit,
-                                    )
+                                    let pool = self.workers.get()?;
+                                    let splits =
+                                        ranges::merge::<R>(pool, files, *first, shift, emit)?;
+                                    tracing::debug!(target: "sparkles::builder", order = first.name(),
+                                        runs = files.len(), splits, "bulk range merge");
+                                    #[cfg(test)]
+                                    {
+                                        let d = &self.dispatch;
+                                        d.range_merges.fetch_add(1, Ordering::Relaxed);
+                                        d.range_splits.fetch_add(splits, Ordering::Relaxed);
+                                        d.merge_pool
+                                            .store(pool.current_num_threads(), Ordering::Relaxed);
+                                    }
+                                    Ok(())
                                 } else {
                                     std::thread::scope(|rs| {
                                         let mut cursors =

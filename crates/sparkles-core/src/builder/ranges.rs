@@ -9,7 +9,10 @@ use super::{
     runs::{RUN_BLOCK, RunReader},
     sort::Row,
 };
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::{
+    sync::mpsc::{Receiver, sync_channel},
+    thread,
+};
 use tempfile::TempPath;
 
 pub(super) const MAX_RUNS: usize = 16;
@@ -20,20 +23,35 @@ struct Input<R> {
     pos: usize,
 }
 
+/// Returns how many windows were split on `pool`.
 pub(super) fn merge<R: Row>(
     pool: &rayon::ThreadPool,
     files: &[TempPath],
     order: Perm,
     shift: Option<u8>,
     emit: &mut dyn FnMut(Key) -> Result<()>,
-) -> Result<()> {
+) -> Result<usize> {
+    merge_with::<R>(pool, files, order, shift, &|_| thread::Builder::new(), emit)
+}
+
+/// `reader` configures the thread that decodes the run of an index.
+fn merge_with<R: Row>(
+    pool: &rayon::ThreadPool,
+    files: &[TempPath],
+    order: Perm,
+    shift: Option<u8>,
+    reader: &dyn Fn(usize) -> thread::Builder,
+    emit: &mut dyn FnMut(Key) -> Result<()>,
+) -> Result<usize> {
     debug_assert!((2..=MAX_RUNS).contains(&files.len()));
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         let mut inputs = Vec::with_capacity(files.len());
-        for path in files {
+        for (i, path) in files.iter().enumerate() {
             // One queued block, one being decoded and one in the merger.
             let (tx, rx) = sync_channel(1);
-            scope.spawn(move || {
+            // A refused thread is an I/O error. Returning it drops the receivers,
+            // which ends the readers that already run.
+            reader(i).spawn_scoped(scope, move || {
                 let read = || -> Result<()> {
                     let mut reader = RunReader::open_with_bounds(path, 64 << 10, RUN_BLOCK, None)?;
                     let mut decoder = codec::BlockDecoder::new()?;
@@ -52,7 +70,7 @@ pub(super) fn merge<R: Row>(
                 if let Err(error) = read() {
                     let _ = tx.send(Err(error));
                 }
-            });
+            })?;
             inputs.push(Input {
                 rx,
                 block: Vec::new(),
@@ -60,6 +78,7 @@ pub(super) fn merge<R: Row>(
             });
         }
         let mut merged = Vec::with_capacity(files.len() * RUN_BLOCK);
+        let mut splits = 0;
         loop {
             for input in &mut inputs {
                 if input.pos == input.block.len() {
@@ -70,7 +89,7 @@ pub(super) fn merge<R: Row>(
             }
             inputs.retain(|input| !input.block.is_empty());
             let Some(&upper) = inputs.iter().filter_map(|i| i.block.last()).min() else {
-                return Ok(());
+                return Ok(splits);
             };
             let count = inputs.len();
             let mut parts = [&[][..]; MAX_RUNS];
@@ -89,6 +108,7 @@ pub(super) fn merge<R: Row>(
             let dst = &mut merged[..size];
             if size >= 8192 && count > 1 {
                 pool.install(|| split(parts, dst));
+                splits += 1;
             } else {
                 merge_slices(parts, dst);
             }
@@ -201,11 +221,12 @@ mod tests {
         all.sort_unstable();
         for order in [Perm::Spo, Perm::Pso, Perm::Osp] {
             let mut got = Vec::new();
-            merge::<Triple>(&pool, &files, order, Some(24), &mut |k| {
+            let splits = merge::<Triple>(&pool, &files, order, Some(24), &mut |k| {
                 got.push(k);
                 Ok(())
             })
             .unwrap();
+            assert!(splits > 0);
             assert_eq!(got, all);
         }
         let mut got = Vec::new();
@@ -228,5 +249,32 @@ mod tests {
             .set_len(17)
             .unwrap();
         assert!(merge::<Key>(&pool, &files, Perm::Spo, None, &mut |_| Ok(())).is_err());
+    }
+
+    #[test]
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    fn a_refused_reader_thread_is_an_io_error() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        // Enough blocks that the first readers wait for the merger.
+        let rows: Vec<Key> = (0..5 * RUN_BLOCK as u64).map(|i| [i; 4]).collect();
+        let files: Vec<_> = (0..4)
+            .map(|_| {
+                let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+                runs::write_run(&file, &rows, 2).unwrap();
+                file
+            })
+            .collect();
+        // No address space holds the stack of the third reader.
+        let reader = |i| match i {
+            2 => thread::Builder::new().stack_size(1 << 60),
+            _ => thread::Builder::new(),
+        };
+        let result = merge_with::<Key>(&pool, &files, Perm::Spo, None, &reader, &mut |_| {
+            panic!("merged without every reader")
+        });
+        assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
     }
 }
