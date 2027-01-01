@@ -13,7 +13,9 @@ that is not.
 binary. No code path opens a connection for the catalog.
 
 - The snapshot holds 132 models of Anthropic, Google, OpenAI and OpenRouter, normalized
-  from `models.dev` under its MIT license, which is kept beside the file.
+  from `models.dev` under its MIT license, which is kept beside the file. The third-party
+  notices of the server and the desktop application carry that license, so the release
+  archives, the container images and the Nix packages ship it.
 - A record holds the name, release date, status, context, input and output limits,
   capabilities and reference prices. Embedding models carry `mode: "embedding"` and no
   output limit, since the source states their vector size in that member.
@@ -61,16 +63,20 @@ flags and environment variables resolve, and is not a runtime lock.
 - A model field of a provider that matches the catalog is a searchable list. It shows the
   models the configuration names first and then the catalog's, with limits, capabilities
   and a badge for beta and deprecated models. Any other ID can be typed. Role lists offer
-  only the catalog models that `allowedModels` permits.
+  only the models that `allowedModels` permits, configured ones included.
 - A provider without a match, such as a gateway, keeps its previous suggestions.
 - **Fill unset fields** sets `contextTokens` and `maxOutputTokens` where neither the model
   nor the provider's defaults set them and no lock covers them. It edits the form, so the
   values are reviewed and saved with the other changes.
+- The suggestions, the catalog match and the values to fill follow the form with its unsaved
+  changes, such as a new provider default, price, endpoint, cache lifetime or allowed model.
+- An option that a lock names is read-only in its card, while the other options of the model
+  stay editable. A model with a locked option cannot be removed.
 - Reference prices are filled only when asked for, and only as a whole `pricing` block.
   They are not offered when they are tiered, lack a cache rate, or lack the 1-hour write
   rate for a provider that uses that lifetime.
 - The section is read-only when the server's policy refuses changes of the model
-  configuration, as `--lock-config` does.
+  configuration, as `--lock-config` does, and also until that policy has been read.
 
 ## Remaining Phase 1 work
 
@@ -92,6 +98,6 @@ These parts of the Phase 1 scope are not implemented and stay under
 | A3 | Met for endpoint matching | `endpoints_match_exactly` and `model_ids_are_exact`. Explicit gateway mapping remains. |
 | A4 | Met for the reader | `unknown_versions_and_members_are_refused`. Import is Phase 2. |
 | A6 | Open | `pricingStatus` classifies the records. Cost reports are unchanged. |
-| A8 | Met | `models-settings.svelte.dom.test.ts`, `model-catalog.test.ts` and the mock browser tests. |
+| A8 | Partly covered | `models-settings.svelte.dom.test.ts` and `model-catalog.test.ts` cover the fill action, nested locks, `allowedModels`, the sent `If-Match` and the suggestions of an unmatched provider. No test covers a refused `If-Match` with the catalog, or that a deprecated model leaves roles and routing unchanged. |
 
 A5, A7 and A9 belong to later phases.

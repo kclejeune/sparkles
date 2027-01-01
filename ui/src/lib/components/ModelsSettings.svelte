@@ -6,12 +6,19 @@
   // sent and never kept in the component's state. The Add form starts from a preset or from
   // nothing. Turning a provider's certificate checks off needs an acknowledgement before
   // the change is sent (C19 §11.6). Model fields offer the server's bundled catalog (C38)
-  // beside the models the configuration names, and the section is read-only when the
-  // server's policy refuses configuration writes.
+  // beside the models the configuration names, and follow the form's unsaved changes. The
+  // section is read-only until the server's policy says that it accepts configuration
+  // writes.
   import { onMount } from 'svelte';
   import * as api from '$lib/api';
   import { toasts } from '$lib/app.svelte';
-  import { catalogModel, matchEndpoint, modelChoices, type ModelChoice } from '$lib/api/models';
+  import {
+    catalogModel,
+    matchEndpoint,
+    modelChoices,
+    permits,
+    type ModelChoice,
+  } from '$lib/api/models';
   import { fmtTime } from '$lib/format';
   import {
     MODELS_URL,
@@ -69,8 +76,10 @@
   let kind = $state<SettingsKind | null>(null);
   let kindError = $state<string | null>(null);
   let busy = $state(false);
-  /** Whether the server accepts changes of the configuration; it has the last word. */
-  let writable = $state(true);
+  /** The server said that it accepts changes of the configuration; it has the last word. */
+  let writable = $state(false);
+  /** Whether the server's policy was read, which decides what a read-only section says. */
+  let policy = $state<'loading' | 'read' | 'failed'>('loading');
 
   let addOpen = $state(false);
   /** The preset the Add form started from, or '' for Custom. */
@@ -101,36 +110,66 @@
   const checkRoles = (form: FormValues, effective: JsonObject) => roleErrors(effective, form);
 
   const catalog = $derived(status?.catalog);
-  /** The catalog provider of a configured provider, as the server matched it. */
-  const catalogOf = (name: unknown) =>
-    status?.providers.find((p) => p.name === name)?.catalogProvider;
-  /** The models the field of a provider offers, or undefined without a catalog match. */
-  function choicesOf(name: unknown, allowed?: unknown): ModelChoice[] | undefined {
-    const c = catalogOf(name);
-    if (typeof name !== 'string' || !catalog || !c) return undefined;
-    return modelChoices(catalog, c, modelSuggestions(kind, status, name), allowed);
+  /**
+   * The catalog provider of a configured provider: the one the server matched, or the match
+   * of the protocol and endpoint in the form once they differ from those the server read.
+   */
+  function catalogOf(name: string, effective: JsonObject): string | undefined {
+    const p = getAt(effective, ['providers', name]) as JsonObject | undefined;
+    const saved = status?.providers.find((x) => x.name === name);
+    if (saved && saved.kind === p?.kind && saved.endpoint === p?.endpoint)
+      return saved.catalogProvider;
+    return matchEndpoint(catalog, String(p?.kind ?? ''), String(p?.endpoint ?? ''));
   }
-  const allowedOf = (name: unknown) =>
-    getAt(kind?.effective, ['providers', String(name), 'allowedModels']);
+  /**
+   * The models to suggest for a provider: those its options in the form name, then those of
+   * the saved configuration. The form's role entries are left out, since a model being typed
+   * there would suggest itself.
+   */
+  function suggestionsOf(name: string, effective: JsonObject): string[] {
+    const form = kind && { ...kind, effective: { providers: effective.providers } };
+    return [
+      ...new Set([...modelSuggestions(form, null, name), ...modelSuggestions(kind, status, name)]),
+    ];
+  }
+  /** The models the field of a provider offers, or undefined without a catalog match. */
+  function choicesOf(
+    name: string,
+    effective: JsonObject,
+    allowed?: unknown,
+  ): ModelChoice[] | undefined {
+    const c = catalogOf(name, effective);
+    if (!catalog || !c) return undefined;
+    return modelChoices(catalog, c, suggestionsOf(name, effective), allowed);
+  }
   const addChoices = $derived(
     modelChoices(catalog, matchEndpoint(catalog, addKind, addEndpoint), []),
   );
 
-  /** Suggestions, inherited values and declared names for the structured fields. */
-  function extras(d: FieldDef): FieldExtras {
+  /**
+   * Suggestions, inherited values and declared names for the structured fields, from the
+   * configuration the form gives. A role offers only models its provider's allowed models
+   * permit.
+   */
+  function extras(d: FieldDef, effective: JsonObject): FieldExtras {
     const p = parsePath(d.path);
-    if (p[0] === 'roles')
+    if (p[0] === 'roles') {
+      const allowedOf = (name: string) => getAt(effective, ['providers', name, 'allowedModels']);
       return {
-        suggest: (entry) =>
-          typeof entry.provider === 'string' ? modelSuggestions(kind, status, entry.provider) : [],
-        entryChoices: (entry) => choicesOf(entry.provider, allowedOf(entry.provider)),
+        suggest: ({ provider: name }) =>
+          typeof name === 'string'
+            ? suggestionsOf(name, effective).filter((m) => permits(allowedOf(name), m))
+            : [],
+        entryChoices: ({ provider: name }) =>
+          typeof name === 'string' ? choicesOf(name, effective, allowedOf(name)) : undefined,
       };
+    }
     if (p[0] !== 'providers' || p.length < 3) return {};
     const name = p[1];
-    const suggestions = modelSuggestions(kind, status, name);
-    const choices = choicesOf(name);
+    const suggestions = suggestionsOf(name, effective);
+    const choices = choicesOf(name, effective);
     if (d.type !== 'map') return { suggestions, choices };
-    const provider = getAt(kind?.effective, ['providers', name]);
+    const provider = getAt(effective, ['providers', name]);
     const inherited: Record<string, unknown> = {};
     for (const f of d.entry ?? []) {
       const v = getAt(provider, parsePath(f.path));
@@ -161,13 +200,18 @@
     } else secretsError = api.errorMessage(s.reason);
   }
 
-  /** Read whether `--lock-config`, a configuration file or read-only mode refuses changes. */
+  /**
+   * Read whether `--lock-config`, a configuration file or read-only mode refuses changes. An
+   * answer that does not say, or none, leaves the section read-only.
+   */
   async function loadPolicy() {
     try {
       const { capabilities } = await api.cachedServerInfo();
-      writable = capabilities?.config?.serverSettings.models?.methods.PATCH?.writable ?? true;
+      writable = capabilities?.config?.serverSettings.models?.methods.PATCH?.writable === true;
+      policy = 'read';
     } catch {
-      // the server still refuses a change it does not accept, and says why
+      writable = false;
+      policy = 'failed';
     }
   }
 
@@ -371,6 +415,7 @@
         onclick={() => {
           void loadKind();
           void loadStatus();
+          void loadPolicy();
         }}><Icon name="refresh" size={13} /></button
       >
     </div>
@@ -378,10 +423,16 @@
       <p class="faint intro">
         Changes apply to the next request and override the server's model configuration until reset.
       </p>
-      {#if !writable}
+      {#if policy !== 'loading' && !writable}
         <p class="faint intro" data-testid="models-read-only">
-          <Icon name="lock" size={12} /> This server does not accept changes to the model configuration,
-          so it is shown read-only.
+          <Icon name="lock" size={12} />
+          {#if policy === 'failed'}
+            Could not read whether this server accepts changes to the model configuration, so it is
+            shown read-only. Reload models to try again.
+          {:else}
+            This server does not accept changes to the model configuration, so it is shown
+            read-only.
+          {/if}
         </p>
       {/if}
       {#if catalog}
@@ -391,7 +442,7 @@
           is part of the server and is not fetched.
         </p>
       {/if}
-      {#if addOpen}
+      {#if addOpen && writable}
         <SettingsAddForm
           label="Add a provider"
           {busy}
@@ -563,12 +614,13 @@
             </div>
           {/if}
         {/snippet}
-        {#snippet entryExtra(d, model, entry, set, disabled)}
+        {#snippet entryExtra(d, model, entry, set, disabled, effective)}
           {@const name = parsePath(d.path)[1]}
-          {@const record = catalogModel(catalog, catalogOf(name), model)}
+          {@const record = catalogModel(catalog, catalogOf(name, effective), model)}
           {#if kind && record}
             <SettingsModelFacts
               {kind}
+              {effective}
               provider={name}
               {model}
               {entry}

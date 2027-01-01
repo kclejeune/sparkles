@@ -4,7 +4,9 @@
   // error under it and the value it inherits as its placeholder. The summary of a closed
   // card lists the options it sets. An input adds a name and suggests known ones. A name
   // that the server's configuration declares cannot be removed here, since the runtime
-  // layer cannot remove it, and options the form does not know are listed and kept.
+  // layer cannot remove it, and options the form does not know are listed and kept. An
+  // option that the operator locked is read-only while the others stay editable, and its
+  // entry stays as well.
   import type { Snippet } from 'svelte';
   import EntryField from './EntryField.svelte';
   import Icon from './Icon.svelte';
@@ -15,6 +17,7 @@
     parsePath,
     pathString,
     inheritedFor,
+    startsWith,
     valueText,
     withAt,
     type FieldDef,
@@ -30,6 +33,7 @@
     suggestions = [],
     inherited = {},
     declared = [],
+    locks = [],
     choices,
     entryExtra,
     onchange,
@@ -46,6 +50,8 @@
     inherited?: Record<string, unknown>;
     /** The names the server's configuration declares. */
     declared?: readonly string[];
+    /** The locks below the field, as members: an entry's name, then those of an option. */
+    locks?: readonly string[][];
     /** The models the input offers, in place of a datalist of the suggestions. */
     choices?: readonly ModelChoice[];
     /** Shown above an entry's options: its name, its value and how to replace the value. */
@@ -70,6 +76,11 @@
     );
   const err = (name: string, f: FieldDef) => errors[pathString([name, ...parsePath(f.path)])];
 
+  const memberLocked = (name: string, f: FieldDef) => {
+    const p = [name, ...parsePath(f.path)];
+    return locks.some((l) => startsWith(p, l) || startsWith(l, p));
+  };
+
   const setEntry = (name: string, entry: JsonObject) =>
     onchange(Object.fromEntries(entries.map(([n, x]) => [n, n === name ? entry : x])));
 
@@ -84,6 +95,10 @@
       open = { ...open, [t]: true };
       return;
     }
+    if (locks.some((l) => l.length === 1 && l[0] === t)) {
+      addError = `${t} is locked in the server's configuration`;
+      return;
+    }
     if (def.keyPattern && !new RegExp(def.keyPattern, 'u').test(t)) {
       addError = `${t} is not a ${def.keyLabel ?? 'name'} that the server accepts`;
       return;
@@ -91,7 +106,9 @@
     addError = null;
     // an entry without options would vanish from the runtime layer, so a new one states
     // the default structured output level, as the Add provider form does
-    const first: JsonObject = fields.some((f) => f.path === 'structuredOutput')
+    const first: JsonObject = fields.some(
+      (f) => f.path === 'structuredOutput' && !memberLocked(t, f),
+    )
       ? { structuredOutput: 'auto' }
       : {};
     onchange({ ...asObject(value), [t]: first });
@@ -137,6 +154,7 @@
       {#each entries as [name, x] (name)}
         {@const bad = errorsOf(name).length}
         {@const isDeclared = declared.includes(name)}
+        {@const isLocked = locks.some((l) => l[0] === name)}
         <li class="card" class:bad={bad > 0} data-entry={name}>
           <details
             open={open[name] || bad > 0}
@@ -161,6 +179,7 @@
                       '-',
                     )}"
                     {disabled}
+                    locked={memberLocked(name, f)}
                     error={err(name, f)}
                     placeholder={placeholderOf(f, x)}
                     onchange={(v) => setMember(name, f, v)}
@@ -180,10 +199,12 @@
                 <button
                   type="button"
                   class="btn danger sm"
-                  disabled={disabled || isDeclared}
+                  disabled={disabled || isDeclared || isLocked}
                   title={isDeclared
                     ? "The server's model configuration declares this entry, so it cannot be removed here. Reset its options instead."
-                    : undefined}
+                    : isLocked
+                      ? "This entry, or some of its options, is locked in the server's configuration, so it cannot be removed here."
+                      : undefined}
                   aria-label="Remove the options of {name}"
                   onclick={() => remove(name)}><Icon name="trash" size={12} /> Remove</button
                 >

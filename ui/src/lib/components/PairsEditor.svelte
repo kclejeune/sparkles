@@ -1,7 +1,7 @@
 <script lang="ts">
   // An object of strings as a settings field, such as a provider's extra headers: a row
   // of name and value per member, a button to remove it, and a row that adds one. A
-  // renamed member keeps its place.
+  // renamed member keeps its place. A member that the operator locked is read-only.
   import Icon from './Icon.svelte';
   import { pathString, type FieldDef, type JsonObject } from '$lib/settings';
 
@@ -11,6 +11,7 @@
     id,
     disabled = false,
     errors = {},
+    locks = [],
     onchange,
   }: {
     def: FieldDef;
@@ -20,6 +21,8 @@
     disabled?: boolean;
     /** Errors by member name. */
     errors?: Record<string, string>;
+    /** The locks below the field, as members: the name of a locked one. */
+    locks?: readonly string[][];
     onchange: (v: unknown) => void;
   } = $props();
 
@@ -32,6 +35,7 @@
   let text = $state('');
   let addError = $state<string | null>(null);
   const what = $derived(def.keyLabel ?? 'name');
+  const isLocked = (n: string) => locks.some((l) => l[0] === n);
 
   /** Why a rename was refused, by the name the row keeps. */
   let renameError = $state<Record<string, string>>({});
@@ -46,13 +50,15 @@
     const from = pairs[i][0];
     if (to === from) return;
     const clash = pairs.find(([n], j) => j !== i && n.toLowerCase() === to.toLowerCase());
-    if (!to || clash) {
+    if (!to || clash || isLocked(to)) {
       input.value = from;
       renameError = {
         ...renameError,
-        [from]: to
-          ? `${clash![0]} is set already, so ${from} keeps its name`
-          : `A ${what} needs a name, so ${from} keeps its name`,
+        [from]: !to
+          ? `A ${what} needs a name, so ${from} keeps its name`
+          : clash
+            ? `${clash[0]} is set already, so ${from} keeps its name`
+            : `${to} is locked in the server's configuration, so ${from} keeps its name`,
       };
       return;
     }
@@ -74,6 +80,10 @@
       addError = `${n} is set already`;
       return;
     }
+    if (isLocked(n)) {
+      addError = `${n} is locked in the server's configuration`;
+      return;
+    }
     addError = null;
     onchange({ ...Object.fromEntries(pairs), [n]: text });
     name = text = '';
@@ -87,12 +97,13 @@
     <ul class="rows" aria-label={def.label}>
       {#each pairs as [n, v], i (i)}
         {@const e = renameError[n] ?? errors[pathString([n])]}
+        {@const fixed = disabled || isLocked(n)}
         <li>
           <div class="row">
             <input
               class="input mono"
               value={n}
-              {disabled}
+              disabled={fixed}
               aria-label="{def.label} {what} {i + 1}"
               aria-invalid={e ? 'true' : undefined}
               onchange={(ev) => rename(i, ev.currentTarget.value.trim(), ev.currentTarget)}
@@ -100,14 +111,14 @@
             <input
               class="input mono"
               value={String(v ?? '')}
-              {disabled}
+              disabled={fixed}
               aria-label="Value of {n}"
               oninput={(ev) => setValue(i, ev.currentTarget.value)}
             />
             <button
               type="button"
               class="btn ghost icon sm"
-              {disabled}
+              disabled={fixed}
               aria-label="Remove {n}"
               onclick={() => onchange(Object.fromEntries(pairs.filter((_, j) => j !== i)))}
               ><Icon name="x" size={13} /></button

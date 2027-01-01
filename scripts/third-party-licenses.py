@@ -14,7 +14,9 @@ has no license file gets the standard text of its license (of the first of MIT,
 Apache-2.0 and BSD-3-Clause its SPDX expression offers), with its authors as the
 copyright holders. The output depends only on Cargo.lock and the crates' sources, so it
 is reproducible: regenerate it when Cargo.lock changes (`mise run licenses`; `--check`
-fails when it is out of date).
+fails when it is out of date). The server's and the desktop application's files also carry
+the license of the model catalog that sparkles-runtime compiles in, which is data and not a
+crate, so they change with that license file too.
 
 usage: third-party-licenses.py [--check] [OUT]
 """
@@ -236,6 +238,15 @@ DATA_NOTICES = {
     ),
 }
 
+# The snapshot that crates/sparkles-runtime/src/models/catalog.rs compiles in. Its license
+# file is kept beside it, and every program that links sparkles-runtime passes it on.
+MODEL_CATALOG = (
+    "Model catalog: models.dev",
+    "`sparkles-runtime` compiles in a snapshot of model metadata that was normalized from "
+    "`models.dev` and is under the license below.\n",
+    os.path.join("crates", "sparkles-runtime", "src", "models", "catalog", "LICENSE-models.dev"),
+)
+
 
 def metadata(target, manifest=os.path.join(ROOT, "Cargo.toml"), locked=True, features=()):
     """`cargo metadata` for a platform. Without `locked`, cargo may add what the
@@ -378,7 +389,8 @@ BINARY_INTRO = (
     "in the web UI). The default server includes local embeddings, OCR and encrypted backup support. "
     "Their licenses, notices and patent notices follow, each text once, with the crates "
     "that ship it. The binary also includes EPSG-derived coordinate reference system "
-    "definitions, whose terms of use are under Data notices.\n"
+    "definitions and a snapshot of the `models.dev` model catalog, whose terms of use and "
+    "license are under Data notices.\n"
 )
 
 WHEEL_INTRO = (
@@ -397,7 +409,9 @@ JAR_INTRO = (
 )
 
 
-def render(pkgs, intro=BINARY_INTRO, lock="Cargo.lock"):
+def render(pkgs, intro=BINARY_INTRO, lock="Cargo.lock", bundled=()):
+    """The notices of `pkgs`, and of the data in `bundled` that Sparkles itself carries, each
+    as a title, an introduction and the path of its license file."""
     by_text = {}  # hash -> (text, file name, [crate])
     crates = []
     bare = []
@@ -433,12 +447,19 @@ def render(pkgs, intro=BINARY_INTRO, lock="Cargo.lock"):
         w(f"| {p['name']} | {p['version']} | {lic} | {', '.join(files) or 'standard text'} |")
     w("")
     # data the crates carry under terms of their own
-    data = [(p, DATA_NOTICES[p["name"]]) for p, _ in crates if p["name"] in DATA_NOTICES]
+    data = []
+    for p, _ in crates:
+        if p["name"] in DATA_NOTICES:
+            title, about, terms = DATA_NOTICES[p["name"]]
+            data.append((f"{title}: {p['name']} {p['version']}", about, terms))
+    for title, about, path in bundled:
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            data.append((title, about, f.read().strip("\n")))
     if data:
         w("## Data notices\n")
-        for p, (title, intro, terms) in data:
-            w(f"### {title}: {p['name']} {p['version']}\n")
-            w(intro)
+        for title, about, terms in data:
+            w(f"### {title}\n")
+            w(about)
             f = fence(terms)
             w(f"{f}text\n{terms}\n{f}\n")
     # notices first: Apache-2.0 asks for them to travel with the binary
@@ -478,7 +499,8 @@ DESKTOP_INTRO = (
     "The `sparkles-desktop` application (built from `desktop/src-tauri`) links the crates "
     "below on Linux, macOS and Windows, and embeds `sparkles-fmt-wasm`, the formatter's "
     "WebAssembly module in the web UI. Their licenses and notices follow, each text once, "
-    "with the crates that ship it.\n"
+    "with the crates that ship it. The application also includes a snapshot of the "
+    "`models.dev` model catalog, whose license is under Data notices.\n"
 )
 
 
@@ -492,7 +514,7 @@ def main():
         for t in targets:
             for p in linked(metadata(t), package):
                 pkgs[p["id"]] = p
-    write_or_check(out, render(pkgs.values()), len(pkgs), check)
+    write_or_check(out, render(pkgs.values(), bundled=[MODEL_CATALOG]), len(pkgs), check)
     # the Python wheel, from its own workspace and lock (the notices travel in the wheel)
     if not args:
         crate = os.path.join(ROOT, "crates", "sparkles-py")
@@ -537,7 +559,8 @@ def main():
         for p in linked(metadata("wasm32-unknown-unknown"), "sparkles-fmt-wasm"):
             pkgs[p["id"]] = p
         text = render(
-            pkgs.values(), DESKTOP_INTRO, "desktop/src-tauri/Cargo.lock and Cargo.lock"
+            pkgs.values(), DESKTOP_INTRO, "desktop/src-tauri/Cargo.lock and Cargo.lock",
+            bundled=[MODEL_CATALOG],
         )
         out = os.path.join(ROOT, "THIRD_PARTY_LICENSES-DESKTOP.md")
         write_or_check(out, text, len(pkgs), check)

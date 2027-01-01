@@ -36,11 +36,13 @@
   import {
     conflicts,
     dirtyFields,
+    draftEffective,
     fieldAt,
     fieldInfo,
     formState,
     isStructured,
     layerText,
+    locksBelow,
     overridesOf,
     overridesSummary,
     parseLayer,
@@ -107,9 +109,12 @@
     groupExtra?: Snippet<[string]>;
     /**
      * Shown above the options of a map's entry: the field, the entry's name and value, how to
-     * replace the value in the form, and whether the field is read-only.
+     * replace the value in the form, whether the field is read-only, and the effective
+     * object of the form, unsaved changes included.
      */
-    entryExtra?: Snippet<[FieldDef, string, JsonObject, (next: JsonObject) => void, boolean]>;
+    entryExtra?: Snippet<
+      [FieldDef, string, JsonObject, (next: JsonObject) => void, boolean, JsonObject]
+    >;
     /** The kind after a load or a write. */
     onchange?: (k: SettingsKind) => void;
     /**
@@ -129,8 +134,11 @@
      * declared layer sets needs a `PUT` of the whole object to go.
      */
     replace?: (effective: JsonObject, form: FormValues) => JsonObject | null;
-    /** What a structured field's editor needs, by field. */
-    extras?: (def: FieldDef) => FieldExtras;
+    /**
+     * What a structured field's editor needs, by field, given the effective object of the
+     * form, unsaved changes included.
+     */
+    extras?: (def: FieldDef, effective: JsonObject) => FieldExtras;
     /** The secrets a `secret` field names, and how to store a key under one. */
     secrets?: {
       names: readonly string[];
@@ -167,6 +175,8 @@
   const dirty = $derived(dirtyFields(fields, initial, st.form));
   /** The runtime layer a save would leave, and what does not read. */
   const pending = $derived(k ? pendingLayer(fields, k, st) : null);
+  /** The effective object as the form shows it, also where a field does not read. */
+  const draft = $derived(k && pending ? draftEffective(fields, k, st, pending) : {});
   const crossErrors = $derived(
     check && k && pending ? check(st.form, previewEffective(k, pending.layer)) : {},
   );
@@ -503,7 +513,7 @@
                     {#each d.options ?? [] as o (o)}<option value={o}>{o}</option>{/each}
                   </select>
                 {:else if d.type === 'list'}
-                  {@const x = extras?.(d)}
+                  {@const x = extras?.(d, draft)}
                   <ListEditor
                     def={d}
                     {value}
@@ -515,7 +525,7 @@
                     onchange={(v) => setValue(d.path, v)}
                   />
                 {:else if d.type === 'records'}
-                  {@const x = extras?.(d)}
+                  {@const x = extras?.(d, draft)}
                   <RecordsEditor
                     def={d}
                     {value}
@@ -527,7 +537,7 @@
                     onchange={(v) => setValue(d.path, v)}
                   />
                 {:else if d.type === 'map'}
-                  {@const x = extras?.(d)}
+                  {@const x = extras?.(d, draft)}
                   <MapEditor
                     def={d}
                     {value}
@@ -537,11 +547,12 @@
                     suggestions={x?.suggestions}
                     inherited={x?.inherited}
                     declared={x?.declared}
+                    locks={locksBelow(k, d.path)}
                     choices={x?.choices}
                     onchange={(v) => setValue(d.path, v)}
                   >
                     {#snippet entryExtra(name, entry, set)}
-                      {@render mapEntryExtra?.(d, name, entry, set, disabled)}
+                      {@render mapEntryExtra?.(d, name, entry, set, disabled, draft)}
                     {/snippet}
                   </MapEditor>
                 {:else if d.type === 'pairs'}
@@ -550,6 +561,7 @@
                     {value}
                     {id}
                     {disabled}
+                    locks={locksBelow(k, d.path)}
                     errors={errorsBelow(d)}
                     onchange={(v) => setValue(d.path, v)}
                   />

@@ -3076,6 +3076,15 @@ const server = http.createServer(async (req, res) => {
             locked: [],
             datasets: [...datasets.values()].map(info),
             limits: LIMITS,
+            // the mock accepts changes of the model configuration, and the UI edits it only
+            // when the server says so
+            capabilities: {
+              config: {
+                serverSettings: {
+                  models: { methods: { PATCH: { writable: true, reason: null } } },
+                },
+              },
+            },
           });
         if (sub === 'live') return send(res, 200, new Date().toISOString(), 'text/plain');
         if (sub === 'ready') return send(res, 200, readyInfo());

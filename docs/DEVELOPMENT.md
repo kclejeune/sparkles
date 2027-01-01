@@ -2000,8 +2000,10 @@ crane.
 files of every crate the binary links on Linux and macOS, with each text included once.
 Crates that ship no license file get their license's standard text.
 `scripts/third-party-licenses.py` generates the file from `cargo metadata`, so it changes
-only when `Cargo.lock` does. Ship it with binaries. The Nix packages install it as
-`share/doc/sparkles/THIRD_PARTY_LICENSES.md`.
+when `Cargo.lock` does. Its data notices hold the terms of the EPSG definitions and the MIT
+license of the bundled `models.dev` catalog, which the script reads from
+`crates/sparkles-runtime/src/models/catalog/LICENSE-models.dev`. Ship it with binaries. The
+Nix packages install it as `share/doc/sparkles/THIRD_PARTY_LICENSES.md`.
 
 The script also writes `crates/sparkles-py/THIRD_PARTY_LICENSES.md` for the Python wheel
 from that crate's own lock. It lists the crates the extension module links, which are the
@@ -2012,7 +2014,8 @@ project's `LICENSE`, as `pyproject.toml` declares. It writes
 Crates that state MPL-2.0 without a license file, such as UniFFI's, get the MPL-2.0 text
 that another crate ships. It also writes `js/engine/THIRD_PARTY_LICENSES.md` from the
 Node addon's own lockfile and `THIRD_PARTY_LICENSES-DESKTOP.md` from the lock of
-`desktop/src-tauri`. `licenses:check` checks all five Rust notices files.
+`desktop/src-tauri`. The desktop application links `sparkles-runtime` as well, so its file
+carries the catalog's license too. `licenses:check` checks all five Rust notices files.
 
 [`THIRD_PARTY_LICENSES-UI.md`](../THIRD_PARTY_LICENSES-UI.md) does the same for the npm
 packages whose code or fonts end up in the embedded web UI. These are CodeMirror,

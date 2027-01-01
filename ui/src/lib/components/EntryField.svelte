@@ -2,16 +2,19 @@
   // One member of an entry of a structured settings field, such as a model's context
   // tokens or a role entry's provider: its label with the unit, a control that follows the
   // member's type and the member's error under it. An empty input unsets the member. Text
-  // that does not read as a number is kept, so the check can say what is wrong with it.
+  // that does not read as a number is kept, so the check can say what is wrong with it. A
+  // member that the operator locked is disabled and says so, whatever its siblings are.
   import type { ModelChoice } from '$lib/api/models';
   import { inputValue, type FieldDef } from '$lib/settings';
+  import Icon from './Icon.svelte';
   import SettingsModelPicker from './SettingsModelPicker.svelte';
 
   let {
     def,
     value,
     id,
-    disabled = false,
+    disabled: readonly = false,
+    locked = false,
     error,
     placeholder,
     list,
@@ -22,6 +25,8 @@
     value: unknown;
     id: string;
     disabled?: boolean;
+    /** The operator locked this member, or a part of it. */
+    locked?: boolean;
     error?: string;
     /** What an unset member means here, such as the value it inherits. */
     placeholder?: string;
@@ -33,6 +38,7 @@
   } = $props();
 
   const text = $derived(value === undefined || value === null ? '' : String(value));
+  const disabled = $derived(readonly || locked);
   const errId = $derived(`${id}-error`);
   /** The unit after the label, unless the label names it already. */
   const unit = $derived(
@@ -49,7 +55,11 @@
 
 <div class="entry-field" class:bad={!!error}>
   <label for={id} title={def.help ? `${def.label}: ${def.help}` : def.label}
-    >{def.label}{#if unit}{' '}<span class="unit">({unit})</span>{/if}</label
+    >{def.label}{#if unit}{' '}<span class="unit">({unit})</span>{/if}{#if locked}{' '}<span
+        class="lock"
+        title="This option is locked in the server's configuration and cannot be changed here."
+        ><Icon name="lock" size={10} /></span
+      >{/if}</label
   >
   {#if def.type === 'enum'}
     <select
@@ -126,6 +136,9 @@
   }
   .unit {
     font-weight: 400;
+    color: var(--text-3);
+  }
+  .lock {
     color: var(--text-3);
   }
   .input,

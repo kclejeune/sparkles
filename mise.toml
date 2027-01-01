@@ -1273,6 +1273,7 @@ sources = [
   "crates/sparkles-ffi/bindgen/Cargo.toml",
   "crates/sparkles-py/THIRD_PARTY_LICENSES.md", "jvm/sparkles-jena/THIRD_PARTY_LICENSES.md", "js/engine/THIRD_PARTY_LICENSES.md",
   "desktop/src-tauri/Cargo.*", "THIRD_PARTY_LICENSES-DESKTOP.md",
+  "crates/sparkles-runtime/src/models/catalog/LICENSE-models.dev",
 ]
 outputs = []
 run = "python3 scripts/third-party-licenses.py --check"

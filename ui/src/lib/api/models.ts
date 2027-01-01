@@ -77,10 +77,14 @@ export function matchEndpoint(
   return catalog?.endpoints.find((e) => e.kind === kind && e.endpoint === normalized)?.provider;
 }
 
+/** Whether a provider's `allowedModels` permit a model: any model when they are unset. */
+export const permits = (allowed: unknown, id: string) =>
+  !Array.isArray(allowed) || allowed.includes(id);
+
 /**
  * The choices of a model field: the `known` models of the configuration in their order,
  * then the chat models of the catalog provider, current ones first and the newest first
- * among them. With `allowed`, only the catalog models it lists.
+ * among them. With `allowed`, only the models it lists, known ones included.
  */
 export function modelChoices(
   catalog: ModelCatalog | undefined,
@@ -92,7 +96,7 @@ export function modelChoices(
   const late = (m: CatalogModel) => (m.status === 'deprecated' ? 1 : 0);
   const rest = Object.entries(models)
     .filter(([id, m]) => m.mode === 'chat' && !known.includes(id))
-    .filter(([id]) => !Array.isArray(allowed) || allowed.includes(id))
+    .filter(([id]) => permits(allowed, id))
     .sort(
       ([a, x], [b, y]) =>
         late(x) - late(y) ||
@@ -100,7 +104,7 @@ export function modelChoices(
         a.localeCompare(b),
     );
   return [
-    ...known.map((id) => ({ id, model: own(models, id) })),
+    ...known.filter((id) => permits(allowed, id)).map((id) => ({ id, model: own(models, id) })),
     ...rest.map(([id, model]) => ({ id, model })),
   ];
 }
@@ -151,18 +155,20 @@ const LIMITS = ['contextTokens', 'maxOutputTokens'] as const;
 
 /**
  * The values of `record` for the options of `model` that neither its `entry` nor the
- * provider's defaults set and that no lock covers. Prices fill a model without any price,
+ * provider's defaults set and that no lock covers. `entry` and `effective` are those of the
+ * form, unsaved changes included, and `k` gives the locks. Prices fill a model without any price,
  * and only as a whole block: an operator's block is never completed from the catalog, and
  * prices that are tiered or lack a cache rate the provider bills are not offered.
  */
 export function catalogFill(
   k: SettingsKind,
+  effective: JsonObject,
   provider: string,
   model: string,
   entry: JsonObject,
   record: CatalogModel,
 ): CatalogFill {
-  const defaults = ((k.effective.providers as JsonObject | undefined)?.[provider] ??
+  const defaults = ((effective.providers as JsonObject | undefined)?.[provider] ??
     {}) as JsonObject;
   const open = (member: string) => {
     if (entry[member] !== undefined || defaults[member] !== undefined) return false;

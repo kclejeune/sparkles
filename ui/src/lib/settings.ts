@@ -247,6 +247,15 @@ export function fieldInfo(k: SettingsKind, path: string): FieldInfo {
   return info;
 }
 
+/** The locks of fields below the one at `path` (dotted), as their members below it. */
+export function locksBelow(k: SettingsKind, path: string): string[][] {
+  const p = parsePath(path);
+  return k.locked
+    .map(parsePath)
+    .filter((l) => l.length > p.length && startsWith(l, p))
+    .map((l) => l.slice(p.length));
+}
+
 /**
  * The declared value that the runtime values at or below `p` replace, from the answer's
  * `overrides`. A server without `overrides` is answered from the layers.
@@ -856,6 +865,28 @@ export function pendingLayer(
     errors: r.errors,
     entryErrors: r.entryErrors,
   };
+}
+
+/**
+ * The effective object of a form that is not saved yet, for what follows from other fields
+ * as they are typed: `previewEffective` of the pending layer, with the form's own value for
+ * a field that does not read. The pending layer leaves such a field at its saved value,
+ * which the form no longer shows.
+ */
+export function draftEffective(
+  defs: readonly FieldDef[],
+  k: SettingsKind,
+  s: FormState,
+  pending = pendingLayer(defs, k, s),
+): JsonObject {
+  let out = previewEffective(k, pending.layer);
+  for (const d of defs) {
+    if (!(d.path in pending.errors)) continue;
+    const v = s.form[d.path];
+    const empty = typeof v === 'string' && v.trim() === '';
+    out = withAt(out, parsePath(d.path), empty ? undefined : normalized(d, v));
+  }
+  return out;
 }
 
 // --- failed writes -------------------------------------------------------------------

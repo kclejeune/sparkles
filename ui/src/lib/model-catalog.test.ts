@@ -10,7 +10,14 @@ import {
   type CatalogModel,
   type ModelCatalog,
 } from './api/models';
-import type { JsonObject, SettingsKind } from './settings';
+import {
+  draftEffective,
+  formState,
+  locksBelow,
+  type FieldDef,
+  type JsonObject,
+  type SettingsKind,
+} from './settings';
 
 const flat = {
   inputPerMTok: 4,
@@ -100,6 +107,16 @@ describe('the choices of a model field', () => {
     expect(ids(modelChoices(catalog, 'anthropic', [], []))).toEqual([]);
   });
 
+  it('leaves out configured models that the allowed models do not list', () => {
+    const known = ['custom', 'mid'];
+    expect(ids(modelChoices(catalog, 'anthropic', known, ['opus', 'mid']))).toEqual([
+      'mid',
+      'opus',
+    ]);
+    expect(ids(modelChoices(catalog, 'anthropic', known, []))).toEqual([]);
+    expect(ids(modelChoices(undefined, undefined, known, ['custom']))).toEqual(['custom']);
+  });
+
   it('leaves the known models of an unmatched provider alone', () => {
     expect(ids(modelChoices(catalog, undefined, ['a']))).toEqual(['a']);
     expect(ids(modelChoices(undefined, 'anthropic', ['a']))).toEqual(['a']);
@@ -133,7 +150,7 @@ it('describes limits and prices', () => {
 
 describe('filling unset options', () => {
   const fill = (k: SettingsKind, entry: JsonObject = {}, record = opus) =>
-    catalogFill(k, 'claude', 'claude-opus-5.6', entry, record);
+    catalogFill(k, k.effective, 'claude', 'claude-opus-5.6', entry, record);
   const at = (member: string) => `providers.claude.models.claude-opus-5\\.6${member}`;
 
   it('gives the limits, and the prices as one whole block', () => {
@@ -149,6 +166,17 @@ describe('filling unset options', () => {
       expect(fill(kind(), { pricing })).not.toHaveProperty('pricing');
       expect(fill(kind({ pricing }))).not.toHaveProperty('pricing');
     }
+  });
+
+  it('follows the configuration of the form and not the saved one', () => {
+    const now = (saved: JsonObject, pending: JsonObject) =>
+      catalogFill(kind(saved), kind(pending).effective, 'claude', 'opus', {}, opus);
+    expect(now({}, { contextTokens: 5 }).limits).toEqual({ maxOutputTokens: 128_000 });
+    expect(now({ contextTokens: 5 }, {}).limits).toHaveProperty('contextTokens');
+    expect(now({}, { pricing: { inputPerMTok: 0 } })).not.toHaveProperty('pricing');
+    expect(now({ pricing: { inputPerMTok: 0 } }, {}).pricing).toEqual(flat);
+    expect(now({}, { promptCaching: { ttl: '1h' } }).pricingNote).toContain('1-hour');
+    expect(now({ promptCaching: { ttl: '1h' } }, {}).pricing).toEqual(flat);
   });
 
   it('skips locked members, at, above and below the member', () => {
@@ -170,4 +198,40 @@ describe('filling unset options', () => {
     expect(fill(kind({ promptCaching: { ttl: '1h' } })).pricingNote).toContain('1-hour');
     expect(fill(kind({ promptCaching: { ttl: '1h', enabled: false } })).pricing).toEqual(flat);
   });
+});
+
+it('gives the effective object of a form, also where a field does not read', () => {
+  const defs: FieldDef[] = [
+    { path: 'providers.claude.contextTokens', label: 'Context', type: 'int', optional: true },
+    { path: 'providers.claude.endpoint', label: 'Endpoint', type: 'text' },
+    { path: 'providers.claude.allowedModels', label: 'Allowed', type: 'list', optional: true },
+  ];
+  const k = kind({ endpoint: 'https://a.example', allowedModels: ['a', 'b'] });
+  const draft = (form: JsonObject) => {
+    const s = formState(defs, k);
+    for (const [member, v] of Object.entries(form)) s.form[`providers.claude.${member}`] = v;
+    return (draftEffective(defs, k, s).providers as JsonObject).claude;
+  };
+  const saved = { kind: 'anthropic', endpoint: 'https://a.example', allowedModels: ['a', 'b'] };
+  expect(draft({})).toEqual(saved);
+  expect(draft({ contextTokens: '7' })).toEqual({ ...saved, contextTokens: 7 });
+  // not a number, an emptied required field and a list with a blank entry
+  expect(draft({ contextTokens: 'lots' })).toEqual({ ...saved, contextTokens: 'lots' });
+  expect(draft({ endpoint: ' ' })).not.toHaveProperty('endpoint');
+  expect(draft({ allowedModels: [' b ', ''] })).toEqual({ ...saved, allowedModels: ['b', ''] });
+  expect((k.effective.providers as JsonObject).claude).toEqual(saved);
+});
+
+it('gives the locks below a field by their members', () => {
+  const k = kind({}, [
+    'providers.claude.models.claude-opus-5\\.6.pricing.inputPerMTok',
+    'providers.claude.models.a',
+    'providers.claude.models',
+    'providers.claude',
+    'providers.other.models.a',
+  ]);
+  expect(locksBelow(k, 'providers.claude.models')).toEqual([
+    ['claude-opus-5.6', 'pricing', 'inputPerMTok'],
+    ['a'],
+  ]);
 });

@@ -7,6 +7,7 @@
 
   let {
     kind,
+    effective,
     provider,
     model,
     entry,
@@ -15,6 +16,8 @@
     onfill,
   }: {
     kind: SettingsKind;
+    /** The configuration the form gives, unsaved changes included. */
+    effective: JsonObject;
     provider: string;
     model: string;
     entry: JsonObject;
@@ -24,7 +27,7 @@
   } = $props();
 
   let withPrices = $state(false);
-  const fill = $derived(catalogFill(kind, provider, model, entry, record));
+  const fill = $derived(catalogFill(kind, effective, provider, model, entry, record));
   const values = $derived<JsonObject>({
     ...fill.limits,
     ...(withPrices && fill.pricing ? { pricing: fill.pricing } : {}),
