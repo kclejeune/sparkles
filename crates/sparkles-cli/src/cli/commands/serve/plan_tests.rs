@@ -207,7 +207,7 @@ fn effective_provenance_names_the_file_of_each_merged_entry() {
     }
     let expected = json!(format!("config:{}", child.display()));
     for leaf in [
-        "settings.datasets.local.prefixes.locked[0]",
+        r"settings.datasets.local\.prefixes.locked[0]",
         "settings.server.locked[0]",
     ] {
         assert_eq!(sources[leaf], expected, "{leaf}");
@@ -222,6 +222,80 @@ fn effective_provenance_names_the_file_of_each_merged_entry() {
     assert_eq!(sources["settings"], "cli:--settings");
     assert!(!sources.keys().any(|key| key.starts_with("settings.")));
     assert_eq!(sources["models.providers.team.kind"], expected);
+}
+
+#[test]
+fn provenance_separates_dotted_names_from_nested_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root.json");
+    let child = dir.path().join("child.json");
+    let iri = "https://example.org/";
+    std::fs::write(
+        &root,
+        json!({
+            "version": 1,
+            "include": ["child.json"],
+            "settings": {"datasets": {"local": {"prefixes": {"ex": iri, "a.b": iri}}}},
+            "rateLimits": {"datasets": {"team.one": {"query": {"rate": "1/s"}}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Without escaping, the first name spells the path of prefix ex of dataset
+    // local, and the second one the escaped form of the first.
+    let names = [
+        "local.prefixes.ex",
+        r"local\.prefixes\.ex",
+        "local.prefixes[0]",
+    ];
+    std::fs::write(
+        &child,
+        json!({
+            "version": 1,
+            "settings": {"datasets": {(names[0]): {}, (names[1]): {}, (names[2]): {}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let args = [
+        "--config",
+        root.to_str().unwrap(),
+        "--rate-limit",
+        "update@team.one=2/s",
+    ];
+    let from = |file: &PathBuf| format!("config:{}", file.display());
+    let entries = [
+        r"settings.datasets.local\.prefixes\.ex",
+        r"settings.datasets.local\\\.prefixes\\\.ex",
+        r"settings.datasets.local\.prefixes\[0]",
+    ];
+    let compiled = plan(&args).unwrap();
+    let shown = effective(compiled.clone(), Layout::Native).unwrap();
+    for name in names {
+        assert_eq!(shown["settings"]["datasets"][name], json!({}), "{name}");
+    }
+    for sources in [&compiled["provenance"], &shown["provenance"]] {
+        for entry in entries {
+            assert_eq!(sources[entry], from(&child), "{entry}");
+        }
+        assert_eq!(
+            sources[r"rateLimits.datasets.team\.one.update"],
+            "cli:--rate-limit"
+        );
+    }
+    let sources = &shown["provenance"];
+    for (leaf, source) in [
+        ("settings.datasets.local.prefixes.ex", from(&root)),
+        (r"settings.datasets.local.prefixes.a\.b", from(&root)),
+        (r"rateLimits.datasets.team\.one.query.rate", from(&root)),
+        (
+            r"rateLimits.datasets.team\.one.update.rate",
+            "cli:--rate-limit".into(),
+        ),
+    ] {
+        assert_eq!(sources[leaf], source, "{leaf}");
+    }
 }
 
 #[test]

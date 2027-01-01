@@ -377,6 +377,25 @@ fn validate_files(a: &ServeArgs, generated_auth: bool) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// Escape one name within a provenance path. An unescaped dot or bracket always
+/// separates segments, so a dotted name cannot spell the path of a nested field.
+fn segment(name: &str) -> String {
+    name.replace('\\', r"\\")
+        .replace('.', r"\.")
+        .replace('[', r"\[")
+}
+
+/// The provenance path of a recorded origin. Only entry names can contain dots.
+fn origin_path(key: &str) -> String {
+    NAMED_MAPS
+        .iter()
+        .find_map(|map| {
+            let name = key.strip_prefix(map)?.strip_prefix('.')?;
+            Some(format!("{map}.{}", segment(name)))
+        })
+        .unwrap_or_else(|| key.to_owned())
+}
+
 /// Resolve once before initializing telemetry, opening a store or generating files.
 /// Clap retains the distinction between a default and an explicit equal value.
 pub(crate) fn compile(
@@ -968,6 +987,14 @@ pub(crate) fn compile(
         file: a.rate_limit_config.clone().filter(|_| !no_preflight),
     }
     .resolve_with(a.inline.rate_limits.as_ref(), |path, source| {
+        // A dataset name can contain dots, but the class after it cannot.
+        let target = path
+            .strip_prefix("datasets.")
+            .and_then(|target| target.rsplit_once('.'));
+        let path = match target {
+            Some((dataset, class)) => format!("datasets.{}.{class}", segment(dataset)),
+            None => path,
+        };
         rate_sources.insert(format!("rateLimits.{path}"), source);
     })
     .map_err(|_| anyhow::anyhow!("invalid rate limit configuration"))?;
@@ -1132,7 +1159,7 @@ pub(crate) fn compile(
             && section != "instances"
             && plan[section].is_object()
         {
-            plan["provenance"][key] = json!(Provenance::Config(path.clone()));
+            plan["provenance"][origin_path(key)] = json!(Provenance::Config(path.clone()));
         }
     }
     for (key, id) in [
@@ -1175,20 +1202,16 @@ pub(crate) fn compile(
 pub(crate) fn effective(mut plan: Value, fallback: Layout) -> Result<Value> {
     fn leaves(path: &str, value: &Value, source: &Value, declared: &Value, out: &mut Value) {
         let source = declared.get(path).unwrap_or(source);
-        // Each named entry has one owner. Its name may contain dots, so a field
-        // of entry a can share its path with an entry named a.b from another file.
-        // Instance names have no dots, and their fields can have other sources.
-        let entries = path != "instances" && NAMED_MAPS.contains(&path);
         match value {
             Value::Object(fields) if !fields.is_empty() => {
                 for (key, v) in fields {
-                    let path = format!("{path}.{key}");
-                    if entries {
-                        let source = declared.get(&path).unwrap_or(source);
-                        leaves(&path, v, source, &Value::Null, out);
-                    } else {
-                        leaves(&path, v, source, declared, out);
-                    }
+                    leaves(
+                        &format!("{path}.{}", segment(key)),
+                        v,
+                        source,
+                        declared,
+                        out,
+                    );
                 }
             }
             Value::Array(items) if !items.is_empty() => {
@@ -1242,7 +1265,7 @@ pub(crate) fn effective(mut plan: Value, fallback: Layout) -> Result<Value> {
                     .cloned()
                     .unwrap_or(json!("default"));
                 leaves(
-                    &format!("datasets.{dataset}"),
+                    &format!("datasets.{}", segment(dataset)),
                     v,
                     &src,
                     &declared,
