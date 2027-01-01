@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.1.1-rc.1] - 2027-01-01
+
 ### Configuration
 
 - Several configuration files can add distinct names to `instances`, `settings.datasets`, `settings.defaults.prefixes`, `models.providers`, `sources.registries` and `connections.connections` (item 1830). A name defined twice fails and the error identifies both files.
@@ -25,6 +27,14 @@
 - The prefixes route, `sparkles config prefixes` and the language server offer offline prefix packs and discover the namespaces that a dataset uses.
 - An embedding server can install an OTLP receiver with trace sampling and batched writes.
 - The OpenAPI description covers prefix packs and discovery and the model catalog. It describes `JobClaimed.payload` as any JSON value, which matches the stored `null` of a submission without a payload.
+
+### Format
+
+The store and catalog formats are unchanged from `0.1.0`.
+
+### Compatibility
+
+As in `0.1.0`, the Node.js type annotation for `Dataset.queries.run` imports `QueryOptions` from `@sparkles-db/common`. The earlier change from `@sparkles-rdf/common` did not affect runtime behavior.
 
 ## [0.1.0] - 2026-12-31
 

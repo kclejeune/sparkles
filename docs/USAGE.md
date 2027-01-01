@@ -10,7 +10,7 @@ For an existing database, check which process owns it before running a command. 
 Use [local commands](#command-line-tools) or an [embedded library](#embedded-libraries-and-clients)
 when the application owns it.
 
-Sparkles 0.1.0 ships a versioned on-disk format and versioned
+Sparkles 0.1.1-rc.1 ships a versioned on-disk format and versioned
 HTTP, CLI, and language-binding interfaces. Readers verify format versions and refuse
 unknown versions cleanly. Take a backup or snapshot before upgrading across minor `0.x`
 versions, inspect the installed build with `sparkles tools version`, and
@@ -9675,7 +9675,7 @@ Java 21. The native part is the `crates/sparkles-ffi` crate, which the library c
 is not published to Maven Central. Build the jar from the repository:
 
 ```sh
-mise run jvm:build            # jvm/sparkles-jena/build/libs/sparkles-jena-0.1.0.jar
+mise run jvm:build            # jvm/sparkles-jena/build/libs/sparkles-jena-0.1.1-rc.1.jar
 nix build .#sparkles-jena     # or the flake's package, in result/share/java
 ```
 
@@ -10446,10 +10446,10 @@ The `Dockerfile` builds two images. The default target is the image described ab
 Runtime as shared libraries:
 
 ```sh
-docker build -t registry.example.org/sparkles:0.1.0 .
-docker build --target ocr -t registry.example.org/sparkles:0.1.0-ocr .
-docker push registry.example.org/sparkles:0.1.0
-docker push registry.example.org/sparkles:0.1.0-ocr
+docker build -t registry.example.org/sparkles:0.1.1-rc.1 .
+docker build --target ocr -t registry.example.org/sparkles:0.1.1-rc.1-ocr .
+docker push registry.example.org/sparkles:0.1.1-rc.1
+docker push registry.example.org/sparkles:0.1.1-rc.1-ocr
 ```
 
 The OCR image downloads PDFium from bblanchon/pdfium-binaries (release `chromium/7988`,
@@ -10498,10 +10498,10 @@ registry or converts it to an OCI archive:
 
 ```sh
 nix build .#image
-./result | docker load                                    # sparkles:0.1.0
+./result | docker load                                    # sparkles:0.1.1-rc.1
 nix build .#image-ocr
-./result | docker load                                    # sparkles:0.1.0-ocr
-./result | skopeo copy docker-archive:/dev/stdin docker://registry.example.org/sparkles:0.1.0-ocr
+./result | docker load                                    # sparkles:0.1.1-rc.1-ocr
+./result | skopeo copy docker-archive:/dev/stdin docker://registry.example.org/sparkles:0.1.1-rc.1-ocr
 ./result | skopeo copy docker-archive:/dev/stdin oci-archive:sparkles-ocr.tar
 ```
 
@@ -10745,7 +10745,7 @@ example, supply the matching host, controller and TLS Secret in the namespace.
 # values.yaml
 image:
   repository: registry.example.org/sparkles
-  tag: "0.1.0"
+  tag: "0.1.1-rc.1"
 auth:
   enabled: true
   existingSecret: sparkles-auth      # key auth.toml

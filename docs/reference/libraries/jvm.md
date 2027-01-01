@@ -16,7 +16,7 @@ Requires Java 17 or later (tested against Apache Jena 5.6 on Java 17 and Jena 6.
 21; on Java 24 or later pass `--enable-native-access=ALL-UNNAMED`):
 
 ```sh
-mise run jvm:build            # builds jvm/sparkles-jena/build/libs/sparkles-jena-0.1.0.jar
+mise run jvm:build            # builds jvm/sparkles-jena/build/libs/sparkles-jena-0.1.1-rc.1.jar
 # Or build with Nix:
 nix build .#sparkles-jena
 ```

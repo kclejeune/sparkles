@@ -3066,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -3113,14 +3113,14 @@ dependencies = [
 
 [[package]]
 name = "sparkles-alloc"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "libmimalloc-sys",
 ]
 
 [[package]]
 name = "sparkles-backup"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -3152,7 +3152,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-binding-support"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "nix",
  "oxrdf",
@@ -3165,11 +3165,11 @@ dependencies = [
 
 [[package]]
 name = "sparkles-budget"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 
 [[package]]
 name = "sparkles-core"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
@@ -3232,7 +3232,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-evidence"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "base64",
  "oxiri",
@@ -3249,7 +3249,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-fmt"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "json-event-parser",
  "lz4_flex",
@@ -3267,7 +3267,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-geometry"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "geo",
  "geo-index",
@@ -3283,7 +3283,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-graph"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "bytemuck",
  "parking_lot",
@@ -3294,7 +3294,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-graphql"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "apollo-compiler",
  "oxrdf",
@@ -3311,7 +3311,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-incremental"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "hashbrown 0.16.1",
  "oxiri",
@@ -3333,7 +3333,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-io"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "brotli",
  "bzip2",
@@ -3363,7 +3363,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-mapping"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "csv",
  "flate2",
@@ -3390,7 +3390,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-node"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "napi",
  "napi-build",
@@ -3415,7 +3415,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-ontology"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "oxilangtag",
  "oxiri",
@@ -3426,7 +3426,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-owl"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "hashbrown 0.16.1",
  "num-bigint",
@@ -3444,7 +3444,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-reasoner"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "anyhow",
  "hashbrown 0.16.1",
@@ -3472,7 +3472,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-schema"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "oxrdf",
  "oxrdfio",
@@ -3488,7 +3488,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-shacl"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "anyhow",
  "oxiri",
@@ -3512,7 +3512,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-shaclc"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "oxiri",
  "oxrdf",
@@ -3521,7 +3521,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-shex"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "anyhow",
  "oxiri",
@@ -3545,7 +3545,7 @@ dependencies = [
 
 [[package]]
 name = "sparkles-text"
-version = "0.1.0"
+version = "0.1.1-rc.1"
 dependencies = [
  "icu_segmenter",
  "levenshtein_automata",

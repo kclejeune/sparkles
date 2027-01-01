@@ -12,7 +12,7 @@ to render unless authentication (`auth.enabled=true`) or open network access
 
 ```sh
 helm install sparkles deploy/helm/sparkles -n sparkles --create-namespace \
-  --set image.repository=registry.example.org/sparkles --set image.tag=0.1.0 \
+  --set image.repository=registry.example.org/sparkles --set image.tag=0.1.1-rc.1 \
   -f my-values.yaml
 ```
 

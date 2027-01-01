@@ -5,10 +5,10 @@ kind: StatefulSet
 metadata:
   name: sparkles
   labels:
-    helm.sh/chart: sparkles-0.1.0
+    helm.sh/chart: sparkles-0.1.1-rc.1
     app.kubernetes.io/name: sparkles
     app.kubernetes.io/instance: sparkles
-    app.kubernetes.io/version: "0.1.0"
+    app.kubernetes.io/version: "0.1.1-rc.1"
     app.kubernetes.io/managed-by: Kustomize
 spec:
   # one writer on local disk: never more than one pod (docs/USAGE.md#kubernetes-helm)
@@ -36,10 +36,10 @@ spec:
   template:
     metadata:
       labels:
-        helm.sh/chart: sparkles-0.1.0
+        helm.sh/chart: sparkles-0.1.1-rc.1
         app.kubernetes.io/name: sparkles
         app.kubernetes.io/instance: sparkles
-        app.kubernetes.io/version: "0.1.0"
+        app.kubernetes.io/version: "0.1.1-rc.1"
         app.kubernetes.io/managed-by: Kustomize
     spec:
       # A Service named sparkles would inject a tcp:// URL as SPARKLES_PORT.
@@ -57,7 +57,7 @@ spec:
       terminationGracePeriodSeconds: 40
       initContainers:
         - name: catalog-check
-          image: ghcr.io/kclejeune/sparkles:0.1.0
+          image: ghcr.io/kclejeune/sparkles:0.1.1-rc.1
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -79,7 +79,7 @@ spec:
               fi
       containers:
         - name: sparkles
-          image: ghcr.io/kclejeune/sparkles:0.1.0
+          image: ghcr.io/kclejeune/sparkles:0.1.1-rc.1
           imagePullPolicy: IfNotPresent
           args:
             - serve
