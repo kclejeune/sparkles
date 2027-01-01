@@ -234,7 +234,7 @@ fn a_piece_is_refused_before_it_expands_past_the_shared_budget() {
     // the values a piece expands, and whether it is refused
     let expand = |i: usize| {
         let mut values = 0;
-        for t in pieces.parser(i, pieces.reader(i)) {
+        for t in pieces.fragments().for_reader(i, pieces.reader(i)) {
             match t {
                 Ok(_) => values += 1,
                 Err(e) => {
@@ -246,18 +246,18 @@ fn a_piece_is_refused_before_it_expands_past_the_shared_budget() {
         (values, false)
     };
     let (second, refused) = expand(1);
-    assert!(!refused && !pieces.is_over_budget());
+    assert!(!refused && !pieces.fragments().is_over_budget());
     // the first piece gets only what the second one left
     assert_eq!(expand(0), (MOST - second, true));
-    assert!(pieces.is_over_budget());
+    assert!(pieces.fragments().is_over_budget());
     // in document order the second piece is refused instead
-    pieces.restart(0);
-    assert!(!pieces.is_over_budget());
+    pieces.fragments().restart(0);
+    assert!(!pieces.fragments().is_over_budget());
     let first = n - second;
     assert_eq!(expand(0), (first, false));
     assert_eq!(expand(1), (MOST - first, true));
     // which can be told again from the second piece alone
-    pieces.restart(1);
+    pieces.fragments().restart(1);
     assert_eq!(expand(1), (MOST - first, true));
 }
 
@@ -485,8 +485,8 @@ fn on_read_counts_the_stored_bytes_of_a_document() {
         ));
     }
     doc.push_str("</rdf:RDF>\n<!-- the end -->\n");
-    // a document with an `rdf:ID` is not cut
-    let uncut = doc.replacen("rdf:about=\"urn:s7\"", "rdf:ID=\"s7\"", 1);
+    // a document with an `rdf:ID` on its root is not cut
+    let uncut = doc.replacen("xmlns:x=", "rdf:ID=\"root\" xmlns:x=", 1);
     assert_ne!(uncut, doc);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("doc.rdf");
@@ -520,12 +520,439 @@ fn on_read_counts_the_stored_bytes_of_a_document() {
                     Discard
                 })
                 .unwrap();
-                let pieces = if cut && !streamed { threads } else { 1 };
-                assert_eq!(sinks.load(Ordering::Relaxed), pieces, "{what}");
+                let pieces = if cut { threads } else { 1 };
+                let sinks = sinks.into_inner();
+                // the pieces of a stream share the sinks, and one task may take them all
+                assert!(
+                    sinks == pieces || streamed && (1..=pieces).contains(&sinks),
+                    "{what}: {sinks}"
+                );
                 assert_eq!(read.load(Ordering::Relaxed), doc.len() as u64, "{what}");
                 // more than the last report of each piece
                 assert!(calls.load(Ordering::Relaxed) > pieces, "{what}");
             }
         }
     }
+}
+
+/// A reader of `doc` that fails at its end.
+struct Broken(Cursor<Vec<u8>>);
+
+impl Read for Broken {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.0.read(buf)? {
+            0 => Err(std::io::Error::other("the connection broke")),
+            n => Ok(n),
+        }
+    }
+}
+
+fn stream(doc: &str) -> Source {
+    let mut src = Source::from_reader(Cursor::new(doc.to_owned()), RdfFormat::RdfXml, None);
+    src.name = "doc".into();
+    src.auto_buffer_bytes = Some(0);
+    src
+}
+
+/// What a parse gives, apart from the number of sinks.
+fn outcome(src: &Source, threads: usize) -> std::result::Result<(Vec<String>, usize), String> {
+    match parse(src, threads) {
+        Ok((quads, prefixes, _)) => Ok((quads, prefixes.len())),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Every parallel path gives the outcome of the whole document.
+fn assert_as_whole(doc: &str, what: &str) -> std::result::Result<(Vec<String>, usize), String> {
+    let want = outcome(&whole(doc), 1);
+    for threads in [2, 4, 8] {
+        let got = outcome(&source(doc), threads);
+        assert!(
+            got == want,
+            "{what}, in memory on {threads}: {got:?}, not {want:?}"
+        );
+        let got = outcome(&stream(doc), threads);
+        assert!(
+            got == want,
+            "{what}, streamed on {threads}: {got:?}, not {want:?}"
+        );
+    }
+    want
+}
+
+#[test]
+fn a_stream_in_pieces_gives_the_quads_of_the_whole() {
+    use std::io::Write;
+    let graph = Some(NamedNode::new("http://ex.org/g").unwrap());
+    let doc = document(120)
+        .replacen("rdf:about=\"&go;3\"", "rdf:ID=\"three\"", 1)
+        .replacen("rdf:about=\"&go;90\"", "rdf:ID=\"ninety\"", 1);
+    let mut src = whole(&doc);
+    src.graph = graph.clone();
+    let want = parse(&src, 1).unwrap();
+    assert!(
+        want.0
+            .iter()
+            .any(|q| q.contains("<http://ex.org/base/doc#ninety>"))
+    );
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(doc.as_bytes()).unwrap();
+    let gzip = gzip.finish().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("doc.rdf.gz");
+    std::fs::write(&path, &gzip).unwrap();
+    for threads in [1, 2, 3, 8] {
+        for cutoff in [0, 700, doc.len() - 1] {
+            for (i, mut src) in [
+                stream(&doc),
+                Source::from_reader(Cursor::new(gzip.clone()), RdfFormat::RdfXml, None),
+                Source::from_bytes(gzip.clone(), RdfFormat::RdfXml, None),
+                Source::from_path(&path, None).unwrap(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                src.graph = graph.clone();
+                src.auto_buffer_bytes = Some(cutoff);
+                let got = parse(&src, threads).unwrap();
+                let what = format!("source {i}, cutoff {cutoff}, {threads} threads");
+                assert!(got.0 == want.0, "{what}");
+                assert_eq!(got.1, want.1, "{what}");
+                assert!((1..=threads).contains(&got.2), "{what}");
+            }
+        }
+    }
+}
+
+/// The first sink waits until there is another, which a parse on one thread never makes.
+#[test]
+fn the_pieces_of_a_stream_are_parsed_at_the_same_time() {
+    struct Meet<'a>(&'a Mutex<usize>, &'a Condvar);
+    impl QuadSink for Meet<'_> {
+        fn quad(&mut self, _: Quad) -> Result<()> {
+            let mut sinks = self.0.lock();
+            while *sinks < 2 {
+                let waited = self
+                    .1
+                    .wait_for(&mut sinks, std::time::Duration::from_secs(60));
+                assert!(!waited.timed_out(), "no other piece is parsed");
+            }
+            Ok(())
+        }
+
+        fn finish(self) -> Result<()> {
+            Ok(())
+        }
+    }
+    if rayon::current_num_threads() < 2 {
+        return;
+    }
+    let (sinks, made) = (Mutex::new(0), Condvar::new());
+    parse_source(&stream(&document(120)), 2, || {
+        *sinks.lock() += 1;
+        made.notify_all();
+        Meet(&sinks, &made)
+    })
+    .unwrap();
+    assert_eq!(sinks.into_inner(), 2);
+}
+
+/// While the first piece waits, the reader stops at the limit although the pieces after it
+/// are complete.
+#[test]
+fn a_stream_is_read_only_as_far_as_the_limit_allows() {
+    struct Counted<'a>(Cursor<Vec<u8>>, &'a AtomicUsize);
+    impl Read for Counted<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.fetch_add(n, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+    struct Hold<'a> {
+        read: &'a AtomicUsize,
+        held: &'a AtomicUsize,
+    }
+    impl QuadSink for Hold<'_> {
+        fn quad(&mut self, q: Quad) -> Result<()> {
+            if q.subject.to_string() == "<http://purl.obolibrary.org/obo/GO_0>"
+                && self.held.load(Ordering::Relaxed) == 0
+            {
+                // until the reader has not moved for a while
+                let mut last = 0;
+                let mut still = 0;
+                while still < 20 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    let now = self.read.load(Ordering::Relaxed);
+                    still = if now == last { still + 1 } else { 0 };
+                    last = now;
+                }
+                self.held.store(last, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+
+        fn finish(self) -> Result<()> {
+            Ok(())
+        }
+    }
+    if rayon::current_num_threads() < 2 {
+        return;
+    }
+    let doc = document(3000);
+    let limits = rdfxml_stream::Limits {
+        workers: 2,
+        chunk: 32 << 10,
+        in_flight: 192 << 10,
+    };
+    let src = source(&doc);
+    let (read, held) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    rdfxml_stream::parse::<Error, _, _>(
+        &src.as_source_ref(),
+        Counted(Cursor::new(doc.clone().into_bytes()), &read),
+        limits,
+        || Hold {
+            read: &read,
+            held: &held,
+        },
+    )
+    .unwrap();
+    assert_eq!(read.into_inner(), doc.len());
+    let held = held.into_inner();
+    let most = rdfxml_split::MAX_HEAD + limits.in_flight;
+    assert!(doc.len() > 3 * most, "{} bytes", doc.len());
+    assert!((1..=most).contains(&held), "{held} bytes, not {most}");
+}
+
+#[test]
+fn a_document_that_cannot_be_cut_to_its_end_is_parsed_as_the_whole() {
+    let doc = document(60);
+    let after = |i: usize, what: &str| {
+        let comment = format!("<!-- <rdfs:Class> {i} -->");
+        assert!(doc.contains(&comment));
+        doc.replacen(&comment, what, 1)
+    };
+    // larger than any piece
+    let large = format!(
+        "<rdf:Description rdf:about=\"large\"><member>{}</member></rdf:Description>",
+        "text ".repeat(20_000)
+    );
+    for (what, doc) in [
+        ("a large child", after(30, &large)),
+        ("a large comment", after(30, &format!("<!--{large}-->"))),
+        (
+            "a long end",
+            format!("{doc}<!--{}-->\n", "c".repeat(100_000)),
+        ),
+        ("white space", after(30, &" \n".repeat(50_000))),
+    ] {
+        let quads = assert_as_whole(&doc, what).expect(what).0;
+        assert!(quads.len() >= 60 * 18, "{what}");
+    }
+    // the outcome of the whole document, whether the parser refuses it or not
+    for (what, doc) in [
+        ("text", after(30, "text")),
+        ("a CDATA section", after(30, "<![CDATA[text]]>")),
+        ("an end tag", after(30, "</rdfs:Class>")),
+        ("the end of the root", after(30, "</rdf:RDF>")),
+        ("a cut off document", doc[..doc.len() / 2].to_owned()),
+        ("no end of the root", doc.replace("</rdf:RDF>", "")),
+        ("an element after the root", format!("{doc}<x/>")),
+        ("another root", doc.replace("rdf:RDF", "rdf:Bag")),
+        ("no root", "<?xml version=\"1.0\"?>".to_owned()),
+        ("no document", String::new()),
+    ] {
+        let _ = assert_as_whole(&doc, what);
+    }
+}
+
+/// The reader's own error comes after the errors in what it has read.
+#[test]
+fn an_error_of_the_reader_is_the_last_one() {
+    let doc = document(60);
+    let doc = &doc[..doc.len() * 3 / 4];
+    let broken = doc.replacen("&go;20\"", "&nope;20\"", 1);
+    for (doc, message) in [(doc, "the connection broke"), (&broken, "nope")] {
+        for threads in [1, 2, 8] {
+            let reader = Broken(Cursor::new(doc.as_bytes().to_vec()));
+            let mut src = Source::from_reader(reader, RdfFormat::RdfXml, None);
+            src.auto_buffer_bytes = Some(0);
+            let e = parse(&src, threads).unwrap_err().to_string();
+            assert!(e.contains(message), "{threads} threads: {e}");
+        }
+    }
+    // and a limit on the decompressed bytes keeps its type
+    for threads in [1, 2, 8] {
+        let mut src = stream(doc);
+        src.max_decompressed = Some(doc.len() as u64 / 2);
+        let e = parse(&src, threads).unwrap_err();
+        assert!(
+            matches!(e, Error::DecompressedBytesExceeded { .. }),
+            "{threads} threads: {e}"
+        );
+    }
+}
+
+#[test]
+fn the_pieces_of_a_stream_share_one_entity_budget() {
+    for n in [MOST, MOST + 1, 2 * MOST - 4] {
+        let want = assert_as_whole(&expanding(n), "expanding");
+        assert_eq!(want.is_ok(), n == MOST);
+    }
+}
+
+/// The sink of a piece of a stream stops the search for the first error.
+#[test]
+fn a_sink_that_fails_stops_a_stream() {
+    struct Fail;
+    impl QuadSink for Fail {
+        fn quad(&mut self, q: Quad) -> Result<()> {
+            if q.to_string().contains("inherited 40") {
+                return Err(Error::Cancelled);
+            }
+            Ok(())
+        }
+
+        fn finish(self) -> Result<()> {
+            panic!("no sink is finished")
+        }
+    }
+    for _ in 0..10 {
+        let e = parse_source(&stream(&document(400)), 4, || Fail).unwrap_err();
+        assert!(matches!(e, Error::Cancelled), "{e}");
+    }
+}
+
+/// Documents with random errors and identifiers, of which any may come first.
+#[test]
+fn random_documents_have_one_outcome() {
+    // a fixed sequence of numbers (the multiplier of Knuth's MMIX)
+    let mut state = 7u64;
+    let mut random = |below: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(state >> 33).unwrap() % below
+    };
+    let (mut parsed, mut repeated, mut refused) = (0, 0, 0);
+    for round in 0..250 {
+        let n = 20 + random(60);
+        let mut doc = document(n);
+        for _ in 0..random(5) {
+            let i = random(n);
+            let about = format!("rdf:about=\"&go;{i}\"");
+            doc = doc.replacen(&about, &format!("rdf:ID=\"id{}\"", random(8)), 1);
+        }
+        // an identifier that a base of its own keeps apart, or that is the same after all
+        for _ in 0..random(3) {
+            let i = random(n);
+            let base = ["http://other.org/", "http://ex.org/base/doc"][random(2)];
+            doc = doc.replacen(
+                &format!("rdf:resource=\"#r{i}\""),
+                &format!("xml:base=\"{base}\" rdf:ID=\"id{}\"", random(8)),
+                1,
+            );
+        }
+        for _ in 0..random(3) {
+            let i = random(n);
+            let (from, to) = [
+                (
+                    format!("inherited {i}</rdfs:label>"),
+                    "x</rdfs:labell>".to_owned(),
+                ),
+                (format!("<b>&go;{i}</b>"), format!("<b>&none{i};</b>")),
+                (
+                    format!("<rdf:Seq rdf:nodeID=\"n{i}\""),
+                    format!("<rdf:Seq rdf:nodeID=\"{i}\""),
+                ),
+                (format!("<!-- <rdfs:Class> {i} -->"), "text".to_owned()),
+                // an identifier right after text with an error, which comes first
+                (
+                    format!("<rdf:Description rdf:about=\"a{i}\"/>"),
+                    format!("&none{i};<rdf:Description rdf:ID=\"id{}\"/>", random(8)),
+                ),
+            ][random(5)]
+            .clone();
+            doc = doc.replacen(&from, &to, 1);
+        }
+        match assert_as_whole(&doc, &format!("round {round}")) {
+            Ok(_) => parsed += 1,
+            Err(e) if e.contains("already been used") => repeated += 1,
+            Err(_) => refused += 1,
+        }
+    }
+    assert!(
+        parsed > 10 && repeated > 10 && refused > 10,
+        "{parsed} parsed, {repeated} repeated, {refused} refused"
+    );
+}
+
+/// The use that comes last in the document is read first, by a piece that is complete and
+/// whose sink is finished before the other use is known.
+#[test]
+fn an_id_that_a_complete_piece_repeats_is_found() {
+    use std::sync::mpsc;
+    struct Late<'a> {
+        done: mpsc::Sender<()>,
+        wait: &'a Mutex<mpsc::Receiver<()>>,
+        last: bool,
+    }
+    impl QuadSink for Late<'_> {
+        fn quad(&mut self, q: Quad) -> Result<()> {
+            let subject = q.subject.to_string();
+            if subject == "<urn:first>" {
+                self.wait
+                    .lock()
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .expect("the other piece runs beside this one");
+            }
+            self.last |= subject == "<urn:last>";
+            Ok(())
+        }
+
+        fn finish(self) -> Result<()> {
+            Ok(())
+        }
+    }
+    impl Drop for Late<'_> {
+        fn drop(&mut self) {
+            if self.last {
+                let _ = self.done.send(());
+            }
+        }
+    }
+    let padding = format!("<!--{}-->", "c".repeat(600));
+    let doc = format!(
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:x=\"urn:x:\" \
+         xml:base=\"http://ex.org/\">\
+         <rdf:Description rdf:about=\"urn:first\" x:p=\"v\"/>\
+         <rdf:Description rdf:ID=\"same\" x:p=\"v\"/>{padding}\
+         <rdf:Description rdf:ID=\"same\" x:p=\"w\"/>\
+         <rdf:Description rdf:about=\"urn:last\" x:p=\"v\"/>{padding}</rdf:RDF>"
+    );
+    let want = parse(&whole(&doc), 1).unwrap_err().to_string();
+    assert!(
+        want.contains("<http://ex.org/#same> has already been used")
+            || want.contains("http://ex.org/#same has already been used"),
+        "{want}"
+    );
+    let src = source(&doc);
+    let pieces = cut_rdfxml(&src.as_source_ref(), doc.as_bytes(), 2).unwrap();
+    assert_eq!(pieces.len(), 2);
+    let (done, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let e = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap()
+        .install(|| {
+            parse_rdfxml_pieces::<Error, _, _>(&src.as_source_ref(), &pieces, None, || Late {
+                done: done.clone(),
+                wait: &wait,
+                last: false,
+            })
+        })
+        .unwrap_err();
+    assert_eq!(e.to_string(), want);
+    assert_eq!(parse_triples(&src, 2).unwrap_err().to_string(), want);
 }

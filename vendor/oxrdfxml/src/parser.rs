@@ -1,6 +1,7 @@
 use crate::canonical::CanonicalLiteral;
 use crate::entities::{Budget, Entities};
 use crate::error::{RdfXmlParseError, RdfXmlSyntaxError};
+use crate::ids::SharedIds;
 use crate::utils::*;
 use oxilangtag::LanguageTag;
 use oxiri::{Iri, IriParseError};
@@ -214,22 +215,24 @@ impl RdfXmlParser {
         }
     }
 
-    /// Sparkles patch: prepares to parse a document in `fragments` fragments, such as on
-    /// several threads. `head` is the document up to the end of its `rdf:RDF` start tag.
+    /// Sparkles patch: prepares to parse a document in fragments, such as on several
+    /// threads. `head` is the document up to the end of its `rdf:RDF` start tag, which must
+    /// not have an `rdf:ID` attribute, since every fragment reads it.
     ///
     /// Each fragment is a document of its own that starts with `head`, continues with some
     /// of the children of the root and ends with the root's end tag. The fragments share
-    /// the entities that `head` declares and one entity expansion budget, so the limits
-    /// hold for the whole document however many fragments it is parsed in. A value is
-    /// counted before it is expanded, so a fragment can be refused for what a later one has
-    /// expanded. [`RdfXmlFragments::is_over_budget`] tells so, and
+    /// the entities that `head` declares, one entity expansion budget and the `rdf:ID`
+    /// values that were used, so the limits and the check that a value is used once hold
+    /// for the whole document however many fragments it is parsed in.
+    ///
+    /// Fragments that run at the same time do not meet these errors in the order of the
+    /// document. A value is counted before it is expanded, so a fragment can be refused for
+    /// what a later one has expanded, as [`RdfXmlFragments::is_over_budget`] tells. An
+    /// `rdf:ID` can be read before the earlier use that it repeats, and
+    /// [`RdfXmlFragments::repeated_id`] tells so once both are read. Then
     /// [`RdfXmlFragments::restart`] allows the caller to find the first error of the
-    /// document. The check that an `rdf:ID` is used once covers only one fragment at a time.
-    pub fn for_fragments(
-        self,
-        head: &[u8],
-        fragments: usize,
-    ) -> Result<RdfXmlFragments, RdfXmlParseError> {
+    /// document.
+    pub fn for_fragments(self, head: &[u8]) -> Result<RdfXmlFragments, RdfXmlParseError> {
         let mut parser = self.clone().for_slice(head);
         while parser.parser.state.len() == 1 && !parser.parser.is_end {
             parser.parse_step()?;
@@ -246,7 +249,8 @@ impl RdfXmlParser {
         Ok(RdfXmlFragments {
             parser: self,
             entities,
-            expanded: Arc::new(Budget::new(fragments, expanded.total())),
+            expanded: Arc::new(Budget::new(expanded.total())),
+            ids: Arc::default(),
         })
     }
 
@@ -262,7 +266,7 @@ impl RdfXmlParser {
                 base_iri: self.base.clone(),
             }],
             entities: Arc::default(),
-            expanded: Arc::new(Budget::new(1, 0)),
+            expanded: Arc::new(Budget::new(0)),
             fragment: None,
             in_literal_depth: 0,
             known_rdf_id: HashSet::new(),
@@ -284,6 +288,7 @@ pub struct RdfXmlFragments {
     parser: RdfXmlParser,
     entities: Arc<Entities>,
     expanded: Arc<Budget>,
+    ids: Arc<SharedIds>,
 }
 
 impl RdfXmlFragments {
@@ -293,7 +298,11 @@ impl RdfXmlFragments {
         let mut reader = self.parser.clone().for_reader(reader);
         reader.parser.entities = Arc::clone(&self.entities);
         reader.parser.expanded = Arc::clone(&self.expanded);
-        reader.parser.fragment = Some(index);
+        reader.parser.fragment = Some(Fragment {
+            index,
+            ids: Arc::clone(&self.ids),
+            used: 0,
+        });
         reader
     }
 
@@ -304,11 +313,27 @@ impl RdfXmlFragments {
         self.expanded.is_over()
     }
 
-    /// Takes back what the fragment at `index` and the ones after it have counted, once
-    /// their parsers are done. If the fragments before it are complete, parsing the rest
-    /// again one after the other gives the first error of the document.
+    /// The fragment of the first `rdf:ID` that repeats an earlier one among those read, and
+    /// the error that the document has there. Once the fragments before that one are
+    /// complete and it has ended too, no other error of the document comes before this one,
+    /// except that the budget can have refused the fragment.
+    pub fn repeated_id(&self) -> Option<(usize, RdfXmlSyntaxError)> {
+        let (fragment, id) = self.ids.repeated()?;
+        Some((fragment, repeated_id(&id)))
+    }
+
+    /// The fragment of [`RdfXmlFragments::repeated_id`], which is cheap to ask for.
+    pub fn repeats_id_in(&self) -> Option<usize> {
+        self.ids.repeated_in()
+    }
+
+    /// Takes back what the fragment at `index` and the ones after it have counted, and the
+    /// `rdf:ID` values they used, once their parsers are done. If the fragments before it
+    /// are complete, parsing the rest again one after the other gives the first error of
+    /// the document.
     pub fn restart(&self, index: usize) {
         self.expanded.release_from(index);
+        self.ids.release_from(index);
     }
 }
 
@@ -896,14 +921,28 @@ enum RdfXmlState {
     },
 }
 
+/// Sparkles patch: the fragment of a document that a parser reads
+struct Fragment {
+    index: usize,
+    /// the `rdf:ID` values of the whole document, in place of `known_rdf_id`
+    ids: Arc<SharedIds>,
+    /// how many of them this fragment has used
+    used: usize,
+}
+
+/// Sparkles patch: the error for an `rdf:ID` that an earlier element has
+fn repeated_id(iri: &str) -> RdfXmlSyntaxError {
+    RdfXmlSyntaxError::msg(format!("{iri} has already been used as rdf:ID value"))
+}
+
 struct InternalRdfXmlParser<R> {
     reader: NsReader<R>,
     state: Vec<RdfXmlState>,
     entities: Arc<Entities>,
     /// Sparkles patch: the bytes counted against the entity expansion budget
     expanded: Arc<Budget>,
-    /// Sparkles patch: the index of the fragment for a parser of [`RdfXmlFragments`]
-    fragment: Option<usize>,
+    /// Sparkles patch: the fragment for a parser of [`RdfXmlFragments`]
+    fragment: Option<Fragment>,
     in_literal_depth: usize,
     known_rdf_id: HashSet<String>,
     is_end: bool,
@@ -928,6 +967,11 @@ impl<R> InternalRdfXmlParser<R> {
             Event::Text(_) | Event::GeneralRef(_) => Ok(()),
             _ => self.end_text_run(),
         };
+        // Sparkles patch: a fragment stops at its first error, so that the other fragments
+        // do not get an `rdf:ID` that comes after it
+        if self.fragment.is_some() && text_run.is_err() {
+            return text_run;
+        }
         let done = match event {
             Event::Start(event) => {
                 // We make sure we always run both, even if one fail for better error recovery
@@ -936,6 +980,10 @@ impl<R> InternalRdfXmlParser<R> {
                 } else {
                     Ok(())
                 };
+                // Sparkles patch: as above
+                if self.fragment.is_some() && text_error.is_err() {
+                    return text_error;
+                }
                 let start_error = self.parse_start_event(&event, results);
                 text_error.and(start_error)
             }
@@ -1267,13 +1315,18 @@ impl<R> InternalRdfXmlParser<R> {
         let id_attr = if let Some(iri) = id_attr {
             let iri = self.resolve_iri(base_iri.as_ref(), iri.into())?;
             if !self.lenient {
-                if self.known_rdf_id.contains(iri.as_str()) {
-                    return Err(RdfXmlSyntaxError::msg(format!(
-                        "{iri} has already been used as rdf:ID value"
-                    ))
-                    .into());
+                // Sparkles patch: the fragments of a document share the values
+                let unused = if let Some(fragment) = &mut self.fragment {
+                    fragment.used += 1;
+                    fragment
+                        .ids
+                        .insert(iri.as_str(), fragment.index, fragment.used)
+                } else {
+                    self.known_rdf_id.insert(iri.as_str().into())
+                };
+                if !unused {
+                    return Err(repeated_id(iri.as_str()).into());
                 }
-                self.known_rdf_id.insert(iri.as_str().into());
             }
             Some(iri)
         } else {
@@ -2338,7 +2391,11 @@ impl<R> InternalRdfXmlParser<R> {
             return Ok(());
         }
         self.entities
-            .charge(raw, &self.expanded, self.fragment.unwrap_or(0))
+            .charge(
+                raw,
+                &self.expanded,
+                self.fragment.as_ref().map_or(0, |fragment| fragment.index),
+            )
     }
 
     /// Sparkles patch: counts what the canonical form of a start tag expands, which is

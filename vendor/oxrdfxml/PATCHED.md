@@ -8,7 +8,7 @@ the Python, JVM and Node bindings, so every RDF/XML reader in Sparkles, includin
 that `oxrdfio` builds, is this copy.
 
 The changes are Sparkles patches in `src/parser.rs`, marked `Sparkles patch`, and the new
-modules `src/canonical.rs` and `src/entities.rs`.
+modules `src/canonical.rs`, `src/entities.rs` and `src/ids.rs`.
 
 - **Exclusive canonical `rdf:parseType="Literal"` content.** RDF/XML Syntax 2004 §7.2.17
   makes the literal of `parseTypeLiteralPropertyElt` the exclusive canonicalization,
@@ -56,7 +56,16 @@ modules `src/canonical.rs` and `src/entities.rs`.
   several threads. They share the declared entities and one expansion budget, so cutting
   a document does not multiply its limits. A value is counted before
   it is expanded. `RdfXmlFragments::restart` gives back what later fragments counted, so
-  the first error of a document over the budget can be found in order.
+  the first error of a document over the budget can be found in order. The number of
+  fragments does not have to be known in advance, so a document can be cut as it is read.
+
+- **One `rdf:ID` check for all fragments.** 0.2.6 keeps the `rdf:ID` values of one parser.
+  The parsers of the fragments share them (`ids.rs`), each with the place of its first use
+  in the document. `RdfXmlFragments::repeated_id` gives the first use that repeats an
+  earlier one, even when the later of the two is read first. A fragment ends at its first
+  error and does not go on to the element after it, whose `rdf:ID` would otherwise count
+  for the other fragments. The values of the whole document are kept in memory, as in
+  0.2.6, with 16 bytes more for each.
 
 - **Text and references as one run.** `quick-xml` 0.42 gives each reference in text as an
   event of its own. 0.2.6 expands them one by one. The parser here puts a run of text and
@@ -97,8 +106,8 @@ The archive's SHA-256 digest is
 `93567f2369bcdead8aed39e0607546d5a113bc88d0203cf9f8446bf0fddd2b20`.
 
 - The differences are in `src/lib.rs`, which declares the new modules and exports the limits
-  and `RdfXmlFragments`, and in `src/parser.rs`. `src/canonical.rs` and `src/entities.rs` are
-  new. `Cargo.toml` is unchanged, so the patches add no dependency, feature or build script.
+  and `RdfXmlFragments`, and in `src/parser.rs`. `src/canonical.rs`, `src/entities.rs` and
+  `src/ids.rs` are new. `Cargo.toml` is unchanged, so the patches add no dependency, feature or build script.
   The archive's `Cargo.lock`, `Cargo.toml.orig` and `.cargo_vcs_info.json` are left out.
 - Each difference has an entry in this file.
 - The patches contain no `unsafe` code and no file, network, process or environment access.

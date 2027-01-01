@@ -24,6 +24,7 @@ use quick_xml::Error;
 use quick_xml::escape::{resolve_xml_entity, unescape_with};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The most entities a document may declare.
 pub const MAX_ENTITIES: usize = 1024;
@@ -53,19 +54,18 @@ struct Entity {
 pub struct Budget {
     /// what the fragments, and the part of the document before them, have reserved
     total: AtomicUsize,
-    /// what each fragment has reserved
-    spent: Box<[AtomicUsize]>,
+    /// what each fragment has reserved, up to the last one that reserved anything
+    spent: Mutex<Vec<usize>>,
     /// whether a reservation was refused
     over: AtomicBool,
 }
 
 impl Budget {
-    /// A budget for this many fragments of a document that has reserved `used` bytes
-    /// before them.
-    pub fn new(fragments: usize, used: usize) -> Self {
+    /// A budget for the fragments of a document that has reserved `used` bytes before them.
+    pub fn new(used: usize) -> Self {
         Self {
             total: AtomicUsize::new(used),
-            spent: (0..fragments).map(|_| AtomicUsize::new(0)).collect(),
+            spent: Mutex::default(),
             over: AtomicBool::new(false),
         }
     }
@@ -81,30 +81,32 @@ impl Budget {
 
     /// Reserves `bytes` for `fragment` if the total stays within `limit`.
     fn reserve(&self, fragment: usize, bytes: usize, limit: usize) -> bool {
-        let mut total = self.total();
-        while let Some(sum) = total.checked_add(bytes).filter(|sum| *sum <= limit) {
-            match self
-                .total
-                .compare_exchange_weak(total, sum, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => {
-                    self.spent[fragment].fetch_add(bytes, Ordering::Relaxed);
-                    return true;
-                }
-                Err(current) => total = current,
-            }
+        // few values are counted, so the lock is seldom taken
+        let mut spent = self.spent();
+        let Some(sum) = self.total().checked_add(bytes).filter(|sum| *sum <= limit) else {
+            self.over.store(true, Ordering::Relaxed);
+            return false;
+        };
+        if spent.len() <= fragment {
+            spent.resize(fragment + 1, 0);
         }
-        self.over.store(true, Ordering::Relaxed);
-        false
+        spent[fragment] += bytes;
+        self.total.store(sum, Ordering::Relaxed);
+        true
     }
 
     /// Takes back what `fragment` and the ones after it have reserved.
     pub fn release_from(&self, fragment: usize) {
-        for spent in &self.spent[fragment..] {
-            self.total
-                .fetch_sub(spent.swap(0, Ordering::Relaxed), Ordering::Relaxed);
-        }
+        let mut spent = self.spent();
+        let keep = fragment.min(spent.len());
+        let released: usize = spent.drain(keep..).sum();
+        self.total.store(self.total() - released, Ordering::Relaxed);
         self.over.store(false, Ordering::Relaxed);
+    }
+
+    /// What each fragment has reserved. `total` changes only under this lock.
+    fn spent(&self) -> MutexGuard<'_, Vec<usize>> {
+        self.spent.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

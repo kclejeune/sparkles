@@ -8,9 +8,12 @@
 //! which holds for the whole document whatever the number of pieces. A piece parses to the
 //! triples that the run gives in the whole document, since RDF/XML ties a triple to the
 //! elements around it and to the root's attributes only. `rdf:nodeID` labels are kept as
-//! written, so references between pieces hold. Two things span the document: the check that an `rdf:ID` is used
-//! once, so a document with an attribute that may be `rdf:ID` is not cut, and the order of the triples,
-//! which the caller keeps by joining the pieces in order.
+//! written, so references between pieces hold. Two things span the document. The check
+//! that an `rdf:ID` is used once holds across the pieces, since their parsers share the
+//! identifiers they read. The order of the triples is kept by a caller that joins the
+//! pieces in order.
+//!
+//! [`Pieces`] cuts a document in memory, and `rdfxml_stream` cuts one as it is read.
 //!
 //! The scanner reads the markup of well-formed XML: the prolog with its document type
 //! declaration, comments, CDATA sections, processing instructions and quoted attribute
@@ -35,9 +38,7 @@ impl<'a> Pieces<'a> {
     /// which includes a prolog or root start tag that `parser` refuses.
     pub(super) fn cut(parser: oxrdfxml::RdfXmlParser, doc: &'a [u8], n: usize) -> Option<Self> {
         let split = split(doc, n)?;
-        let fragments = parser
-            .for_fragments(&doc[..split.head], split.runs.len())
-            .ok()?;
+        let fragments = parser.for_fragments(&doc[..split.head]).ok()?;
         Some(Pieces {
             doc,
             split,
@@ -68,20 +69,9 @@ impl<'a> Pieces<'a> {
         (&self.doc[start..end], to - from)
     }
 
-    /// The parser of the `i`th piece, which `reader` reads.
-    pub(super) fn parser<R: Read>(&self, i: usize, reader: R) -> oxrdfxml::ReaderRdfXmlParser<R> {
-        self.fragments.for_reader(i, reader)
-    }
-
-    /// Whether a piece was refused because the pieces together would expand more than the
-    /// entity budget.
-    pub(super) fn is_over_budget(&self) -> bool {
-        self.fragments.is_over_budget()
-    }
-
-    /// Take back what the pieces from the `i`th on have counted, to parse them again.
-    pub(super) fn restart(&self, i: usize) {
-        self.fragments.restart(i);
+    /// What the parsers of the pieces share. The fragment at an index is the piece there.
+    pub(super) fn fragments(&self) -> &oxrdfxml::RdfXmlFragments {
+        &self.fragments
     }
 }
 
@@ -95,7 +85,10 @@ struct Split {
 
 /// The longest prolog and root start tag of a document that is cut, since each piece
 /// reads them again.
-const MAX_HEAD: usize = 256 << 10;
+pub(super) const MAX_HEAD: usize = 256 << 10;
+
+/// The end of a piece that is not the last one.
+pub(super) const ROOT_END: &[u8] = b"</rdf:RDF>";
 
 const RDF_NS: &[u8] = b"http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 
@@ -107,7 +100,7 @@ impl Split {
         let tail: &'a [u8] = if i + 1 == self.runs.len() {
             &doc[self.end..]
         } else {
-            b"</rdf:RDF>"
+            ROOT_END
         };
         let (head, run): (&'a [u8], &'a [u8]) = (&doc[..self.head], &doc[start..end]);
         head.chain(run).chain(tail)
@@ -120,53 +113,30 @@ fn split(doc: &[u8], n: usize) -> Option<Split> {
     if n < 2 {
         return None;
     }
-    let mut s = Scanner { b: doc, i: 0 };
-    s.prolog()?;
-    // the root start tag: rdf:RDF with the RDF namespace bound to rdf
-    let (name, attrs, empty) = s.start_tag()?;
-    if name != b"rdf:RDF"
-        || empty
-        || !attrs
-            .iter()
-            .any(|(k, v)| *k == b"xmlns:rdf" && *v == RDF_NS)
-    {
-        return None;
-    }
-    if attrs.iter().any(|(k, _)| is_id(k)) {
-        return None;
-    }
-    let head = s.i;
-    if head > MAX_HEAD {
-        return None;
-    }
+    let head = head(doc)?;
     // runs of about equal size, cut after whole elements
     let size = (doc.len() - head).div_ceil(n);
     let mut runs = Vec::with_capacity(n);
     let mut start = head;
     // whether an element ends after `start`
     let mut open = false;
+    let mut s = Scanner::new(doc, head, 0);
     let end = loop {
-        s.space();
-        match s.peek_markup()? {
-            Markup::Comment => s.comment()?,
-            Markup::Pi => s.pi()?,
-            Markup::End => {
+        match s.child() {
+            Child::Element if s.i - start >= size => {
+                runs.push((start, s.i));
+                start = s.i;
+                open = false;
+            }
+            Child::Element => open = true,
+            Child::End => {
                 let at = s.i;
                 if s.end_tag()? != b"rdf:RDF" {
                     return None;
                 }
                 break at;
             }
-            Markup::Start => {
-                s.element()?;
-                open = true;
-                if s.i - start >= size {
-                    runs.push((start, s.i));
-                    start = s.i;
-                    open = false;
-                }
-            }
-            Markup::Cdata | Markup::Doctype | Markup::Text => return None,
+            Child::More | Child::Other => return None,
         }
     };
     // after the root, only white space, comments and processing instructions
@@ -188,6 +158,28 @@ fn split(doc: &[u8], n: usize) -> Option<Split> {
         _ => runs.push((start, end)),
     }
     (runs.len() >= 2).then_some(Split { head, runs, end })
+}
+
+/// The length of the prolog and the root start tag of `doc`, or `None` when the document is
+/// not one that can be cut or the two take more than [`MAX_HEAD`].
+pub(super) fn head(doc: &[u8]) -> Option<usize> {
+    let mut s = Scanner::new(doc, 0, 0);
+    s.prolog()?;
+    // the root start tag: rdf:RDF with the RDF namespace bound to rdf
+    let (name, attrs, empty) = s.start_tag()?;
+    if name != b"rdf:RDF"
+        || empty
+        || !attrs
+            .iter()
+            .any(|(k, v)| *k == b"xmlns:rdf" && *v == RDF_NS)
+    {
+        return None;
+    }
+    // every piece reads the root, which would use the identifier again
+    if attrs.iter().any(|(k, _)| is_id(k)) {
+        return None;
+    }
+    (s.i <= MAX_HEAD).then_some(s.i)
 }
 
 const RDF_ID: &[u8] = b"http://www.w3.org/1999/02/22-rdf-syntax-ns#ID";
@@ -217,14 +209,33 @@ enum Markup {
     Text,
 }
 
-struct Scanner<'a> {
+/// What the scanner finds next among the children of the root.
+pub(super) enum Child {
+    /// an element, which ends at the scanner's position
+    Element,
+    /// an end tag that closes no child, at the scanner's position
+    End,
+    /// the end of the bytes, before the next child ends
+    More,
+    /// markup or text that does not belong there, at the scanner's position
+    Other,
+}
+
+pub(super) struct Scanner<'a> {
     b: &'a [u8],
-    i: usize,
+    /// the position, from which a scanner of more bytes can go on after [`Child::More`]
+    pub(super) i: usize,
+    /// how many elements are open below the root
+    pub(super) depth: usize,
 }
 
 type Attrs<'a> = Vec<(&'a [u8], &'a [u8])>;
 
 impl<'a> Scanner<'a> {
+    pub(super) fn new(b: &'a [u8], i: usize, depth: usize) -> Self {
+        Scanner { b, i, depth }
+    }
+
     fn rest(&self) -> &'a [u8] {
         &self.b[self.i.min(self.b.len())..]
     }
@@ -246,23 +257,23 @@ impl<'a> Scanner<'a> {
         Some(())
     }
 
+    /// The kind of the markup here, or `None` at the end of the bytes or when there are too
+    /// few left to tell.
     fn peek_markup(&self) -> Option<Markup> {
+        const COMMENT: &[u8] = b"<!--";
+        const CDATA: &[u8] = b"<![CDATA[";
         let r = self.rest();
-        if r.first() != Some(&b'<') {
+        if *r.first()? != b'<' {
             return Some(Markup::Text);
         }
-        Some(if r.starts_with(b"<!--") {
-            Markup::Comment
-        } else if r.starts_with(b"<![CDATA[") {
-            Markup::Cdata
-        } else if r.starts_with(b"<!") {
-            Markup::Doctype
-        } else if r.starts_with(b"<?") {
-            Markup::Pi
-        } else if r.starts_with(b"</") {
-            Markup::End
-        } else {
-            Markup::Start
+        Some(match *r.get(1)? {
+            b'!' if r.starts_with(COMMENT) => Markup::Comment,
+            b'!' if r.starts_with(CDATA) => Markup::Cdata,
+            b'!' if COMMENT.starts_with(r) || CDATA.starts_with(r) => return None,
+            b'!' => Markup::Doctype,
+            b'?' => Markup::Pi,
+            b'/' => Markup::End,
+            _ => Markup::Start,
         })
     }
 
@@ -332,25 +343,17 @@ impl<'a> Scanner<'a> {
     }
 
     /// A start tag of an element under the root, past its `>`: whether it is empty
-    /// (`/>`), or `None` when it may have an `rdf:ID` attribute or is not
-    /// closed.
+    /// (`/>`), or `None` when it is not closed.
     fn tag(&mut self) -> Option<bool> {
-        let start = self.i;
         loop {
             let at = memchr::memchr3(b'>', b'"', b'\'', self.rest())?;
             let c = self.b[self.i + at];
             self.i += at + 1;
             if c == b'>' {
-                break;
+                return Some(self.b[self.i - 2] == b'/');
             }
-            let close = memchr::memchr(c, self.rest())?;
-            self.i += close + 1;
+            self.past(&[c])?;
         }
-        let tag = &self.b[start..self.i];
-        if has_id(tag) {
-            return None;
-        }
-        Some(tag.ends_with(b"/>"))
     }
 
     /// A start tag: its name, its attributes and whether it is empty (`/>`).
@@ -415,62 +418,48 @@ impl<'a> Scanner<'a> {
         (self.i > start).then(|| &self.b[start..self.i])
     }
 
-    /// One element and everything in it, from its start tag, by the depth of the tags.
-    fn element(&mut self) -> Option<()> {
-        let mut depth = 0usize;
+    /// Move past the next child of the root, by the depth of the tags. With too few bytes
+    /// the scanner stays before the markup that is cut off, however deep in a child.
+    pub(super) fn child(&mut self) -> Child {
         loop {
-            match self.peek_markup()? {
-                Markup::Comment => self.comment()?,
-                Markup::Pi => self.pi()?,
-                Markup::Cdata => self.cdata()?,
-                Markup::End => {
-                    self.past(b">")?;
-                    depth = depth.checked_sub(1)?;
+            if self.depth == 0 {
+                self.space();
+            } else {
+                // text up to the next markup
+                match memchr::memchr(b'<', self.rest()) {
+                    Some(n) => self.i += n,
+                    None => self.i = self.b.len(),
                 }
-                Markup::Start => {
-                    if !self.tag()? {
-                        depth += 1;
-                    }
+            }
+            let at = self.i;
+            let Some(markup) = self.peek_markup() else {
+                return Child::More;
+            };
+            let ends_child = match markup {
+                Markup::Comment => self.comment().map(|()| false),
+                Markup::Pi => self.pi().map(|()| false),
+                Markup::Cdata if self.depth > 0 => self.cdata().map(|()| false),
+                Markup::End if self.depth == 0 => return Child::End,
+                Markup::End => self.past(b">").map(|()| {
+                    self.depth -= 1;
+                    self.depth == 0
+                }),
+                Markup::Start => self.tag().map(|empty| {
+                    self.depth += usize::from(!empty);
+                    self.depth == 0
+                }),
+                Markup::Cdata | Markup::Doctype | Markup::Text => return Child::Other,
+            };
+            match ends_child {
+                Some(true) => return Child::Element,
+                Some(false) => {}
+                None => {
+                    self.i = at;
+                    return Child::More;
                 }
-                Markup::Doctype | Markup::Text => return None,
             }
-            if depth == 0 {
-                return Some(());
-            }
-            // text up to the next markup
-            self.i += memchr::memchr(b'<', self.rest())?;
         }
     }
-}
-
-/// Whether a start tag has an attribute that [`is_id`]: a name before an `=` outside the
-/// quoted values, with any white space between the two.
-fn has_id(tag: &[u8]) -> bool {
-    let space = |c: &u8| matches!(c, b' ' | b'\t' | b'\r' | b'\n');
-    let mut quote = None;
-    // the end of the last quoted value, which a name may follow at once
-    let mut from = 0;
-    for (i, &c) in tag.iter().enumerate() {
-        match quote {
-            Some(q) if c == q => {
-                quote = None;
-                from = i + 1;
-            }
-            Some(_) => {}
-            None if c == b'"' || c == b'\'' => quote = Some(c),
-            None if c == b'=' => {
-                let before = &tag[from..i];
-                let end = before.iter().rposition(|c| !space(c)).map_or(0, |j| j + 1);
-                let name = &before[..end];
-                let start = name.iter().rposition(space).map_or(0, |j| j + 1);
-                if is_id(&name[start..]) {
-                    return true;
-                }
-            }
-            None => {}
-        }
-    }
-    false
 }
 
 #[cfg(test)]
@@ -519,9 +508,8 @@ mod tests {
     #[test]
     fn what_the_scanner_does_not_expect_is_not_cut() {
         let refused = [
-            DOC.replace("rdf:about=\"B\"", "rdf:ID=\"B\""),
-            DOC.replace("rdf:about=\"B\"", "rdf:ID\t=\"B\""),
-            DOC.replace("rdf:about=\"B\"", "r:ID\n =\r\"B\""),
+            DOC.replace("xml:base=", "rdf:ID=\"root\" xml:base="),
+            DOC.replace("xml:base=", "r:ID\n =\r\"root\" xml:base="),
             DOC.replace("<rdf:RDF ", "<RDF ")
                 .replace("</rdf:RDF>", "</RDF>"),
             DOC.replace("<!-- after -->", "<x/>"),
@@ -537,9 +525,9 @@ mod tests {
             assert!(split(d.as_bytes(), 3).is_none(), "{d}");
         }
         assert!(split(DOC.as_bytes(), 1).is_none());
-        // the parser checks `rdf:bagID` on its own element only
-        let bag = DOC.replace("rdf:about=\"B\"", "rdf:bagID=\"B\"");
-        assert!(split(bag.as_bytes(), 3).is_some());
+        // the pieces share the identifiers of the children
+        let id = DOC.replace("rdf:about=\"B\"", "rdf:ID=\"B\"");
+        assert!(split(id.as_bytes(), 3).is_some());
         // a long prolog would be read again for each piece
         let long = DOC.replace("a comment with", &"x".repeat(MAX_HEAD));
         assert!(split(long.as_bytes(), 3).is_none());
@@ -647,16 +635,52 @@ mod tests {
             let want = parse(&b, 1).unwrap_err().to_string();
             assert_eq!(parse(&b, 8).unwrap_err().to_string(), want, "{spacing:?}");
         }
-        assert!(!has_id(b"<x a=\"rdf:ID=\" b='ID = 1'>"));
-        assert!(has_id(b"<x a=\"1\" r:ID =\"2\">"));
-        assert!(has_id(b"<x a=\"1\"r:ID=\"2\">"));
-        for ignored in [
-            &b"<x xmlns:ID='1'>"[..],
-            b"<x xmlns='1'>",
-            b"<x r:bagID='1'>",
-            b"<x r:id='1'>",
-        ] {
-            assert!(!has_id(ignored));
+    }
+
+    #[test]
+    fn an_id_on_the_root_is_recognized() {
+        for id in [&b"rdf:ID"[..], b"ID", b"i:D", b"i:", b"i:#ID", b"i:&#73;D"] {
+            assert!(is_id(id));
+        }
+        for other in [&b"xmlns:ID"[..], b"xmlns", b"xml:base", b"r:bagID", b"r:id"] {
+            assert!(!is_id(other));
+        }
+    }
+
+    /// A scanner that gets the document a few bytes at a time finds the children of one
+    /// that has it all.
+    #[test]
+    fn the_children_do_not_depend_on_how_the_document_arrives() {
+        let odd = DOC.replace(
+            "<?pi data > ?>",
+            "<?pi data > ?><e a='/>' b=\"</rdf:RDF>\" /><f><!----><![CDATA[]]]]></f\n>",
+        );
+        for doc in [DOC.as_bytes(), odd.as_bytes()] {
+            let start = head(doc).unwrap();
+            let children = |step: usize| {
+                let (mut i, mut depth, mut have) = (start, 0, start);
+                let mut ends = Vec::new();
+                loop {
+                    let mut s = Scanner::new(&doc[..have], i, depth);
+                    let child = s.child();
+                    (i, depth) = (s.i, s.depth);
+                    match child {
+                        Child::Element => ends.push(i),
+                        Child::End => return (ends, i),
+                        Child::More => {
+                            assert!(have < doc.len());
+                            have = doc.len().min(have + step);
+                        }
+                        Child::Other => panic!("unexpected markup at {i}"),
+                    }
+                }
+            };
+            let want = children(doc.len());
+            assert!(want.0.len() >= 4);
+            assert!(doc[want.1..].starts_with(b"</rdf:RDF>"));
+            for step in 1..40 {
+                assert_eq!(children(step), want, "{step}");
+            }
         }
     }
 

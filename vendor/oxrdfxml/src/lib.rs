@@ -7,6 +7,7 @@
 mod canonical;
 mod entities;
 mod error;
+mod ids;
 mod parser;
 mod serializer;
 mod utils;
