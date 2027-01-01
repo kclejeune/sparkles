@@ -6,6 +6,15 @@ import Grid from './Grid.svelte';
 
 vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 
+// Svelte reads the choice of a menu as its `:checked` option, a selector that happy-dom knows
+// only for inputs.
+const find = HTMLSelectElement.prototype.querySelector;
+HTMLSelectElement.prototype.querySelector = function (this: HTMLSelectElement, query: string) {
+  return query === ':checked'
+    ? ([...this.options].find((o) => o.selected) ?? null)
+    : find.call(this, query);
+} as typeof find;
+
 const QUERY = 'SELECT ?team WHERE { ?team a <urn:Team> }';
 let component: object | undefined;
 beforeEach(() => {
@@ -39,8 +48,14 @@ afterEach(async () => {
 const button = (text: string) =>
   [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === text);
 
-/** Open the panel of `target` in the editor and create the view `teams` from its query. */
-async function promote(target: DashboardTarget) {
+/**
+ * Open the panel of `target` in the editor and create the view `teams` from its query, on a
+ * dashboard that is pinned to `at`.
+ */
+async function promote(
+  target: DashboardTarget,
+  { at, mode = 'table' }: { at?: string; mode?: 'table' | 'graph' } = {},
+) {
   const doc = $state<Dashboard>({
     version: 1,
     id: 'ops',
@@ -66,6 +81,7 @@ async function promote(target: DashboardTarget) {
       ds: 'ds',
       branch: 'main',
       bindings: { values: {}, parameters: {} },
+      at,
       local: false,
     },
   });
@@ -79,6 +95,14 @@ async function promote(target: DashboardTarget) {
     .querySelector('input')!;
   name.value = 'teams';
   name.dispatchEvent(new Event('input', { bubbles: true }));
+  const select = [...document.querySelectorAll('label')]
+    .find((l) => l.textContent?.trim().startsWith('Mode'))!
+    .querySelector('select')!;
+  select.value = mode;
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+  await vi.waitFor(() =>
+    expect(document.body.textContent?.includes('Output graph')).toBe(mode === 'graph'),
+  );
   await vi.waitFor(() => expect(button('Create view')!.disabled).toBe(false), 3000);
   button('Create view')!.click();
   await vi.waitFor(() => expect(button('Use view in panel')).toBeDefined());
@@ -109,3 +133,26 @@ test.each(['?region', '$__from'])(
     expect(current()).toEqual(filtered);
   },
 );
+
+const CONSTRUCT = 'CONSTRUCT { ?team a <urn:Team> } WHERE { ?team <urn:lead> ?lead }';
+test.each([
+  ['its own pin', { at: 'commit:7' }, undefined, 'commit:7'],
+  ["the dashboard's pin", {}, 'commit:3', 'commit:3'],
+])('a CONSTRUCT panel with %s cannot read the new graph view', async (_, own, at, pin) => {
+  const target: DashboardTarget = { kind: 'sparql', refId: 'A', query: CONSTRUCT, ...own };
+  const current = await promote({ ...target }, { at, mode: 'graph' });
+  const rebind = button('Use view in panel')!;
+  expect(rebind.disabled).toBe(true);
+  expect(document.querySelector('[role=note]')?.textContent).toContain('pinned to ' + pin);
+  rebind.click();
+  expect(current()).toEqual(target);
+});
+
+test('a CONSTRUCT panel without a pin can read the new graph view', async () => {
+  const current = await promote(
+    { kind: 'sparql', refId: 'A', query: CONSTRUCT },
+    { mode: 'graph' },
+  );
+  button('Use view in panel')!.click();
+  expect(current()).toEqual({ kind: 'view', refId: 'A', name: 'teams' });
+});

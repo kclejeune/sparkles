@@ -20,6 +20,7 @@
     target,
     kind = 'table',
     parameters,
+    at,
     onrebind,
   }: {
     ds: string;
@@ -28,6 +29,8 @@
     kind?: PanelKind;
     /** The names of the dashboard's parameters. */
     parameters?: string[];
+    /** The dashboard's pin, which a target without its own pin reads. */
+    at?: string;
     /** Makes the panel of `target` read the created view, when the author asks for it. */
     onrebind?: (target: DashboardTarget) => void;
   } = $props();
@@ -38,7 +41,7 @@
     error = $state(''),
     readOnly = $state(true),
     created = $state.raw<ViewStatus>();
-  const rebound = $derived(created && viewTarget(target, created, branch, parameters));
+  const rebound = $derived(created && viewTarget(target, created, branch, parameters, at));
   async function open(next: string) {
     action = next;
     error = '';

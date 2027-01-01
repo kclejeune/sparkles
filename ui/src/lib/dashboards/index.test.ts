@@ -98,3 +98,21 @@ it('reads a view in place of a query only where the rows stay the same', () => {
   expect(viewTarget(windowed, same, 'main').reason).toContain('?__from');
   expect(viewTarget({ ...target, query: query + ' LIMIT 1' }, view, 'main').reason).toBeDefined();
 });
+it('keeps a pinned CONSTRUCT query instead of a graph view that is filled later', () => {
+  const query = 'CONSTRUCT { ?s a <urn:Team> } WHERE { ?s <urn:leads> ?o }';
+  const target = { kind: 'sparql', query, refId: 'A' } as const;
+  const graph = { name: 'teams', definition: { query, mode: 'graph' } } as const;
+  const table = { name: 'teams', definition: { query, mode: 'table' } } as const;
+  const own = { ...target, at: 'commit:7' };
+  expect(viewTarget(own, graph, 'main').reason).toContain('pinned to commit:7');
+  expect(viewTarget(own, graph, 'main', [], 'commit:3').reason).toContain('pinned to commit:7');
+  expect(viewTarget(target, graph, 'main', [], 'commit:3').reason).toContain('pinned to commit:3');
+  for (const at of [undefined, ''])
+    expect(viewTarget(target, graph, 'main', [], at).target).toEqual({
+      kind: 'view',
+      name: 'teams',
+      refId: 'A',
+    });
+  // a table view answers from the pinned state
+  expect(viewTarget(own, table, 'main', [], 'commit:3').target).toMatchObject({ at: 'commit:7' });
+});

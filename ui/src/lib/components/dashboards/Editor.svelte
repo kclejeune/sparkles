@@ -9,6 +9,7 @@
     branch,
     server,
     parameters,
+    at,
     close,
   }: {
     panel: DashboardPanel;
@@ -16,6 +17,7 @@
     branch: string;
     server: boolean;
     parameters?: string[];
+    at?: string;
     close: () => void;
   } = $props();
   const kinds: PanelKind[] = [
@@ -131,6 +133,7 @@
           branch={target.branch || branch}
           {target}
           {parameters}
+          {at}
           onrebind={(next) => (panel.targets[i] = next)}
         />
       {:else}<label>Name<input class="input" bind:value={target.name} /></label>{/if}

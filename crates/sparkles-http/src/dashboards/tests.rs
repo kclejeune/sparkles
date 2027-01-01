@@ -111,25 +111,57 @@ fn dashboard_storage() {
     std::fs::write(&file, r#"{"version":2}"#).unwrap();
     assert!(Catalog::read(&file).is_err());
 }
+/// A dashboard of almost 2 MiB, private when it has an `owner`.
+fn large(id: &str, owner: Option<&str>) -> J {
+    let mut d = board();
+    d["id"] = id.into();
+    d["description"] = "x".repeat((2 << 20) - 4096).into();
+    if let Some(owner) = owner {
+        d["visibility"] = "private".into();
+        d["owner"] = owner.into();
+    }
+    d
+}
+fn history(d: &J, versions: std::ops::RangeInclusive<u64>) -> Revisions {
+    versions
+        .map(|n| revision(d.clone(), n, "a", None))
+        .collect()
+}
+fn versions(rows: &Revisions) -> Vec<u64> {
+    rows.iter()
+        .map(|r| r["version"].as_u64().unwrap())
+        .collect()
+}
+/// Write the [`large`] dashboard `id` as the user "a".
+fn save(c: &mut Catalog, id: &str, private: bool) -> ApiResult {
+    let access = Access {
+        owner: Some("a".into()),
+        author: "a".into(),
+        explicit: false,
+        admin: false,
+        write: true,
+        server_admin: false,
+    };
+    let route = Route {
+        ds: Some("ds".into()),
+        id: Some(id.into()),
+    };
+    operate(
+        c,
+        &Default::default(),
+        &access,
+        &route,
+        &Method::PUT,
+        &HeaderMap::new(),
+        Some(large(id, private.then_some("a"))),
+        false,
+        None,
+    )
+}
 /// A catalog filled with the largest dashboards gives up its oldest superseded revisions,
 /// so that the file it is saved as never stops the dataset from being cloned.
 #[test]
 fn dashboard_full_catalog_still_clones() {
-    let large = |id: &str, owner: Option<&str>| {
-        let mut d = board();
-        d["id"] = id.into();
-        d["description"] = "x".repeat((2 << 20) - 4096).into();
-        if let Some(owner) = owner {
-            d["visibility"] = "private".into();
-            d["owner"] = owner.into();
-        }
-        d
-    };
-    let history = |d: &J, versions: std::ops::RangeInclusive<u64>| -> Revisions {
-        versions
-            .map(|n| revision(d.clone(), n, "a", None))
-            .collect()
-    };
     let mut c = Catalog::default();
     // Each half holds 16 of these revisions.
     // "old" is superseded before "ops", and the revisions of "b" belong to another owner
@@ -137,44 +169,14 @@ fn dashboard_full_catalog_still_clones() {
         c.dashboards
             .insert(id.into(), history(&large(id, None), versions));
     }
+    save(&mut c, "ops", false).unwrap_or_else(|e| panic!("{}", e.message()));
     for (owner, id, versions) in [("b", "theirs", 1..=3), ("a", "mine", 1..=20)] {
         c.private
             .entry(owner.into())
             .or_default()
             .insert(id.into(), history(&large(id, Some(owner)), versions));
     }
-    let save = |c: &mut Catalog, id: &str, private: bool| {
-        let access = Access {
-            owner: Some("a".into()),
-            author: "a".into(),
-            explicit: false,
-            admin: false,
-            write: true,
-            server_admin: false,
-        };
-        let route = Route {
-            ds: Some("ds".into()),
-            id: Some(id.into()),
-        };
-        operate(
-            c,
-            &Default::default(),
-            &access,
-            &route,
-            &Method::PUT,
-            &HeaderMap::new(),
-            Some(large(id, private.then_some("a"))),
-            false,
-            None,
-        )
-    };
-    save(&mut c, "ops", false).unwrap_or_else(|e| panic!("{}", e.message()));
     save(&mut c, "mine", true).unwrap_or_else(|e| panic!("{}", e.message()));
-    let versions = |rows: &Revisions| -> Vec<u64> {
-        rows.iter()
-            .map(|r| r["version"].as_u64().unwrap())
-            .collect()
-    };
     assert_eq!(versions(&c.dashboards["old"]), [8]);
     assert_eq!(versions(&c.dashboards["ops"]), Vec::from_iter(7..=21));
     assert_eq!(versions(&c.private["b"]["theirs"]), [1, 2, 3]);
@@ -204,6 +206,71 @@ fn dashboard_full_catalog_still_clones() {
     assert_eq!(refused.status(), S::PAYLOAD_TOO_LARGE);
     // the shared dashboards leave the space of the private ones alone
     save(&mut c, "mine", true).unwrap_or_else(|e| panic!("{}", e.message()));
+}
+/// A file from elsewhere can hold more than half of the space in the dashboards that a write
+/// leaves alone. The write still keeps the whole file within what a clone copies.
+#[test]
+fn dashboard_oversized_half_counts_against_writes() {
+    for private in [true, false] {
+        let mut c = Catalog::default();
+        let untouched = |c: &Catalog| {
+            let entries = if private {
+                &c.dashboards
+            } else {
+                &c.private["b"]
+            };
+            assert_eq!(entries.len(), 20);
+            assert!(entries.values().all(|rows| versions(rows) == [1]));
+            encoded_bytes(entries).unwrap_or_else(|e| panic!("{}", e.message()))
+        };
+        fn written(c: &mut Catalog, private: bool) -> &mut Entries {
+            if private {
+                c.private.entry("a".into()).or_default()
+            } else {
+                &mut c.dashboards
+            }
+        }
+        // 40 MiB in the half that no write below changes, and 24 MiB in the other
+        for n in 0..20 {
+            let id = format!("other-{n}");
+            let rows = history(&large(&id, (!private).then_some("b")), 1..=1);
+            if private {
+                c.dashboards.insert(id, rows);
+            } else {
+                c.private.entry("b".into()).or_default().insert(id, rows);
+            }
+        }
+        let owner = private.then_some("a");
+        written(&mut c, private).insert("mine".into(), history(&large("mine", owner), 1..=12));
+        let other = untouched(&c);
+        assert!(other > MAX_HALF_BYTES);
+        let size = |c: &Catalog| serde_json::to_vec(c).unwrap().len();
+        assert!(size(&c) <= MAX_CATALOG_BYTES && size(&c) > MAX_CATALOG_BYTES - (1 << 20));
+
+        // superseded revisions of the writer make room
+        save(&mut c, "mine", private).unwrap_or_else(|e| panic!("{}", e.message()));
+        assert_eq!(
+            versions(&written(&mut c, private)["mine"]),
+            Vec::from_iter(2..=13)
+        );
+        assert!(size(&c) <= MAX_CATALOG_BYTES);
+        assert_eq!(untouched(&c), other);
+
+        // current revisions do not, although their half has space left
+        let entries = written(&mut c, private);
+        entries.get_mut("mine").unwrap().drain(..11);
+        for n in 0..11 {
+            let id = format!("more-{n}");
+            let rows = history(&large(&id, owner), 1..=1);
+            entries.insert(id, rows);
+        }
+        assert!(size(&c) <= MAX_CATALOG_BYTES);
+        let refused = save(&mut c, "one-more", private).unwrap_err();
+        assert_eq!(refused.status(), S::PAYLOAD_TOO_LARGE);
+        let half = encoded_bytes(written(&mut c, private));
+        assert!(half.unwrap_or_else(|e| panic!("{}", e.message())) < MAX_HALF_BYTES);
+        assert_eq!(untouched(&c), other);
+    }
 }
 #[test]
 fn dashboard_invalid_provisioning_keeps_previous_generation() {

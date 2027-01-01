@@ -56,10 +56,12 @@ impl Storage {
     }
 }
 
-/// The most encoded bytes of the shared dashboards, and of all private ones. Together with
-/// the envelope around them they stay below what a clone copies. Each half has its own
-/// limit, so private dashboards never use the space of the shared ones.
-const MAX_HALF_BYTES: usize = sparkles::formats::MAX_SETTINGS_BYTES as usize / 2 - 1024;
+/// The most bytes of `dashboards.json`, which is what a clone copies.
+const MAX_CATALOG_BYTES: usize = sparkles::formats::MAX_SETTINGS_BYTES as usize;
+/// The most encoded bytes of the shared dashboards, and of all private ones. Each half has
+/// its own limit, so private dashboards never use the space of the shared ones. A file from
+/// elsewhere can hold a larger half, so a write checks [`MAX_CATALOG_BYTES`] as well.
+const MAX_HALF_BYTES: usize = MAX_CATALOG_BYTES / 2 - 1024;
 /// The most revisions of one dashboard.
 const MAX_REVISIONS: usize = 100;
 
@@ -100,19 +102,23 @@ impl Default for Catalog {
     }
 }
 impl Catalog {
-    /// Drop the oldest superseded revisions until the half that was written fits its limit.
-    /// `owner` names the writer of a private dashboard, which gives up only that owner's
-    /// revisions. The current revision of a dashboard always stays, so a write that needs
-    /// more space than the superseded revisions hold is refused.
+    /// Drop the oldest superseded revisions of the half that was written until that half and
+    /// the whole catalog fit their limits. `owner` names the writer of a private dashboard,
+    /// which gives up only that owner's revisions. The current revision of a dashboard always
+    /// stays, so a write that needs more space than the superseded revisions hold is refused.
     fn fit(&mut self, owner: Option<&str>) -> ApiResult<()> {
-        let (mut bytes, entries) = match owner {
+        let total = encoded_bytes(self)?;
+        let (half, entries) = match owner {
             Some(owner) => (
                 encoded_bytes(&self.private)?,
                 self.private.entry(owner.to_owned()).or_default(),
             ),
             None => (encoded_bytes(&self.dashboards)?, &mut self.dashboards),
         };
-        while bytes > MAX_HALF_BYTES {
+        let mut excess = half
+            .saturating_sub(MAX_HALF_BYTES)
+            .max(total.saturating_sub(MAX_CATALOG_BYTES));
+        while excess > 0 {
             let oldest = entries
                 .values_mut()
                 .filter(|rows| rows.len() > 1)
@@ -124,7 +130,7 @@ impl Catalog {
                     )
                 })?;
             // the revision and the comma after it
-            bytes -= encoded_bytes(&oldest.remove(0))? + 1;
+            excess = excess.saturating_sub(encoded_bytes(&oldest.remove(0))? + 1);
         }
         Ok(())
     }

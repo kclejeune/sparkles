@@ -88,13 +88,15 @@ const covers = (glob: string, branch: string) =>
 /**
  * The target that reads `view` in place of the SPARQL `target` it was created from, with the
  * same branch, dataset and pin. Answers the reason instead when the view's rows would differ
- * from the target's. `parameters` names the parameters of the dashboard.
+ * from the target's. `parameters` names the parameters of the dashboard, and `at` is its pin,
+ * which a target without its own pin reads.
  */
 export function viewTarget(
   target: DashboardTarget,
   view: Pick<ViewStatus, 'name' | 'definition'>,
   branch: string,
   parameters: string[] = [],
+  at?: string,
 ): { target: DashboardTarget; reason?: undefined } | { target?: undefined; reason: string } {
   const query = target.query ?? '';
   // A name in a comment or a string counts too, which at worst keeps the original query.
@@ -111,6 +113,16 @@ export function viewTarget(
     return { reason: 'The view was created from a different query than the panel has.' };
   if (!(view.definition.branches ?? ['main']).some((glob) => covers(glob, branch)))
     return { reason: 'The view is not maintained on the branch ' + branch + '.' };
+  // A graph view is read from its output graph, which a commit after its creation fills.
+  const pin = target.at || at;
+  if (pin && view.definition.mode === 'graph')
+    return {
+      reason:
+        'The panel is pinned to ' +
+        pin +
+        ', and the output graph of the view is only filled by a later commit, so the panel ' +
+        'would be empty.',
+    };
   const { query: _, ...rest } = target;
   return { target: { ...rest, kind: 'view', name: view.name } };
 }
