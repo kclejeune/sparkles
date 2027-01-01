@@ -22,13 +22,18 @@ async function ring(control: Locator) {
 
 // Computed styles cannot show that the gutters cover part of the ring. The overlay must
 // span the editor and stack above them, and must not swallow clicks.
-async function expectRingOnEveryEdge(editor: Locator) {
+async function expectEditorRing(editor: Locator) {
+  await expect(editor).toHaveClass(/cm-focused/);
   const overlay = await editor.evaluate((el) => {
     const style = getComputedStyle(el, '::after');
     const gutters = getComputedStyle(el.querySelector('.cm-gutters')!);
+    const probe = el.appendChild(document.createElement('i'));
+    probe.style.color = 'var(--focus-ring)';
+    const ringColor = getComputedStyle(probe).color;
+    probe.remove();
     return {
       outline: `${style.outlineStyle} ${style.outlineWidth} ${style.outlineOffset}`,
-      sameColor: style.outlineColor === getComputedStyle(el).outlineColor,
+      ringColor: style.outlineColor === ringColor,
       fills:
         parseFloat(style.width) === el.clientWidth && parseFloat(style.height) === el.clientHeight,
       aboveGutters: Number(style.zIndex) > Number(gutters.zIndex),
@@ -37,11 +42,23 @@ async function expectRingOnEveryEdge(editor: Locator) {
   });
   expect(overlay).toEqual({
     outline: 'solid 2px -2px',
-    sameColor: true,
+    ringColor: true,
     fills: true,
     aboveGutters: true,
     pointerEvents: 'none',
   });
+}
+
+async function expectNoEditorRing(editor: Locator) {
+  await expect(editor).toHaveClass(/cm-focused/);
+  const drawn = await editor.evaluate((el) =>
+    [
+      getComputedStyle(el),
+      getComputedStyle(el, '::after'),
+      getComputedStyle(el.querySelector('.cm-content')!),
+    ].map((style) => style.outlineStyle),
+  );
+  expect(drawn).toEqual(['none', 'none', 'none']);
 }
 
 for (const [layout, viewport, hasTouch] of [
@@ -103,8 +120,7 @@ for (const [layout, viewport, hasTouch] of [
       }
       await expect(editor).toBeVisible();
       await editor.click();
-      await ring(page.locator('.cm-editor'));
-      await expectRingOnEveryEdge(page.locator('.cm-editor'));
+      await expectNoEditorRing(page.locator('.cm-editor'));
       await scheme('light');
       await page.emulateMedia({ colorScheme: 'dark' });
       await scheme('dark');
@@ -127,6 +143,32 @@ for (const [layout, viewport, hasTouch] of [
         await target(page.getByRole('button', { name, exact: true }));
       }
       await expectNoSidewaysScroll(page, 'Query');
+    });
+
+    test('the query editor shows a focus ring for the keyboard only', async ({ page }) => {
+      await seedQueryTab(page, 'foaf', 'SELECT * WHERE { ?s ?p ?o }');
+      await page.goto('/ui/query');
+      const content = page.getByRole('textbox', { name: 'SPARQL query' });
+      const editor = page.locator('.cm-editor');
+      await expect(content).toBeVisible();
+
+      await content.click();
+      await expectNoEditorRing(editor);
+
+      // Escape lets the next Tab leave the editor instead of indenting
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Shift+Tab');
+      await expect(content).not.toBeFocused();
+      await page.keyboard.press('Tab');
+      await expect(content).toBeFocused();
+      await expectEditorRing(editor);
+
+      await content.click();
+      await expectNoEditorRing(editor);
+      // typing does not turn a pointer focus into a keyboard focus
+      await page.keyboard.press('End');
+      await page.keyboard.type(' ');
+      await expectNoEditorRing(editor);
     });
 
     test('tree actions expose selection, expansion and keyboard focus', async ({ page }) => {

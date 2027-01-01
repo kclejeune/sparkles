@@ -1,24 +1,52 @@
+import type { Extension } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 
-// A single theme reads the live CSS palette for all three editors. Keep the focus
-// outline inside the editor so its container's overflow cannot clip it. The gutters and
-// the scroller paint over the editor's own outline, so an overlay repeats it above them
-// (z-index 200) and below CodeMirror's panels (300) and tooltips (500).
-export const editorTheme = EditorView.theme({
+// Browsers match :focus-visible on an editable element however it was focused, so the
+// ring needs its own record of whether the last input was a key or a pointer. The capture
+// phase sees events that a page or dialog handler stops.
+let lastInputWasKey = false;
+if (typeof window !== 'undefined') {
+  window.addEventListener('keydown', () => (lastInputWasKey = true), true);
+  window.addEventListener('pointerdown', () => (lastInputWasKey = false), true);
+}
+
+// The attribute is present while the editor is the page's active element, and its value
+// says whether the keyboard put the focus there. CodeMirror rewrites the editor's class
+// list, but leaves attributes that it did not set alone.
+const KEYBOARD_FOCUS = 'data-keyboard-focus';
+const trackKeyboardFocus = EditorView.domEventObservers({
+  focus(_, view) {
+    // the attribute is still there when the window, not the editor, regains the focus
+    if (!view.dom.hasAttribute(KEYBOARD_FOCUS))
+      view.dom.setAttribute(KEYBOARD_FOCUS, String(lastInputWasKey));
+  },
+  blur(_, view) {
+    if (view.root.activeElement !== view.contentDOM) view.dom.removeAttribute(KEYBOARD_FOCUS);
+  },
+  pointerdown(_, view) {
+    if (view.dom.hasAttribute(KEYBOARD_FOCUS)) view.dom.setAttribute(KEYBOARD_FOCUS, 'false');
+  },
+});
+
+// A single theme reads the live CSS palette for every editor. A pointer focus shows only
+// the caret and any active line. A keyboard focus also shows a ring, inside the editor so
+// its container's overflow cannot clip it. The gutters and the scroller would paint over
+// the editor's own outline, so an overlay draws the ring above them (z-index 200) and
+// below CodeMirror's panels (300) and tooltips (500).
+const theme = EditorView.theme({
   '&': {
     fontSize: 'var(--fs-sm)',
     backgroundColor: 'var(--surface)',
     color: 'var(--text)',
   },
-  '&.cm-focused, &.cm-focused::after': {
-    outline: '2px solid var(--focus-ring)',
-    outlineOffset: '-2px',
-  },
-  '&.cm-focused::after': {
+  '&.cm-focused': { outline: 'none' },
+  [`&.cm-focused[${KEYBOARD_FOCUS}="true"]::after`]: {
     content: '""',
     position: 'absolute',
     inset: '0',
     zIndex: '201',
+    outline: '2px solid var(--focus-ring)',
+    outlineOffset: '-2px',
     borderRadius: 'inherit',
     pointerEvents: 'none',
   },
@@ -93,3 +121,5 @@ export const editorTheme = EditorView.theme({
     minHeight: 'var(--target-size)',
   },
 });
+
+export const editorTheme: Extension = [theme, trackKeyboardFocus];
