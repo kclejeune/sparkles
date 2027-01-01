@@ -105,7 +105,10 @@ class RunnerPolicy(unittest.TestCase):
         self.assertIn("target: x86_64-pc-windows-msvc\n            runner: &windows-runner ${{ " + guard + " }}", server)
         self.assertIn("windows-validation:\n    runs-on: *windows-runner", server)
         self.assertEqual(server.count("SPARKLES_WINDOWS_BUILDER: *windows-runner"), 2)
-        self.assertNotIn("github-hosted", (WORKFLOWS / "release.yml").read_text())
+        # Release tags keep the configured label, and manual release runs use the default.
+        release = (WORKFLOWS / "release.yml").read_text()
+        self.assertEqual(re.findall(r"github-hosted.*", release),
+                         ["github-hosted: ${{ github.event_name == 'workflow_dispatch' }}"])
 
     def test_large_runners_and_rust_cache_actions_are_mutually_exclusive(self):
         for name, expected in (("ci", 1), ("server-artifacts", 1), ("jvm-bindings", 1),

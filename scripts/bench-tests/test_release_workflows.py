@@ -249,7 +249,7 @@ BUILDS = [
     ("node-packages", "native", {"platform": "linux-x64"}, LARGE, X64_HOSTED, "node"),
     ("node-packages", "native", {"platform": "linux-arm64"}, ARM, ARM_HOSTED, "node"),
     ("node-packages", "client-server", {}, LARGE, X64_HOSTED, "client-server"),
-    ("node-packages", "musl", {"arch": "x64"}, LARGE, X64_HOSTED, "node-musl"),
+    ("node-packages", "musl", {"arch": "amd64"}, LARGE, X64_HOSTED, "node-musl"),
     ("node-packages", "musl", {"arch": "arm64"}, ARM, ARM_HOSTED, "node-musl"),
     ("jvm-bindings", "natives", {"platform": "linux-x86_64"}, LARGE, X64_HOSTED, "jvm"),
     ("jvm-bindings", "natives", {"platform": "linux-aarch64"}, ARM, ARM_HOSTED, "jvm"),
@@ -284,8 +284,7 @@ class ReleaseRunners(unittest.TestCase):
             ("published release", {"github.event_name": "release", "github.ref_type": "tag"}, True),
             ("manual opt-in", dispatch | {"inputs.use_namespace_runners": True}, True),
             ("manual default", dispatch | {"inputs.use_namespace_runners": False}, False),
-            # A dry run of release.yml cannot pass an input that workflow_call does not declare.
-            ("release dry run", dispatch, False),
+            ("manual release run", dispatch | {"inputs.github-hosted": True}, False),
             ("main push", {"github.event_name": "push", "github.ref_type": "branch"}, False),
             ("pull request", {"github.event_name": "pull_request", "github.ref_type": "branch"}, False),
             ("schedule", {"github.event_name": "schedule", "github.ref_type": "branch"}, False),
@@ -306,8 +305,17 @@ class ReleaseRunners(unittest.TestCase):
                     context = context | {f"matrix.{key}": value for key, value in matrix.items()}
                     self.assertEqual(render(runner, context), large if namespace else hosted)
 
-    def test_release_calls_do_not_force_hosted_runners(self):
-        self.assertNotIn("github-hosted", RELEASE)
+    def test_only_manual_release_runs_force_hosted_runners(self):
+        self.assertEqual(RELEASE.count("github-hosted:"), 1)
+        forced = re.search(r"^    with:\n      github-hosted: (.*)$", job(RELEASE, "candidates"), re.M)[1]
+        server = (WORKFLOWS / "server-artifacts.yml").read_text()
+        windows = setting(server, job(server, "windows-validation"), "runs-on")
+        for event, hosted in (("workflow_dispatch", True), ("push", False), ("release", False)):
+            with self.subTest(event=event):
+                context = RUNNERS | TAG_PUSH | {"github.event_name": event}
+                self.assertEqual(render(forced, context), str(hosted))
+                context["inputs.github-hosted"] = hosted
+                self.assertEqual(render(windows, context), WINDOWS_HOSTED if hosted else WINDOWS)
         for name in ("server-artifacts", *NAMES):
             workflow = (WORKFLOWS / f"{name}.yml").read_text()
             inputs = re.search(r"(?m)^  workflow_call:\n((?:    .*\n)+)", workflow)[1]

@@ -1315,8 +1315,9 @@ in the same way. Published releases follow the same rule.
 Pull requests, pushes to `main` and scheduled runs of these workflows use
 `ubuntu-24.04` and `ubuntu-24.04-arm`. A manual run does too, unless
 **use_namespace_runners** selects the configured runners. The **github-hosted**
-input takes precedence over every other setting. A manual dry run of
-`release.yml` uses GitHub's Linux runners for its server candidates.
+input takes precedence over every other setting. A manual run of `release.yml`
+sets it for the server candidates, which then build on GitHub's Linux and
+Windows runners.
 
 The server's production UI always builds on `ubuntu-24.04`. Jobs that collect,
 attest or publish artifacts also run only on GitHub's runners, as do all jobs
@@ -1362,9 +1363,11 @@ desktop bundles, Python wheels, Node addons, JVM natives and server candidate
 builds and validation. The default is `windows-2025`. Binding and desktop tags
 and published desktop releases use the configured label. Fork pull requests
 and dispatches with **github-hosted** use the default. Server candidates on
-release tags use the configured label too. Windows ARM64 stays on
-`windows-11-arm`. Changes, Checks, the optional feature matrix, macOS builds,
-CI result, cache pruning, collection and publishing all use GitHub runners.
+release tags use the configured label too. The archive's attested build record
+names that label, and the installed release check reads it from there, so
+changing the variable later does not affect published releases. Windows ARM64
+stays on `windows-11-arm`. Changes, Checks, the optional feature matrix, macOS
+builds, CI result, cache pruning, collection and publishing all use GitHub runners.
 
 The builders use [Namespace checkout](https://namespace.so/docs/actions/nscloud-checkout-action)
 only when the profile provides a Git mirror directory. Otherwise they use

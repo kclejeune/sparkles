@@ -79,6 +79,13 @@ jobs:
             gh attestation verify "$subject" --repo "$GITHUB_REPOSITORY" --bundle SHA256SUMS.sigstore.json \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-digest "$(git rev-parse HEAD)"
           done
+          if [[ $RUNNER_OS == Windows ]]; then
+            # The release run checked this attested label against its own runner.
+            # SPARKLES_RUNNER_WINDOWS can change after the release is built.
+            SPARKLES_WINDOWS_BUILDER=$(python -c 'import json,sys,zipfile; print(json.loads(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))["builder"], end="")' \
+              "$archive" "sparkles-$VERSION-$TARGET/share/doc/sparkles/build-record.json")
+            export SPARKLES_WINDOWS_BUILDER
+          fi
           if [[ $RUNTIME != native ]]; then
             image=$(python -c 'import json,os; print(json.load(open("scripts/server-artifact-images.json"))["runtimes"][os.environ["RUNTIME"]])')
             docker pull "$image"

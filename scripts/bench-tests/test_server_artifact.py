@@ -12,6 +12,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -729,6 +730,48 @@ class ReleasePreflight(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "provenance"):
             self.check(artifact.WINDOWS)
 
+    def test_installed_smoke_accepts_the_windows_builder_of_the_attested_archive(self):
+        workflow = (ROOT / ".github/workflows/release-smoke.yml").read_text()
+        step = workflow.split("- name: Verify release downloads before extraction\n", 1)[1].split("\n      - ", 1)[0]
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+        tools = self.work / "bin"
+        tools.mkdir()
+        for name, body in (("python", f'exec "{sys.executable}" "$@"'), ("git", f"echo {self.commit}"),
+                           ("gh", '[[ $1 == release || $ATTESTED == true ]]')):
+            (tools / name).write_text(f"#!/usr/bin/env bash\n{body}\n")
+            (tools / name).chmod(0o755)
+        for label in ("windows-2025", "namespace-profile-windows"):
+            with self.subTest(label=label), tempfile.TemporaryDirectory(dir=self.work) as directory:
+                run = Path(directory)
+                self.work, self.dist = run, run / "dist"
+                try:
+                    with patch.dict(artifact.BUILDERS, {artifact.WINDOWS: label}), \
+                            patch.dict(preflight.artifact.BUILDERS, {artifact.WINDOWS: label}):
+                        self.pack(artifact.WINDOWS)
+                finally:
+                    self.work = tools.parent
+                for path in (run / "dist").iterdir():
+                    shutil.copy(path, run)
+                # Run the real smoke script up to the first launch of the Windows executable.
+                (run / "scripts").mkdir()
+                for name in ("server-artifact.py", "server-artifact-images.json", "server-installed-smoke.py"):
+                    shutil.copy(ROOT / "scripts" / name, run / "scripts")
+                env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "RUNNER_OS": "Windows",
+                       "RUNTIME": "native", "TARGET": artifact.WINDOWS, "VERSION": self.version,
+                       "GITHUB_REPOSITORY": "example/sparkles", "ATTESTED": "true"}
+                # The runner label at verification time may differ from the one that built the archive.
+                env.pop("SPARKLES_WINDOWS_BUILDER", None)
+                smoke_log = run / ".artifacts/smoke/receipt.json"
+                refused = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=run, text=True,
+                                         capture_output=True, env={**env, "ATTESTED": "false"})
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertFalse(smoke_log.exists())
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=run, text=True,
+                                        capture_output=True, env=env)
+                self.assertNotIn("wrong builder identity", result.stderr)
+                # The receipt gains the commit only after the archive and builder checks pass.
+                self.assertEqual(json.loads(smoke_log.read_text()).get("commit"), self.commit, result.stderr)
+
     def test_zip_pe_and_untrusted_provenance(self):
         self.pack(artifact.WINDOWS)
         archive, debug = self.check(artifact.WINDOWS)
@@ -881,7 +924,7 @@ class ReleasePreflight(unittest.TestCase):
         self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.nix-image", jobs["nix-image"])
         self.assertNotIn("schedule", jobs["nix-image"])
         caller = (ROOT / ".github/workflows/release.yml").read_text().split("\n  candidates:\n")[1].split("\n  images:\n")[0]
-        self.assertNotIn("github-hosted", caller)
+        self.assertIn("    with:\n      github-hosted: ${{ github.event_name == 'workflow_dispatch' }}\n", caller)
         self.assertIn("id-token: write", caller)
 
     def test_remote_builder_exports_for_native_smoke_tests(self):
