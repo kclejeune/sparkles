@@ -4,6 +4,7 @@ import git_isolation  # noqa: F401, before importing any release scripts
 import base64
 import contextlib
 import hashlib
+from http.client import IncompleteRead, RemoteDisconnected
 import io
 import json
 import os
@@ -218,32 +219,42 @@ class Packages(unittest.TestCase):
         entries = self.pypi_release()
         release = json.dumps({"urls": entries}).encode()
         index = {"files": [{"filename": e["filename"], "hashes": e["digests"]} for e in entries]}
+        truncated = io.BytesIO()
         responses = [
             URLError("unreachable"),
+            ConnectionResetError(),
             io.BytesIO(release), HTTPError("url", 503, "unavailable", {}, None),
             io.BytesIO(release), TimeoutError(),
+            io.BytesIO(release), RemoteDisconnected(),
+            io.BytesIO(release), truncated,
             io.BytesIO(release), io.BytesIO(json.dumps(index).encode()),
         ]
         with (
+            patch.object(truncated, "read", side_effect=IncompleteRead(b'{"files":')),
             patch.object(pub, "urlopen", side_effect=responses) as remote,
             patch.object(pub.time, "sleep") as sleep,
         ):
             pub.verify("pypi", self.dist, VERSION)
         self.assertEqual(remote.call_count, len(responses))
-        self.assertEqual(sleep.call_count, 3)
+        self.assertEqual(sleep.call_count, 6)
 
     def test_pypi_verify_bounds_transient_retries_and_fails_fast_on_forbidden(self):
         self.pypi_release()
-        for code, attempts in ((502, 13), (403, 1)):
-            error = HTTPError("url", code, "error", {}, None)
+        for error, attempts in (
+            (HTTPError("url", 502, "error", {}, None), 13),
+            (HTTPError("url", 403, "error", {}, None), 1),
+            (ConnectionResetError(), 13),
+            (RemoteDisconnected(), 13),
+            (IncompleteRead(b"{"), 13),
+        ):
             with (
-                self.subTest(code=code),
+                self.subTest(error=error),
                 patch.object(pub, "urlopen", side_effect=error) as remote,
                 patch.object(pub.time, "sleep") as sleep,
             ):
-                with self.assertRaises(HTTPError) as raised:
+                with self.assertRaises(type(error)) as raised:
                     pub.verify("pypi", self.dist, VERSION)
-                self.assertEqual(raised.exception.code, code)
+                self.assertIs(raised.exception, error)
                 self.assertEqual(remote.call_count, attempts)
                 self.assertEqual(sleep.call_count, attempts - 1)
 
@@ -259,7 +270,14 @@ class Packages(unittest.TestCase):
 
     def test_pypi_publish_does_not_retry_or_treat_transient_errors_as_absence(self):
         self.pypi_release()
-        for error in (HTTPError("url", 503, "unavailable", {}, None), URLError("unreachable"), TimeoutError()):
+        for error in (
+            HTTPError("url", 503, "unavailable", {}, None),
+            URLError("unreachable"),
+            TimeoutError(),
+            ConnectionResetError(),
+            RemoteDisconnected(),
+            IncompleteRead(b"{"),
+        ):
             with (
                 self.subTest(error=error),
                 patch.object(pub, "urlopen", side_effect=error) as remote,

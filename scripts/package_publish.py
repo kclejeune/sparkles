@@ -5,6 +5,7 @@ import argparse
 import base64
 from email.parser import BytesParser
 import hashlib
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -342,7 +343,7 @@ def verify(registry, dist, version):
             pending = missing(registry, dist, version)
             if registry == "pypi" and not pending:
                 pending = missing_from_simple(dist)
-        except (URLError, TimeoutError) as error:
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
             if isinstance(error, HTTPError) and not 500 <= error.code < 600:
                 raise
             if attempt == attempts - 1:
