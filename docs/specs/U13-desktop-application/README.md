@@ -23,7 +23,7 @@ keychain logins under [U14](../U14-unified-connections/README.md) have shipped
 on `main`, while packaged macOS and Windows platform verification remains open
 under item 1827. Code signing, notarization, shared parity checks, WebView
 performance tuning and the GPUI and Rune native Rust UI evaluation and
-migration remain open under item 746. Auto-update checking and installation
-remain open under item 1829. The [desktop guide](../../../desktop/README.md)
+migration remain open under item 746. Opt-in signed updates have shipped for
+standalone installations. The [desktop guide](../../../desktop/README.md)
 covers local packaging, remote instances and operation, and the
 [workbench tour](../../features/ui-tour.md) describes the interface.

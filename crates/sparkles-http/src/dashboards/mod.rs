@@ -194,10 +194,8 @@ impl Catalog {
         Ok(c)
     }
 }
-pub(super) fn routes() -> Router<Arc<AppState>> {
-    let roots = std::env::var_os("SPARKLES_DASHBOARD_DIRS")
-        .map(|v| std::env::split_paths(&v).collect())
-        .unwrap_or_default();
+/// `roots` are the directories of provisioned dashboards, read again on each access.
+pub(super) fn routes(roots: Vec<PathBuf>) -> Router<Arc<AppState>> {
     let storage = Arc::new(Mutex::new(Storage {
         roots,
         ..Default::default()

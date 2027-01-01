@@ -581,8 +581,8 @@ or CLI contracts. Item 60's independent HTTP and CLI compatibility work does not
 these new Rust signatures. Rust library compatibility remains under its library phase.
 No performance claim or benchmark result accompanies this tranche.
 
-Item 47 remains open for the remaining typed administration methods, opt-in pacing and
-isolated credential integration tests described below.
+The sections below describe the remaining typed administration methods, opt-in pacing and
+isolated credential integration tests of item 47.
 
 ### Typed retained-history reads
 
@@ -675,27 +675,47 @@ HTTP fixtures cover the requests and models of the new methods, retry delays, bo
 deadlines, cancellation, writes and pacing. The contract tests cover the new operations,
 request bodies and models. No performance claim accompanies this change.
 
+### Typed jobs, reports, requests and event streams
+
+These methods complete item 47. Both client forms have them, and the contract tests check
+their operations and models against the OpenAPI description.
+
+- **Durable jobs:** submission, listing, cancellation, retry and recovery of runs, worker
+  leases with claim, renewal, publication and failure, deliveries and recurring jobs. A
+  claimed payload is any JSON value, because the server stores `null` for a submission
+  without one.
+- **GraphRAG reports:** status, builds, refreshes, confirmation, migration, communities,
+  memberships and report reviews.
+- **Change and merge requests:** listing, creation, updates, reviews, merge previews and
+  merges.
+- **History retention:** reading and replacing the retention settings.
+- **Change feed streams:** `changes_stream` follows the feed as server-sent events, and
+  `changes_patch` reads a page as RDF Patches. A stream holds at most 64 MiB for one event
+  and ends with an error beyond that.
+- **Ontology typeahead:** `search_with` takes per-call controls, so a newer search can cancel
+  a stale one. Cancellation applies to the client and not to work the server has started.
+
+Mock-server tests cover each route. They also cover servers and tokens from the environment,
+saved logins, a login file that others can read, and the opt-in rate limit policy for HTTP
+dates, bursts and cancelled holds. No performance claim accompanies this change.
+
 ### Scope changes
 
 **Multi-request transactions.** The non-goal in §1 and the description in §5.6 stated that Sparkles has no multi-request transactions. Interactive multi-request transactions over HTTP are now planned under [ROADMAP](../ROADMAP.md) item 465 in the Roadmap follow-ups of [C15](C15-write-previews.md).
 
 ### Roadmap follow-ups (2026-10-12)
 
-**Typed admin calls, rate-limit pacing and credential tests** (item 47, Tier 5,
-[ROADMAP](../ROADMAP.md)).
+**Typed admin calls, rate-limit pacing and credential tests** (item 47, delivered).
 
-* **What remains.** `routes.rs` holds the operations the client calls. The original
+* **Delivered scope.** `routes.rs` holds the operations the client calls. The original
   `Client::stats` and `backup_files` and `Dataset::stats`, `schema`, `backups`,
   `stored_queries`, `stored_query` and `put_stored_query` retain their JSON signatures.
   Their additive `*_typed` counterparts cover the first group of generated models.
   Typed snapshot and branch reads and mutations and bounded JSON diffs are also available.
   The typed operations and rate limits above close the change feed, clone, merge, search,
-  reasoning, validation and settings routes and the pacing. GraphRAG,
-  [durable jobs](C26-durable-jobs-and-delivery.md#6-api-library-and-configuration),
-  with their worker leases, publications and deliveries,
-  history retention, change and merge requests, ontology typeahead and the event stream
-  and RDF Patch forms of the change feed have no typed method. `from_env` and
-  `saved_credentials` have no integration test.
+  reasoning, validation and settings routes and the pacing. The
+  [typed jobs, reports, requests and event streams](#typed-jobs-reports-requests-and-event-streams)
+  cover the remaining routes, and `from_env` and `saved_credentials` have integration tests.
 * **Typed bodies.** The OpenAPI description now names every admin body (X03's Phase 2
   left no open object), so the types can be generated from it rather than written by
   hand. A build-time step is rejected because it would make `docs/openapi.json` a build
@@ -706,9 +726,8 @@ request bodies and models. No performance claim accompanies this change.
   queries and backups first, then the change feed (`ChangeFeed`, streamed as the result
   stream is), diffs, snapshots, clones, branches and merges, `TextHits`, reasoning and
   validation status, then settings. `call_json` stays for routes without a method.
-* **Credential tests.** `from_env` reads `SPARKLES_URL`, `SPARKLES_TOKEN` and the
-  credentials file. The test runs as its own process (`tests/env_credentials.rs` with
-  `harness = false`, one process per case), so setting environment variables cannot
-  race other tests. Cases: a token from the environment, a saved login for the URL, the
+* **Credential tests.** `from_env` reads `SPARKLES_SERVER`, `SPARKLES_TOKEN` and the
+  credentials file. `tests/integration/credentials.rs` runs each case in a child process, so
+  environment variables cannot race other tests. Planned cases: a token from the environment, a saved login for the URL, the
   environment taking precedence, a missing file, and a file with the wrong permissions,
   each against a `sparkles serve` with an auth configuration.

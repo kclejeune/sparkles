@@ -94,13 +94,26 @@ fn included_policies_and_restart_report_commit_together() {
             assert_eq!(reload().unwrap(), 1);
             assert_eq!(status()["declared"], json!(["after"]));
             assert_eq!(status()["pendingRestartFields"], json!(["server.port"]));
+            std::fs::write(
+                &next,
+                "version: 1\nsettings: {datasets: {after: {}}}\ndashboards: {provisioning: {dirs: [boards]}}",
+            )
+            .unwrap();
+            assert_eq!(reload().unwrap(), 2);
+            assert_eq!(
+                status()["pendingRestartFields"],
+                json!(["dashboards", "server.port"])
+            );
             assert_eq!(sources.watched.current(), [root.clone(), next.clone()]);
             std::fs::write(&next, "version: 1\nmodels: {unknown: 1}").unwrap();
             write("next.yaml", 3030);
             assert!(reload().is_err());
-            assert_eq!(status()["pendingRestartFields"], json!(["server.port"]));
+            assert_eq!(
+                status()["pendingRestartFields"],
+                json!(["dashboards", "server.port"])
+            );
             std::fs::write(&next, "version: 1").unwrap();
-            assert_eq!(reload().unwrap(), 2);
+            assert_eq!(reload().unwrap(), 3);
             assert_eq!(status()["pendingRestartFields"], json!([]));
             assert_eq!(status()["declared"], json!([]));
         })
@@ -579,6 +592,71 @@ fn deployment_environment_and_flags_respect_locks() {
         .env(CHILD, "1")
         .env("SPARKLES_PORT", "3200")
         .env("SPARKLES_STREAM_IDLE_TIMEOUT", "3.5")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn dashboard_directories_follow_includes_environment_and_pins() {
+    const CHILD: &str = "SPARKLES_TEST_DASHBOARDS";
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("root.json");
+    let child = root.path().join("child.yaml");
+    let boards = root.path().join("boards");
+    std::fs::create_dir(&boards).unwrap();
+    let args = ["--config", file.to_str().unwrap()];
+    let declare = |dir: &std::path::Path, pinned: Value| {
+        std::fs::write(
+            &file,
+            json!({"version":1,"include":["child.yaml"],"pinned":pinned}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &child,
+            json!({"version":1,"dashboards":{"provisioning":{"dirs":[dir]}}}).to_string(),
+        )
+        .unwrap();
+    };
+    declare(&boards, json!([]));
+    if let Some(ambient) = std::env::var_os(CHILD) {
+        // The variable overrides the document, unless the document pins its value.
+        let p = effective(plan(&args).unwrap(), Layout::Native).unwrap();
+        assert_eq!(
+            p["dashboards"]["provisioning"]["dirs"],
+            json!([ambient.to_str()])
+        );
+        assert_eq!(
+            p["provenance"]["dashboards.provisioning.dirs[0]"],
+            "env:SPARKLES_DASHBOARD_DIRS"
+        );
+        declare(&boards, json!(["dashboards"]));
+        let error = plan(&args).unwrap_err().to_string();
+        assert!(error.contains("pinned setting dashboards"), "{error}");
+        declare(ambient.as_ref(), json!(["dashboards"]));
+        plan(&args).unwrap();
+        // It also applies on its own.
+        let p = plan(&[]).unwrap();
+        assert_eq!(p["provenance"]["dashboards"], "env:SPARKLES_DASHBOARD_DIRS");
+        return;
+    }
+    let p = effective(plan(&args).unwrap(), Layout::Native).unwrap();
+    assert_eq!(p["dashboards"], json!({"provisioning":{"dirs":[boards]}}));
+    assert_eq!(
+        p["provenance"]["dashboards.provisioning.dirs[0]"],
+        format!("config:{}", child.display())
+    );
+    assert!(plan(&[]).unwrap().get("dashboards").is_none());
+    std::fs::write(&file, r#"{"version":1,"pinned":["dashboards"]}"#).unwrap();
+    assert!(plan(&args).is_err());
+    declare(&root.path().join("absent"), json!([]));
+    let error = plan(&args).unwrap_err().to_string();
+    assert!(error.contains("missing dashboard directory"), "{error}");
+
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("dashboard_directories_follow_includes_environment_and_pins")
+        .env(CHILD, root.path())
+        .env("SPARKLES_DASHBOARD_DIRS", root.path())
         .status()
         .unwrap();
     assert!(status.success());

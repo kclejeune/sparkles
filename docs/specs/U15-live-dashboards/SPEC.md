@@ -1,8 +1,9 @@
 # U15: User-defined live dashboards
 
-> **Status:** specified (post-`v0.1.0` / `v0.2.0`, Wave G)
+> **Status:** implemented in part (Phase 1)
 >
-> **Phases:** None shipped. Four phases deliver the versioned schema, directory
+> **Phases:** Phase 1 shipped without its CLI commands. Four phases deliver the
+> versioned schema, directory
 > provisioning, ACL-scoped execution, CodeMirror F13 view authoring and result
 > explorer, query-to-view-to-dashboard promotion, live subscription coalescing,
 > observability panels, GeoSPARQL maps, GraphRAG and HNSW cluster views, provenance
@@ -10,7 +11,7 @@
 > [Item 1831](../../ROADMAP-DETAILS.md#graph-interaction-ui).
 >
 > This is the design as written before implementation. The [Outcome](#10-outcome)
-> section records delivery status and any departures once implementation starts.
+> section records delivery status and departures.
 
 ## 1. Summary, goals and non-goals
 
@@ -318,7 +319,10 @@ then rebind it to that new view (view target kind with live streaming mode) so t
 switches immediately to F13 live streaming. A rebound target keeps the dataset, branch
 and `at` pin of the original. The editor disables the rebind and gives the reason when
 the query references a built-in variable or a dashboard parameter, when the view was
-created from a different query, or when the view does not cover the target's branch.
+created from a different query, or when the view does not cover the target's branch. It
+also disables the rebind for a graph view when the panel or its dashboard is pinned. Only a
+commit after the pinned state fills the view's output graph, so the pinned panel would be
+empty.
 Promotion never modifies server authorization policy
 or creates view grants automatically.
 
@@ -1065,9 +1069,11 @@ dataset file allowlist (`ROOT_FILES` in `crates/sparkles-backup/src/layout.rs` a
 adds `<catalog>/dashboards.json` to the whole-server backup layout, and includes
 `dashboards.json` in C06 dataset clones while continuing to reject unregistered paths.
 
-A clone copies a settings file of at most 64 MiB, so `dashboards.json` always stays below
-that size. Shared and private dashboards each have half of the space. A write that would
-exceed its half drops the oldest superseded revisions first, from the shared dashboards
+A clone copies a settings file of at most 64 MiB, so a write never leaves `dashboards.json`
+above that size. The limit covers the shared and private dashboards together, and each of the
+two has half of the space. A file from elsewhere can hold a larger half, so a write checks the
+combined size as well as its own half. A write that would exceed either limit drops the
+oldest superseded revisions first, from the shared dashboards
 for a shared write and from the writer's own private dashboards for a private one. The
 current revision of a dashboard is never dropped, and a write that still does not fit
 answers HTTP 413 without changing the file.
@@ -1655,6 +1661,25 @@ Internal Sparkles specifications referenced are [CI](../CI-commit-identity.md),
 
 ## 10. Outcome
 
-This specification is **specified** and unimplemented. No backend routes, storage
-handlers or UI dashboard routes are implemented. Post-`v0.1.0` / `v0.2.0` phased
-delivery is tracked under [Item 1831](../../ROADMAP-DETAILS.md#graph-interaction-ui).
+Phase 1 is implemented except for the CLI commands. The server stores versioned dataset and
+server dashboards with private ownership and conditional edits, runs panel queries with the
+access of the viewer, and checks view eligibility before a create-only promotion. The web
+workbench has the dashboard grid, global time controls, the Phase 1 panels, view authoring,
+the view explorer and the pin dialogs. Dataset dashboards are part of backups and clones.
+
+These points differ from the design or settle what it left open.
+
+- **Provisioning configuration:** `dashboards.provisioning.dirs` is the only setting of the
+  `dashboards` section. `SPARKLES_DASHBOARD_DIRS` overrides it, and
+  `pinned: ["dashboards"]` refuses a conflicting value. The `watch`, `allowedLinkOrigins`
+  and `limits` settings of the example are refused as unknown fields.
+- **Reloading definitions:** the server reads the provisioned files again on each access, so
+  an edit needs no watcher. An invalid file keeps the previous definitions. Changing the list
+  of directories requires a restart.
+- **Pinned graph views:** the editor keeps the original query of a pinned panel, because the
+  output graph of a new view is filled only by a later commit.
+- **Catalog size:** shared and private dashboards together stay within 64 MiB, which is the
+  largest settings file that a clone copies.
+
+The `sparkles dashboard` commands, the remaining provisioning settings and Phases 2 to 4 are
+tracked under [Item 1831](../../ROADMAP-DETAILS.md#graph-interaction-ui).

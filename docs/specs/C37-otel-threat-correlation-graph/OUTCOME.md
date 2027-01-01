@@ -88,8 +88,7 @@ The embedding server must install a new receiver to resume ingestion.
 
 ## Remaining acceptance
 
-`Cargo.lock` does not yet contain the `sparkles-otel` dependency graph and needs
-regeneration, so a build with `--locked` fails. The HTTP operation catalog and
+The HTTP operation catalog and
 `docs/openapi.json` do not describe the three HTTP export routes or the three gRPC
 methods. The routes need catalog entries, or a documented exclusion for an optional
 embedded receiver, and `scripts/check-http-catalog.py` does not detect them because

@@ -252,7 +252,7 @@ fn jobs(put: &mut dyn FnMut(&str, J)) {
         *"definition": string(),
         *"kind": string(),
         *"kindVersion": int(),
-        *"payload": any_object("The submitted payload."),
+        *"payload": any() => "The submitted payload, which can be any JSON value. It is `null` when the submission had none.",
         "checkpoint": string(),
         *"inputs": inputs(),
         *"graphs": strings() => "The graphs the publication may change.",

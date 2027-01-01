@@ -68,6 +68,19 @@
         }
       ]
     },
+    "Dashboards": {
+      "additionalProperties": false,
+      "description": "The live dashboards that files provide (spec U15).",
+      "properties": {
+        "provisioning": {
+          "$ref": "#/$defs/Provisioning",
+          "default": {
+            "dirs": []
+          }
+        }
+      },
+      "type": "object"
+    },
     "Dataset": {
       "additionalProperties": false,
       "properties": {
@@ -413,6 +426,20 @@
         "small"
       ],
       "type": "string"
+    },
+    "Provisioning": {
+      "additionalProperties": false,
+      "description": "Directories of read-only dashboard definitions.",
+      "properties": {
+        "dirs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
     },
     "Range": {
       "additionalProperties": false,
@@ -1793,6 +1820,9 @@
           "type": "object"
         }
       ]
+    },
+    "dashboards": {
+      "$ref": "#/$defs/Dashboards"
     },
     "datasets": {
       "items": {

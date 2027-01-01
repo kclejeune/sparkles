@@ -98,16 +98,14 @@ Five areas still need verification or follow-up work after the 0.1.0 release.
   88). Close the Node.js 500k export gap against N3.js with Comunica and tiny
   embedded binding lookup overhead across Node, Python and the JVM (33, 329).
   Speed up large OWL 2 EL removals and exact self-restriction invalidation
-  against ELK (1365, 1259), keep `count-all` metadata resident across idle
-  pauses against Fluree and prefetch cold 1.24B DBpedia outlink blocks against
-  QLever (572, 1776), and ship executor fast paths for filter-only hash join
-  key sets, ID-decided `FILTER` comparisons, first-rows inner hash joins and
-  parallel partitioned grouping (852, 855, 947, 1066).
+  against ELK (1365, 1259), reduce startup and first-query cost after an idle
+  pause (572), and ship executor fast paths for ID-decided `FILTER` comparisons
+  and first-rows inner hash joins (855, 947).
 - **Operational completeness and polish:** confirm quiet Intel timing for shared
   view worker-pool concurrency and key-probe filtered target preflight (1760,
-  1765), add browser E2E CI coverage (1158), complete remaining multi-threaded
-  RDF/XML loading (669), finish typed `sparkles-client` admin routes with opt-in
-  proactive rate-limit pacing (47), and close remaining JSON-LD 1.1 processing
+  1765), add browser E2E CI coverage (1158), time multi-threaded RDF/XML
+  loading on GO and ChEBI lite (669), refuse truncated RDF/XML (1833), and close
+  remaining JSON-LD 1.1 processing
   and framing gaps (1782).
 - **Product, AI, ontology and web workbench:** measure the overhead of live query
   profiling and ship verified rewrites (27), compiled agent memory briefs (1332)
@@ -153,37 +151,19 @@ web workbench and Desktop under item 1827. The
 hostnames. Desktop keeps its routes private. Desktop switching, keychain
 logins and local recovery follow in v0.1.1 or later.
 
-[Opt-in prefix packs and dataset-scoped prefix resolution](ROADMAP-DETAILS.md#graph-interaction-ui)
+[Prefix packs and discovery in the web UI](ROADMAP-DETAILS.md#graph-interaction-ui)
 follow in item 1828 on top of [C20](specs/C20-declared-prefixes.md) and
 [C30](specs/C30-resource-catalog/SPEC.md#vocabulary-header-and-prefix-bundles).
-Dataset-scoped discovery matches stored-IRI namespaces against a bundled offline
-catalog covering Bioregistry, LOV, prefix.cc and OBO for SPARQL, Turtle, LSP
-completion and CURIE shortening without adding unused namespaces or overriding
-`defaults.prefixes`, dataset prefixes or reserved Sparkles prefixes. UI Settings
-and the CLI import named offline packs into `defaults.prefixes` or a dataset's
-prefixes, with optional explicit registry refresh, while respecting
-`server.locked` and `pinned`.
+The HTTP API, the CLI and the language server already read the offline packs and
+find the namespaces that a dataset uses. The prefix settings page gains pack
+import, and the query editor offers discovered prefixes, under the same
+`server.locked` and `pinned` rules.
 
 [Model catalog and billing reconciliation](specs/C38-model-catalog-and-billing/README.md)
-adds an offline-first bundled catalog and lock-aware settings picker in v0.1.1
-under item 536, followed by explicit `models.dev` sync, provider discovery,
+continues under item 536. The bundled offline catalog and the lock-aware settings
+picker have shipped. CLI inspection, explicit gateway mapping and a runtime
+pricing fallback come next, followed by explicit `models.dev` sync, provider discovery,
 per-attempt tiered pricing and billing reconciliation in later releases.
-
-[Desktop auto-update checking and installation](ROADMAP-DETAILS.md#graph-interaction-ui)
-follow in item 1829 under [U13](specs/U13-desktop-application/SPEC.md) with
-signed `latest.json` self-updates via `tauri-plugin-updater` for standalone
-`.dmg`, `.AppImage`, `.msi` and `.exe` builds on user-confirmed restart,
-paired with macOS Developer signing and notarization in `v0.1.1+`. Homebrew
-Cask and system `.deb` installs receive quiet non-blocking upgrade command
-notices without in-place overwrites, while Nix store installs disable
-auto-update checks and all builds respect explicit opt-in and air-gapped
-settings.
-
-[Disjoint-key map merging for unified configuration](ROADMAP-DETAILS.md#tier-5-backlog)
-follows in item 1830 for `v0.1.1+` so repeated `--config` and `include` files
-can contribute distinct named entries to configuration maps such as instances,
-datasets, providers, registries, connections and default prefixes. Duplicate keys
-and silent overrides remain rejected.
 
 Application and security platforms in Wave G also include the OpenTelemetry,
 eBPF, audit and SBOM threat correlation graph (`1825`,
@@ -191,13 +171,12 @@ eBPF, audit and SBOM threat correlation graph (`1825`,
 `nimbus` Nix binary-cache backend with build-time SBOM integration (`1826`,
 [A02](specs/A02-nimbus-binary-cache-backend/README.md)).
 
-[User-defined live dashboards](specs/U15-live-dashboards/README.md) follow in
-item 1831 after `0.1.0` and `0.2.0` across web workbenches, Desktop and
-Kubernetes. Dashboards combine interactive grid authoring and versioned
-directory provisioning over stored queries, F13 live views, GeoSPARQL maps,
-OpenTelemetry streams, GraphRAG communities and HNSW clusters with global time
-controls, thresholds, event annotations, repeating rows, cross-filtering,
-viewer-scoped ACLs and subscription coalescing.
+[User-defined live dashboards](specs/U15-live-dashboards/README.md) continue in
+item 1831. The web workbench has versioned dashboards with viewer-scoped access,
+global time controls, view authoring and directory provisioning. The
+`sparkles dashboard` commands complete the first phase. Live streaming with
+subscription coalescing, GeoSPARQL maps, OpenTelemetry panels, GraphRAG
+communities, HNSW clusters, repeating rows and cross-filtering follow.
 [Wave G deferred scope](ROADMAP-DETAILS.md#wave-g-evidence-gated-breadth-and-distributed-operation)
 
 ## Engineering reference

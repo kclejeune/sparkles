@@ -118,9 +118,7 @@ for generic SPARQL 1.1 servers, and `Endpoint::fuseki(base, name)` for Apache Je
   writes. Enable client-side rate-limit pacing with `ClientBuilder::rate_limit`.
   `sparkles-client` refuses to send credentials over plain non-loopback HTTP unless
   `allow_insecure_http()` is set explicitly.
-- **Unmapped HTTP routes:** GraphRAG, durable jobs, history retention, change or merge
-  requests, ontology typeahead, and streamed change feeds use `client.call_json` or plain
-  HTTP requests.
+- **Unmapped HTTP routes:** JSON operations without a typed method use `client.call_json`.
 - **Concurrency caveat:** direct embedded `BranchSet` mutations check conflicts on the
   calling thread only; synchronize concurrent branch writes or route them through
   `sparkles serve`. See [Limits and tradeoffs](../limits.md#libraries-server-and-deployment).

@@ -112,5 +112,10 @@ local packaging, remote instances and runtime behavior.
 Tauri v2 remains the shipped desktop shell. Code signing, notarization, shared
 web and desktop parity checks, WebView performance tuning and the Phase 3 GPUI
 and Rune native Rust UI evaluation and migration remain open under
-[item 746](../../ROADMAP-DETAILS.md#graph-interaction-ui). Auto-update checking
-and installation remain open under item 1829.
+[item 746](../../ROADMAP-DETAILS.md#graph-interaction-ui).
+
+Desktop checks for updates only after the user enables it, and an air-gapped setting
+suppresses all update traffic. Standalone installations verify the signed release manifest
+and package, then install after confirmation. Homebrew and Debian installations show the
+upgrade command, and Nix installations have no updater. The
+[desktop guide](../../../desktop/README.md#updates) describes the controls.

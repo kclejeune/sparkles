@@ -62,6 +62,8 @@ pub struct ServeArgs {
     #[arg(skip)]
     inline: sparkles_runtime::config::Inline,
     #[arg(skip)]
+    dashboard_dirs: Vec<PathBuf>,
+    #[arg(skip)]
     pub(crate) resolver: Option<sparkles_runtime::config::Resolver>,
     /// Print the validated JSON deployment plan without binding or writing files.
     #[arg(long, help_heading = "Datasets and storage")]
@@ -1029,6 +1031,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
         geo_op_vertices,
         no_geo_rewrite,
         map_style_url,
+        dashboard_dirs,
         jsonld_context,
         schema_max_entries,
         schema_statistics_above,
@@ -1307,6 +1310,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     st.cors_origins = cors_origin;
     st.hosts = hosts;
     st.map_style_url = map_style_url;
+    st.dashboard_dirs = dashboard_dirs;
     st.jsonld_contexts = Arc::new(jsonld_contexts);
     if let Some(w) = auth::proxy_host_warning(&st, !public_host.is_empty()) {
         tracing::warn!(target: "sparkles", "{w}");

@@ -40,8 +40,8 @@ permission. The answer gained two members.
 | `providers[].catalogProvider` | The catalog provider that the provider's kind and official endpoint match, absent for every other endpoint |
 
 The separate route `GET /api/v1/server/models/catalog` of the design comes with the sync
-and import routes of Phase 2. The OpenAPI schema `ModelProviders` allows additional
-members and does not describe these two yet.
+and import routes of Phase 2. The OpenAPI schemas `ModelProviders`, `ModelCatalog` and
+`ModelCatalogEntry` describe both members, and the generated clients include them.
 
 Matching follows [the mapping rules](SPEC.md#33-exact-provider-endpoint-and-model-id-mapping).
 The `ollama` and `local` kinds match no catalog provider, and model IDs are compared
@@ -87,7 +87,6 @@ These parts of the Phase 1 scope are not implemented and stay under
 - The inspection of catalog entries from the CLI.
 - The opt-in price fallback `catalogPricing`, with `costStatus`, partial totals and
   `pricingProvenance` in cost reports. Missing prices are still counted as zero.
-- The OpenAPI description of the two new response members, with the generated clients.
 
 ## Acceptance
 

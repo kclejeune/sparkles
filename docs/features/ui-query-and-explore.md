@@ -32,6 +32,14 @@ The GraphQL workspace at `/ui/graphql` operates on the active dataset and branch
 - **Schema:** renders and downloads the SDL.
 - **Configuration:** lets administrators draft mappings from SHACL shapes or observed data, toggle generated mutations with **Preview changes**, and inspect stored versions with optimistic concurrency checks.
 
+### Dashboards
+
+The Dashboards workspace at `/ui/dashboards` arranges query and view panels on a grid with global time controls. Panels include stat, gauge, time-series, bar, scatter, histogram, heatmap, table and text types. Each panel reads data with the access of its viewer.
+
+Dashboards belong to a dataset or the server, can be private to their owner, and keep up to 100 revisions. Operators can add read-only definitions from [provisioned directories](../reference/configuration.md#dashboard-directories).
+
+**Promote to incremental view** creates a view from a panel's query, and **Pin to dashboard** adds a query or view to a dashboard. Live streaming, map panels and command-line management remain open under [item 1831](../ROADMAP-DETAILS.md#graph-interaction-ui).
+
 ## Graph exploration and analysis
 
 Explore at `/ui/explore` opens any resource as an interactive neighbourhood graph alongside its properties and incoming links. **Filters** (`Shift+G`) toggle classes, predicates, and nodes without reloading data.

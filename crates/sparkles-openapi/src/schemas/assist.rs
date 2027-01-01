@@ -1048,6 +1048,7 @@ fn models(put: &mut dyn FnMut(&str, J)) {
         *"name": string(),
         *"kind": string_enum(&["ollama", "openai", "anthropic", "local"]),
         *"endpoint": string() => "Empty for the local kind.",
+        "catalogProvider": string() => "The provider of `catalog` whose kind and official endpoint this provider has. Any other endpoint, such as a gateway's, has none.",
         *"status": string_enum(&["ok", "secret-missing"]) => "`secret-missing` when the named key cannot be read.",
         *"concurrency": int(),
         *"models": array(model),
@@ -1080,6 +1081,49 @@ fn models(put: &mut dyn FnMut(&str, J)) {
         "routing": any_object("The routing settings of the configuration."),
         "modelsDir": string() => "The model store of local models (spec F12).",
         "local": array(local_model),
+        *"catalog": sref("ModelCatalog"),
+    }};
+    let rates = || {
+        props! {
+            "inputPerMTok": num(), "outputPerMTok": num(),
+            "cacheReadPerMTok": num(),
+            "cacheWritePerMTok": num() => "The rate of writes with the provider's shorter TTL.",
+        }
+    };
+    put_obj! { put, "ModelCatalogEntry", "The catalog's record of one model. A member the source does not state is absent.", a => {
+        *"name": string(),
+        *"mode": string_enum(&["chat", "embedding"]) => "Role lists take `chat` models only.",
+        "releaseDate": string(),
+        "status": string_enum(&["beta", "deprecated"]),
+        "contextTokens": int() => "The limit of the prompt and answer combined.",
+        "maxInputTokens": int() => "The limit of the prompt alone.",
+        "maxOutputTokens": int(),
+        "capabilities": strings(),
+        "pricing": obj_schema! {
+            req: ["inputPerMTok", "outputPerMTok"],
+            ..rates(),
+            "tiers": array(obj_schema! {
+                req: ["inputPerMTok", "outputPerMTok"],
+                *"contextTokens": int() => "The prompt size where the tier starts.",
+                ..rates(),
+            }) => "The rates of larger prompts.",
+        } => "Reference prices per million tokens. They do not enter the server's cost estimates.",
+        *"pricingStatus": string_enum(&["complete", "incomplete", "unsupported", "unknown"]) => "Whether `pricing` can fill a provider's `pricing` block. A missing cache rate makes it `incomplete`, and tiers make it `unsupported`.",
+    }};
+    put_obj! { put, "ModelCatalog", "The model catalog bundled with the server. It is advice for the settings form and changes no setting.", a => {
+        *"formatVersion": int(),
+        *"source": string() => "The origin of the records, such as `models.dev-bundled`.",
+        *"snapshotRevision": string(),
+        *"retrievedAt": date_time() => "When the source was read.",
+        *"endpoints": array(obj_schema! {
+            *"kind": string_enum(&["ollama", "openai", "anthropic", "local"]),
+            *"endpoint": string(),
+            *"provider": string() => "The name of the provider in `providers`.",
+        }) => "The official endpoints that match a catalog provider.",
+        *"providers": map_of(obj_schema! {
+            *"name": string(),
+            *"models": map_of(sref("ModelCatalogEntry")) => "The models by their exact, case-sensitive ID.",
+        }) => "The providers by catalog name.",
     }};
     put_closed! { put, "ModelTestRequest", "A test call to one provider and model.", a => {
         "model": string() => "The model to test. By default the first one the role lists name.",

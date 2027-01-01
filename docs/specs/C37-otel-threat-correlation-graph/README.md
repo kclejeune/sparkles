@@ -1,6 +1,6 @@
 # C37: OpenTelemetry, eBPF, audit and SBOM threat correlation graph
 
-> **Status:** specified (post-0.1.0, Wave G)
+> **Status:** implemented in part (Phase 1)
 
 This specification defines an OTLP-compatible telemetry and security graph collector
 inside Sparkles. The collector ingests batched runtime traces, logs, metrics, eBPF
@@ -17,7 +17,7 @@ Wave G delivery.
 
 | Phase | Scope | Commitment | Status |
 |---|---|---|---|
-| 1 | Security, telemetry and SBOM ontology, OTLP HTTP/gRPC receiver, deferred tail sampler and 1 to 5 s group-commit batcher | Post-0.1.0 (Wave G) | specified |
+| 1 | Security, telemetry and SBOM ontology, OTLP HTTP/gRPC receiver, deferred tail sampler and 1 to 5 s group-commit batcher | Post-0.1.0 (Wave G) | [implemented](OUTCOME.md) for embedding servers |
 | 2 | CycloneDX, SPDX, OSV, NVD, KEV, CrowdSec and GitHub connectors with C25 entity resolution and RDF 1.2 provenance | Post-0.1.0 (Wave G) | specified |
 | 3 | F13 standing detection rules, OWL 2 RL/QL and rule evaluation, and F14 attack-path, blast-radius and anomaly analytics | Post-0.1.0 (Wave G) | specified |
 | 4 | Threat Dashboard UI, optional Tier-2 raw log drill-down (VictoriaLogs or Quickwit) and F06 temporal forensic replay | Post-0.1.0 (Wave G) | specified |

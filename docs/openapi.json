@@ -18831,9 +18831,7 @@
             "type": "integer"
           },
           "payload": {
-            "additionalProperties": true,
-            "description": "The submitted payload.",
-            "type": "object"
+            "description": "The submitted payload, which can be any JSON value. It is `null` when the submission had none."
           },
           "run": {
             "description": "The run's id.",
@@ -23083,6 +23081,207 @@
         ],
         "type": "object"
       },
+      "ModelCatalog": {
+        "description": "The model catalog bundled with the server. It is advice for the settings form and changes no setting.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#model-providers"
+        },
+        "properties": {
+          "endpoints": {
+            "description": "The official endpoints that match a catalog provider.",
+            "items": {
+              "properties": {
+                "endpoint": {
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": [
+                    "ollama",
+                    "openai",
+                    "anthropic",
+                    "local"
+                  ],
+                  "type": "string"
+                },
+                "provider": {
+                  "description": "The name of the provider in `providers`.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "endpoint",
+                "provider"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "formatVersion": {
+            "type": "integer"
+          },
+          "providers": {
+            "additionalProperties": {
+              "properties": {
+                "models": {
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/ModelCatalogEntry"
+                  },
+                  "description": "The models by their exact, case-sensitive ID.",
+                  "type": "object"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "models"
+              ],
+              "type": "object"
+            },
+            "description": "The providers by catalog name.",
+            "type": "object"
+          },
+          "retrievedAt": {
+            "description": "When the source was read.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "snapshotRevision": {
+            "type": "string"
+          },
+          "source": {
+            "description": "The origin of the records, such as `models.dev-bundled`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "formatVersion",
+          "source",
+          "snapshotRevision",
+          "retrievedAt",
+          "endpoints",
+          "providers"
+        ],
+        "type": "object"
+      },
+      "ModelCatalogEntry": {
+        "description": "The catalog's record of one model. A member the source does not state is absent.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#model-providers"
+        },
+        "properties": {
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "contextTokens": {
+            "description": "The limit of the prompt and answer combined.",
+            "type": "integer"
+          },
+          "maxInputTokens": {
+            "description": "The limit of the prompt alone.",
+            "type": "integer"
+          },
+          "maxOutputTokens": {
+            "type": "integer"
+          },
+          "mode": {
+            "description": "Role lists take `chat` models only.",
+            "enum": [
+              "chat",
+              "embedding"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "pricing": {
+            "description": "Reference prices per million tokens. They do not enter the server's cost estimates.",
+            "properties": {
+              "cacheReadPerMTok": {
+                "type": "number"
+              },
+              "cacheWritePerMTok": {
+                "description": "The rate of writes with the provider's shorter TTL.",
+                "type": "number"
+              },
+              "inputPerMTok": {
+                "type": "number"
+              },
+              "outputPerMTok": {
+                "type": "number"
+              },
+              "tiers": {
+                "description": "The rates of larger prompts.",
+                "items": {
+                  "properties": {
+                    "cacheReadPerMTok": {
+                      "type": "number"
+                    },
+                    "cacheWritePerMTok": {
+                      "description": "The rate of writes with the provider's shorter TTL.",
+                      "type": "number"
+                    },
+                    "contextTokens": {
+                      "description": "The prompt size where the tier starts.",
+                      "type": "integer"
+                    },
+                    "inputPerMTok": {
+                      "type": "number"
+                    },
+                    "outputPerMTok": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "inputPerMTok",
+                    "outputPerMTok",
+                    "contextTokens"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "inputPerMTok",
+              "outputPerMTok"
+            ],
+            "type": "object"
+          },
+          "pricingStatus": {
+            "description": "Whether `pricing` can fill a provider's `pricing` block. A missing cache rate makes it `incomplete`, and tiers make it `unsupported`.",
+            "enum": [
+              "complete",
+              "incomplete",
+              "unsupported",
+              "unknown"
+            ],
+            "type": "string"
+          },
+          "releaseDate": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "beta",
+              "deprecated"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "mode",
+          "pricingStatus"
+        ],
+        "type": "object"
+      },
       "ModelOptions": {
         "additionalProperties": false,
         "description": "The options of one model of a provider. A member left out takes the provider's value, then the built-in default.",
@@ -23876,6 +24075,9 @@
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#model-providers"
         },
         "properties": {
+          "catalog": {
+            "$ref": "#/components/schemas/ModelCatalog"
+          },
           "configured": {
             "description": "Whether the server runs with `--model-config`.",
             "type": "boolean"
@@ -24027,6 +24229,10 @@
                     "usedToday"
                   ],
                   "type": "object"
+                },
+                "catalogProvider": {
+                  "description": "The provider of `catalog` whose kind and official endpoint this provider has. Any other endpoint, such as a gateway's, has none.",
+                  "type": "string"
                 },
                 "concurrency": {
                   "type": "integer"
@@ -24440,7 +24646,8 @@
         "required": [
           "configured",
           "providers",
-          "roles"
+          "roles",
+          "catalog"
         ],
         "type": "object"
       },
@@ -28107,6 +28314,72 @@
         ],
         "type": "object"
       },
+      "PrefixDefaultsImport": {
+        "description": "The result of `target=defaults`. The server stores nothing, so the operator deploys the document.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#datasets-admin"
+        },
+        "properties": {
+          "settings": {
+            "additionalProperties": true,
+            "description": "The supplied document with the missing bindings of the pack under `defaults.prefixes`.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "settings"
+        ],
+        "type": "object"
+      },
+      "PrefixDiscovery": {
+        "description": "The answer of `discover=true` on the native prefixes route.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#datasets-admin"
+        },
+        "properties": {
+          "curie": {
+            "description": "The shortened form of `iri`, or null when no prefix matches or `iri` is absent.",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "discovered": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The bindings proposed for namespaces that had no prefix.",
+            "type": "object"
+          },
+          "prefixes": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The dataset's effective prefixes and the discovered ones.",
+            "type": "object"
+          },
+          "sparql": {
+            "description": "The discovered bindings as SPARQL `PREFIX` lines.",
+            "type": "string"
+          },
+          "turtle": {
+            "description": "The discovered bindings as Turtle `@prefix` lines.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "prefixes",
+          "discovered",
+          "sparql",
+          "turtle",
+          "curie"
+        ],
+        "type": "object"
+      },
       "PrefixInstall": {
         "description": "The prefixes an install bound.",
         "externalDocs": {
@@ -28185,6 +28458,47 @@
           "installed",
           "replaced",
           "unchanged"
+        ],
+        "type": "object"
+      },
+      "PrefixPack": {
+        "description": "The answer of `pack=NAME` on the native prefixes route.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#datasets-admin"
+        },
+        "properties": {
+          "pack": {
+            "type": "string"
+          },
+          "prefixes": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "pack",
+          "prefixes"
+        ],
+        "type": "object"
+      },
+      "PrefixPacks": {
+        "description": "The answer of `packs=true` on the native prefixes route.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#datasets-admin"
+        },
+        "properties": {
+          "packs": {
+            "description": "The names of the bundled packs.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "packs"
         ],
         "type": "object"
       },
@@ -76682,7 +76996,7 @@
         "x-sparkles-permission": "write"
       },
       "get": {
-        "description": "Fuseki's prefixes service on the stored prefixes, the runtime layer of the `prefixes` settings kind: `prefix=p` returns one binding (`404` if unbound), `uri=u` the prefixes of an IRI, and neither all of them. Declared and well-known prefixes are at `/api/v1/datasets/{ds}/settings/prefixes`.",
+        "description": "Without `packs`, `pack` or `discover`, this reads the stored prefixes as `/{ds}/prefixes` does. One of those three selects another read, and combining it with a second one, `prefix` or `uri` is a `400`. `packs=true` and `pack=NAME` read the packs bundled with the server. `discover=true` scans the IRIs of the graphs and triples the caller may read, so it needs query access and waits for query memory, with a `503` while the pool stays full.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#datasets-admin"
         },
@@ -76703,6 +77017,50 @@
             "description": "A namespace IRI.",
             "in": "query",
             "name": "uri",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "List the names of the bundled prefix packs.",
+            "in": "query",
+            "name": "packs",
+            "schema": {
+              "enum": [
+                "true"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Read the bindings of this pack.",
+            "in": "query",
+            "name": "pack",
+            "schema": {
+              "enum": [
+                "bioregistry",
+                "lov",
+                "prefix.cc",
+                "obo"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Find the namespaces the visible data uses and return declarations for those without a prefix.",
+            "in": "query",
+            "name": "discover",
+            "schema": {
+              "enum": [
+                "true"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "With `discover=true`, an IRI to shorten with the returned prefixes.",
+            "in": "query",
+            "name": "iri",
             "schema": {
               "type": "string"
             }
@@ -76727,7 +77085,10 @@
                 }
               }
             },
-            "description": "The binding or bindings."
+            "description": "The binding or bindings. `packs=true` answers a `PrefixPacks` object, `pack=NAME` a `PrefixPack` object and `discover=true` a `PrefixDiscovery` object."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -76738,11 +77099,14 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
           }
         },
-        "summary": "Read prefixes",
+        "summary": "Read prefixes, packs or used namespaces",
         "tags": [
           "Datasets"
         ],
@@ -76753,7 +77117,7 @@
         "x-sparkles-permission": "read"
       },
       "post": {
-        "description": "Binds `prefix` to `uri`, given in the query, a form or a JSON body, in the runtime layer of the `prefixes` settings kind, and clears a removal of the name. A name the settings file locks is a `409` with `locked-by-config`.",
+        "description": "Without `pack`, this binds `prefix` to `uri` as `/{ds}/prefixes` does, and a name the settings file locks is a `409` with `locked-by-config`. With `pack`, a dataset administrator adds the bindings of the pack whose names the dataset does not bind or remove. A lock on a name of the pack that the settings leave unbound refuses the whole import with `409`. `target=defaults` needs `server-admin`, merges the pack into the supplied `settings` document and returns it without storing anything.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#datasets-admin"
         },
@@ -76777,13 +77141,70 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Install the missing bindings of this pack.",
+            "in": "query",
+            "name": "pack",
+            "schema": {
+              "enum": [
+                "bioregistry",
+                "lov",
+                "prefix.cc",
+                "obo"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "With `pack`, install in the dataset's runtime settings or merge into the supplied defaults document.",
+            "in": "query",
+            "name": "target",
+            "schema": {
+              "default": "dataset",
+              "enum": [
+                "dataset",
+                "defaults"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "With `pack` and `target=dataset`, the entity tag of the `prefixes` settings. A tag that no longer matches is a `412`.",
+            "in": "header",
+            "name": "If-Match",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/PrefixBinding"
+                "properties": {
+                  "prefix": {
+                    "description": "The prefix name, without `pack`.",
+                    "type": "string"
+                  },
+                  "refresh": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "description": "With `pack`, a registry document as a map of prefixes to namespace IRIs. It replaces the IRIs of names in the pack for this import and adds no other name.",
+                    "type": "object"
+                  },
+                  "settings": {
+                    "additionalProperties": true,
+                    "description": "With `target=defaults`, the settings or version 1 deployment document to merge the pack into. An omitted document starts empty.",
+                    "type": "object"
+                  },
+                  "uri": {
+                    "description": "The namespace IRI, without `pack`.",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
               }
             },
             "application/x-www-form-urlencoded": {
@@ -76792,7 +77213,7 @@
               }
             }
           },
-          "description": "The binding.",
+          "description": "The binding, or the options of a pack installation.",
           "required": false
         },
         "responses": {
@@ -76804,7 +77225,7 @@
                 }
               }
             },
-            "description": "The binding."
+            "description": "The binding. The schema describes the answer without `pack`. An installation answers a `Prefixes` object with the dataset's effective prefixes, or a `PrefixDefaultsImport` object for `target=defaults`."
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -76820,6 +77241,9 @@
           },
           "409": {
             "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
           },
           "default": {
             "$ref": "#/components/responses/Error"
@@ -76843,7 +77267,7 @@
             "cloudflareAccess": []
           }
         ],
-        "summary": "Bind a prefix",
+        "summary": "Bind a prefix or install a pack",
         "tags": [
           "Datasets"
         ],

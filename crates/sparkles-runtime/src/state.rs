@@ -723,6 +723,9 @@ pub struct AppState {
     /// the MapLibre style of the UI's maps (`serve --map-style-url`); `None`: the
     /// bundled basemap
     pub map_style_url: Option<String>,
+    /// the directories of provisioned dashboards (`dashboards.provisioning.dirs` of
+    /// `serve --config`, or `SPARKLES_DASHBOARD_DIRS`; spec U15)
+    pub dashboard_dirs: Vec<PathBuf>,
     /// the JSON-LD contexts and frames that a request may name by IRI
     /// (`serve --jsonld-context`); no other is loaded
     pub jsonld_contexts: Arc<sparkles::jsonld::MapLoader>,
@@ -1639,6 +1642,9 @@ impl AppState {
             listener: Default::default(),
             transport: Default::default(),
             map_style_url: None,
+            dashboard_dirs: crate::config::deployment::Dashboards::from_env()
+                .map(|d| d.provisioning.dirs)
+                .unwrap_or_default(),
             jsonld_contexts: Default::default(),
             gsp_direct_naming: GspDirectNaming::default(),
             allow_unvalidated_writes: false,

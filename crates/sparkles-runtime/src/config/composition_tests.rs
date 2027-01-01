@@ -105,6 +105,42 @@ fn repeated_roots_and_nested_includes_compose_before_validation() -> anyhow::Res
 }
 
 #[test]
+fn dashboard_directories_load_from_an_include_and_belong_to_one_file() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("root.jsonc");
+    let child = dir.path().join("team/dashboards.yaml");
+    let second = dir.path().join("second.json");
+    fs::create_dir(child.parent().unwrap())?;
+    fs::write(
+        &root,
+        r#"{"version":1,"include":["team/dashboards.yaml"],"server":{"port":3031}}"#,
+    )?;
+    fs::write(
+        &child,
+        "version: 1\ndashboards:\n  provisioning:\n    dirs: [/etc/sparkles/dashboards, boards]\n",
+    )?;
+    let mut docs = Documents::read(std::slice::from_ref(&root))?;
+    assert_eq!(docs.origins["dashboards"], child);
+    let (deployment, _) = deployment::decode(&mut docs, false)?;
+    assert_eq!(deployment.server.port, Some(3031));
+    assert_eq!(
+        deployment.dashboards.unwrap().provisioning.dirs,
+        ["/etc/sparkles/dashboards", "boards"].map(PathBuf::from)
+    );
+
+    // The list has one owner, as every section that is not a named map.
+    fs::write(
+        &second,
+        r#"{"version":1,"dashboards":{"provisioning":{"dirs":["more"]}}}"#,
+    )?;
+    let error = Documents::read(&[root, second]).err().unwrap().to_string();
+    for part in ["conflicting dashboards", "dashboards.yaml", "second.json"] {
+        assert!(error.contains(part), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
 fn conflicts_identify_the_entry_and_both_actual_owners() {
     for (field, entry) in [
         ("instances", json!({"instances":{"shared":{}}})),

@@ -308,6 +308,29 @@ fn dashboard_invalid_provisioning_keeps_previous_generation() {
     );
 }
 
+#[tokio::test]
+async fn dashboards_of_the_state_directories_are_served_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let boards = dir.path().join("boards");
+    std::fs::create_dir(&boards).unwrap();
+    std::fs::write(boards.join("ops.json"), board().to_string()).unwrap();
+    let mut state = AppState::new(
+        dir.path(),
+        Default::default(),
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    state.dashboard_dirs = vec![boards];
+    state
+        .attach("ds", sparkles_runtime::state::DbType::Mem, None)
+        .unwrap();
+    let app = crate::router(Arc::new(state));
+    let (status, _, body) = call(&app, "GET", "dashboards/ops", J::Null, None).await;
+    assert_eq!((status, body), (S::OK, board()));
+    let (status, _, body) = call(&app, "PUT", "dashboards/ops", board(), None).await;
+    assert!(status.is_client_error(), "{status} {body}");
+}
+
 #[cfg(unix)]
 #[test]
 fn dashboard_provisioning_refuses_escape() {

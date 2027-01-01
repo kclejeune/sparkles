@@ -897,7 +897,8 @@ per-dataset form and no concurrency caps. `preauth=off` turns it off.
 | GET    | `/$/tasks/{id}`              | `Task` |
 | POST   | `/api/v1/server/tasks/{id}/cancel` | Cancels a cancellable task (queued tasks, clones, dumps, reasoning, mappings, views, exports, projections, validation searches) and returns `202` (`409 not-cancellable` otherwise). Needs task-appropriate dataset or `server-admin` access. |
 | POST   | `/api/v1/datasets/{ds}/cache/evictions`        | *Extension (no Fuseki equivalent).* Drops the dataset's cached query results and its cached remote SERVICE results ([SERVICE options](#service-options-loop-bulk-and-cache)). Returns `{ "cleared": number /* entries */, "bytes": number, "serviceCleared": number, "serviceBytes": number }`. |
-| GET    | `/api/v1/datasets/{ds}/prefixes`           | `{ "prefixes": { "rdf": "http://…#", … } }`: the dataset's effective prefixes, which are the well-known ones, the prefixes the settings file declares and the dataset's own, as the [prefixes kind](#prefixes) computes them. |
+| GET    | `/api/v1/datasets/{ds}/prefixes`           | `{ "prefixes": { "rdf": "http://…#", … } }`: the stored prefixes, as `/{ds}/prefixes` answers them. `packs=true`, `pack=NAME` and `discover=true` select the reads of [prefix packs and discovery](#prefix-packs-and-discovery). |
+| POST   | `/api/v1/datasets/{ds}/prefixes?pack=NAME` | Installs the missing bindings of a [prefix pack](#prefix-packs-and-discovery). Needs `admin`, and `server-admin` with `target=defaults`. |
 | GET    | `/{ds}/prefixes`             | Modelled on Fuseki's prefixes service. `?prefix=p` returns `{ prefix, uri }`, or `404` if `p` is unbound. `?uri=u` returns `{ uri, prefixes: [...] }`. With neither, the response is `{ prefixes: {...} }` with the stored prefixes only. Declared and well-known prefixes are not listed here, and `?prefix=` and `?uri=` look only at the stored ones. |
 | POST/PUT | `/{ds}/prefixes`           | Binds `prefix` to `uri`, given in the query, a form or a JSON body `{prefix, uri}`, in the runtime layer of the [prefixes kind](#prefixes), and clears a removal of the name. Names may be up to 256 bytes and IRIs up to 4096, and the IRI must be absolute. An invalid name or IRI is a `400`. So is a new prefix once the dataset has `--max-prefixes` (1000) of them, counting removals. Replacing an existing binding is fine. A name the settings file locks is a `409` with the code `locked-by-config`, unless the binding restates the locked IRI. Prefixes of loaded data are added up to the same limit, and they skip names the settings file declares or locks and names the dataset removed. Prefixes are metadata, so no commit is made. |
 | DELETE | `/{ds}/prefixes?prefix=p`    | Removes a stored binding and returns `204`. For a name the settings file declares, it also stores a removal, so the declared prefix stops applying until a settings reset of the name. A locked name is a `409` with `locked-by-config`. A name that is neither stored nor declared, or is already removed, is a `404`. |
@@ -7090,12 +7091,18 @@ piece for every 2 MiB of the document and aims at pieces of equal size. A piece 
 with a whole element, so the last piece can be smaller than 2 MiB. This holds for a
 plain file of any size, which is read from its mapping, and for a document that is in
 memory or that buffered mode reads whole. The result is that of one parse of the
-document. The pieces share its blank node labels and its [entity
-budget](#nesting-limits), and the error reported is the first in the document. A
-document is parsed on one thread when it uses `rdf:ID` or an attribute that could stand
-for it, when its document type and root start tag take more than 256 KiB, or when the
-load is lenient. So is a compressed document or a stream past the cutoff, for which a
-larger `--auto-buffer-bytes` or `--parse-mode buffered` allows the cut.
+document. The pieces share its blank node labels, its `rdf:ID` identifiers and its [entity
+budget](#nesting-limits), and the error reported is the first in the document.
+
+In automatic mode, a compressed RDF/XML document or a stream past the cutoff is cut in the
+same way while it is read. The reader keeps at most 64 MiB of pieces, and each piece stays
+in memory until it and all pieces before it are parsed. Peak memory therefore grows with
+the number of threads, up to that limit. One thread parses the rest of the document after
+a child of the root that is larger than half of the kept bytes, after markup that does not
+belong between the children, or after a read error.
+
+An RDF/XML document is parsed on one thread when its document type and root start tag take
+more than 256 KiB, when the load is lenient, or with `--parse-mode streaming`.
 
 `guard::WriteOptions::before_publish`
 takes a `PublishHook` that the store runs after a write is parsed, indexed and validated,
@@ -19515,13 +19522,18 @@ object whose `verification` is `system`, `custom-ca` or `off`, and whose `caCert
 repeats the reference with a `status` of `ok` or `unreadable`, a `message` when it is
 unreadable and, for a secret, its `source`. Each model shows its configured and detected
 structured-output level and the outcome of its last call. When neither `--model-config`
-nor the runtime layer configures models, the answer is
-`{"configured": false, "providers": [], "roles": {}}`. `modelsDir` names the model
-store, and `local` lists the models of local providers with their `provider`, `model`,
+nor the runtime layer configures models, the answer has `"configured": false`, empty
+`providers` and `roles`, and the `catalog`. `modelsDir` names the model store, and `local` lists the models of local providers with their `provider`, `model`,
 source, `dtype`, `threads`, `runtime` (whether the build has the feature) and `state`:
 `absent`, `downloading`, `present`, `loading`, `loaded` (with `weightBytes`) or
 `unloaded`. A failed download adds `downloadError` and a failed load `lastError`.
 Both are fixed messages that name no files, and the server's log holds the cause.
+
+`catalog` holds the model catalog bundled with the server, including its source, snapshot
+revision, official endpoints, limits, capabilities and reference prices. It is present
+without a model configuration too. A provider whose kind and official endpoint match the
+catalog has a `catalogProvider`, and a gateway has none. The catalog changes no setting, and
+its prices do not enter cost estimates.
 
 **`POST /api/v1/server/models/{name}/test`** (server admin) sends a short prompt to one model of
 the provider. The optional body is `{"model": ..., "timeoutSeconds": ...}`, and the
@@ -20204,6 +20216,35 @@ IRI is absolute and at most 4096 bytes. A write that would give the dataset more
 `--max-prefixes` prefixes besides the well-known ones, or more runtime bindings and
 removals together, is a `400`. A settings file that breaks these rules fails
 `sparkles config check` and the start, and `settings check` takes `--max-prefixes`.
+
+##### Prefix packs and discovery
+
+The server bundles four offline packs, `bioregistry`, `lov`, `prefix.cc` and `obo`. It never
+contacts a registry. These selectors of `GET /api/v1/datasets/{ds}/prefixes` exclude each
+other, `prefix` and `uri`.
+
+| Parameter | Answer |
+|---|---|
+| `packs=true` | `{ packs }`, the names of the bundled packs. |
+| `pack=NAME` | `{ pack, prefixes }`, the bindings of one pack. |
+| `discover=true` | The effective `prefixes`, the `discovered` bindings for used namespaces that have none, and the same bindings as `sparql` and `turtle` declarations. |
+| `iri=IRI` with `discover=true` | Adds `curie`, the shortened IRI, or `null` when no prefix matches. |
+
+Discovery scans the IRIs of the graphs and triples that the caller may read, so it needs
+query access. It waits for query memory and answers `503` while the pool stays full. It
+stores nothing.
+
+`POST` with `pack=NAME` adds the bindings whose names no layer binds or removes. The body is
+optional JSON. Its `refresh` member is a prefix map that replaces IRIs of names in the pack
+for this import. `If-Match` takes the entity tag of the `prefixes` settings, and a stale tag
+is a `412`. A lock on a name that the declared layers leave unbound refuses the whole import
+with `409` and `locked-by-config`.
+
+With `target=defaults`, a server administrator sends a settings or deployment document as
+`settings`. The answer is the document with the missing bindings under `defaults.prefixes`.
+The server stores nothing, so the operator deploys the result.
+
+##### Shadowed well-known prefixes
 
 A prefix whose name is well-known but whose IRI differs shadows the well-known one. The
 settings allow it and report it. The kind's answer has a `warnings` member, and

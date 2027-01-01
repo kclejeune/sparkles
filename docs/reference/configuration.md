@@ -96,13 +96,14 @@ both files. [Composing configuration files](../deploy/configure.md#composing-con
 gives an example.
 
 Each document carries `version: 1`, optional `$schema`, `include`, `pinned` (server fields
-rejecting conflicting overrides), and up to ten domain sections: `server`, `datasets`,
-`settings`, `models`, `rateLimits`, `connections`, `sources`, `auth`, `backup`, and
-`replication`. Run `sparkles config schema` for the build's JSON Schema,
+rejecting conflicting overrides), and up to eleven domain sections: `server`, `datasets`,
+`settings`, `models`, `rateLimits`, `connections`, `sources`, `auth`, `backup`,
+`replication`, and `dashboards`. Run `sparkles config schema` for the build's JSON Schema,
 `sparkles config check --config FILE` to validate offline, and
 `sparkles config show --effective --config FILE` to inspect resolved values and field
 provenance (`default`, `config:PATH`, `env:VAR`, `cli:--flag`). Each entry of a merged map
-reports the file that declares it.
+reports the file that declares it. A backslash escapes each dot, opening bracket or
+backslash inside a name in a provenance path.
 
 Precedence runs from explicit CLI flags to environment variables, configuration
 documents, and built-in defaults. Declared sections govern runtime mutability:
@@ -120,6 +121,29 @@ Backup restores handle configuration files defensively:
 
 - **Dataset backups:** capture the fourteen additional runtime configuration files from the placement registry (requiring `dataset-config/1`), reject symlinks, strip embedding providers from active `vector.json`, and quarantine `git-sync.json`, `graphrag.json`, `memory.json`, `ontology-classify.json`, and the original `vector.json` under `restore-paused/`.
 - **Whole-server backups:** record a checked advisory `config-provenance/1` blob (`sparkles backup show RUN --repo REPO --format json`) and quarantine server policies, registrations, notifications, watches, connections, and `models.json` under `restore-paused/`.
+
+### Dashboard directories
+
+`dashboards.provisioning.dirs` lists directories of dashboard definitions that the server
+offers read-only beside the saved dashboards. Each directory holds JSON, JSONC or YAML
+files. Relative paths resolve against the working directory of the server.
+
+```yaml
+version: 1
+dashboards:
+  provisioning:
+    dirs: [/etc/sparkles/dashboards, ./dashboards]
+```
+
+The `dashboards` section belongs to one file, which can be an included one. A non-empty
+`SPARKLES_DASHBOARD_DIRS` replaces the declared list, and supplies the directories when no
+file declares them. Listing `dashboards` in `pinned` refuses a start whose environment
+names other directories.
+
+Startup and `sparkles config check` require each declared directory to exist, unless
+`--no-preflight` is set. The server reads the definitions again on each request, so an
+edited file takes effect without a reload. An invalid file leaves the previous definitions
+in place. Changing the list of directories requires a restart.
 
 ### Named instances
 
@@ -235,6 +259,7 @@ credentials, model API keys, and webhook secrets) also read the named variable.
 | `SPARKLES_SEGMENT_TIER_CONFIG` | Unset | Filesystem path | S3 segment tier bucket and local cache TOML path for `serve`. |
 | `SPARKLES_STREAM_IDLE_TIMEOUT` | `60` | Positive seconds | Maximum idle wait for unread streamed HTTP response bytes or EOF. |
 | `SPARKLES_STREAM_TRANSFER_TIMEOUT` | Unset | Positive seconds | Optional absolute transfer deadline for streamed HTTP responses. |
+| `SPARKLES_DASHBOARD_DIRS` | Unset | Directory paths, separated as in `PATH` | Read-only dashboard directories. A non-empty value replaces [`dashboards.provisioning.dirs`](#dashboard-directories). |
 | `SPARKLES_UI_DIR` | Embedded bundle | Directory path | Serves web UI static assets from disk instead of the compiled bundle. |
 | `SPARKLES_HEALTHCHECK_PORT`, `SPARKLES_HEALTHCHECK_URL` | `3030`, `127.0.0.1:$SPARKLES_HEALTHCHECK_PORT` | Port or URL | Target address probed by `scripts/docker-healthcheck.sh` against `/api/v1/server/ready`. |
 

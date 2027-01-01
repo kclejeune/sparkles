@@ -354,6 +354,11 @@ tests, the server's unit tests, a test of `sparkles settings` against a server p
 with a restart, the UI's end-to-end tests, the tests of `sparkles lsp`, and the NixOS
 build and VM tests.
 
+Offline prefix packs and dataset-scoped discovery extend the design under item 1828. The
+native prefixes route, `sparkles config prefixes` and the language server offer them, and an
+import follows the locks of §3.3. The web UI does not offer them, which
+[item 1828](../ROADMAP-DETAILS.md#graph-interaction-ui) tracks.
+
 These points differ from the design or settle what it left open.
 
 - The answer of the kind lists a lock of the whole kind as the empty path `""` in

@@ -15,6 +15,7 @@ Follow the [Quick start](get-started/quick-start.md) for a first run, or read
 | Capability | Scope |
 |---|---|
 | [Responsive workbench and command palette](features/ui-tour.md) | Browser UI at `/ui/` with `Ctrl+K` navigation, light/dark themes, and demo presets. |
+| [Dashboards](features/ui-query-and-explore.md#dashboards) | Versioned dashboards over queries and views with viewer-scoped access, global time controls and read-only provisioned definitions. |
 | [Query, explore, and visual analytics](features/ui-query-and-explore.md) | SPARQL editor, synced Pattern pane, profiler, WebGL graph, lenses, maps, and scatter plots. |
 | [Ontology, SKOS, and shape curation](features/ui-ontology-workbench.md) | Asserted/inferred class trees, Manchester frames, DL Query, SKOS thesaurus, SHACL editor, and forms. |
 | [Dataset, branch, and server admin](features/ui-datasets-and-admin.md) | Dataset views, branches, three-way merge resolver, release board, watches, Ask, and admin panels. |
@@ -64,6 +65,7 @@ Follow the [Quick start](get-started/quick-start.md) for a first run, or read
 |---|---|
 | [Embedded libraries and HTTP clients](reference/libraries/README.md) | In-process Rust, Python (`sparkles.aio`, Arrow), Node.js (RDF/JS), and JVM (Jena) bindings plus HTTP. |
 | [Desktop recovery](../desktop/README.md#local-recovery) | Native confirmation protects preference reset and data removal in workspaces that Desktop created and owns. |
+| [Desktop updates](../desktop/README.md#updates) | Opt-in checks verify signed releases before installation. Package manager installations show the upgrade command. |
 | [Workbench launch](USAGE.md#workbench-launch) | Desktop and the CLI share [saved logins](USAGE.md#saved-logins) and recognize [running local owners](USAGE.md#running-local-owners). |
 | [Server configuration](USAGE.md#deployment-limits) | JSONC/YAML files define [named CLI instances](USAGE.md#named-instances) and [published workbenches](deploy/configure.md#published-workbenches). Each hostname authenticates its own browser session. The CLI and [Desktop](../desktop/README.md#storage-layout) share native and XDG configuration discovery. |
 | [Packaging and deployment](deploy/choose-a-deployment.md) | Single binary, Debian/OCR Docker images, Compose, Helm chart, NixOS, and Home Manager. |

@@ -8,7 +8,7 @@ use sparkles_runtime::config::{
     Candidate, Documents, Domain, NAMED_MAPS, Provenance, Registry, Resolver,
 };
 use sparkles_runtime::config::{
-    deployment::{Deployment, Input, Readiness, Setting, Storage, decode},
+    deployment::{Dashboards, Deployment, Input, Readiness, Setting, Storage, decode},
     layout::Layout,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -805,6 +805,41 @@ pub(crate) fn compile(
     layer!("readiness", ready_id, ready, s.readiness);
     a.ready_ignore_failed = ready == Readiness::IgnoreFailed;
     a.require_all_datasets = ready == Readiness::RequireAll;
+    // The variable is not a serve flag, so Clap has no source for it.
+    let (dashboards, dashboard_source) = {
+        let declared = deployment.dashboards;
+        let ambient = Dashboards::from_env();
+        if pinned.remove("dashboards") {
+            ensure!(declared.is_some(), "pinned setting dashboards has no value");
+            ensure!(
+                ambient.is_none() || ambient == declared,
+                "pinned setting dashboards conflicts with override"
+            );
+        }
+        match (ambient, declared) {
+            (Some(dashboards), _) => (
+                Some(dashboards),
+                Provenance::Env(Dashboards::ENV.to_owned()),
+            ),
+            (None, Some(dashboards)) => {
+                // A missing directory would otherwise surface only as an error of
+                // the first dashboard request.
+                for dir in &dashboards.provisioning.dirs {
+                    ensure!(
+                        no_preflight || reloading || dir.is_dir(),
+                        "missing dashboard directory {}",
+                        dir.display()
+                    );
+                }
+                (Some(dashboards), origin("dashboards").unwrap())
+            }
+            (None, None) => (None, Provenance::Default),
+        }
+    };
+    a.dashboard_dirs = dashboards
+        .as_ref()
+        .map(|d| d.provisioning.dirs.clone())
+        .unwrap_or_default();
     ensure!(pinned.is_empty(), "unrecognized deployment pin");
     let mut dataset_sources = BTreeMap::new();
     for (flag, specs) in [("--mem", &a.mem), ("--loc", &a.loc)] {
@@ -1110,6 +1145,10 @@ pub(crate) fn compile(
             plan["provenance"][field] = json!(src);
         }
     }
+    if let Some(dashboards) = dashboards {
+        plan["dashboards"] = json!(dashboards);
+        plan["provenance"]["dashboards"] = json!(dashboard_source);
+    }
     for (name, instance) in deployment.instances {
         plan["instances"][&name] = json!(instance);
         let key = format!("instances.{name}");
@@ -1277,7 +1316,7 @@ pub(crate) fn effective(mut plan: Value, fallback: Layout) -> Result<Value> {
             leaves(key, v, &src, &declared, &mut provenance);
         }
     }
-    for field in ["storage", "instances", "web"] {
+    for field in ["storage", "instances", "web", "dashboards"] {
         if let Some(value) = plan.get(field) {
             leaves(field, value, &json!("default"), &declared, &mut provenance);
         }
@@ -1293,7 +1332,14 @@ fn startup(plan: &Value) -> BTreeMap<String, Value> {
     for (name, v) in plan["server"].as_object().unwrap() {
         fields.insert(format!("server.{name}"), v.clone());
     }
-    for key in ["datasets", "pinned", "auth", "backup", "replication"] {
+    for key in [
+        "datasets",
+        "pinned",
+        "auth",
+        "backup",
+        "replication",
+        "dashboards",
+    ] {
         fields.insert(key.into(), plan[key].clone());
     }
     for key in ["segmentTierConfig", "fusekiConfig"] {

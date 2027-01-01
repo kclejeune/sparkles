@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Configuration
+
+- Several configuration files can add distinct names to `instances`, `settings.datasets`, `settings.defaults.prefixes`, `models.providers`, `sources.registries` and `connections.connections` (item 1830). A name defined twice fails and the error identifies both files.
+- `dashboards.provisioning.dirs` lists the directories of provisioned dashboards. `SPARKLES_DASHBOARD_DIRS` overrides it.
+- `sparkles config show --effective` names the file that declares each entry of a merged map.
+
+### Workbench and Desktop
+
+- The web workbench has versioned dashboards with viewer-scoped access, view authoring and an explorer for view results.
+- The model settings offer a bundled offline catalog that respects locks and fills only unset fields.
+- Desktop can check for signed updates after the user enables it (item 1829). Homebrew, Debian and Nix installations stay with their package manager.
+
+### Loading and execution
+
+- Compressed and streamed RDF/XML documents, and documents with `rdf:ID`, are parsed in pieces on several threads. Peak memory grows with the number of threads, with at most 64 MiB of pieces in memory.
+- Intel measurements confirm the cold-read targets of item 1776, the compact key set of filter-only hash joins (item 852) and parallel grouping (item 1066). Parallel grouping ran faster at 4 and 12 threads and used more peak memory.
+
+### APIs and clients
+
+- `sparkles-client` has typed methods for durable jobs, GraphRAG reports, change and merge requests, history retention, change feed streams and cancellable ontology search (item 47).
+- The prefixes route, `sparkles config prefixes` and the language server offer offline prefix packs and discover the namespaces that a dataset uses.
+- An embedding server can install an OTLP receiver with trace sampling and batched writes.
+- The OpenAPI description covers prefix packs and discovery and the model catalog. It describes `JobClaimed.payload` as any JSON value, which matches the stored `null` of a submission without a payload.
+
 ## [0.1.0] - 2026-12-31
 
 Sparkles 0.1.0 is the first stable release of the RDF store, Fuseki-compatible server and ontology workbench. The same engine supports local and HTTP queries, OWL 2 reasoning, SHACL and ShEx validation, and versioned graph changes.

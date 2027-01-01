@@ -1,6 +1,6 @@
 # C37: OpenTelemetry, eBPF, audit and SBOM threat correlation graph
 
-> **Status:** specified (post-0.1.0, Wave G).
+> **Status:** implemented in part (Phase 1).
 >
 > **Roadmap:** [item 1825](../../ROADMAP-DETAILS.md#tier-3-big-bets) tracks post-`0.1.0`
 > Wave G delivery.
@@ -464,7 +464,8 @@ No external implementation code is copied into this design.
 
 ## Outcome
 
-This specification is adopted as [C37](README.md) for post-`0.1.0` Wave G (`specified`)
-and tracked under [roadmap item 1825](../../ROADMAP-DETAILS.md#tier-3-big-bets). No
-OTLP receiver, security ontology resource, connector, standing detection view or threat
-dashboard route has been implemented.
+The [Phase 1 record](OUTCOME.md) describes the security ontology, the OTLP receiver, the trace
+sampler and the batching writer, which an embedding server installs. The server command has no
+setting that enables them. Connectors, standing detection views and threat dashboard routes are
+not implemented. [Roadmap item 1825](../../ROADMAP-DETAILS.md#tier-3-big-bets) tracks the
+remaining work.

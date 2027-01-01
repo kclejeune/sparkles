@@ -1562,8 +1562,11 @@ a document is held in memory:
 `--auto-buffer-bytes BYTES` changes the cutoff for `auto`, and zero skips the size check. The
 cutoff applies to each source, so lower it when several loads share a memory budget. In
 `auto`, plain Turtle is parsed from a memory-mapped file, and compressed N-Triples and N-Quads
-are parsed in bounded parallel blocks. The bulk loader also parses plain RDF/XML files of 4 MiB
-or more on several threads, as [the API reference](API.md#compression) describes. Streaming the parse does not reduce the memory that
+are parsed in bounded parallel blocks. The bulk loader also parses RDF/XML documents of 4 MiB
+or more on several threads, including documents that use `rdf:ID`. In `auto`, compressed
+documents and streams past the cutoff are cut as they are read, with at most 64 MiB of pieces
+in memory. [The API reference](API.md#compression) lists the documents that one thread parses.
+Streaming the parse does not reduce the memory that
 index building or a transactional change needs.
 
 ```sh
@@ -7555,7 +7558,7 @@ them:
 ```
 
 Every dataset then has `kclj:` and `memory:`, including datasets created later, and
-`slurp` has `notes:` as well. `GET /api/v1/datasets/{ds}/prefixes` lists the effective prefixes, the
+`slurp` has `notes:` as well. `GET /api/v1/datasets/{ds}/settings/prefixes` lists the effective prefixes, the
 query editor completes them, and query results and Graph Store answers are written with
 them. A query still declares the prefixes it uses, and the editor adds the `PREFIX` line
 when you complete a prefixed name.
@@ -7583,6 +7586,22 @@ it, and the Settings tab shows the warning next to the prefix. The **Prefixes** 
 of the Settings tab lists every prefix with its source, which is `well-known`,
 `server config`, `changed`, `locked` or `removed`, and adds, edits, deletes and resets
 them.
+
+Offline prefix packs add several bindings at once. `discover` lists the namespaces that a
+dataset uses without a prefix, and `import` adds the names of a pack that no layer binds or
+removes:
+
+```sh
+sparkles config prefixes list
+sparkles config prefixes show obo
+sparkles config prefixes discover --server http://127.0.0.1:3030 --dataset slurp
+sparkles config prefixes import obo --server http://127.0.0.1:3030 --dataset slurp
+sparkles config prefixes import obo --defaults settings.json
+```
+
+The bundled packs are `bioregistry`, `lov`, `prefix.cc` and `obo`. `--refresh` takes newer
+IRIs for the names of a pack from a JSON file or an HTTPS URL. The
+[API reference](API.md#prefix-packs-and-discovery) describes the locks and the HTTP calls.
 
 `GET /{ds}/prefixes` still answers only the stored prefixes, as Fuseki's prefixes
 service does. [API.md](API.md#prefixes) describes the kind, its limits and its answers.
@@ -10239,12 +10258,16 @@ The rest of a dataset's administration is typed too, with request and response m
 
 | Area | Methods of `Dataset` |
 |---|---|
-| Change feed and clones | `changes`, `clone_dataset` |
+| Change feed and clones | `changes`, `changes_stream` for server-sent events, `changes_patch` for RDF Patches, `clone_dataset` |
 | Branches and merges | `update_branch`, `update_branch_settings`, `merge`, `cherry_pick`, `revert`, each with a `preview_` and an `_async` form for the last three |
 | Search | `text_search`, `link_entities`, `recall` |
 | Text and vector indexes | `text_index`, `configure_text_index`, `vector_indexes`, `put_vector_index`, and calls that rebuild or delete an index |
 | Reasoning | `reason`, `reasoning_status`, `clear_inferences`, `explain_inference`, and the automatic, query-time and RDFS settings |
 | Validation | `shacl`, `shacl_stored`, `shex`, `shex_guard`, `write_validation`, `set_write_validation` |
+| Durable jobs | `submit_job`, `jobs`, `job`, `cancel_job`, `retry_job`, the worker calls `claim_job`, `renew_job`, `publish_job` and `fail_job`, deliveries and recurring jobs |
+| GraphRAG reports | `graphrag`, `build_graphrag`, `refresh_graphrag`, `graphrag_communities`, `graphrag_memberships`, `review_graphrag_report` |
+| Change and merge requests | `change_requests`, `merge_requests`, and calls that create, update, review and merge one |
+| Retention | `retention`, `set_retention` |
 | Settings | `settings`, `settings_kind`, `put_settings`, `patch_settings`, `reset_settings`, `quota`, `compaction` |
 
 ```rust

@@ -396,5 +396,6 @@ third-party runtime code is vendored.
 
 ## Outcome
 
-This specification is designed and unimplemented. Delivery is tracked under
-[roadmap item 536](../../ROADMAP-DETAILS.md#features) starting in `v0.1.1`.
+The bundled offline catalog, its API members and the lock-aware settings picker of Phase 1 are
+implemented, as the [delivery record](OUTCOME.md) describes. The rest of Phase 1 and the later
+phases are tracked under [roadmap item 536](../../ROADMAP-DETAILS.md#features).

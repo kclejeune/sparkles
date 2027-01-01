@@ -1104,7 +1104,8 @@ embedded worker claims only `quads` runs, so `analysis`, `classify` and Git sync
 stay with their own workers. `publish` checks its caller's cancellation and deadline
 while it parses, while it waits for the writer and right before the commit. A commit that
 published returns its receipt whatever the caller does afterwards. The Rust HTTP client
-`sparkles-client` has no jobs handle, which [item 47](../ROADMAP-DETAILS.md#tier-5-backlog) tracks.
+`sparkles-client` has typed [job methods](P02-rust-client.md#typed-jobs-reports-requests-and-event-streams),
+including the worker leases.
 
 Phase 3's first registered maintenance kind is `classify`, which roadmap item 589 adds as
 [F24's durable and automatic classification](F24-owl-classification/SPEC.md#durable-and-automatic-classification)

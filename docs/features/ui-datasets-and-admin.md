@@ -74,7 +74,7 @@ for a writable workspace that Desktop created. Reset Config clears local
 preferences and history. Wipe Data replaces every dataset with one empty
 persistent `main`. Both actions require confirmation in Desktop.
 
-The **Models** panel configures provider allowlists, token budgets, timeouts, structured output, and pricing with inline validation. The **Notifications** panel wires webhook, ntfy, and email channels to server or dataset events and tracks delivery history.
+The **Models** panel configures provider allowlists, token budgets, timeouts, structured output, and pricing with inline validation. Model fields of official providers offer a bundled offline catalog, and **Fill unset fields** copies limits without changing set or locked values. The **Notifications** panel wires webhook, ntfy, and email channels to server or dataset events and tracks delivery history.
 
 ![Server Models configuration form showing model order and per-model parameter cards](../images/models-settings.png)
 

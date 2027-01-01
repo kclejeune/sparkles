@@ -144,8 +144,8 @@ every later extension or compatibility goal is built.
 | [C34](C34-audit-and-erasure/README.md) | Tamper-evident access and agent audit streams, personal-data erasure across history and backups, field-level encryption, PII detection and verifiable credentials. | specified |
 | [C35](C35-read-receipts/README.md) | One versioned receipt of what a read answered from, shared by the engine, the HTTP description and the web UI, with reserved members for later digests and signatures. | implemented in part (Phase 1, part of Phase 2) |
 | [C36](C36-cdc-and-external-index-sync/README.md) | Durable cursor-checkpointed CDC streams over committed RDF deltas with pluggable asynchronous sinks (webhooks, Kafka, NATS, Elasticsearch/OpenSearch, Qdrant) preserving MVCC and ACL isolation. | specified (0.2.0) |
-| [C37](C37-otel-threat-correlation-graph/README.md) | OTLP telemetry and security threat correlation graph combining batched eBPF, audit, SBOM and advisory feeds, standing F13 rules, F14 analytics and optional Tier-2 raw log drill-down. | specified (post-0.1.0, Wave G) |
-| [C38](C38-model-catalog-and-billing/README.md) | Offline-first bundled model catalog with explicit `models.dev` sync, exact endpoint and ID mapping, lock-aware UI fill, per-attempt tiered cost estimates and billing reconciliation. | specified (v0.1.1+) |
+| [C37](C37-otel-threat-correlation-graph/README.md) | OTLP telemetry and security threat correlation graph combining batched eBPF, audit, SBOM and advisory feeds, standing F13 rules, F14 analytics and optional Tier-2 raw log drill-down. | implemented in part (Phase 1) |
+| [C38](C38-model-catalog-and-billing/README.md) | Offline-first bundled model catalog with explicit `models.dev` sync, exact endpoint and ID mapping, lock-aware UI fill, per-attempt tiered cost estimates and billing reconciliation. | implemented in part (part of Phase 1) |
 | [F01](F01-cypher.md) | Read-only openCypher subset compiled to SPARQL algebra over a property-graph view of RDF using RDF 1.2 reifiers, served at `/{ds}/cypher` and `sparkles cypher`. | implemented in part (Phase 1) |
 | [F03](F03-full-text-search/README.md) | BM25 full-text search over literals with Tantivy via Jena's `text:query`, supporting Lucene query syntax, highlighting and per-language stemming. | implemented in part (Phases 1–2, most of Phase 3) |
 | [F04](F04-vector-search.md) | `spk:vector` literals, similarity functions, `spk:vectorSearch`, per-predicate HNSW vector indexes and hybrid ranking with full-text search. | implemented in part (Phases 1, 1b, 2, most of Phase 3) |
@@ -222,7 +222,7 @@ every later extension or compatibility goal is built.
 | [U12](U12-ontology-workbench/README.md) | Ontology and thesaurus editing, inferred browsing, DL Query, SHACL editing, vocabulary governance and co-editing. The editable schema diagram remains planned. | implemented in part |
 | [U13](U13-desktop-application/README.md) | Tauri v2 desktop shell for local datasets with Linux Nix package and platform installers. Remote connections, signing, parity checks and GPUI remain open. | implemented in part |
 | [U14](U14-unified-connections/README.md) | Named instances connect the CLI, web workbench and Desktop to local catalogs and remote servers with shared login storage and local recovery. | specified |
-| [U15](U15-live-dashboards/README.md) | User-defined and directory-provisioned live dashboards over stored queries, F13 views, GeoSPARQL maps, OTel telemetry, GraphRAG communities, HNSW clusters and provenance drawers with ACL-safe coalescing. | specified (post-0.1.0, Wave G) |
+| [U15](U15-live-dashboards/README.md) | User-defined and directory-provisioned live dashboards over stored queries, F13 views, GeoSPARQL maps, OTel telemetry, GraphRAG communities, HNSW clusters and provenance drawers with ACL-safe coalescing. | implemented in part (Phase 1) |
 
 ### Interop and query surfaces
 

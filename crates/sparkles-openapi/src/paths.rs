@@ -918,12 +918,57 @@ fn protocol(p: &mut Paths) {
             .no_content("Removed.")
             .errors(&[404, 409]),
     );
+    native_prefixes(p);
     graph_store(
         p,
         "/{ds}/{*graph}",
         "directGraph",
         &[GET, HEAD, PUT, POST, DELETE],
         true,
+    );
+}
+
+/// The names of the bundled prefix packs, which are `PACKS` of `sparkles-http`.
+fn prefix_pack() -> J {
+    string_enum(&["bioregistry", "lov", "prefix.cc", "obo"])
+}
+
+/// The native prefixes route, which adds packs and discovery to Fuseki's service.
+fn native_prefixes(p: &mut Paths) {
+    const ROUTE: &str = "/api/v1/datasets/{ds}/prefixes";
+    p.add(
+        op(GET, ROUTE, "nativeGetPrefixes", "Datasets", "Read prefixes, packs or used namespaces")
+            .doc("Without `packs`, `pack` or `discover`, this reads the stored prefixes as `/{ds}/prefixes` does. One of those three selects another read, and combining it with a second one, `prefix` or `uri` is a `400`. `packs=true` and `pack=NAME` read the packs bundled with the server. `discover=true` scans the IRIs of the graphs and triples the caller may read, so it needs query access and waits for query memory, with a `503` while the pool stays full.")
+            .see("datasets-admin")
+            .q_str("prefix", "A prefix name.")
+            .q_str("uri", "A namespace IRI.")
+            .q_enum("packs", &["true"], "List the names of the bundled prefix packs.")
+            .query("pack", prefix_pack(), "Read the bindings of this pack.")
+            .q_enum("discover", &["true"], "Find the namespaces the visible data uses and return declarations for those without a prefix.")
+            .q_str("iri", "With `discover=true`, an IRI to shorten with the returned prefixes.")
+            .ok_inline("The binding or bindings. `packs=true` answers a `PrefixPacks` object, `pack=NAME` a `PrefixPack` object and `discover=true` a `PrefixDiscovery` object.", any_of([sref("PrefixBinding"), sref("Prefixes"), any_obj()]))
+            .errors(&[400, 503]),
+    );
+    p.add(
+        op(POST, ROUTE, "nativeAddPrefix", "Datasets", "Bind a prefix or install a pack")
+            .doc("Without `pack`, this binds `prefix` to `uri` as `/{ds}/prefixes` does, and a name the settings file locks is a `409` with `locked-by-config`. With `pack`, a dataset administrator adds the bindings of the pack whose names the dataset does not bind or remove. A lock on a name of the pack that the settings leave unbound refuses the whole import with `409`. `target=defaults` needs `server-admin`, merges the pack into the supplied `settings` document and returns it without storing anything.")
+            .see("datasets-admin")
+            .q_str("prefix", "The prefix name.")
+            .q_str("uri", "The namespace IRI.")
+            .query("pack", prefix_pack(), "Install the missing bindings of this pack.")
+            .query("target", string_enum(&["dataset", "defaults"]).default_val("dataset"), "With `pack`, install in the dataset's runtime settings or merge into the supplied defaults document.")
+            .hdr_str("If-Match", "With `pack` and `target=dataset`, the entity tag of the `prefixes` settings. A tag that no longer matches is a `412`.")
+            .body(false, "The binding, or the options of a pack installation.", media_content([
+                ("application/json", obj_schema! {
+                    "prefix": string() => "The prefix name, without `pack`.",
+                    "uri": string() => "The namespace IRI, without `pack`.",
+                    "refresh": map_of(string()) => "With `pack`, a registry document as a map of prefixes to namespace IRIs. It replaces the IRIs of names in the pack for this import and adds no other name.",
+                    "settings": any_object("With `target=defaults`, the settings or version 1 deployment document to merge the pack into. An omitted document starts empty."),
+                }),
+                ("application/x-www-form-urlencoded", sref("PrefixBinding")),
+            ]))
+            .ok("The binding. The schema describes the answer without `pack`. An installation answers a `Prefixes` object with the dataset's effective prefixes, or a `PrefixDefaultsImport` object for `target=defaults`.", "PrefixBinding")
+            .errors(&[400, 409, 412]),
     );
 }
 

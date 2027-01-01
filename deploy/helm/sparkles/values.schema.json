@@ -107,6 +107,7 @@
         "defaultInstance": { "type": "string" },
         "startupInstance": { "type": "string" },
         "storage": { "type": "object" },
+        "dashboards": { "type": "object" },
         "web": {
           "type": "object",
           "additionalProperties": false,

@@ -31,6 +31,9 @@ pub struct Deployment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StorageLayout")]
     pub storage: Option<StorageLayout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Dashboards")]
+    pub dashboards: Option<Dashboards>,
     #[serde(default)]
     #[schemars(with = "String")]
     pub default_instance: Option<String>,
@@ -51,6 +54,39 @@ pub struct Deployment {
     pub datasets: Vec<Dataset>,
     #[serde(default, alias = "locked")]
     pub pinned: BTreeSet<String>,
+}
+
+/// The live dashboards that files provide (spec U15).
+#[derive(JsonSchema, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Dashboards {
+    pub provisioning: Provisioning,
+}
+
+/// Directories of read-only dashboard definitions.
+#[derive(JsonSchema, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Provisioning {
+    pub dirs: Vec<PathBuf>,
+}
+
+impl Dashboards {
+    /// The variable holds directories in the syntax of `PATH`.
+    pub const ENV: &str = "SPARKLES_DASHBOARD_DIRS";
+
+    /// The directories of [`Self::ENV`], unless it is unset or names none.
+    pub fn from_env() -> Option<Self> {
+        Self::split(&std::env::var_os(Self::ENV)?)
+    }
+
+    fn split(value: &std::ffi::OsStr) -> Option<Self> {
+        let dirs: Vec<_> = std::env::split_paths(value)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .collect();
+        (!dirs.is_empty()).then_some(Self {
+            provisioning: Provisioning { dirs },
+        })
+    }
 }
 
 #[derive(JsonSchema, Default, Deserialize)]
@@ -212,6 +248,12 @@ pub fn decode(docs: &mut Documents, insecure: bool) -> Result<(Deployment, Publi
             "invalid deployment configuration: server must be an object"
         );
     }
+    if let Some(dashboards) = docs.fields.get("dashboards") {
+        ensure!(
+            dashboards.is_object() && dashboards.get("provisioning").is_none_or(Value::is_object),
+            "invalid deployment configuration: dashboards and dashboards.provisioning must be objects"
+        );
+    }
     if let Some(Value::Array(datasets)) = docs.fields.get("datasets") {
         ensure!(
             datasets.iter().all(Value::is_object),
@@ -225,6 +267,16 @@ pub fn decode(docs: &mut Documents, insecure: bool) -> Result<(Deployment, Publi
     let mut deployment: Deployment = serde_json::from_value(Value::Object(fields))
         .context("invalid deployment configuration")?;
     ensure!(deployment.version == 1, "unsupported deployment version");
+    if let Some(dashboards) = &deployment.dashboards {
+        ensure!(
+            dashboards
+                .provisioning
+                .dirs
+                .iter()
+                .all(|dir| !dir.as_os_str().is_empty()),
+            "empty directory in dashboards.provisioning.dirs"
+        );
+    }
     deployment.instances = resolved.entries;
     Ok((deployment, resolved.published))
 }
@@ -281,6 +333,9 @@ impl Deployment {
                 }
             }
         }
+        for dir in self.dashboards.iter().flat_map(|d| &d.provisioning.dirs) {
+            protect(&mut policy, "dashboards", dir)?;
+        }
         for (section, input) in [
             ("settings", &self.settings),
             ("models", &self.models),
@@ -328,7 +383,7 @@ mod tests {
             Ok(if path.ends_with("app.json") {
                 json!({"version":1,"include":["shared/site.json"],"server":{"data":"catalog"}})
             } else {
-                json!({"version":1,"auth":"rules.json","datasets":[{"name":"foo","storage":{"persistent":"store"},"guard":{"file":"guard.json"}}]})
+                json!({"version":1,"auth":"rules.json","dashboards":{"provisioning":{"dirs":["boards"]}},"datasets":[{"name":"foo","storage":{"persistent":"store"},"guard":{"file":"guard.json"}}]})
             })
         })?;
         let (deployment, _) = decode(&mut docs, false)?;
@@ -347,10 +402,38 @@ mod tests {
             [
                 std::path::absolute("guard.json")?,
                 PathBuf::from("root/shared/guard.json"),
+                std::path::absolute("boards")?,
+                PathBuf::from("root/shared/boards"),
                 std::path::absolute("rules.json")?,
                 PathBuf::from("root/shared/rules.json")
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dashboard_directories_are_typed_and_split_like_a_path() -> Result<()> {
+        let read = |dashboards: Value| {
+            let mut docs = Documents::read_using(&["deployment.json".into()], |_| {
+                Ok(json!({"version":1,"dashboards":dashboards}))
+            })?;
+            anyhow::Ok(decode(&mut docs, false)?.0.dashboards.unwrap())
+        };
+        assert_eq!(read(json!({}))?, Dashboards::default());
+        let dirs = [PathBuf::from("/etc/boards"), PathBuf::from("boards")];
+        let declared = read(json!({"provisioning":{"dirs":dirs}}))?;
+        assert_eq!(declared.provisioning.dirs, dirs);
+        for bad in [
+            json!({"provisioning":{"dirs":[""]}}),
+            json!({"provisioning":{"dirs":"boards"}}),
+            json!({"provisioning":{"watch":true}}),
+            json!({"dirs":["boards"]}),
+        ] {
+            assert!(read(bad.clone()).is_err(), "{bad}");
+        }
+        let joined = std::env::join_paths(&dirs)?;
+        assert_eq!(Dashboards::split(&joined), Some(declared));
+        assert_eq!(Dashboards::split("".as_ref()), None);
         Ok(())
     }
 
@@ -362,6 +445,9 @@ mod tests {
             json!({"version":1,"server":null}),
             json!({"version":1,"server":"localhost"}),
             json!({"version":1,"storage":["xdg"]}),
+            json!({"version":1,"dashboards":null}),
+            json!({"version":1,"dashboards":[{"dirs":["boards"]}]}),
+            json!({"version":1,"dashboards":{"provisioning":[["boards"]]}}),
             json!({"version":1,"instances":{"desk":{
                 "kind":"embedded","environment":"local","storage":["native"]
             }}}),

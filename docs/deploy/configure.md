@@ -57,7 +57,9 @@ settings:
 
 The top-level `datasets` list declares stores and stays in one file. The
 `settings.datasets` map declares settings by dataset name. Lists such as
-`pinned` and `settings.server.locked` also stay in one file. A file reference
+`pinned`, `settings.server.locked` and the
+[dashboard directories](../reference/configuration.md#dashboard-directories) also stay
+in one file. A file reference
 and an inline object for the same section conflict.
 
 ### Published workbenches

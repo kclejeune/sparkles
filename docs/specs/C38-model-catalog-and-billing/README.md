@@ -1,13 +1,14 @@
 # C38. Model catalog and billing reconciliation
 
-The [design](SPEC.md) is specified for `v0.1.1` and later. No phase has shipped.
-[Item 536](../../ROADMAP-DETAILS.md#features) tracks bundled catalog metadata,
+The [design](SPEC.md) is specified for `v0.1.1` and later. The offline catalog and the
+settings picker of Phase 1 have shipped, and the [delivery record](OUTCOME.md) lists the
+rest. [Item 536](../../ROADMAP-DETAILS.md#features) tracks bundled catalog metadata,
 explicit `models.dev` synchronization, provider discovery, tiered per-attempt
 cost estimation and billing reconciliation.
 
 | Phase | Target | Scope | Status |
 |---|---|---|---|
-| 1 | `v0.1.1` | Normalized bundled snapshot, offline catalog adapter, exact endpoint and model ID mapping, `ModelsSettings.svelte` picker augmentation and fill action, CLI inspection, catalog provenance, opt-in flat-price fallback declining tiered and incomplete cache rates, and missing-price reporting | specified |
+| 1 | `v0.1.1` | Normalized bundled snapshot, offline catalog adapter, exact endpoint and model ID mapping, `ModelsSettings.svelte` picker augmentation and fill action, CLI inspection, catalog provenance, opt-in flat-price fallback declining tiered and incomplete cache rates, and missing-price reporting | implemented in part |
 | 2 | `v0.1.1+` | Explicit CLI, HTTP and UI sync or file import against `models.dev` with `ETag` conditional GET, versioned persistent cache with atomic writes and corruption recovery, provider-native discovery and deprecation warnings | specified |
 | 3 | Later | Per-attempt tiered context pricing across retries, abandoned completions and ingest chunks, reasoning-token and TTL rate completeness checks, `models.dev` v2 shard support and exact billing reconciliation | specified |
 

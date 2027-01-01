@@ -3226,8 +3226,8 @@ export interface paths {
     "/api/v1/datasets/{ds}/prefixes": {
         parameters: EmptyParameters;
         /**
-         * Read prefixes
-         * @description Fuseki's prefixes service on the stored prefixes, the runtime layer of the `prefixes` settings kind: `prefix=p` returns one binding (`404` if unbound), `uri=u` the prefixes of an IRI, and neither all of them. Declared and well-known prefixes are at `/api/v1/datasets/{ds}/settings/prefixes`.
+         * Read prefixes, packs or used namespaces
+         * @description Without `packs`, `pack` or `discover`, this reads the stored prefixes as `/{ds}/prefixes` does. One of those three selects another read, and combining it with a second one, `prefix` or `uri` is a `400`. `packs=true` and `pack=NAME` read the packs bundled with the server. `discover=true` scans the IRIs of the graphs and triples the caller may read, so it needs query access and waits for query memory, with a `503` while the pool stays full.
          */
         get: operations["nativeGetPrefixes"];
         /**
@@ -3236,8 +3236,8 @@ export interface paths {
          */
         put: operations["nativePutPrefix"];
         /**
-         * Bind a prefix
-         * @description Binds `prefix` to `uri`, given in the query, a form or a JSON body, in the runtime layer of the `prefixes` settings kind, and clears a removal of the name. A name the settings file locks is a `409` with `locked-by-config`.
+         * Bind a prefix or install a pack
+         * @description Without `pack`, this binds `prefix` to `uri` as `/{ds}/prefixes` does, and a name the settings file locks is a `409` with `locked-by-config`. With `pack`, a dataset administrator adds the bindings of the pack whose names the dataset does not bind or remove. A lock on a name of the pack that the settings leave unbound refuses the whole import with `409`. `target=defaults` needs `server-admin`, merges the pack into the supplied `settings` document and returns it without storing anything.
          */
         post: operations["nativeAddPrefix"];
         /**
@@ -11087,10 +11087,8 @@ export interface components {
             /** @description Milliseconds since the epoch in UTC. */
             leaseExpiresMs: number;
             number: number;
-            /** @description The submitted payload. */
-            payload: {
-                [key: string]: unknown;
-            };
+            /** @description The submitted payload, which can be any JSON value. It is `null` when the submission had none. */
+            payload: unknown;
             /**
              * Format: uuid
              * @description The run's id.
@@ -12358,6 +12356,77 @@ export interface components {
             uptimeSeconds: number;
             version: string;
         };
+        /** @description The model catalog bundled with the server. It is advice for the settings form and changes no setting. */
+        ModelCatalog: {
+            /** @description The official endpoints that match a catalog provider. */
+            endpoints: {
+                endpoint: string;
+                /** @enum {string} */
+                kind: "ollama" | "openai" | "anthropic" | "local";
+                /** @description The name of the provider in `providers`. */
+                provider: string;
+            }[];
+            formatVersion: number;
+            /** @description The providers by catalog name. */
+            providers: {
+                [key: string]: {
+                    /** @description The models by their exact, case-sensitive ID. */
+                    models: {
+                        [key: string]: components["schemas"]["ModelCatalogEntry"];
+                    };
+                    name: string;
+                };
+            };
+            /**
+             * Format: date-time
+             * @description When the source was read.
+             */
+            retrievedAt: string;
+            snapshotRevision: string;
+            /** @description The origin of the records, such as `models.dev-bundled`. */
+            source: string;
+        };
+        /** @description The catalog's record of one model. A member the source does not state is absent. */
+        ModelCatalogEntry: {
+            capabilities?: string[];
+            /** @description The limit of the prompt and answer combined. */
+            contextTokens?: number;
+            /** @description The limit of the prompt alone. */
+            maxInputTokens?: number;
+            maxOutputTokens?: number;
+            /**
+             * @description Role lists take `chat` models only.
+             * @enum {string}
+             */
+            mode: "chat" | "embedding";
+            name: string;
+            /** @description Reference prices per million tokens. They do not enter the server's cost estimates. */
+            pricing?: {
+                cacheReadPerMTok?: number;
+                /** @description The rate of writes with the provider's shorter TTL. */
+                cacheWritePerMTok?: number;
+                inputPerMTok: number;
+                outputPerMTok: number;
+                /** @description The rates of larger prompts. */
+                tiers?: {
+                    cacheReadPerMTok?: number;
+                    /** @description The rate of writes with the provider's shorter TTL. */
+                    cacheWritePerMTok?: number;
+                    /** @description The prompt size where the tier starts. */
+                    contextTokens: number;
+                    inputPerMTok: number;
+                    outputPerMTok: number;
+                }[];
+            };
+            /**
+             * @description Whether `pricing` can fill a provider's `pricing` block. A missing cache rate makes it `incomplete`, and tiers make it `unsupported`.
+             * @enum {string}
+             */
+            pricingStatus: "complete" | "incomplete" | "unsupported" | "unknown";
+            releaseDate?: string;
+            /** @enum {string} */
+            status?: "beta" | "deprecated";
+        };
         /** @description The options of one model of a provider. A member left out takes the provider's value, then the built-in default. */
         ModelOptions: {
             /**
@@ -12744,6 +12813,7 @@ export interface components {
         };
         /** @description The model providers, their models and the role lists. */
         ModelProviders: {
+            catalog: components["schemas"]["ModelCatalog"];
             /** @description Whether the server runs with `--model-config`. */
             configured: boolean;
             local?: {
@@ -12789,6 +12859,8 @@ export interface components {
                     tokensPerDay: number;
                     usedToday: number;
                 };
+                /** @description The provider of `catalog` whose kind and official endpoint this provider has. Any other endpoint, such as a gateway's, has none. */
+                catalogProvider?: string;
                 concurrency: number;
                 /** @description Empty for the local kind. */
                 endpoint: string;
@@ -14088,6 +14160,30 @@ export interface components {
             prefix: string;
             uri: string;
         };
+        /** @description The result of `target=defaults`. The server stores nothing, so the operator deploys the document. */
+        PrefixDefaultsImport: {
+            /** @description The supplied document with the missing bindings of the pack under `defaults.prefixes`. */
+            settings: {
+                [key: string]: unknown;
+            };
+        };
+        /** @description The answer of `discover=true` on the native prefixes route. */
+        PrefixDiscovery: {
+            /** @description The shortened form of `iri`, or null when no prefix matches or `iri` is absent. */
+            curie: string | null;
+            /** @description The bindings proposed for namespaces that had no prefix. */
+            discovered: {
+                [key: string]: string;
+            };
+            /** @description The dataset's effective prefixes and the discovered ones. */
+            prefixes: {
+                [key: string]: string;
+            };
+            /** @description The discovered bindings as SPARQL `PREFIX` lines. */
+            sparql: string;
+            /** @description The discovered bindings as Turtle `@prefix` lines. */
+            turtle: string;
+        };
         /** @description The prefixes an install bound. */
         PrefixInstall: {
             dataset: string;
@@ -14106,6 +14202,18 @@ export interface components {
                 iri: string;
                 prefix: string;
             }[];
+        };
+        /** @description The answer of `pack=NAME` on the native prefixes route. */
+        PrefixPack: {
+            pack: string;
+            prefixes: {
+                [key: string]: string;
+            };
+        };
+        /** @description The answer of `packs=true` on the native prefixes route. */
+        PrefixPacks: {
+            /** @description The names of the bundled packs. */
+            packs: string[];
         };
         /** @description A prefix whose name is well-known but whose IRI differs (spec C20). */
         PrefixWarning: {
@@ -31903,6 +32011,14 @@ export interface operations {
                 prefix?: string;
                 /** @description A namespace IRI. */
                 uri?: string;
+                /** @description List the names of the bundled prefix packs. */
+                packs?: "true";
+                /** @description Read the bindings of this pack. */
+                pack?: "bioregistry" | "lov" | "prefix.cc" | "obo";
+                /** @description Find the namespaces the visible data uses and return declarations for those without a prefix. */
+                discover?: "true";
+                /** @description With `discover=true`, an IRI to shorten with the returned prefixes. */
+                iri?: string;
             };
             header?: never;
             path: {
@@ -31913,7 +32029,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The binding or bindings. */
+            /** @description The binding or bindings. `packs=true` answers a `PrefixPacks` object, `pack=NAME` a `PrefixPack` object and `discover=true` a `PrefixDiscovery` object. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -31922,9 +32038,11 @@ export interface operations {
                     "application/json": components["schemas"]["PrefixBinding"] | components["schemas"]["Prefixes"] | Record<string, never>;
                 };
             };
+            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };
@@ -31975,23 +32093,43 @@ export interface operations {
                 prefix?: string;
                 /** @description The namespace IRI. */
                 uri?: string;
+                /** @description Install the missing bindings of this pack. */
+                pack?: "bioregistry" | "lov" | "prefix.cc" | "obo";
+                /** @description With `pack`, install in the dataset's runtime settings or merge into the supplied defaults document. */
+                target?: "dataset" | "defaults";
             };
-            header?: never;
+            header?: {
+                /** @description With `pack` and `target=dataset`, the entity tag of the `prefixes` settings. A tag that no longer matches is a `412`. */
+                "If-Match"?: string;
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
             };
             cookie?: never;
         };
-        /** @description The binding. */
+        /** @description The binding, or the options of a pack installation. */
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["PrefixBinding"];
+                "application/json": {
+                    /** @description The prefix name, without `pack`. */
+                    prefix?: string;
+                    /** @description With `pack`, a registry document as a map of prefixes to namespace IRIs. It replaces the IRIs of names in the pack for this import and adds no other name. */
+                    refresh?: {
+                        [key: string]: string;
+                    };
+                    /** @description With `target=defaults`, the settings or version 1 deployment document to merge the pack into. An omitted document starts empty. */
+                    settings?: {
+                        [key: string]: unknown;
+                    };
+                    /** @description The namespace IRI, without `pack`. */
+                    uri?: string;
+                };
                 "application/x-www-form-urlencoded": components["schemas"]["PrefixBinding"];
             };
         };
         responses: {
-            /** @description The binding. */
+            /** @description The binding. The schema describes the answer without `pack`. An installation answers a `Prefixes` object with the dataset's effective prefixes, or a `PrefixDefaultsImport` object for `target=defaults`. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -32005,6 +32143,7 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
             default: components["responses"]["Error"];
         };
     };

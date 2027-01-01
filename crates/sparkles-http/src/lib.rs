@@ -870,7 +870,9 @@ pub fn router_with_build(state: Arc<AppState>, extra: ExtraRoutes, build: BuildI
     #[cfg(feature = "fmt")]
     let app = app.merge(format::routes(&state));
     // extension routes supplied by the caller (web UI, MCP, Ask, Explain, Ingest, GraphRAG)
-    let app = app.merge(dashboards::routes()).merge(extra.router);
+    let app = app
+        .merge(dashboards::routes(state.dashboard_dirs.clone()))
+        .merge(extra.router);
     server_layers(state, app, cors, mcp_mounted)
 }
 

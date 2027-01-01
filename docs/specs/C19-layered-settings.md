@@ -575,6 +575,11 @@ The version 1 deployment document resolves server limits and locks at startup.
 The [deployment plan](../../deploy/README.md#server-limits) and the running
 server share one compiler. Reloading `--settings` leaves those limits in place.
 
+Several deployment files can add distinct names to `settings.datasets` and
+`settings.defaults.prefixes`, and a repeated name fails validation (item 1830).
+[Composing configuration files](../deploy/configure.md#composing-configuration-files) lists
+the maps that merge.
+
 The whole-setting lock `queryReasoning` protects the policy the library stores in
 `query-reasoning.json`. An entry in `defaults.locked` or `datasets.NAME.locked` prevents
 the server from changing the policy. Repeating the same policy at startup or over

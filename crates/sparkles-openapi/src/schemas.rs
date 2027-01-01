@@ -362,6 +362,23 @@ pub(super) fn schemas(inputs: &crate::DocumentInputs<'_>) -> Map<String, J> {
         .ext_docs("datasets-admin"),
     );
     put_obj! { put, "Prefixes" => { *"prefixes": map_of(string()) }};
+    put_obj! { put, "PrefixPacks", "The answer of `packs=true` on the native prefixes route.", "datasets-admin" => {
+        *"packs": strings() => "The names of the bundled packs.",
+    }};
+    put_obj! { put, "PrefixPack", "The answer of `pack=NAME` on the native prefixes route.", "datasets-admin" => {
+        *"pack": string(),
+        *"prefixes": map_of(string()),
+    }};
+    put_obj! { put, "PrefixDiscovery", "The answer of `discover=true` on the native prefixes route.", "datasets-admin" => {
+        *"prefixes": map_of(string()) => "The dataset's effective prefixes and the discovered ones.",
+        *"discovered": map_of(string()) => "The bindings proposed for namespaces that had no prefix.",
+        *"sparql": string() => "The discovered bindings as SPARQL `PREFIX` lines.",
+        *"turtle": string() => "The discovered bindings as Turtle `@prefix` lines.",
+        *"curie": or_null(string()) => "The shortened form of `iri`, or null when no prefix matches or `iri` is absent.",
+    }};
+    put_obj! { put, "PrefixDefaultsImport", "The result of `target=defaults`. The server stores nothing, so the operator deploys the document.", "datasets-admin" => {
+        *"settings": any_object("The supplied document with the missing bindings of the pack under `defaults.prefixes`."),
+    }};
     put_obj! { put, "PrefixBinding" => { *"prefix": string(), *"uri": string() }};
     put_obj! { put, "CacheCleared" => {
         *"cleared": int(),

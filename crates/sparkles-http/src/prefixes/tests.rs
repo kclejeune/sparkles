@@ -494,3 +494,18 @@ fn a_deployment_limit_replaces_the_limit_of_this_process() {
         assert!(import(json!(5000), bad.clone()).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn the_description_names_the_bundled_packs() {
+    let doc = sparkles_runtime::openapi::build("test");
+    let route = &doc["paths"]["/api/v1/datasets/{ds}/prefixes"];
+    for method in ["get", "post"] {
+        let pack = route[method]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "pack")
+            .unwrap();
+        assert_eq!(pack["schema"]["enum"], json!(PACKS), "{method}");
+    }
+}
