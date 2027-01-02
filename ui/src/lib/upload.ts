@@ -334,6 +334,7 @@ export const UPLOAD_ACCEPT = [
   '.owl',
   '.xml',
   '.jsonld',
+  '.ofn',
   '.n3',
   '.trix',
   '.rt',
@@ -345,6 +346,8 @@ export const UPLOAD_ACCEPT = [
   '.tsv',
   '.tab',
   '.gz',
+  '.xz',
+  '.bz2',
   '.zst',
   '.br',
   '.lz4',
@@ -352,7 +355,7 @@ export const UPLOAD_ACCEPT = [
   '.trp',
 ].join(',');
 
-const COMPRESSED = /\.(gz|zst|br|lz4)$/i;
+const COMPRESSED = /\.(gz|xz|bz2|zst|br|lz4)$/i;
 
 /** Whether a file name is a table the server maps to triples, and which kind. */
 export function tableKind(name: string): 'csv' | 'tsv' | null {

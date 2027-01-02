@@ -1712,9 +1712,10 @@ ex:PersonShape a sh:NodeShape ;
                             {#if uploading}<span>New files will wait for the next upload.</span
                               >{/if}
                             <span class="faint"
-                              >Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, TriX, Jena's RDF
-                              Thrift, RDF Protobuf and RDF/JSON, CSV or TSV tables, and one RDF
-                              Patch at a time. Format comes from the file extension.</span
+                              >Turtle, N-Triples, N-Quads, TriG, RDF/XML, JSON-LD, OWL functional
+                              syntax, TriX, Jena's RDF Thrift, RDF Protobuf and RDF/JSON, CSV or TSV
+                              tables, and one RDF Patch at a time. Format comes from the file
+                              extension.</span
                             >
                           </div>
                           <input

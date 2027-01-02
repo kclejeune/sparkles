@@ -371,10 +371,13 @@ describe('upload table options', () => {
     expect(tableKind('People.CSV.gz')).toBe('csv');
     expect(tableKind('a.tsv')).toBe('tsv');
     expect(tableKind('a.tab.zst')).toBe('tsv');
+    expect(tableKind('a.csv.xz')).toBe('csv');
+    expect(tableKind('a.tsv.BZ2')).toBe('tsv');
     expect(tableKind('a.ttl')).toBeNull();
     expect(tableKind('csv.ttl')).toBeNull();
     expect(UPLOAD_ACCEPT).toContain('.csv');
-    expect(UPLOAD_ACCEPT).toContain('.trix');
+    for (const ext of ['.trix', '.ofn', '.xz', '.bz2'])
+      expect(UPLOAD_ACCEPT.split(',')).toContain(ext);
   });
 
   it('sends a SPARQL file as a template and anything else as a CSVW mapping', () => {
