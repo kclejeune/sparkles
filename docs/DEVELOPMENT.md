@@ -1461,7 +1461,8 @@ the variable holds `default`.
 The job logs its cgroup limits, memory peak and events around the build.
 The macOS server archive and Desktop builds each use four Cargo jobs on a Namespace
 profile and two on `macos-15` to limit concurrent compiler memory use. The Windows
-server archive keeps one job for the build with PDB debug information.
+Desktop build uses four jobs, and Boxington delays compilers that would not fit in
+memory. The Windows server archive keeps one job for the build with PDB debug information.
 
 ### macOS release builds
 
@@ -1567,6 +1568,16 @@ It disables development LTO and trims the object store to 6 GiB on
 successful runs on `main`. The Clippy job has the same limit. Each
 workflow's pruning job uses `scripts/gha-cache-prune.py` to keep the newest
 GitHub entry in each family.
+
+The Windows Desktop build on a GitHub runner keeps its Boxington objects in GitHub's
+cache through the action's `github` backend. Release tags can restore only entries that
+`main` saved, and the Desktop workflow does not run on pushes to `main`. To warm the
+build before a release, dispatch the workflow on `main` at the commit to be tagged. The
+action saves the objects only when the whole job succeeds. A version change recompiles
+every Sparkles crate, so an entry from an older version supplies only the third-party
+crates. GitHub deletes an entry that no run has read for seven days, and may evict it
+earlier when the repository reaches its cache limit. The daily Windows storage workflow
+deletes superseded entries. The other Windows release builds start cold.
 
 On GitHub, JVM and Node development builds cache binding dependencies
 and Boxington objects by platform and profile. Linux wheels cache the

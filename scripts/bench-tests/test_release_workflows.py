@@ -270,7 +270,7 @@ def render(text, context):
     """Substitute the expressions of TEXT, where && and || return operands as they do in Python."""
     def value(match):
         code = re.sub(r"!(?!=)", " not ", match[1]).replace("&&", " and ").replace("||", " or ")
-        code = re.sub(r"\b(?:github|inputs|vars|matrix)(?:\.[\w-]+)+", lambda name: repr(context.get(name[0], "")), code)
+        code = re.sub(r"\b(?:github|inputs|vars|matrix|runner)(?:\.[\w-]+)+", lambda name: repr(context.get(name[0], "")), code)
         return str(eval(code.strip(), {"__builtins__": {}, "startsWith": str.startswith}))
     return re.sub(r"\$\{\{(.*?)\}\}", value, text)
 
@@ -412,6 +412,41 @@ class ReleaseRunners(unittest.TestCase):
         # Only the Namespace profile is known to have the memory for four jobs.
         other = TAG_PUSH | {"vars.SPARKLES_RUNNER_MACOS": "macos-other"}
         self.assertEqual((render(native, other | apple), render(bundle, other)), ("2", "2"))
+
+    def test_windows_bundle_uses_every_hosted_cpu(self):
+        desktop = (WORKFLOWS / "desktop.yml").read_text()
+        jobs = setting(desktop, job(desktop, "bundle"), "CARGO_BUILD_JOBS")
+        for label, context, namespace in self.scenarios():
+            with self.subTest(event=label):
+                self.assertEqual(render(jobs, context | {"matrix.os": "windows-latest"}), "4")
+                self.assertEqual(render(jobs, context | {"matrix.os": "ubuntu-24.04"}), "default" if namespace else "2")
+        # The bindings build the same crates on the same image without a limit.
+        for name in ("python-wheels", "node-packages", "jvm-bindings", "windows-storage"):
+            self.assertNotIn("CARGO_BUILD_JOBS", (WORKFLOWS / f"{name}.yml").read_text(), name)
+
+    def test_hosted_windows_bundle_keeps_its_objects_in_githubs_cache(self):
+        desktop = (WORKFLOWS / "desktop.yml").read_text()
+        step, = [step for step in job(desktop, "bundle").split("\n      - ") if "jdx/mr-boxington-action@" in step]
+        backend = setting(desktop, step, "backend")
+        for system, environment, expected in (("Windows", "github-hosted", "github"), ("Windows", "self-hosted", "local"),
+                                              ("Linux", "self-hosted", "local"), ("Linux", "github-hosted", "local")):
+            with self.subTest(system=system, environment=environment):
+                self.assertEqual(render(backend, {"runner.os": system, "runner.environment": environment}), expected)
+        # The target payload turns on incremental compilation, which released binaries must not use.
+        self.assertEqual(setting(desktop, step, "github-cache-mode"), "objects")
+        # Tags read only what main saved. This workflow has no main push, so a dispatch there saves.
+        triggers = desktop.split("\non:\n", 1)[1].split("\njobs:\n", 1)[0]
+        self.assertNotRegex(triggers, r"(?m)^  push:")
+        save = setting(desktop, step, "save-on-workflow-dispatch")
+        for ref, saves in (("refs/heads/main", True), ("refs/heads/topic", False), ("refs/tags/" + TAG, False)):
+            self.assertEqual(render(save, {"github.ref": ref}), str(saves), ref)
+        # A tag restores the newest entry of its key's family, and the pruning script needs the SHA suffix.
+        key, prefix = setting(desktop, step, "cache-key"), setting(desktop, step, "restore-keys")
+        self.assertEqual(key, prefix + "${{ github.sha }}")
+        self.assertIn(f"-mbx{setting(desktop, step, 'version')}-", prefix)
+        self.assertRegex(prefix, r"^mbx-store-desktop-.*runner\.os.*runner\.arch.*hashFiles\('rust-toolchain\.toml'\)")
+        # A collection limit here would evict restored objects during the build.
+        self.assertNotIn("MBX_GC_", desktop)
 
     def test_macos_builds_keep_the_deployment_target(self):
         for name, _, block, _, _, _ in self.macos_builds():

@@ -141,7 +141,9 @@ jobs:
     runs-on: ${{ matrix.os == 'ubuntu-24.04' && (!inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04') || matrix.os == 'windows-latest' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_WINDOWS || 'windows-2025') || matrix.os }}
     timeout-minutes: 150
     env:
-      CARGO_BUILD_JOBS: ${{ matrix.os == 'ubuntu-24.04' && !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_LARGE && 'default' || '2' }}
+      # windows-2025 has four vCPUs and 16 GB. Boxington queues compilers that would not
+      # fit in memory, and the binding release builds already use all four there.
+      CARGO_BUILD_JOBS: ${{ matrix.os == 'ubuntu-24.04' && !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_LARGE && 'default' || matrix.os == 'windows-latest' && '4' || '2' }}
       MBX_TARGET_VIEWS: '0'
       MBX_BUILD_SCRIPT_EXECUTION: '0'
       MISE_DISABLE_TOOLS: mr-boxington
@@ -186,11 +188,21 @@ jobs:
           install_args: node pnpm github:wasm-bindgen/wasm-bindgen@0.2.130
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         id: boxington
+        # GitHub's Windows runner has no volume, so its objects go to GitHub's cache. Tags
+        # can only read what main saved, and this workflow does not run on pushes to main,
+        # so a dispatch there saves the store. windows-storage.yml prunes older entries.
+        # Linux and macOS releases keep their objects on a Namespace volume. Their GitHub
+        # runners save nothing, because the repository's cache limit has no room for them.
         with:
-          backend: local
+          backend: ${{ runner.os == 'Windows' && runner.environment == 'github-hosted' && 'github' || 'local' }}
           version: 2.5.1
           cache-links: false
           empty-volume-fallback: false
+          # The default payload would compile the released binaries incrementally.
+          github-cache-mode: objects
+          cache-key: mbx-store-desktop-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: mbx-store-desktop-${{ runner.os }}-${{ runner.arch }}-mbx2.5.1-${{ hashFiles('rust-toolchain.toml') }}-
+          save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - run: pnpm -C ui install --frozen-lockfile
       - run: pnpm -C desktop install --frozen-lockfile
       - run: node --test desktop/tests/initialize.test.mjs desktop/tests/initialize.property.test.mjs desktop/tests/updater.test.mjs

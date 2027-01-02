@@ -152,4 +152,5 @@ jobs:
       - name: Delete superseded cache entries
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 scripts/gha-cache-prune.py v0-rust-windows-storage-
+        # desktop.yml saves a store but has no token that could delete one.
+        run: python3 scripts/gha-cache-prune.py v0-rust-windows-storage- mbx-store-desktop-

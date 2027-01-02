@@ -210,7 +210,8 @@ class RunnerPolicy(unittest.TestCase):
         desktop = (WORKFLOWS / "desktop.yml").read_text()
         desktop_bundle = desktop.split("\n  bundle:\n", 1)[1].split("\n  publish-cask:\n", 1)[0]
         self.assertIn("CARGO_BUILD_JOBS: ${{ matrix.os == 'ubuntu-24.04' && " + RELEASE
-                      + " && vars.SPARKLES_RUNNER_LARGE && 'default' || '2' }}", desktop_bundle)
+                      + " && vars.SPARKLES_RUNNER_LARGE && 'default' "
+                      "|| matrix.os == 'windows-latest' && '4' || '2' }}", desktop_bundle)
         self.assertIn("id: boxington", desktop_bundle)
         self.assertIn("empty-volume-fallback: false", desktop_bundle)
         self.assertIn("name: Collect the Namespace mbx cache", desktop_bundle)
