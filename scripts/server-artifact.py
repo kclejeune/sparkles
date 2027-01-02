@@ -35,13 +35,14 @@ REQUIRED = {
 IMAGES = json.loads((ROOT / "scripts/server-artifact-images.json").read_text())
 
 
+MACOS = "aarch64-apple-darwin"
 WINDOWS = "x86_64-pc-windows-msvc"
 BUILDERS = {
     TARGET: IMAGES["builder"],
     "aarch64-unknown-linux-gnu": IMAGES["builders"]["aarch64-unknown-linux-gnu"],
     "x86_64-unknown-linux-musl": IMAGES["builders"]["musl"],
     "aarch64-unknown-linux-musl": IMAGES["builders"]["musl"],
-    "aarch64-apple-darwin": "macos-15",
+    MACOS: os.environ.get("SPARKLES_MACOS_BUILDER", "macos-15"),
     WINDOWS: os.environ.get("SPARKLES_WINDOWS_BUILDER", "windows-2025"),
 }
 

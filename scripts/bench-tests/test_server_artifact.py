@@ -719,52 +719,60 @@ class ReleasePreflight(unittest.TestCase):
             self.assertIn(setting, desktop)
         self.assertIn("CARGO_PROFILE_TEST_DEBUG: '0'", validation)
 
-    def test_windows_candidates_require_the_selected_runner_label(self):
-        label = "namespace-profile-windows"
-        with patch.dict(os.environ, SPARKLES_WINDOWS_BUILDER=label):
-            custom = module("custom_windows", "server-artifact.py")
-        self.assertEqual(custom.BUILDERS, {**artifact.BUILDERS, artifact.WINDOWS: label})
-        with patch.object(preflight, "artifact", custom), patch.dict(artifact.BUILDERS, {artifact.WINDOWS: label}):
-            self.pack(artifact.WINDOWS)
-            self.check(artifact.WINDOWS)
-        with self.assertRaisesRegex(ValueError, "provenance"):
-            self.check(artifact.WINDOWS)
+    def test_candidates_require_the_selected_runner_label(self):
+        for variable, target in (("SPARKLES_WINDOWS_BUILDER", artifact.WINDOWS),
+                                 ("SPARKLES_MACOS_BUILDER", artifact.MACOS)):
+            label = "namespace-profile-custom"
+            with self.subTest(target=target), tempfile.TemporaryDirectory(dir=self.work) as directory, \
+                    patch.object(self, "work", Path(directory)), patch.object(self, "dist", Path(directory) / "dist"):
+                with patch.dict(os.environ, {variable: label}):
+                    custom = module("custom_builder", "server-artifact.py")
+                self.assertEqual(custom.BUILDERS, {**artifact.BUILDERS, target: label})
+                with patch.object(preflight, "artifact", custom), patch.dict(artifact.BUILDERS, {target: label}):
+                    self.pack(target)
+                    self.check(target)
+                with self.assertRaisesRegex(ValueError, "provenance"):
+                    self.check(target)
 
-    def test_installed_smoke_accepts_the_windows_builder_of_the_attested_archive(self):
+    def test_installed_smoke_accepts_the_builder_of_the_attested_archive(self):
         workflow = (ROOT / ".github/workflows/release-smoke.yml").read_text()
         step = workflow.split("- name: Verify release downloads before extraction\n", 1)[1].split("\n      - ", 1)[0]
         script = textwrap.dedent(step.split("run: |\n", 1)[1])
         tools = self.work / "bin"
         tools.mkdir()
-        for name, body in (("python", f'exec "{sys.executable}" "$@"'), ("git", f"echo {self.commit}"),
+        # A refused attestation must stop the step before it reads the archive.
+        for name, body in (("python", f'echo "$*" >> python-calls\nexec "{sys.executable}" "$@"'),
+                           ("git", f"echo {self.commit}"),
                            ("gh", '[[ $1 == release || $ATTESTED == true ]]')):
             (tools / name).write_text(f"#!/usr/bin/env bash\n{body}\n")
             (tools / name).chmod(0o755)
-        for label in ("windows-2025", "namespace-profile-windows"):
+        for system, target, label in (("Windows", artifact.WINDOWS, "windows-2025"),
+                                      ("Windows", artifact.WINDOWS, "namespace-profile-windows"),
+                                      ("macOS", artifact.MACOS, "macos-15"),
+                                      ("macOS", artifact.MACOS, "namespace-profile-macos")):
             with self.subTest(label=label), tempfile.TemporaryDirectory(dir=self.work) as directory:
                 run = Path(directory)
-                self.work, self.dist = run, run / "dist"
-                try:
-                    with patch.dict(artifact.BUILDERS, {artifact.WINDOWS: label}), \
-                            patch.dict(preflight.artifact.BUILDERS, {artifact.WINDOWS: label}):
-                        self.pack(artifact.WINDOWS)
-                finally:
-                    self.work = tools.parent
+                with patch.object(self, "work", run), patch.object(self, "dist", run / "dist"), \
+                        patch.dict(artifact.BUILDERS, {target: label}), \
+                        patch.dict(preflight.artifact.BUILDERS, {target: label}):
+                    self.pack(target)
                 for path in (run / "dist").iterdir():
                     shutil.copy(path, run)
-                # Run the real smoke script up to the first launch of the Windows executable.
+                # Run the real smoke script up to the first launch of the packed executable.
                 (run / "scripts").mkdir()
                 for name in ("server-artifact.py", "server-artifact-images.json", "server-installed-smoke.py"):
                     shutil.copy(ROOT / "scripts" / name, run / "scripts")
-                env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "RUNNER_OS": "Windows",
-                       "RUNTIME": "native", "TARGET": artifact.WINDOWS, "VERSION": self.version,
+                env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "RUNNER_OS": system,
+                       "RUNTIME": "native", "TARGET": target, "VERSION": self.version,
                        "GITHUB_REPOSITORY": "example/sparkles", "ATTESTED": "true"}
                 # The runner label at verification time may differ from the one that built the archive.
                 env.pop("SPARKLES_WINDOWS_BUILDER", None)
+                env.pop("SPARKLES_MACOS_BUILDER", None)
                 smoke_log = run / ".artifacts/smoke/receipt.json"
                 refused = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=run, text=True,
                                          capture_output=True, env={**env, "ATTESTED": "false"})
                 self.assertNotEqual(refused.returncode, 0)
+                self.assertFalse((run / "python-calls").exists())
                 self.assertFalse(smoke_log.exists())
                 result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=run, text=True,
                                         capture_output=True, env=env)

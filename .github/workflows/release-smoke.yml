@@ -79,12 +79,18 @@ jobs:
             gh attestation verify "$subject" --repo "$GITHUB_REPOSITORY" --bundle SHA256SUMS.sigstore.json \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-digest "$(git rev-parse HEAD)"
           done
+          # The release run checked this attested label against its own runner.
+          # SPARKLES_RUNNER_WINDOWS and SPARKLES_RUNNER_MACOS can change after the
+          # release is built.
+          record="sparkles-$VERSION-$TARGET/share/doc/sparkles/build-record.json"
           if [[ $RUNNER_OS == Windows ]]; then
-            # The release run checked this attested label against its own runner.
-            # SPARKLES_RUNNER_WINDOWS can change after the release is built.
             SPARKLES_WINDOWS_BUILDER=$(python -c 'import json,sys,zipfile; print(json.loads(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))["builder"], end="")' \
-              "$archive" "sparkles-$VERSION-$TARGET/share/doc/sparkles/build-record.json")
+              "$archive" "$record")
             export SPARKLES_WINDOWS_BUILDER
+          elif [[ $RUNNER_OS == macOS ]]; then
+            SPARKLES_MACOS_BUILDER=$(python -c 'import json,sys,tarfile; print(json.load(tarfile.open(sys.argv[1]).extractfile(sys.argv[2]))["builder"], end="")' \
+              "$archive" "$record")
+            export SPARKLES_MACOS_BUILDER
           fi
           if [[ $RUNTIME != native ]]; then
             image=$(python -c 'import json,os; print(json.load(open("scripts/server-artifact-images.json"))["runtimes"][os.environ["RUNTIME"]])')
