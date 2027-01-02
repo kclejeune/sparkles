@@ -98,6 +98,8 @@ if [ -n "${SPARKLES_RELEASE_CACHE:-}" ]; then
     # ci-volume-budget.sh sets the limits from the free part of the volume.
     cache+=(-e MBX_GC_MAX_SIZE="${MBX_GC_MAX_SIZE:?}" -e MBX_GC_MAX_TOTAL_SIZE="${MBX_GC_MAX_TOTAL_SIZE:?}")
     cache+=(-e RUSTUP_HOME=/cache/rustup -e MBX_CACHE_DIR=/cache/mbx -e MBX_CACHE_LINKS=0)
+    # The host runs this Boxington when the store has to shrink after the build.
+    cache+=(-e MBX_INSTALL_DIR=/cache/boxington)
     # Binding builds pass --target-dir target in the unpacked source tree.
     # Only the server uses Boxington's managed target under /cache/mbx.
     if [[ $kind != server ]]; then

@@ -1559,7 +1559,9 @@ The volume scripts set the limits before the build, because Boxington also colle
 during a build and would otherwise apply the smaller limits that fit GitHub's cache.
 The **Collect the Namespace mbx cache** step measures the volume again after the build
 and collects to the new limits. Container builders collect their own stores, and the
-release action then checks the total.
+release action then checks the total. When the total is still above the budget and no
+older cache is left to remove, the action collects the container's store again to what
+the other files leave.
 
 The script uses 100 GB as the capacity on Linux AMD64 and 60 GB on Linux ARM64 and
 macOS, or the size of the file system when that is smaller. Update these values in the

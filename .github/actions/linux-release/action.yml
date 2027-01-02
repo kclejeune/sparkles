@@ -91,6 +91,8 @@ runs:
             fi
             # The volume has room for the objects that a GitHub cache entry cannot hold.
             store=(-e MBX_GC_MAX_SIZE="${MBX_GC_MAX_SIZE:?}" -e MBX_GC_MAX_TOTAL_SIZE="${MBX_GC_MAX_TOTAL_SIZE:?}")
+            # The host runs this Boxington when the store has to shrink after the build.
+            store+=(-e MBX_INSTALL_DIR=/cache/boxington)
           fi
           docker run --rm -e CI=true -e NODE_PROFILE -e MBX_CACHE_LINKS=0 \
             -e GITHUB_ACTIONS -e GITHUB_EVENT_NAME -e GITHUB_REF -e GITHUB_REF_TYPE -e GITHUB_REF_PROTECTED \

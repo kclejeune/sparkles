@@ -6,7 +6,7 @@
 #
 #   limits ROOT [RELEASE]  print the store's limits for GITHUB_ENV or GITHUB_OUTPUT
 #   collect                collect MBX_CACHE_DIR after a build on SPARKLES_NVME
-#   trim ROOT RELEASE      remove old caches after a container collected RELEASE
+#   trim ROOT RELEASE      remove old caches after a container build, then collect RELEASE
 #
 # Each job works on a private copy of the volume, so no other job can be using the
 # caches that this removes. Runs on macOS's bash 3.2.
@@ -95,21 +95,24 @@ stores_usage() {
   echo "$total"
 }
 
-# Each job touches its directory, so the modification time orders the builds.
-oldest() {
+# Each job touches its directory, so the modification time orders the builds. Sets
+# victim, because a command substitution would drop newlines at the end of a name.
+victim=
+find_oldest() {
   local path
-  local found=("")
+  victim=
   for path in "$@"; do
     [[ -d $path && ! -L $path && $path != "$root" && $path != "$release" ]] || continue
-    found+=("$path")
+    if [[ -z $victim || $path -ot $victim ]]; then victim=$path; fi
   done
-  ((${#found[@]} > 1)) || return 0
-  # shellcheck disable=SC2012 # the names come from this repository's scripts
-  ls -dtr -- "${found[@]:1}" | sed -n 1p
 }
 
 remove() {
   local boundary=--one-file-system
+  if [[ $1 == "$root" || $1 == "$release" ]]; then
+    echo "::error::Refusing to remove the active cache $1" >&2
+    return 1
+  fi
   if [[ $(uname -s) == Darwin ]]; then boundary=-x; fi
   echo "Removing $1 to keep the cache volume below its size" >&2
   as_root rm -rf "$boundary" -- "$1" || true
@@ -119,22 +122,27 @@ remove() {
   fi
 }
 
-# Remove old caches until the stores can use NEED. Sets others to the remaining usage
-# outside the stores, and fails when no cache is left to remove.
+# Set others to the usage outside the stores.
 others=0
+measure_others() {
+  local stored
+  others=$(usage "$volume")
+  stored=$(stores_usage)
+  others=$((others - stored))
+}
+
+# Remove old caches until the stores can use NEED. Fails when no cache is left to remove.
 growth=0
 make_room() {
-  local need=$1 stored victim
+  local need=$1
   while :; do
-    others=$(usage "$volume")
-    stored=$(stores_usage)
-    others=$((others - stored))
+    measure_others
     if ((others + need <= limit)); then return 0; fi
     victim=
     # A release cache has the builder's digest in its name. Another one in the same
     # directory belongs to an earlier toolchain or image.
-    if [[ -n $release ]]; then victim=$(oldest "$root"/release-*); fi
-    if [[ -z $victim ]]; then victim=$(oldest "$family"*); fi
+    if [[ -n $release ]]; then find_oldest "$root"/release-*; fi
+    if [[ -z $victim ]]; then find_oldest "$family"*; fi
     if [[ -z $victim ]]; then return 1; fi
     remove "$victim" || return 1
   done
@@ -177,6 +185,28 @@ print_limits() {
   echo "MBX_GC_MAX_TOTAL_SIZE=${total}GiB"
 }
 
+export_limits() {
+  local limits line
+  limits=$(print_limits)
+  while IFS= read -r line; do export "${line?}"; done <<< "$limits"
+  echo "$limits"
+}
+
+# The container collected to limits from before the build, and its targets and downloads
+# grew since. Its jobs may have no Boxington on the host, so use the one that the
+# container installed in its cache. The container's root user owns the store.
+collect_release() {
+  local mbx=$release/boxington/bin/mbx
+  [[ -d $release/mbx && ! -L $release/mbx ]] || return 0
+  stores=("$release/mbx")
+  measure_others
+  export_limits
+  if [[ ! -x $mbx ]]; then mbx=$(command -v mbx) || mbx=mbx; fi
+  as_root env MBX_CACHE_DIR="$release/mbx" MBX_GC_MAX_SIZE="$MBX_GC_MAX_SIZE" \
+    MBX_GC_MAX_TOTAL_SIZE="$MBX_GC_MAX_TOTAL_SIZE" "$mbx" gc ||
+    echo "::warning::Could not collect $release/mbx" >&2
+}
+
 check_total() {
   stores=("")
   make_room 0 || echo "::warning::$volume is above $((limit / gib)) GiB. Namespace may discard it." >&2
@@ -198,11 +228,12 @@ case "$mode" in
     need=$(stores_usage)
     if ((need > store_least)); then need=$store_least; fi
     make_room "$need" || true
-    limits=$(print_limits)
-    while IFS= read -r line; do export "${line?}"; done <<< "$limits"
-    echo "$limits"
+    export_limits
     mbx gc
     check_total
     ;;
-  trim) check_total ;;
+  trim)
+    make_room 0 || collect_release
+    check_total
+    ;;
 esac

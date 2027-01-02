@@ -721,6 +721,8 @@ class RunnerPolicy(unittest.TestCase):
             self.assertIn(f"-v {cache_dir}:/cache", calls.read_text())
             # The volume keeps a larger store than a GitHub cache entry.
             self.assertIn("-e MBX_GC_MAX_SIZE=21GiB -e MBX_GC_MAX_TOTAL_SIZE=24GiB", calls.read_text())
+            # The host has no Boxington, so the budget script runs the container's.
+            self.assertIn("-e MBX_INSTALL_DIR=/cache/boxington", calls.read_text())
             calls.write_text("")
             subprocess.run(["bash", "-euo", "pipefail", "-c", step3],
                            env=base_env | {"IMAGE": f"node@sha256:{digest}", "SPARKLES_NVME": "",
@@ -829,7 +831,15 @@ class RunnerPolicy(unittest.TestCase):
 
     def budget(self, tools, *args, **env):
         """Run the budget script with a Boxington that drops objects above its total limit."""
-        mbx = tools / "mbx"
+        self.simulate_mbx(tools / "mbx")
+        return subprocess.run(["bash", ROOT / "scripts/ci-volume-budget.sh", *map(str, args)], timeout=30,
+                              env=dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}",
+                                       REAL_DU=shutil.which("du")) | env,
+                              capture_output=True, text=True)
+
+    @staticmethod
+    def simulate_mbx(mbx):
+        mbx.parent.mkdir(parents=True, exist_ok=True)
         mbx.write_text(f"""#!{sys.executable}
 import os, pathlib, re, sys
 assert sys.argv[1:] == ["gc"], sys.argv
@@ -840,10 +850,13 @@ for path in sorted(pathlib.Path(os.environ["MBX_CACHE_DIR"]).rglob("object-*")):
         path.unlink()
 """)
         mbx.chmod(0o755)
-        return subprocess.run(["bash", ROOT / "scripts/ci-volume-budget.sh", *map(str, args)], timeout=30,
-                              env=dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}",
-                                       REAL_DU=shutil.which("du")) | env,
-                              capture_output=True, text=True)
+
+    @staticmethod
+    def simulate_sizes(tools):
+        """Let du read the length of sparse files, and run sudo's command directly."""
+        for name, body in (("sudo", 'exec "$@"'), ("du", 'exec "$REAL_DU" --apparent-size "$@"')):
+            (tools / name).write_text(f"#!/bin/sh\n{body}\n")
+            (tools / name).chmod(0o755)
 
     @staticmethod
     def limits(text):
@@ -976,10 +989,7 @@ for path in sorted(pathlib.Path(os.environ["MBX_CACHE_DIR"]).rglob("object-*")):
             for name in ("release-old", "release-new"):
                 self.allocate(root / name / "mbx/object", 30)
             self.allocate(volume / "sparkles-v2-jvm/mbx/object", 30)
-            (volume / "sudo").write_text('#!/bin/sh\nexec "$@"\n')
-            (volume / "sudo").chmod(0o755)
-            (volume / "du").write_text('#!/bin/sh\nexec "$REAL_DU" --apparent-size "$@"\n')
-            (volume / "du").chmod(0o755)
+            self.simulate_sizes(volume)
             result = self.budget(volume, "limits", root, root / "release-new", CI_VOLUME_CAPACITY_BYTES=str(100 * 10**9))
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse((root / "release-old").exists())
@@ -990,6 +1000,89 @@ for path in sorted(pathlib.Path(os.environ["MBX_CACHE_DIR"]).rglob("object-*")):
                 result = self.budget(volume, *args)
                 self.assertEqual((result.returncode, result.stdout), (1, ""))
                 self.assertIn("::error::Refusing", result.stderr)
+
+    def test_sibling_names_with_newlines_never_select_the_active_cache(self):
+        # The first line of each name is the active cache, and a trailing newline is easy to lose.
+        for suffix in ("\nold", "\n"):
+            with self.subTest(cache="build", suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                volume = Path(directory)
+                self.simulate_sizes(volume)
+                root, sibling = volume / "sparkles-v2-ci", volume / f"sparkles-v2-ci{suffix}"
+                self.allocate(root / "mbx/object", 20)
+                self.allocate(sibling / "mbx/object", 60)
+                os.utime(sibling, (1000, 1000))
+                result = self.budget(volume, "limits", root, CI_VOLUME_CAPACITY_BYTES=str(100 * 10**9))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((root / "mbx/object").exists())
+                self.assertFalse(sibling.exists())
+            with self.subTest(cache="release", suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                volume = Path(directory)
+                self.simulate_sizes(volume)
+                root = volume / "sparkles-v2-server-musl"
+                release, sibling = root / "release-image", root / f"release-image{suffix}"
+                self.allocate(release / "mbx/object", 20)
+                self.allocate(sibling / "mbx/object", 60)
+                os.utime(sibling, (1000, 1000))
+                result = self.budget(volume, "trim", root, release, CI_VOLUME_CAPACITY_BYTES=str(100 * 10**9))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((release / "mbx/object").exists())
+                self.assertFalse(sibling.exists())
+
+    def test_container_trim_collects_its_own_store_when_no_sibling_is_left(self):
+        # The container fills the 32 GiB that it was given, and adds 24 GiB of other output.
+        for host in (True, False):
+            with self.subTest(host_has_mbx=host), tempfile.TemporaryDirectory() as directory:
+                volume = Path(directory)
+                self.simulate_sizes(volume)
+                root = volume / "sparkles-v2-server-musl"
+                release = root / "release-image"
+                self.build(release / "mbx", 32, "new")
+                self.allocate(release / "cargo/registry", 24)
+                env = {"CI_VOLUME_CAPACITY_BYTES": str(60 * 10**9)}
+                if not host:
+                    # The musl jobs have no Boxington of their own and use the container's.
+                    self.simulate_mbx(release / "boxington/bin/mbx")
+                    env["BASH_ENV"] = str(volume / "no-host-mbx")
+                    (volume / "no-host-mbx").write_text(f'rm -f "{volume}/mbx"\n')
+                result = self.budget(volume, "trim", root, release, **env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("::warning::", result.stderr)
+                self.assertEqual(self.limits(result.stdout), (17, 20))
+                self.assertEqual(self.used(release / "mbx"), 20 * GIB)
+                self.assertTrue((release / "cargo/registry").exists())
+                self.assertLess(self.used(volume), 48 * 10**9)
+
+    def test_container_trim_leaves_a_store_within_the_budget_alone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            volume = Path(directory)
+            self.simulate_sizes(volume)
+            root = volume / "sparkles-v2-server-musl"
+            release = root / "release-image"
+            self.build(release / "mbx", 32, "new")
+            self.allocate(release / "cargo/registry", 8)
+            self.allocate(volume / "sparkles-v2-jvm/mbx/object", 16)
+            result = self.budget(volume, "trim", root, release, CI_VOLUME_CAPACITY_BYTES=str(60 * 10**9))
+            self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+            self.assertFalse((volume / "sparkles-v2-jvm").exists())
+            self.assertEqual(self.used(release / "mbx"), 32 * GIB)
+
+    def test_container_trim_reports_a_store_that_it_cannot_collect(self):
+        with tempfile.TemporaryDirectory() as directory:
+            volume = Path(directory)
+            self.simulate_sizes(volume)
+            root = volume / "sparkles-v2-server-musl"
+            release = root / "release-image"
+            self.build(release / "mbx", 32, "new")
+            self.allocate(release / "cargo/registry", 24)
+            failing = release / "boxington/bin/mbx"
+            failing.parent.mkdir(parents=True)
+            failing.write_text("#!/bin/sh\nexit 1\n")
+            failing.chmod(0o755)
+            result = self.budget(volume, "trim", root, release, CI_VOLUME_CAPACITY_BYTES=str(60 * 10**9))
+            # The release is already built, so this only warns.
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"::warning::Could not collect {release}/mbx", result.stderr)
+            self.assertIn("Namespace may discard it", result.stderr)
 
     def test_full_volume_clears_a_builds_own_plain_caches_before_it_starts(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -1431,7 +1431,7 @@ for arg in sys.argv:
             build, smoke = [json.loads(line) for line in result.stdout.splitlines()]
             for arg in ("30g", "34g", "MBX_CACHE_DIR=/cache/mbx", "RUSTUP_HOME=/cache/rustup",
                         "CARGO_HOME=/cache/cargo", f"{temp}:/cache", "MBX_GC_MAX_SIZE=21GiB",
-                        "MBX_GC_MAX_TOTAL_SIZE=24GiB"):
+                        "MBX_GC_MAX_TOTAL_SIZE=24GiB", "MBX_INSTALL_DIR=/cache/boxington"):
                 self.assertIn(arg, build)
                 self.assertNotIn(arg, smoke)
             # Resolve the upload path against the archives the script actually wrote.
