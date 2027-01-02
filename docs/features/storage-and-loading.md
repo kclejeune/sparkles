@@ -24,6 +24,8 @@ RDF/XML documents of 4 MiB or more, including compressed files and documents wit
 
 On an Intel Core i5-13500 workstation (12 GiB memory cap), `sparkles load` ingests 10.5M synthetic triples in 3.00 s versus 9.35 s for QLever. Under a 14 GiB cap on pinned P-cores, it loads 1.24B DBpedia lines in 439 s at 5,723 MiB peak RSS versus 1,674 s for QLever ([loading results](../benchmarks/loading/RESULTS.md#bulk-loading)).
 
+### Uploads to a server
+
 On a running server, stream files into a dataset through the upload or Graph Store routes:
 
 ```http
@@ -33,6 +35,19 @@ POST /{dataset}/data?default
 ```
 
 New persistent datasets default to the `partitioned` index layout (Format 6) with virtual GSPO on default-graph datasets, while `flat` (Format 5) remains selectable and Unix-only `lsm` (Format 7) is opt-in. The [storage engine reference](../reference/architecture/storage-engine.md) covers index codecs, predicate patterns, cache prewarming, and optional S3 segment tiering.
+
+### Vocabularies and datasets from registries
+
+The resource catalog browses [source registries](../API.md#source-registries) and loads what they list. The OBO Foundry, the Bioregistry, LOV, the DBpedia Databus, QLever datasets, Zenodo, Dataverse, the EBI Ontology Lookup Service, four OntoPortal installations and the Hugging Face Hub are built in.
+
+The bundled registry `core` lists pinned W3C and core vocabularies and can be browsed without a network. Every other registry can be read from a mirror or disabled.
+
+```sh
+sparkles catalog harvest core --query provenance --data-dir data
+sparkles catalog harvest obo-foundry --query gene --url http://localhost:3030
+```
+
+Loads accept only files with a pinned SHA-256 digest. The Databus and the Hugging Face Hub publish digests, and most ontology registries do not. A person can [pin such a file on first use](../API.md#trust-on-first-use), and scheduled or automated loads never do.
 
 ## Tabular and RML mappings
 

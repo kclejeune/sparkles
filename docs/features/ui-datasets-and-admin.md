@@ -46,6 +46,10 @@ The read-only **Release board** at `/ui/datasets/{name}/releases` compares store
 
 The **Sources** catalog at `/ui/sources` manages versioned external vocabularies and datasets. It tracks fetched mirrors and shared compressed-chunk storage savings, schedules upstream release checks, and displays licence obligations.
 
+The **External registries** tab browses the built-in and configured [source registries](../API.md#source-registries), including a pack of W3C and core vocabularies that needs no network. Each candidate can be registered, fetched or installed into a dataset.
+
+For a candidate without a published checksum, **Fetch & pin checksum** asks the server to download the file once, record its SHA-256 digest and size, and verify every later load against them. **Check size** asks the origin how large a file is before the download. [Trust on first use](../API.md#trust-on-first-use) describes the limits.
+
 Each dataset's **Sources** tab records commit-level provenance manifests. Its **Withdraw a source** dialog classifies dependent facts, inferences, and stored queries as **Lost**, **Survives via other support**, or **Unknown or capped** before removal.
 
 ![Sources catalog listing versioned vocabularies, shared storage savings, and licence badges](../images/sources-catalog.png)
@@ -62,7 +66,7 @@ Administrators manage cluster-wide configuration and runtime health under `/ui/a
 
 | Route | Scope |
 |---|---|
-| `/ui/admin/server` | Server status, memory pool, OpenAPI links, **Models**, and **Notifications** |
+| `/ui/admin/server` | Server status, memory pool, OpenAPI links, **Network**, **Models**, **Registries**, and **Notifications** |
 | `/ui/admin/storage` | Per-dataset disk usage, quotas, compaction status, and segment tiering |
 | `/ui/admin/backups` | **Backups**, **Repositories**, **Policies**, and **Activity** tabs |
 | `/ui/admin/replication` | Primary-to-replica lag, contact age, and dataset sync status |
@@ -73,6 +77,8 @@ In Desktop, **Server** also shows the [Danger Zone](../../desktop/README.md#loca
 for a writable workspace that Desktop created. Reset Config clears local
 preferences and history. Wipe Data replaces every dataset with one empty
 persistent `main`. Both actions require confirmation in Desktop.
+
+The **Network** panel holds the offline switch, and the **Models** panel starts with the switch for all AI features. The **Registries** panel turns source registries on or off, points one at a mirror, resets it to its public address and adds new ones. A field that the server's configuration or a command-line flag locks is shown with a lock and without a control. The [kill switches](../API.md#kill-switches) describe what each switch refuses.
 
 The **Models** panel configures provider allowlists, token budgets, timeouts, structured output, and pricing with inline validation. Model fields of official providers offer a bundled offline catalog, and **Fill unset fields** copies limits without changing set or locked values. The **Notifications** panel wires webhook, ntfy, and email channels to server or dataset events and tracks delivery history.
 

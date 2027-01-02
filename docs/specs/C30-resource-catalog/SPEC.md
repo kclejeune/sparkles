@@ -861,6 +861,30 @@ loads two datasets, refreshes a mirror and retires a version, with one stored fi
 two logical ones. Keyboard navigation passes. The client checks and the UI suite run
 against the Phase 3B contract.
 
+## Phase 3D: built-in registries and trust on first use
+
+Phase 3D reads public registries through adapters and lets a person pin a file that its
+registry does not pin.
+
+* The registries are the server-wide settings kind `registries`, whose defaults are the
+  built-in entries. An override of `endpoint` names a mirror, and clearing it restores the
+  public address. The layers and locks are those of [C19](../C19-layered-settings.md).
+* An adapter turns one page of a registry's answer into candidates. It receives a reader and
+  opens no connection itself, so every request follows the outbound policy, and the tests
+  replace the reader with recorded documents.
+* The bundled registry `core` holds the metadata of W3C and core vocabularies with pinned
+  digests, and never their data. A build adds entries only with digests that two separate
+  downloads confirmed. An address that carries a commit or a date is preferred, because a
+  publisher can change a file in place, and a load then refuses the changed file.
+* Only a SHA-256 digest becomes a pin. Other sums that a registry publishes are shown for
+  information.
+* A pin on first use is always a request of a person with a read-write grant. Recipes,
+  bundles and schedules refuse a file without a digest. The request adds a digest where none
+  was and never replaces one, so the rule that a version does not change gets this single
+  exception. Every hop must use TLS, since nothing else vouches for the bytes.
+* The credential of a registry belongs to its exact endpoint and is never sent to another
+  origin that an answer names.
+
 ## Dependencies
 
 * The policy and plumbing stage of [item 453](../../ROADMAP-DETAILS.md#tier-2-high-impact-features-and-the-scale-foundation), items 480 to 483, lands first, so that
@@ -909,6 +933,9 @@ The Phase 2 harvesters use the published OBO Foundry and Bioregistry registry ex
 LOV vocabulary API, CKAN Action API, Databus data-download guide, DCAT 3 and Qleverfile
 settings documentation. The curated records link their publisher sources.
 
+The Phase 3D adapters use the public API documentation of LOV, the Databus, Zenodo,
+Dataverse, OLS4, OntoPortal, the Hugging Face Hub and the GitHub contents API.
+
 ## Outcome
 
 The [surveillance replay](../../benchmarks/recovery/README.md#application-replays)
@@ -939,6 +966,10 @@ gives each partial file one owner, since a data directory belongs to one process
 Phase 2 manifest and catalog formats are unchanged. Chunks of 64 KiB on average share
 29% to 77% of the bytes of the [measured releases](#chunk-sharing-between-releases). The
 parallel ranges are not timed against one stream.
+Phase 3D adds the built-in registries, the bundled vocabulary metadata, pins on first use
+and the size probe. The adapters are in `resources/harvest/adapters.rs`, the settings kind in
+`resources/harvest/registry.rs` and the pin in `resources/load/pin.rs`. The catalog formats
+are unchanged, since a pinned distribution already had these members.
 Fragment composition follows item 455. Cross-dataset term usage and the full deprecation lifecycle remain under item 458 and its dependencies.
 
 The server keeps the catalog in `resources.json`, which `sparkles::formats`

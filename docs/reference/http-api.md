@@ -149,6 +149,9 @@ the `/ld` paths. The ontology search interface uses the OLS4 protocol.
 
 ```http
 GET /api/v1/server/catalog/sources
+GET /api/v1/server/catalog/registries
+POST /api/v1/server/catalog/sources/harvest
+POST /api/v1/server/catalog/resources/{id}/versions/{version}/pin
 GET|POST /api/v1/server/catalog/resources
 GET|PUT /api/v1/server/catalog/grants
 POST /api/v1/datasets/{ds}/catalog/load

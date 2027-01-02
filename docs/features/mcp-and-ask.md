@@ -84,6 +84,8 @@ GET /api/v1/server/models
 PUT /api/v1/server/settings/models
 ```
 
+`serve --disable-ai`, or `models.enabled: false` in the settings, turns off every AI feature and refuses requests to the providers. An allowlist of loopback addresses keeps a [local model available without external access](../USAGE.md#local-models-without-external-access).
+
 Sparkles supports local Ollama instances alongside OpenAI-compatible and Anthropic endpoints using sealed named secrets. Per-dataset assistant settings at `/api/v1/datasets/{ds}/settings/assistant` control whether query rows may leave the server, set per-request budgets and deadlines, and govern history retention.
 
 ![Models settings screen configuring provider endpoints, roles, and API key status](../images/models-settings.png)

@@ -144,6 +144,9 @@ Exposed servers enforce browser and outbound SSRF protections by default:
   CIDR allowed too.
 - **Disabling federation:** passing `--no-service` disables federated `SERVICE` calls only
   and does not block HTTP `LOAD`.
+- **Offline servers:** `--offline` refuses every outbound request, and `--disable-ai` refuses
+  requests to model providers alone. Both lock the
+  [runtime switch](../API.md#kill-switches) they set.
 - **Rate limits and proxies:** protect shared endpoints with `--rate-limit` or
   `--rate-limit-config`, and trust forwarded client IPs only from listed proxy CIDRs or
   `unix`.

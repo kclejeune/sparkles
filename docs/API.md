@@ -9023,11 +9023,11 @@ text in a homepage or distribution URL. The `license` filter matches resource
 or version licence expressions. The server skips `offset` visible matches in
 catalog order and returns up to `limit` more. Both numbers are nonnegative.
 
-A harvest preview accepts a configured registry name or `obo-foundry`. The
-server applies its outbound policy to the registry download. A preview needs
-a read-write catalog grant and never registers the results. The `query` words
-match candidate metadata before paging by id and version. Qleverfile inputs
-remain unchanged.
+A harvest preview reads a document that the request supplies, or one of the
+[source registries](#source-registries) by name. A preview needs a read-write
+catalog grant and never registers the results. The `query` words match
+candidate metadata before paging by id and version. Qleverfile inputs remain
+unchanged.
 
 A resource has an `id` of 1 to 64 letters, digits, `.`, `_` and `-` that starts with a
 letter or digit, a `kind` of `source`, `vocabulary` or `dataset`, and a `title`. It may
@@ -9066,7 +9066,8 @@ those with `versionIri` or `snapshot` but no IRI policy use format 2. Other cata
 a dataset resource lists its `graphs`, each with the `sources` it
 was built from. An import or a source is a pin, `{"resource": …, "version": …}`, of a
 version that exists. A version never changes once it is added, so a correction is a new
-version, and the version added last is the current one. Removing a version or a
+version, and the version added last is the current one. The one exception is a file without
+a digest, which gets its digest and size [once](#trust-on-first-use). Removing a version or a
 resource that another version references is `409 resource-in-use`. The catalog sets
 `created`, `modified`, `added` and `acceptance` itself, and a body that names them is
 `400 bad-resource`. `PUT` keeps the resource's kind and refuses `versions`.
@@ -9223,9 +9224,12 @@ before the write.
 
 | Route | Operation |
 |---|---|
-| `GET /api/v1/server/catalog/sources` | Lists visible sources. The option `registries=true` includes configured registry names. |
+| `GET /api/v1/server/catalog/sources` | Lists visible sources. The option `registries=true` includes the names of the enabled registries. |
+| `GET /api/v1/server/catalog/registries` | Lists the [source registries](#source-registries), including the disabled ones. |
 | `GET /api/v1/server/catalog/sources/storage` | Reports the [figures of the source store](#storage-accounting) to server administrators. |
 | `POST /api/v1/server/catalog/sources/harvest` | Reads `kind` and `document` or a `registry` name. The optional body fields `query`, `limit` and `offset` filter preview candidates. |
+| `POST /api/v1/server/catalog/sources/probe` | Asks the origins of up to 64 URLs for the [sizes of their files](#trust-on-first-use). |
+| `POST /api/v1/server/catalog/resources/{id}/versions/{version}/pin` | Fetches the files of a version that have no digest and [pins them](#trust-on-first-use). |
 | `GET /api/v1/server/catalog/resources/{id}/versions/{version}/recipe` | Builds a recipe from a dataset version's graph sources. |
 | `POST /api/v1/server/catalog/sources/plan` | Resolves a recipe to its distribution URLs, byte sizes when known, checksums and graph assignments. |
 | `POST /api/v1/datasets/{ds}/catalog/load` | Runs a recipe and returns the commit receipt and manifest. |
@@ -9319,9 +9323,101 @@ slow origin delays only loads of the same distribution, and those share one tran
 [source store design](specs/C30-resource-catalog/SPEC.md#phase-3a-source-storage-and-transfer)
 describes the format and recovery rules.
 
+#### Source registries
+
+A registry lists resources that exist elsewhere. Sparkles has these registries built in,
+and each can be disabled or read from a mirror.
+
+| Name | Contents | Digest and size of the files |
+|---|---|---|
+| `core` | W3C and core vocabularies, such as SKOS, PROV-O, DCAT, Schema.org and QUDT. The metadata is part of the server and needs no network. | SHA-256 and size |
+| `obo-foundry` | Ontologies of the OBO Foundry. | None |
+| `bioregistry` | Ontologies that the Bioregistry records with a download. | None |
+| `lov` | Linked Open Vocabularies. | None |
+| `databus` | Files of the DBpedia Databus. | SHA-256 and size |
+| `qleverfiles` | Datasets for which QLever maintains a Qleverfile. | None |
+| `zenodo` | RDF files of Zenodo records. | Size, and the MD5 sum for information |
+| `dataverse` | RDF files of a Dataverse installation, by default the Harvard Dataverse. | Size, and SHA-256 when the installation computes it |
+| `ols4` | Ontologies of the EBI Ontology Lookup Service. | None |
+| `bioportal`, `agroportal`, `ecoportal`, `matportal` | Ontologies of four OntoPortal installations. | None |
+| `hugging-face` | Datasets of the Hugging Face Hub with RDF files, pinned to a commit. | SHA-256 and size for files in large file storage |
+
+`GET /api/v1/server/catalog/registries` lists them with `name`, `title`, `kind`, `enabled`,
+`builtin` and `offline`, which marks the bundled registry. The `offline` member of the answer
+itself says whether the server refuses outbound requests. Server administrators also see the
+`endpoint` and the `defaultEndpoint`, since a mirror can be an internal address.
+
+```http
+POST /api/v1/server/catalog/sources/harvest
+{"registry": "lov", "query": "provenance", "limit": 20}
+```
+
+Requests to a registry follow the outbound policy, and each document is limited to 16 MiB.
+Zenodo, Dataverse, LOV, the Databus, the lookup service and the Hugging Face Hub search and
+order their records themselves, so a page of theirs can hold fewer candidates than `limit`.
+A candidate may carry a `description`, a `homepage`, a `license` and, in `checksums`, sums
+of other algorithms that the registry publishes. Only a SHA-256 digest pins a file.
+
+A preview of a disabled registry is `409 registry-disabled`. An upstream refusal is
+`502 registry-credential-required`, and a rate limit of the registry is `502 registry-busy`.
+
+The server-wide settings kind [`registries`](#server-settings) changes the registries. An
+entry with the name of a built-in registry changes only the members it holds, and a reset
+restores the public address. Any other entry adds a registry and needs a `kind` and an
+`endpoint`.
+
+```http
+PATCH /api/v1/server/settings/registries
+{"registries": {
+  "lov": {"endpoint": "https://mirror.example.org/lov/api/v2"},
+  "zenodo": {"enabled": false},
+  "portal": {"kind": "ontoportal", "title": "Our portal", "endpoint": "https://data.example.org"}
+}}
+```
+
+The `kind` is `obo-foundry`, `bioregistry`, `lov`, `databus`, `qleverfiles`, `zenodo`,
+`dataverse`, `ols4`, `ontoportal` or `hugging-face`, and the kind of a built-in registry
+cannot change. An endpoint is an HTTP or HTTPS URL without credentials, a query or a
+fragment. `DELETE /api/v1/server/settings/registries?field=registries.lov.endpoint` restores
+the public address of one registry.
+
+An OntoPortal installation answers only with an API key. The operator stores it in
+`.source-credentials/{key}.apikey` under the server data directory, where the key is the
+lowercase SHA-256 hex digest of the exact endpoint. The credential of any other registry is a
+bearer token in `{key}.bearer`. Both follow the rules of the credentials for distributions
+above, and neither is sent to another host than that of the endpoint.
+
+#### Trust on first use
+
+Loads, bundles and schedules need a pinned SHA-256 digest. Many registries publish none, so a
+person can ask the server to read the files of a registered version once and to record what
+it found.
+
+`POST /api/v1/server/catalog/resources/{id}/versions/{version}/pin` downloads each file of the
+version that has no digest into the source store, computes its SHA-256 digest and size, and
+records both on the version. Every later load is verified against them. The request needs a
+read-write grant for the resource and accepted terms, and the answer lists the `files` that it
+pinned. A digest that exists is never replaced, so a version whose files are all pinned
+answers with an empty list and makes no request.
+
+The digest says what the origin served on that day. It does not prove who published the file,
+so the request has these limits.
+
+* An `http` URL is read over HTTPS, and every redirect must stay on HTTPS. Anything else is
+  `502 source-insecure`, except for a loopback address and for a resource that
+  `serve --source-insecure-promotion ID` names.
+* A file whose size differs from the one that the version declares is
+  `409 source-size-mismatch`.
+* The download follows the outbound policy and the limits of every other source transfer.
+* Nothing is pinned when any of the files fails.
+
+`POST /api/v1/server/catalog/sources/probe` takes `{"urls": [...]}` with 1 to 64 HTTP or HTTPS
+URLs and answers the `byteSize` that each origin states for a `HEAD` request, or the `error` of
+that URL. The probe takes at most 15 seconds, sends no operator credential and stores nothing.
+
 #### Source tasks
 
-With `async=true`, a load, reload, bundle, check, fetch or mirror answers `202` with a task and runs in
+With `async=true`, a load, reload, bundle, check, fetch, pin or mirror answers `202` with a task and runs in
 the background. The request first checks the grants, the plan and the terms, so a refusal is
 answered at once. The task's `phase` is `connecting`, `transferring`, `verifying`,
 `installing` or `publishing`. `detail.progress` names the `resource` and `version`, its
@@ -20276,8 +20372,20 @@ read the stored prefixes with the well-known ones.
 
 ### Server settings
 
-The model configuration is the server-wide settings kind `models`. Its effective value
-is computed from three layers, and a later layer overrides an earlier one.
+The server-wide settings kinds are `models`, `notifications`, `connections`, `outbound` and
+`registries`. They share the routes, the layers and the locks that this section describes for
+`models`.
+
+| Kind | Holds | Declared by | Runtime layer |
+|---|---|---|---|
+| `models` | The model configuration and the switch for AI features. | `--model-config` | `models.json` |
+| `notifications` | The [notification](#notifications) channels and routes. | `server.notifications` of the settings file | `notifications.json` |
+| `connections` | The database connections of mappings. | `server.connections` | `connections.json` |
+| `outbound` | The [offline switch](#kill-switches). | `server.outbound`, or `outbound` of the root configuration | `outbound.json` |
+| `registries` | The [source registries](#source-registries). | `server.registries`, or `sources.registries` of the root configuration | `registries.json` |
+
+The effective value of `models` is computed from three layers, and a later layer overrides an
+earlier one.
 
 1. The built-in defaults, which define no provider and no role list.
 2. The model configuration of `serve --model-config`.
@@ -20325,6 +20433,11 @@ setting fails the settings file. A runtime value of a locked field is kept but i
 and the answer lists it in `overridden`. `secrets.NAME` locks a secret, as
 [Model secrets](#model-secrets) describes.
 
+`models.enabled` and `outbound.disabled` lock the kill switches. `registries.registries` locks
+all registries, and a longer path such as `registries.registries.lov.endpoint` locks one of them
+or one of its fields. What `sources.registries` of the root configuration says of a registry is
+locked as well.
+
 | Method | Path | Needs | Effect |
 |---|---|---|---|
 | GET | `/api/v1/server/settings/{kind}` | `server-admin` | The kind, with an `ETag` of its runtime layer. |
@@ -20367,6 +20480,45 @@ member has the wrong type, such as text for a number, names no field.
 Every change is logged at INFO under the `sparkles::audit` target as the event
 `server_settings_changed`, with the `kind`, the `operation`, the changed `fields` as
 dotted paths and the `principal`.
+
+### Kill switches
+
+Two switches turn outbound requests off while the server runs. A change applies to the next
+request, redirect and name lookup of every feature.
+
+| Setting | Flag | Effect when it is set |
+|---|---|---|
+| `outbound.disabled: true` | `--offline` | Refuses every outbound request, including those to loopback addresses. |
+| `models.enabled: false` | `--disable-ai` | Turns off Ask, extraction, community summaries and computed embeddings, and refuses every request to a model provider. |
+
+```http
+PATCH /api/v1/server/settings/outbound
+{"disabled": true}
+
+PATCH /api/v1/server/settings/models
+{"enabled": false}
+```
+
+A switch that the command line or the server's configuration sets is locked, so a runtime
+change is `409 locked-by-config`. A switch that neither mentions follows its runtime setting. An
+`outbound.json` that is invalid leaves the server offline until it is repaired.
+
+Offline mode covers `SERVICE`, `LOAD` over HTTP, `owl:imports`, the source registries and
+downloads, notifications, replication, change feeds to a remote sink, remote backups, Git
+synchronization, the identity provider, telemetry exporters and model providers. Queries,
+updates, `file:` sources, stored source files and the bundled vocabularies keep working. A
+refused `SERVICE` or `LOAD` is a `403`, and a refused source request is `409 outbound-disabled`.
+Both say `outbound network access is disabled (offline mode)`. Sign-in through an external
+identity provider fails once its cached keys are not enough, so an offline server needs local
+users or tokens.
+
+While AI features are off, `GET /api/v1/server/models` still lists the providers with
+`enabled: false`, and a test of a provider is `409 ai-disabled`. Embedding models that run in the
+server process need no request and keep working.
+
+A server that may use a local model but no external host keeps both switches unset and limits
+the destinations, as [Local models without external access](USAGE.md#local-models-without-external-access)
+describes.
 
 ### Model secrets
 

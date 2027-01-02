@@ -740,8 +740,10 @@ connections:
     archive: {kind: s3, bucket: example, auth: {secret: archive}}
 sources:
   registries:
-    obo: {kind: obo-foundry, endpoint: https://obofoundry.org/registry/ontologies.jsonld}
+    lov: {endpoint: https://mirror.example.org/lov/api/v2}
+    zenodo: {enabled: false}
   resources: []
+outbound: {disabled: false}
 rateLimits:
   classes:
     query: {rate: 60/min}
@@ -756,8 +758,12 @@ existing HTTP, file and S3 access rules.
 The `sources` section uses the versioned `resources.json` catalog. A declared catalog
 serves reads and refuses edits while leaving the runtime file intact. Homepages, license
 URLs and distribution URLs must use HTTP, HTTPS, file or S3 without credentials, query
-strings or fragments. The optional `sources.registries` map names OBO Foundry endpoints
-for metadata previews without fetching or importing entries.
+strings or fragments. The optional `sources.registries` map points a
+[source registry](API.md#source-registries) at a mirror, disables it or adds one. Declaring a
+registry fetches and imports nothing, and each field it sets is locked against runtime changes.
+
+The `outbound` section holds the [offline switch](API.md#kill-switches). With `disabled: true`
+the server makes no outbound request, and no runtime change can turn the switch off.
 
 The plan prints server values, their `provenance` (default, file, environment variable or
 flag), domain `owners` and computed memory budgets. The effective `rateLimits` policy
@@ -952,6 +958,8 @@ grandfather baseline can retain existing violations.
 
 | Flag | Default | Meaning |
 |---|---|---|
+| `--offline` | off | Refuse every outbound request, including those to loopback addresses (see [Offline mode](#offline-mode)). |
+| `--disable-ai` | off | Turn off every AI feature and refuse requests to model providers, whatever the model configuration says. |
 | `--no-service` | | Refuse `SERVICE` for everyone. |
 | `--outbound-allow-private` | off | Let `SERVICE` and `LOAD <http…>` reach loopback, private, shared (CGNAT) and unique-local addresses (see [Outbound requests](#outbound-requests-service-and-load)). |
 | `--outbound-block-private` | | Refuse those addresses on the local `query` and `update`, which allow them by default. `serve` and `mcp` refuse them already, so their help leaves the flag out. |
@@ -3077,13 +3085,15 @@ to a running server with `--url`. Without either option they use
 `SPARKLES_SERVER` or the saved login. The remote commands use the server's
 catalog grants. Local commands read `resources.json` by default. The optional
 `--sources-file FILE` selects a JSON sources declaration including named
-registries for that invocation. A local download needs `--outbound-allow-private` for an origin
+registries for that invocation. Without it, local commands also read the registries that the
+server's settings changed in the data directory. A local download needs `--outbound-allow-private` for an origin
 on a private network or loopback address.
 
 ```sh
 sparkles catalog list --data-dir data --limit 20
 sparkles catalog search "gene ontology" --url http://localhost:3030 --registry obo --license CC
 sparkles catalog sources --url http://localhost:3030 --json
+sparkles catalog harvest core --query provenance --data-dir data
 sparkles catalog harvest obo-foundry --query gene --limit 5 --url http://localhost:3030
 sparkles catalog fetch obo-go --version 1 --data-dir data
 sparkles catalog install obo-go --dataset books --dry-run --data-dir data
@@ -3092,11 +3102,23 @@ sparkles catalog install obo-go --dataset books --yes --data-dir data --json
 
 The list and search commands accept `--registry`, `--license`, `--offset` and
 `--limit`. The registry filter matches the id prefix or text in a source URL.
-A harvest previews the public OBO Foundry registry or a registry named in the
-sources declaration. It never registers candidates. The command
+A harvest previews one of the [source registries](API.md#source-registries), which
+`sparkles catalog sources` lists. The registry `core` is part of the program and needs no
+network. A harvest never registers candidates. The command
 `sparkles dataset catalog add` registers a resource document on a running
 server. The [example catalog records](examples/resource-catalog/README.md)
 include distributions and a recipe.
+
+Loads verify every file against a pinned SHA-256 digest, and many registries publish none.
+`sparkles dataset catalog pin` asks a running server to download the unpinned files of a
+version once and to record their digests and sizes:
+
+```sh
+sparkles dataset catalog pin obo-go 2026-12-15 --server http://localhost:3030
+```
+
+The digest proves that later downloads are the same file and not who published it.
+[Trust on first use](API.md#trust-on-first-use) lists the checks of this request.
 
 Fetch stages verified files in the source store. Install downloads missing
 files and replaces named graphs on main. A source uses
@@ -4261,6 +4283,40 @@ flags. Library users set `QueryOptions::outbound`
 ([Embeddings computed on write](#embeddings-computed-on-write)) follow the server's policy
 too, and library users set theirs with `sparkles::vector::embed::set_environment`. The default refusal
 of non-public addresses is the constant `BLOCK_PRIVATE_BY_DEFAULT`.
+
+### Offline mode
+
+`serve --offline` refuses every outbound request of the server, so an air-gapped deployment
+fails at once with a clear error instead of waiting for a timeout:
+
+```sh
+sparkles serve --data-dir ./data --offline
+```
+
+The mode covers `SERVICE`, `LOAD` over HTTP, `owl:imports`, source registries and downloads,
+notifications, replication, remote backups, the identity provider, telemetry exporters and AI
+providers. Loopback addresses are refused too. Local queries and updates, `file:` sources,
+files in the source store and the bundled vocabularies keep working.
+
+Without the flag, a server administrator can switch the mode at runtime in the **Network**
+section of the server page, or through the [`outbound` setting](API.md#kill-switches). The flag
+and the setting `outbound: {disabled: true}` of the configuration lock the switch.
+
+`--disable-ai` is the narrower switch. It turns off Ask, document extraction, community
+summaries and embeddings from a provider, and leaves all other outbound requests to the rest
+of the policy. The runtime setting is `models.enabled`, in the **Models** section.
+
+### Local models without external access
+
+A server can use Ollama, vLLM or another model server on its own host while it refuses every
+external destination. An allowlist that holds only loopback addresses does this:
+
+```sh
+sparkles serve --data-dir ./data --model-config models.json --outbound-allow 127.0.0.0/8 --outbound-allow ::1/128
+```
+
+AI features stay on, `http://127.0.0.1:11434` is reachable, and a request to any other host is
+refused. `--offline` is not the right switch here, since it refuses loopback addresses as well.
 
 ### Local commands
 

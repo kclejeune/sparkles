@@ -1291,3 +1291,16 @@ Pre-v1 simplification S5 removed duplicate pre-C19 `PUT` settings endpoints
 (`PUT /$/assistant/{ds}`, `PUT /$/ingest/{ds}/settings` and `PUT /$/memory/{ds}`)
 in favor of the unified layered settings API at `/$/settings/{ds}/{kind}`.
 Read-only status routes such as `GET /$/assistant/{ds}` and `GET /$/memory/{ds}` remain.
+
+### Kill switches and registries
+
+The server-wide kinds `outbound` and `registries` joined `models`, `notifications` and
+`connections`. `outbound` holds `disabled`, and `models` gained `enabled`. A switch that the
+declared layer or the command line turns on is locked, so the lock needs no entry in
+`server.locked`, and the reverse position stays open to a runtime change. The positions live in
+atomics that every clone of the outbound policy shares, so a change needs no new policy and
+reaches requests through policies that were cloned before it.
+
+An `outbound` layer that does not resolve keeps the server offline. `models.json` uses format 2
+only when it holds `enabled`, which makes an older release refuse the file instead of ignoring
+the switch. `outbound.json` and `registries.json` start at format 1.
