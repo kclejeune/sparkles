@@ -72,10 +72,10 @@ pub struct Repository {
     pub(crate) key_options: crate::security::KeyOptions,
     #[cfg(feature = "s3")]
     pub(crate) s3_controls: Option<crate::storage::Controls>,
-    /// Canonical native backend root and its opened directory identity. Custom
+    /// Canonical native backend root, with its opened directory on Unix. Custom
     /// stores never receive a path-based marker publication capability.
     #[cfg(feature = "encryption")]
-    pub(crate) native_root: Option<(std::path::PathBuf, Arc<std::fs::File>)>,
+    pub(crate) native_root: Option<crate::crypto::NativeRoot>,
 }
 
 pub(crate) const COND_UNKNOWN: u8 = 0;
@@ -990,9 +990,7 @@ impl Repository {
             if !cfg.readonly {
                 std::fs::create_dir_all(path).map_err(unavailable)?;
             }
-            let root = std::fs::canonicalize(path).map_err(unavailable)?;
-            let directory = Arc::new(std::fs::File::open(&root).map_err(unavailable)?);
-            Some((root, directory))
+            Some(crate::crypto::NativeRoot::open(path).map_err(unavailable)?)
         } else {
             None
         };
@@ -1025,9 +1023,10 @@ impl Repository {
                 #[cfg(feature = "encryption")]
                 let pinned = {
                     let mut pinned = cfg.clone();
-                    if let Some((root, _)) = &native_root {
+                    if let Some(root) = &native_root {
                         pinned.path = Some(
-                            root.to_str()
+                            root.path()
+                                .to_str()
                                 .ok_or_else(|| invalid("path", "filesystem path is not UTF-8"))?
                                 .into(),
                         );

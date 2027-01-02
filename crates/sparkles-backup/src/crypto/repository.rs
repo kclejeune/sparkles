@@ -1,5 +1,5 @@
 use super::{
-    data,
+    NativeRoot, data,
     objects::{EpochKeys, Scheme},
     primitive,
     recipients::{Recipient, RecoveryIdentity},
@@ -577,7 +577,7 @@ pub(crate) async fn attach_or_init(
     cfg: &RepoConfig,
     env: &OpenEnv,
     keys: &KeyState,
-    native_root: Option<&(std::path::PathBuf, Arc<std::fs::File>)>,
+    native_root: Option<&NativeRoot>,
     repository_options: &crate::RepositoryOptions,
 ) -> Result<Marker> {
     let options = &keys.options;
@@ -841,7 +841,7 @@ async fn published_initialization_winner(
     cfg: &RepoConfig,
     env: &OpenEnv,
     keys: &KeyState,
-    native_root: Option<&(std::path::PathBuf, Arc<std::fs::File>)>,
+    native_root: Option<&NativeRoot>,
 ) -> Result<Option<Marker>> {
     let Some(bytes) =
         read_bounded_optional(store, &layout::marker_key(), MAX_SLOT_BYTES as u64).await?
@@ -856,38 +856,32 @@ async fn published_initialization_winner(
     Ok(Some(marker))
 }
 
-async fn finalize_initialization(
+pub(super) async fn finalize_initialization(
     store: &Arc<dyn ObjectStore>,
     intent_key: &Key,
     cfg: &RepoConfig,
-    native_root: Option<&(std::path::PathBuf, Arc<std::fs::File>)>,
+    native_root: Option<&NativeRoot>,
 ) -> Result<()> {
-    if let Some((root, directory)) = native_root {
-        let (root, directory) = (root.clone(), directory.clone());
+    if let Some(root) = native_root {
+        let root = root.clone();
         let configured = cfg
             .path
             .clone()
             .ok_or_else(|| slots::config("native filesystem path missing"))?;
         tokio::task::spawn_blocking(move || {
-            if std::fs::canonicalize(configured)? != root {
+            if std::fs::canonicalize(configured)? != root.path() {
                 return Err(slots::config(
                     "configured filesystem repository root changed",
                 ));
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let pinned = directory.metadata()?;
-                let actual = std::fs::symlink_metadata(&root)?;
-                if pinned.dev() != actual.dev() || pinned.ino() != actual.ino() {
-                    return Err(slots::config(
-                        "native filesystem repository root identity changed",
-                    ));
-                }
+            if !root.is_unchanged()? {
+                return Err(slots::config(
+                    "native filesystem repository root identity changed",
+                ));
             }
             // Fence the current winner without rewriting a stale initial marker
             // over a concurrently rotated repository.
-            super::manage::local::sync_directory(&root, &directory)
+            super::manage::local::sync_directory(&root)
         })
         .await
         .map_err(|_| {

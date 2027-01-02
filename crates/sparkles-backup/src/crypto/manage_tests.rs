@@ -560,6 +560,56 @@ async fn filesystem_recovery_retries_failed_directory_sync_before_removing_inten
         }
     }
 }
+/// The branch that Windows takes, whose root has no directory handle to check or sync.
+#[cfg(all(
+    feature = "fs",
+    any(target_os = "linux", target_os = "android", target_os = "macos")
+))]
+#[tokio::test]
+async fn a_root_without_a_directory_handle_initializes_rotates_and_reopens() {
+    let tmp = tempfile::tempdir().unwrap();
+    let opts = super::super::tests::options(85);
+    let mut repo = filesystem(tmp.path(), &opts).await;
+    let canonical = std::fs::canonicalize(tmp.path()).unwrap();
+    repo.native_root = Some(super::super::NativeRoot::without_handle(canonical).unwrap());
+    let init = Key::from(repository::INIT);
+    repo.store.put(&init, "{}".into()).await.unwrap();
+    repository::finalize_initialization(
+        &repo.store,
+        &init,
+        &repo.config,
+        repo.native_root.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert!(repo.store.head(&init).await.is_err());
+    assert_eq!(repo.key_rotate(&Ctl::default()).await.unwrap(), 2);
+    repo.key_retire(1, &Ctl::default()).await.unwrap();
+    let reopened = filesystem(tmp.path(), &opts).await;
+    assert_eq!(reopened.security().await.unwrap().epoch(), Some(2));
+}
+#[cfg(feature = "fs")]
+#[tokio::test]
+async fn a_repository_path_that_is_not_a_directory_is_unavailable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("file");
+    std::fs::write(&file, b"not a repository").unwrap();
+    for readonly in [false, true] {
+        let error = Repository::open(
+            &crate::RepoConfig {
+                name: "file".into(),
+                kind: crate::RepoType::Fs,
+                path: Some(file.to_str().unwrap().into()),
+                readonly,
+                ..Default::default()
+            },
+            &crate::OpenEnv::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), Code::RepositoryUnavailable, "{error}");
+    }
+}
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 #[tokio::test]
 async fn injected_filesystem_config_keeps_object_store_cas_and_never_touches_path() {

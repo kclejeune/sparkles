@@ -3,25 +3,86 @@ use super::{repository, slots};
 use crate::{BackupError, Code, Ctl, LockObject, RepoType, Repository, Result, layout, lock};
 use std::{
     fs::{File, OpenOptions},
-    io::Write,
-    path::PathBuf,
+    io::{self, Write},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
+/// The canonical root of a native filesystem repository. On Unix it holds the directory
+/// open, which pins its identity and syncs its entries. `File::open` refuses a directory on
+/// Windows and such a handle could not be flushed there, so other platforms hold none and
+/// identify the root by its canonical path alone.
+#[derive(Clone)]
+pub(crate) struct NativeRoot {
+    path: PathBuf,
+    directory: Option<std::sync::Arc<File>>,
+}
+impl NativeRoot {
+    pub(crate) fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = std::fs::canonicalize(path)?;
+        #[cfg(unix)]
+        {
+            let directory = Some(std::sync::Arc::new(File::open(&path)?));
+            Ok(Self { path, directory })
+        }
+        #[cfg(not(unix))]
+        Self::without_handle(path)
+    }
+    /// The root at the canonical `path` on a platform that cannot open a directory. Tests
+    /// build it on every platform.
+    #[cfg(any(not(unix), test))]
+    pub(crate) fn without_handle(path: PathBuf) -> io::Result<Self> {
+        if !std::fs::metadata(&path)?.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        Ok(Self {
+            path,
+            directory: None,
+        })
+    }
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+    /// Whether the path still names the opened directory. Without a handle there is no
+    /// identity to compare.
+    pub(crate) fn is_unchanged(&self) -> io::Result<bool> {
+        match &self.directory {
+            Some(directory) => still_names(&self.path, directory),
+            None => Ok(true),
+        }
+    }
+}
+
+/// Whether `path` still names the opened `file`, by device and inode. Only Unix compares
+/// them, and other platforms always agree.
+fn still_names(path: &Path, file: &File) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let original = file.metadata()?;
+        let current = std::fs::symlink_metadata(path)?;
+        Ok(original.dev() == current.dev() && original.ino() == current.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, file);
+        Ok(true)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Guard {
-    root: PathBuf,
+    root: NativeRoot,
     configured: PathBuf,
-    directory: std::sync::Arc<File>,
     // Keep the exclusive lock for the lifetime of every clone.
-    _file: std::sync::Arc<File>,
+    file: std::sync::Arc<File>,
 }
 impl Guard {
     pub async fn acquire(repo: &Repository, ctl: &Ctl) -> Result<Option<Self>> {
         if repo.config.kind != RepoType::Fs || repo.env.store.is_some() {
             return Ok(None);
         }
-        let (root, directory) = repo
+        let root = repo
             .native_root
             .as_ref()
             .ok_or_else(|| slots::config("native filesystem root identity missing"))?;
@@ -30,13 +91,13 @@ impl Guard {
                 .path
                 .as_ref()
                 .ok_or_else(|| slots::config("filesystem repository path missing"))?,
-        )? != *root
+        )? != root.path()
         {
             return Err(slots::config(
                 "configured filesystem repository root changed",
             ));
         }
-        let (root, directory) = (root.clone(), directory.clone());
+        let root = root.clone();
         let configured = PathBuf::from(repo.config.path.as_ref().expect("validated native path"));
         let mut options = OpenOptions::new();
         options.create(true).truncate(false).read(true).write(true);
@@ -45,7 +106,7 @@ impl Guard {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
-        let file = options.open(root.join("sparkles-key-management.lock"))?;
+        let file = options.open(root.path().join("sparkles-key-management.lock"))?;
         if !file.metadata()?.is_file() {
             return Err(slots::config("key management lock is not a regular file"));
         }
@@ -57,8 +118,7 @@ impl Guard {
                     let guard = Self {
                         root,
                         configured,
-                        directory,
-                        _file: std::sync::Arc::new(file),
+                        file: std::sync::Arc::new(file),
                     };
                     guard.check_identity()?;
                     return Ok(Some(guard));
@@ -77,29 +137,16 @@ impl Guard {
         }
     }
     fn check_identity(&self) -> Result<()> {
-        if std::fs::canonicalize(&self.configured)? != self.root {
+        if std::fs::canonicalize(&self.configured)? != self.root.path() {
             return Err(slots::config(
                 "configured filesystem repository root changed",
             ));
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            for (opened, path) in [
-                (self.directory.as_ref(), self.root.clone()),
-                (
-                    self._file.as_ref(),
-                    self.root.join("sparkles-key-management.lock"),
-                ),
-            ] {
-                let original = opened.metadata()?;
-                let current = std::fs::symlink_metadata(path)?;
-                if original.dev() != current.dev() || original.ino() != current.ino() {
-                    return Err(slots::config(
-                        "filesystem key management root or lock changed",
-                    ));
-                }
-            }
+        let lock = self.root.path().join("sparkles-key-management.lock");
+        if !self.root.is_unchanged()? || !still_names(&lock, &self.file)? {
+            return Err(slots::config(
+                "filesystem key management root or lock changed",
+            ));
         }
         Ok(())
     }
@@ -152,6 +199,7 @@ impl Guard {
         self.check_identity()?;
         let staging = self
             .root
+            .path()
             .join(format!(".sparkles-marker-{}.tmp", uuid::Uuid::new_v4()));
         let prepared = Prepared {
             guard: self,
@@ -164,7 +212,7 @@ impl Guard {
         file.write_all(bytes)?;
         file.sync_all()?;
         #[cfg(test)]
-        let pause = pauses().lock().unwrap().remove(&prepared.guard.root);
+        let pause = pauses().lock().unwrap().remove(prepared.guard.root.path());
         #[cfg(test)]
         if let Some(pause) = pause {
             let _ = pause.entered.send(());
@@ -187,11 +235,11 @@ impl Prepared {
         ctl.check()?;
         std::fs::rename(
             &self.path,
-            self.guard.root.join(layout::marker_key().as_ref()),
+            self.guard.root.path().join(layout::marker_key().as_ref()),
         )?;
         let result: Result<()> = tokio::task::spawn_blocking(move || {
             let _lease = lease;
-            sync_directory(&self.guard.root, &self.guard.directory)?;
+            sync_directory(&self.guard.root)?;
             // Retain the entire Prepared capability until sync completes.
             drop(self);
             Ok(())
@@ -209,11 +257,11 @@ impl Drop for Prepared {
         let _ = std::fs::remove_file(&self.path);
     }
 }
-pub(crate) fn sync_directory(root: &std::path::Path, directory: &File) -> Result<()> {
-    #[cfg(not(test))]
-    let _ = root;
+/// Make the published entries of `root` durable. A platform without directory handles has
+/// nothing to flush, as in `sparkles_core::fsutil::sync_dir`.
+pub(crate) fn sync_directory(root: &NativeRoot) -> Result<()> {
     #[cfg(test)]
-    let pause = sync_pauses().lock().unwrap().remove(root);
+    let pause = sync_pauses().lock().unwrap().remove(root.path());
     #[cfg(test)]
     if let Some(pause) = pause {
         let _ = pause.entered.send(());
@@ -225,7 +273,9 @@ pub(crate) fn sync_directory(root: &std::path::Path, directory: &File) -> Result
             return Err(slots::config("native directory sync test failure"));
         }
     }
-    directory.sync_all()?;
+    if let Some(directory) = &root.directory {
+        directory.sync_all()?;
+    }
     Ok(())
 }
 async fn wait<T>(mut task: tokio::task::JoinHandle<Result<T>>, ctl: &Ctl) -> Result<T> {
@@ -316,4 +366,47 @@ fn pause_sync_inner(
         },
     );
     (waiting, release)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_root_opens_checks_and_syncs_with_or_without_a_directory_handle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(tmp.path()).unwrap();
+        let opened = NativeRoot::open(tmp.path()).unwrap();
+        assert_eq!(opened.directory.is_some(), cfg!(unix));
+        let bare = NativeRoot::without_handle(canonical.clone()).unwrap();
+        assert!(bare.directory.is_none());
+        for root in [opened, bare] {
+            assert_eq!(root.path(), canonical);
+            assert!(root.is_unchanged().unwrap());
+            sync_directory(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_root_without_a_handle_must_be_an_existing_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        std::fs::write(&file, b"not a repository").unwrap();
+        let refused = |path: PathBuf| NativeRoot::without_handle(path).err().unwrap().kind();
+        assert_eq!(refused(file), io::ErrorKind::NotADirectory);
+        assert_eq!(refused(tmp.path().join("absent")), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_root_is_noticed_through_its_handle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("repository");
+        std::fs::create_dir(&path).unwrap();
+        let root = NativeRoot::open(&path).unwrap();
+        // The moved directory keeps its inode, so the new one cannot reuse it.
+        std::fs::rename(&path, tmp.path().join("moved")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(!root.is_unchanged().unwrap());
+    }
 }

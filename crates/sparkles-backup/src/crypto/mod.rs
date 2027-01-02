@@ -5,6 +5,7 @@ pub(crate) mod data;
 mod floor;
 mod manage;
 pub(crate) use crate::seal::{memory, primitive};
+pub(crate) use manage::local::NativeRoot;
 pub(crate) mod objects;
 mod recipients;
 pub(crate) mod repository;
