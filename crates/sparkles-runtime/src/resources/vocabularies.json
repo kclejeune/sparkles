@@ -1,0 +1,260 @@
+{
+  "vocabularies": [
+    {
+      "id": "schema-org",
+      "title": "Schema.org",
+      "version": "30.1",
+      "namespace": "https://schema.org/",
+      "description": "Types and properties for structured data about people, places, products, events and creative works.",
+      "homepage": "https://schema.org/",
+      "distributions": [
+        {
+          "url": "https://raw.githubusercontent.com/schemaorg/schemaorg/5f2d8cdec99b7329459ef6584e94b6a840f88471/data/releases/30.1/schemaorg-current-https.ttl",
+          "mediaType": "text/turtle",
+          "byteSize": 1088235,
+          "sha256": "7f15ca89398c4f235f478a4b3b8d1f975d63c5a860b77c8a8fce01f791b7ae2f"
+        }
+      ]
+    },
+    {
+      "id": "skos",
+      "title": "SKOS Simple Knowledge Organization System",
+      "version": "2009-08-18",
+      "namespace": "http://www.w3.org/2004/02/skos/core#",
+      "description": "Concept schemes, labels and mappings for thesauri, taxonomies and classification systems.",
+      "homepage": "https://www.w3.org/TR/skos-reference/",
+      "distributions": [
+        {
+          "url": "https://www.w3.org/2009/08/skos-reference/skos.rdf",
+          "mediaType": "application/rdf+xml",
+          "byteSize": 28966,
+          "sha256": "e79633b8d0564816cee8a99f5c9acf9a0e6fc7257c7209acd684ecad53a89dd6"
+        }
+      ]
+    },
+    {
+      "id": "prov-o",
+      "title": "PROV-O: The PROV Ontology",
+      "version": "2013-04-30",
+      "namespace": "http://www.w3.org/ns/prov#",
+      "description": "Entities, activities and agents that describe the provenance of data.",
+      "homepage": "https://www.w3.org/TR/prov-o/",
+      "distributions": [
+        {
+          "url": "https://www.w3.org/ns/prov-o-20130430.ttl",
+          "mediaType": "text/turtle",
+          "byteSize": 68795,
+          "sha256": "3d03c8e15753178541fb8cd59fbefecaf1861f9c37ef75190c6e938b85fb0c3d"
+        }
+      ]
+    },
+    {
+      "id": "dcat",
+      "title": "Data Catalog Vocabulary (DCAT)",
+      "version": "3",
+      "namespace": "http://www.w3.org/ns/dcat#",
+      "description": "Catalogs, datasets, distributions and data services.",
+      "homepage": "https://www.w3.org/TR/vocab-dcat-3/",
+      "distributions": [
+        {
+          "url": "https://raw.githubusercontent.com/w3c/dxwg/ce5176cbd654f3a708d008cb58667aa78b6708c2/dcat/rdf/dcat3.ttl",
+          "mediaType": "text/turtle",
+          "byteSize": 200345,
+          "sha256": "d1624d3bbf364f6fc1d43b9a188bbb9e67639b1a7d46a5cb7ea3f5d47d02b62f"
+        }
+      ]
+    },
+    {
+      "id": "foaf",
+      "title": "FOAF Vocabulary",
+      "version": "0.99",
+      "namespace": "http://xmlns.com/foaf/0.1/",
+      "description": "People, groups, their accounts and the links between them.",
+      "homepage": "http://xmlns.com/foaf/spec/",
+      "distributions": [
+        {
+          "url": "https://xmlns.com/foaf/spec/20140114.rdf",
+          "mediaType": "application/rdf+xml",
+          "byteSize": 44209,
+          "sha256": "3d859b5d92a2c3d041545d014fa826f682ca06d056af8c7b31e32d930abf2bc5"
+        }
+      ]
+    },
+    {
+      "id": "dcterms",
+      "title": "DCMI Metadata Terms",
+      "version": "2020-01-20",
+      "namespace": "http://purl.org/dc/terms/",
+      "description": "Titles, creators, dates, licences and other metadata of resources.",
+      "homepage": "https://www.dublincore.org/specifications/dublin-core/dcmi-terms/",
+      "distributions": [
+        {
+          "url": "https://www.dublincore.org/specifications/dublin-core/dcmi-terms/dublin_core_terms.ttl",
+          "mediaType": "text/turtle",
+          "byteSize": 47834,
+          "sha256": "13df401072dd7015bf9d75162f3e41c8138075304b7b9cc1aa1e9c16db976797"
+        }
+      ]
+    },
+    {
+      "id": "dc-elements",
+      "title": "Dublin Core Metadata Element Set",
+      "version": "1.1",
+      "namespace": "http://purl.org/dc/elements/1.1/",
+      "description": "The fifteen original Dublin Core elements.",
+      "homepage": "https://www.dublincore.org/specifications/dublin-core/dces/",
+      "distributions": [
+        {
+          "url": "https://www.dublincore.org/specifications/dublin-core/dcmi-terms/dublin_core_elements.ttl",
+          "mediaType": "text/turtle",
+          "byteSize": 14329,
+          "sha256": "ffb46b7a21e40344b93bc4ad2e6808b24dd53e261995ec3a926df6bcd87bbfa5"
+        }
+      ]
+    },
+    {
+      "id": "geosparql",
+      "title": "OGC GeoSPARQL",
+      "version": "1.1",
+      "namespace": "http://www.opengis.net/ont/geosparql#",
+      "description": "Features, geometries and the topological relations between them.",
+      "homepage": "https://www.ogc.org/standard/geosparql/",
+      "distributions": [
+        {
+          "url": "https://raw.githubusercontent.com/opengeospatial/ogc-geosparql/cd53678be2e9775066d63791c84c3fa010fc29ff/geosparql11/geo.ttl",
+          "mediaType": "text/turtle",
+          "byteSize": 40630,
+          "sha256": "25e319e0c30c6cf026a5cb1a693ac74a17e7cebc3dcad520b731f77c49719867"
+        }
+      ]
+    },
+    {
+      "id": "qudt",
+      "title": "QUDT Schema",
+      "version": "3.5.5",
+      "namespace": "http://qudt.org/schema/qudt/",
+      "description": "Quantities, quantity kinds, units, dimensions and data types.",
+      "homepage": "https://www.qudt.org/",
+      "distributions": [
+        {
+          "url": "https://raw.githubusercontent.com/qudt/qudt-public-repo/d7fcec0b03d5ffa613ede46436afe8a64d9398d3/src/main/rdf/schema/SCHEMA_QUDT.ttl",
+          "mediaType": "text/turtle",
+          "byteSize": 119742,
+          "sha256": "cdea638573c5315ef80fa0eb5cd3d0a49b0bde19f5212db0e92acd9c2113adcb"
+        }
+      ]
+    },
+    {
+      "id": "qudt-units",
+      "title": "QUDT Units of Measure",
+      "version": "3.5.5",
+      "namespace": "http://qudt.org/vocab/unit/",
+      "description": "Units of measure described with the QUDT schema.",
+      "homepage": "https://www.qudt.org/",
+      "distributions": [
+        {
+          "url": "https://raw.githubusercontent.com/qudt/qudt-public-repo/d7fcec0b03d5ffa613ede46436afe8a64d9398d3/src/main/rdf/vocab/unit/VOCAB_QUDT-UNITS-ALL.ttl",
+          "mediaType": "text/turtle",
+          "byteSize": 3162760,
+          "sha256": "2dfbdb63b42f6fe9b4345231113c11dc3e2e0288b7cd786319daa106a9feaae9"
+        }
+      ]
+    },
+    {
+      "id": "qudt-quantitykinds",
+      "title": "QUDT Quantity Kinds",
+      "version": "3.5.5",
+      "namespace": "http://qudt.org/vocab/quantitykind/",
+      "description": "Kinds of quantities described with the QUDT schema.",
+      "homepage": "https://www.qudt.org/",
+      "distributions": [
+        {
+          "url": "https://raw.githubusercontent.com/qudt/qudt-public-repo/d7fcec0b03d5ffa613ede46436afe8a64d9398d3/src/main/rdf/vocab/quantitykinds/VOCAB_QUDT-QUANTITY-KINDS-ALL.ttl",
+          "mediaType": "text/turtle",
+          "byteSize": 1275480,
+          "sha256": "fece92e53032dd5bdfa7716b33005a37b1e5435f220f08996dc34efcf33759f7"
+        }
+      ]
+    },
+    {
+      "id": "owl-time",
+      "title": "Time Ontology in OWL",
+      "version": "2020-01-21",
+      "namespace": "http://www.w3.org/2006/time#",
+      "description": "Instants, intervals, durations and the relations between them.",
+      "homepage": "https://www.w3.org/TR/owl-time/",
+      "distributions": [
+        {
+          "url": "https://raw.githubusercontent.com/w3c/sdw/8372bac67d294fc9805180f20eb24a0c93587148/time/rdf/time.ttl",
+          "mediaType": "text/turtle",
+          "byteSize": 101486,
+          "sha256": "251bd6970b0d7a5efa97ff681afe81a297df85deab3d860fa4f8eeba72d8f16c"
+        }
+      ]
+    },
+    {
+      "id": "owl",
+      "title": "OWL 2 Schema vocabulary",
+      "version": "2009-11-15",
+      "namespace": "http://www.w3.org/2002/07/owl#",
+      "description": "Classes and properties of the Web Ontology Language.",
+      "homepage": "https://www.w3.org/TR/owl2-overview/",
+      "distributions": [
+        {
+          "url": "https://www.w3.org/2002/07/owl.ttl",
+          "mediaType": "text/turtle",
+          "byteSize": 24545,
+          "sha256": "718fa1db7840d3315bfce94398543f91437ef6fe933054fd93f5471d19262fc5"
+        }
+      ]
+    },
+    {
+      "id": "rdf",
+      "title": "RDF Concepts Vocabulary",
+      "version": "2019-12-16",
+      "namespace": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+      "description": "Terms of the Resource Description Framework.",
+      "homepage": "https://www.w3.org/TR/rdf11-concepts/",
+      "distributions": [
+        {
+          "url": "https://www.w3.org/1999/02/22-rdf-syntax-ns.ttl",
+          "mediaType": "text/turtle",
+          "byteSize": 6004,
+          "sha256": "93d52b1a5824c7dd6504ca79c16205c0b740a0ba68b7a14952780f52561186a2"
+        }
+      ]
+    },
+    {
+      "id": "rdfs",
+      "title": "RDF Schema Vocabulary",
+      "version": "2024-12-18",
+      "namespace": "http://www.w3.org/2000/01/rdf-schema#",
+      "description": "Classes, labels, domains and ranges for RDF vocabularies.",
+      "homepage": "https://www.w3.org/TR/rdf-schema/",
+      "distributions": [
+        {
+          "url": "https://www.w3.org/2000/01/rdf-schema.ttl",
+          "mediaType": "text/turtle",
+          "byteSize": 3790,
+          "sha256": "ecee3a011b7c13ea2a7e40b0a208bfe6be53d69fdd53ee035e09e9f9e5108ad6"
+        }
+      ]
+    },
+    {
+      "id": "shacl",
+      "title": "SHACL Vocabulary",
+      "version": "2017-07-20",
+      "namespace": "http://www.w3.org/ns/shacl#",
+      "description": "Shapes, constraints and validation reports.",
+      "homepage": "https://www.w3.org/TR/shacl/",
+      "distributions": [
+        {
+          "url": "https://www.w3.org/ns/shacl.ttl",
+          "mediaType": "text/turtle",
+          "byteSize": 52899,
+          "sha256": "0e5d8aea0eab98a072d4a02faaee1ee914ec99eab2ca473429726faed4a13f69"
+        }
+      ]
+    }
+  ]
+}

@@ -25,6 +25,66 @@
       ],
       "type": "object"
     },
+    "Adapter": {
+      "description": "How a registry is read.",
+      "oneOf": [
+        {
+          "const": "bundled",
+          "description": "The W3C and core vocabularies whose metadata is part of this build.",
+          "type": "string"
+        },
+        {
+          "const": "obo-foundry",
+          "description": "The JSON-LD registry document of the OBO Foundry.",
+          "type": "string"
+        },
+        {
+          "const": "bioregistry",
+          "description": "The Bioregistry's prefix map as JSON.",
+          "type": "string"
+        },
+        {
+          "const": "lov",
+          "description": "The API of Linked Open Vocabularies, version 2.",
+          "type": "string"
+        },
+        {
+          "const": "databus",
+          "description": "The SPARQL endpoint of a DBpedia Databus.",
+          "type": "string"
+        },
+        {
+          "const": "qleverfiles",
+          "description": "A GitHub directory listing of Qleverfiles.",
+          "type": "string"
+        },
+        {
+          "const": "zenodo",
+          "description": "A Zenodo server.",
+          "type": "string"
+        },
+        {
+          "const": "dataverse",
+          "description": "A Dataverse installation.",
+          "type": "string"
+        },
+        {
+          "const": "ols4",
+          "description": "An EBI Ontology Lookup Service, version 4.",
+          "type": "string"
+        },
+        {
+          "const": "ontoportal",
+          "description": "The REST API of an OntoPortal installation.",
+          "type": "string"
+        },
+        {
+          "const": "hugging-face",
+          "description": "The Hugging Face Hub.",
+          "type": "string"
+        }
+      ]
+    },
     "AuthRef": {
       "additionalProperties": false,
       "description": "Root-only metadata for source clients. No credential material is stored here.",
@@ -2135,6 +2195,53 @@
                 },
                 "outbound": {
                   "$ref": "#/$defs/OutboundSettings"
+                },
+                "registries": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "registries": {
+                      "additionalProperties": {
+                        "additionalProperties": false,
+                        "description": "One registry. An entry with the name of a built-in registry changes the members it\nholds, and every other entry needs a `kind` and an `endpoint`. Declaring a registry\nperforms no network request and installs no catalog entry.",
+                        "properties": {
+                          "enabled": {
+                            "description": "Whether the registry can be browsed, which is the default.",
+                            "type": [
+                              "boolean",
+                              "null"
+                            ]
+                          },
+                          "endpoint": {
+                            "description": "The registry's address, or that of a mirror.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "kind": {
+                            "anyOf": [
+                              {
+                                "$ref": "#/$defs/Adapter"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "title": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "title": "Registry",
+                        "type": "object"
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
                 }
               },
               "type": "object"
@@ -2161,27 +2268,42 @@
             },
             "registries": {
               "additionalProperties": {
-                "description": "A named registry provides metadata for a harvest. Declaration itself\nperforms no network I/O and installs no catalog entries.",
-                "oneOf": [
-                  {
-                    "additionalProperties": false,
-                    "properties": {
-                      "endpoint": {
-                        "type": "string"
+                "additionalProperties": false,
+                "description": "One registry. An entry with the name of a built-in registry changes the members it\nholds, and every other entry needs a `kind` and an `endpoint`. Declaring a registry\nperforms no network request and installs no catalog entry.",
+                "properties": {
+                  "enabled": {
+                    "description": "Whether the registry can be browsed, which is the default.",
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  },
+                  "endpoint": {
+                    "description": "The registry's address, or that of a mirror.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Adapter"
                       },
-                      "kind": {
-                        "const": "obo-foundry",
-                        "type": "string"
+                      {
+                        "type": "null"
                       }
-                    },
-                    "required": [
-                      "kind",
-                      "endpoint"
-                    ],
-                    "type": "object"
+                    ]
+                  },
+                  "title": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
-                ],
-                "title": "Registry"
+                },
+                "title": "Registry",
+                "type": "object"
               },
               "type": "object"
             },

@@ -590,11 +590,12 @@ fn obo_registry_is_a_declared_source_in_the_schema_and_plan() {
     let schema = run(d.path(), &["config", "schema"]);
     let schema: serde_json::Value = serde_json::from_str(&out(&schema)).unwrap();
     let registry = &schema["properties"]["sources"]["oneOf"][1]["properties"]["registries"]["additionalProperties"];
-    assert_eq!(
-        registry["oneOf"][0]["properties"]["kind"]["const"],
-        "obo-foundry"
-    );
-    assert!(schema["$defs"]["OutboundSettings"].is_object());
+    for member in ["kind", "title", "endpoint", "enabled"] {
+        assert!(registry["properties"][member].is_object(), "{member}");
+    }
+    for definition in ["Adapter", "OutboundSettings"] {
+        assert!(schema["$defs"][definition].is_object(), "{definition}");
+    }
     std::fs::write(d.path().join("root.yml"),
         "version: 1\nsources:\n  registries:\n    obo: {kind: obo-foundry, endpoint: https://obofoundry.org/registry/ontologies.jsonld}\n").unwrap();
     let result = run(

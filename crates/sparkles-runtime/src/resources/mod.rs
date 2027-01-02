@@ -1004,7 +1004,7 @@ impl Resources {
             .unwrap_or_default();
         for (name, registry) in &registries {
             ensure!(valid_id(name), "invalid registry name");
-            registry.validate()?;
+            registry.validate(name)?;
         }
         for record in raw["resources"].as_array().into_iter().flatten() {
             ensure!(
@@ -1128,12 +1128,7 @@ impl Resources {
         prepare: impl FnOnce() -> Result<()>,
     ) -> Result<T> {
         let mut mem = self.mem.lock();
-        if self.declared.load().is_some() || self.configured_catalog().is_some() {
-            return Err(Error::Conflict(
-                "locked-by-config",
-                "sources are declared in the server configuration".into(),
-            ));
-        }
+        self.changeable()?;
         let mut c = self.load_runtime(&mem)?;
         let out = f(&mut c)?;
         c.resources.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1163,6 +1158,17 @@ impl Resources {
             None => *mem = c,
         }
         Ok(out)
+    }
+
+    /// Refuse a change of a catalog that the configuration declares.
+    fn changeable(&self) -> Result<()> {
+        if self.declared.load().is_some() || self.configured_catalog().is_some() {
+            return Err(Error::Conflict(
+                "locked-by-config",
+                "sources are declared in the server configuration".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The catalog's writes as the caller of `view` may make them.
@@ -1324,6 +1330,53 @@ impl Acting<'_> {
         })?;
         self.store.monitor.forget(self.store, id);
         Ok(())
+    }
+
+    /// Record the digests and sizes of files that had none, which is the one change that a
+    /// version takes. It applies only while the version still lists these files without a
+    /// digest, so a digest is never replaced.
+    pub(crate) fn pin(&self, pin: &Pin, found: &[Distribution], by: &str) -> Result<Resource> {
+        self.view.changes(&pin.resource)?;
+        self.update(|c| {
+            let r = find_mut(c, &pin.resource)?;
+            let v = r
+                .versions
+                .iter_mut()
+                .find(|v| v.input.version == pin.version)
+                .ok_or_else(|| no_such_version(&pin.resource, &pin.version))?;
+            if v.retired.is_some() {
+                return Err(Error::Conflict(
+                    "version-retired",
+                    format!("{} {} is retired", pin.resource, pin.version),
+                ));
+            }
+            for file in found {
+                let unpinned = |d: &&mut Distribution| {
+                    d.url == file.url
+                        && d.media_type == file.media_type
+                        && d.sha256.is_none()
+                        && d.byte_size.is_none_or(|n| Some(n) == file.byte_size)
+                };
+                let d = v
+                    .input
+                    .distributions
+                    .iter_mut()
+                    .find(unpinned)
+                    .ok_or_else(|| {
+                        Error::Conflict(
+                            "version-changed",
+                            format!(
+                                "{} {} changed during the download",
+                                pin.resource, pin.version
+                            ),
+                        )
+                    })?;
+                d.byte_size = file.byte_size;
+                d.sha256.clone_from(&file.sha256);
+            }
+            r.modified = Stamp::now(by);
+            Ok(r.clone())
+        })
     }
 
     /// Add a version to a resource.

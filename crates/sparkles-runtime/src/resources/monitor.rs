@@ -331,7 +331,7 @@ struct Busy {
 }
 
 /// A place among the running checks, or the only request to a host.
-struct Turn {
+pub(super) struct Turn {
     busy: Arc<Mutex<Busy>>,
     source: Option<String>,
     host: Option<String>,
@@ -608,7 +608,7 @@ impl Store {
     }
 
     /// Wait until no other check talks to `host`.
-    fn host(&self, host: String, opts: &WriteOptions) -> ApiResult<Turn> {
+    pub(super) fn host(&self, host: String, opts: &WriteOptions) -> ApiResult<Turn> {
         loop {
             opts.check()?;
             if self.busy.lock().hosts.insert(host.clone()) {

@@ -33,6 +33,8 @@ enum Command {
     Plan { recipe: PathBuf },
     /// Preview entries from a public metadata document or Qleverfile
     Harvest { kind: String, document: PathBuf },
+    /// Download the files of a version that have no checksum and pin what the server read
+    Pin { resource: String, version: String },
     /// Resolve the graph source pins of a dataset version into a recipe
     Recipe { resource: String, version: String },
     /// Replace a main dataset's named graphs using a verified recipe
@@ -148,6 +150,11 @@ pub(crate) fn run(args: SourceArgs) -> Result<()> {
             Some(serde_json::to_vec(
                 &json!({"kind": kind, "document": std::fs::read_to_string(document)?}),
             )?),
+        ),
+        Command::Pin { resource, version } => (
+            Method::POST,
+            format!("{}/pin", version_path(&resource, &version)?),
+            None,
         ),
         Command::Recipe { resource, version } => (
             Method::GET,

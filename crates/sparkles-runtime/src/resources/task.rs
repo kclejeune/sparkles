@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 pub const LOAD: &str = "source-load";
 pub const CHECK: &str = "source-check";
 pub const FETCH: &str = "source-fetch";
+pub const PIN: &str = "source-pin";
 pub const MIRROR: &str = "source-mirror";
-const KINDS: [&str; 4] = [LOAD, CHECK, FETCH, MIRROR];
+const KINDS: [&str; 5] = [LOAD, CHECK, FETCH, PIN, MIRROR];
 /// The shortest time between two reports of received bytes.
 const EVERY: Duration = Duration::from_millis(200);
 

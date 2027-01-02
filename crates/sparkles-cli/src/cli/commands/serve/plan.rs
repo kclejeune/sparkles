@@ -74,8 +74,14 @@ pub(crate) fn schema() -> Value {
     sources["properties"]["format"] = json!({"type":"integer","minimum":1,"maximum":4});
     sources["additionalProperties"] = json!(false);
     let mut registry = json!(schemars::schema_for!(resources::harvest::Registry));
-    registry.as_object_mut().unwrap().remove("$schema");
-    sources["properties"]["registries"] = json!({"type":"object","additionalProperties":registry});
+    let fields = registry.as_object_mut().unwrap();
+    fields.remove("$schema");
+    let adapters = fields.remove("$defs");
+    let registries = json!({"type":"object","additionalProperties":registry});
+    sources["properties"]["registries"] = registries.clone();
+    if let Some(Value::Object(defs)) = adapters {
+        schema["$defs"].as_object_mut().unwrap().extend(defs);
+    }
     for record in ["Resource", "Version"] {
         sources["$defs"][record]["additionalProperties"] = json!(false);
     }
@@ -98,7 +104,11 @@ pub(crate) fn schema() -> Value {
                 "type":"object", "additionalProperties":false,
                 "properties":{"connections":{"type":"object","additionalProperties":sqlite}}
             },
-            "outbound":{"$ref":"#/$defs/OutboundSettings"}
+            "outbound":{"$ref":"#/$defs/OutboundSettings"},
+            "registries":{
+                "type":"object", "additionalProperties":false,
+                "properties":{"registries":registries}
+            }
         }
     });
     let mut entry = json!({"locked":locks});

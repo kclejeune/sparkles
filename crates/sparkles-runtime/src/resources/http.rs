@@ -74,6 +74,10 @@ pub fn routes() -> Router<Arc<AppState>> {
             post(super::monitor::fetch),
         )
         .route(
+            "/api/v1/server/catalog/resources/{id}/versions/{version}/pin",
+            post(super::manager::pin_version),
+        )
+        .route(
             "/api/v1/server/catalog/resources/{id}/versions/{version}/mirror",
             post(super::mirror::mirror),
         )
@@ -308,7 +312,7 @@ fn rdf(view: &View, c: CatalogFile, only: Option<&str>, f: RdfFormat) -> Respons
         .into_response()
 }
 
-fn audit(event: &str, id: &str, principal: &str) {
+pub(super) fn audit(event: &str, id: &str, principal: &str) {
     tracing::info!(
         target: "sparkles::audit",
         event,

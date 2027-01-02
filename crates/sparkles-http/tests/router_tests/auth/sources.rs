@@ -79,6 +79,7 @@ fn routes(id: &str) -> Vec<(&'static str, String, Option<J>)> {
         ("POST", format!("{r}/check"), None),
         ("POST", format!("{r}/check?async=true"), None),
         ("POST", format!("{v}/fetch"), None),
+        ("POST", format!("{v}/pin"), None),
         (
             "POST",
             format!("{v}/mirror"),

@@ -159,6 +159,10 @@ impl Remote {
         token: Option<&str>,
         deadline: Instant,
     ) -> ApiResult<Self> {
+        // an object store with an address as its endpoint resolves no name to check
+        if policy.switches.offline() {
+            return Err(offline());
+        }
         match location {
             Location::Http => Ok(Self::Http(Box::new(
                 policy

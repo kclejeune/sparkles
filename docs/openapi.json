@@ -326,7 +326,8 @@
             "models",
             "notifications",
             "connections",
-            "outbound"
+            "outbound",
+            "registries"
           ],
           "type": "string"
         }
@@ -34746,7 +34747,7 @@
           },
           "effective": {
             "additionalProperties": true,
-            "description": "The effective object. For `models` it is a `ModelsSettings`: `providers`, `roles` and `routing`, from the built-in defaults, `--model-config` and the runtime layer, with the locked fields from the declared configuration. For `notifications` it is a `NotificationsSettings`, for `connections` the database connections that mappings read, and for `outbound` whether the server refuses outbound requests (`disabled`).",
+            "description": "The effective object. For `models` it is a `ModelsSettings`: `providers`, `roles` and `routing`, from the built-in defaults, `--model-config` and the runtime layer, with the locked fields from the declared configuration. For `notifications` it is a `NotificationsSettings`, for `connections` the database connections that mappings read, for `outbound` whether the server refuses outbound requests (`disabled`), and for `registries` the source registries by name.",
             "type": "object"
           },
           "etag": {
@@ -34758,7 +34759,8 @@
               "models",
               "notifications",
               "connections",
-              "outbound"
+              "outbound",
+              "registries"
             ],
             "type": "string"
           },
@@ -36125,6 +36127,33 @@
             "items": {
               "additionalProperties": false,
               "properties": {
+                "checksums": {
+                  "description": "Checksums other than SHA-256 that the registry records. They do not pin a file.",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "algorithm": {
+                        "type": "string"
+                      },
+                      "url": {
+                        "type": "string"
+                      },
+                      "value": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "url",
+                      "algorithm",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "description": {
+                  "type": "string"
+                },
                 "distributions": {
                   "items": {
                     "additionalProperties": false,
@@ -36150,7 +36179,14 @@
                   },
                   "type": "array"
                 },
+                "homepage": {
+                  "type": "string"
+                },
                 "id": {
+                  "type": "string"
+                },
+                "license": {
+                  "description": "The licence as the registry names it.",
                   "type": "string"
                 },
                 "namespace": {
@@ -36248,7 +36284,7 @@
                 "type": "string"
               },
               "registry": {
-                "description": "A configured name or obo-foundry.",
+                "description": "The name of a registry, as `GET /api/v1/server/catalog/registries` lists it.",
                 "type": "string"
               }
             },
@@ -36674,6 +36710,63 @@
         ],
         "type": "object"
       },
+      "SourceProbe": {
+        "additionalProperties": false,
+        "description": "What the origins state about the files.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#trust-on-first-use"
+        },
+        "properties": {
+          "files": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "byteSize": {
+                  "description": "Absent when the origin does not state it.",
+                  "type": "integer"
+                },
+                "error": {
+                  "description": "Why the origin could not be asked.",
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "url"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "files"
+        ],
+        "type": "object"
+      },
+      "SourceProbeRequest": {
+        "additionalProperties": false,
+        "description": "The files whose sizes to ask for.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#trust-on-first-use"
+        },
+        "properties": {
+          "urls": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "urls"
+        ],
+        "type": "object"
+      },
       "SourceProposal": {
         "additionalProperties": false,
         "description": "A version that upstream serves and the catalog does not have.",
@@ -36927,6 +37020,89 @@
           "kind",
           "format",
           "inputs"
+        ],
+        "type": "object"
+      },
+      "SourceRegistries": {
+        "additionalProperties": false,
+        "description": "The source registries.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-registries"
+        },
+        "properties": {
+          "offline": {
+            "description": "Whether the server refuses outbound requests, which leaves the bundled registry.",
+            "type": "boolean"
+          },
+          "registries": {
+            "items": {
+              "$ref": "#/components/schemas/SourceRegistry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "registries",
+          "offline"
+        ],
+        "type": "object"
+      },
+      "SourceRegistry": {
+        "additionalProperties": false,
+        "description": "A registry whose entries the catalog can preview.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-registries"
+        },
+        "properties": {
+          "builtin": {
+            "description": "Whether the registry is part of the server.",
+            "type": "boolean"
+          },
+          "defaultEndpoint": {
+            "description": "The public address that a built-in registry has without an override. Only administrators see it.",
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "endpoint": {
+            "description": "The address in use. Only administrators see it.",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "bundled",
+              "obo-foundry",
+              "bioregistry",
+              "lov",
+              "databus",
+              "qleverfiles",
+              "zenodo",
+              "dataverse",
+              "ols4",
+              "ontoportal",
+              "hugging-face"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "offline": {
+            "description": "Whether its entries are part of the server, so that browsing them needs no network.",
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "title",
+          "kind",
+          "enabled",
+          "builtin",
+          "offline"
         ],
         "type": "object"
       },
@@ -37361,7 +37537,8 @@
               "source-load",
               "source-check",
               "source-fetch",
-              "source-mirror"
+              "source-mirror",
+              "source-pin"
             ],
             "type": "string"
           },
@@ -92551,6 +92728,72 @@
         "x-sparkles-permission": "server-admin"
       }
     },
+    "/api/v1/server/catalog/registries": {
+      "get": {
+        "description": "The built-in and configured registries with their titles and whether each is enabled. Only a server administrator sees the endpoints, since a mirror can be an internal address. The `registries` kind of `/api/v1/server/settings/{kind}` changes them. Needs a catalog grant.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-registries"
+        },
+        "operationId": "listCatalogRegistries",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceRegistries"
+                }
+              }
+            },
+            "description": "The registries."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "List the source registries",
+        "tags": [
+          "Catalog"
+        ],
+        "x-sparkles-action": "listCatalogRegistries",
+        "x-sparkles-checks": [
+          "Require a catalog grant. Show registry endpoints to server administrators only."
+        ],
+        "x-sparkles-experimental": true,
+        "x-sparkles-family": "native",
+        "x-sparkles-feature": "always",
+        "x-sparkles-permission": "any caller"
+      }
+    },
     "/api/v1/server/catalog/resources": {
       "get": {
         "description": "Every source, vocabulary and dataset resource that the caller's catalog grants show, with its versions and the actions the caller may take, as JSON, or the catalog in DCAT 3 with PROV-O, SPDX, VANN and VoID on `Accept` or `format=`. A caller without a catalog grant gets `404 no-such-resource`.",
@@ -94577,6 +94820,114 @@
         "x-sparkles-permission": "any caller"
       }
     },
+    "/api/v1/server/catalog/resources/{id}/versions/{version}/pin": {
+      "post": {
+        "description": "Reads each distribution that has no SHA-256 digest into the source store and records the digest and size that the server computed on the version. Later loads verify the files against these pins. A digest that exists is never replaced, and a version whose files are all pinned answers with an empty list. Every hop must use HTTPS (`502 source-insecure`), except for a loopback address and a resource of `serve --source-insecure-promotion`. Loads and schedules never pin a file themselves. Needs a read-write catalog grant for the resource and accepted terms.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#trust-on-first-use"
+        },
+        "operationId": "pinResourceVersion",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "$ref": "#/components/parameters/version"
+          },
+          {
+            "description": "Run as a task that reports its progress and accepts cancellation. The timeout starts with the task.",
+            "in": "query",
+            "name": "async",
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceFetch"
+                }
+              }
+            },
+            "description": "The files that the request pinned."
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceTask"
+                }
+              }
+            },
+            "description": "The task, for async=true. Follow it at `/api/v1/server/tasks/{id}`."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/BadGateway"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "507": {
+            "$ref": "#/components/responses/InsufficientStorage"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Fetch a version's unpinned files and pin their checksums",
+        "tags": [
+          "Catalog"
+        ],
+        "x-sparkles-action": "pinResourceVersion",
+        "x-sparkles-checks": [
+          "Require a read-write catalog grant for the resource and accepted terms. Hide inaccessible IDs."
+        ],
+        "x-sparkles-experimental": true,
+        "x-sparkles-family": "native",
+        "x-sparkles-feature": "always",
+        "x-sparkles-permission": "any caller"
+      }
+    },
     "/api/v1/server/catalog/resources/{id}/versions/{version}/recipe": {
       "get": {
         "description": "Builds a recipe from the version's graph sources. Needs a catalog grant for the resource and its sources (`409 hidden-dependency` otherwise).",
@@ -94742,7 +95093,7 @@
         "operationId": "listCatalogSources",
         "parameters": [
           {
-            "description": "Include configured registry names without their endpoints.",
+            "description": "Include the names of the enabled registries.",
             "in": "query",
             "name": "registries",
             "schema": {
@@ -94811,9 +95162,9 @@
     },
     "/api/v1/server/catalog/sources/harvest": {
       "post": {
-        "description": "Supply kind and document, or a configured registry name or obo-foundry. The preview filters sorted candidates before paging and leaves Qleverfile inputs unchanged. Needs a read-write catalog grant.",
+        "description": "Supply kind and document, or the name of a registry. The preview filters sorted candidates before paging and leaves Qleverfile inputs unchanged. A registry with a search service of its own orders and pages its answers itself. A disabled registry is `409 registry-disabled`. The bundled registry `core` needs no network. Needs a read-write catalog grant.",
         "externalDocs": {
-          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-manager"
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-registries"
         },
         "operationId": "harvestCatalogSources",
         "requestBody": {
@@ -94852,6 +95203,9 @@
           },
           "408": {
             "$ref": "#/components/responses/Timeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "413": {
             "$ref": "#/components/responses/PayloadTooLarge"
@@ -94976,6 +95330,90 @@
         "x-sparkles-action": "planCatalogLoad",
         "x-sparkles-checks": [
           "Enforce catalog visibility and grants over the full import closure. Hide inaccessible IDs."
+        ],
+        "x-sparkles-experimental": true,
+        "x-sparkles-family": "native",
+        "x-sparkles-feature": "always",
+        "x-sparkles-permission": "any caller"
+      }
+    },
+    "/api/v1/server/catalog/sources/probe": {
+      "post": {
+        "description": "Asks the origin of each HTTP or HTTPS URL for the size of the file with a `HEAD` request under the outbound policy. The requests carry no operator credential, and nothing is stored. A size that the origin does not state is left out. Needs a read-write catalog grant.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#trust-on-first-use"
+        },
+        "operationId": "probeCatalogSources",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceProbeRequest"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceProbe"
+                }
+              }
+            },
+            "description": "The sizes, in the order of the URLs."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/Timeout"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Ask origins for file sizes",
+        "tags": [
+          "Catalog"
+        ],
+        "x-sparkles-action": "probeCatalogSources",
+        "x-sparkles-checks": [
+          "Require a read-write catalog grant before any request to an origin."
         ],
         "x-sparkles-experimental": true,
         "x-sparkles-family": "native",
@@ -96587,7 +97025,7 @@
         "x-sparkles-permission": "server-admin"
       },
       "get": {
-        "description": "The model configuration (`models`), the notifications (`notifications`), the database connections (`connections`) or the switch for outbound requests (`outbound`): the effective object, the declared layer (`--model-config`, or the settings file's `server` member), the runtime layer, the source of each field, the fields `server.locked` locks and whether the effective object is valid. The `ETag` names the runtime layer. Needs server `admin`.",
+        "description": "The model configuration (`models`), the notifications (`notifications`), the database connections (`connections`), the switch for outbound requests (`outbound`) or the source registries (`registries`): the effective object, the declared layer (`--model-config`, or the settings file's `server` member), the runtime layer, the source of each field, the fields `server.locked` locks and whether the effective object is valid. The `ETag` names the runtime layer. Needs server `admin`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#server-settings"
         },
@@ -96659,7 +97097,7 @@
               }
             }
           },
-          "description": "Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`, or `disabled` of `outbound`.",
+          "description": "Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`, `disabled` of `outbound`, or `registries` of `registries`.",
           "required": true
         },
         "responses": {
@@ -96751,7 +97189,7 @@
               }
             }
           },
-          "description": "Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`, or `disabled` of `outbound`.",
+          "description": "Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`, `disabled` of `outbound`, or `registries` of `registries`.",
           "required": true
         },
         "responses": {

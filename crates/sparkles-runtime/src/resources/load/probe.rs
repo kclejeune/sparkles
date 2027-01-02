@@ -8,7 +8,7 @@ use sparkles::outbound::Download;
 /// The longest validator that is kept.
 const MAX_VALIDATOR: usize = 1 << 10;
 /// The time one conditional request may take.
-const CHECK_TIME: Duration = Duration::from_secs(60);
+pub(super) const CHECK_TIME: Duration = Duration::from_secs(60);
 
 /// What names a representation. These are hints: only a digest decides.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,19 +84,19 @@ pub(in crate::resources) fn host(url: &str) -> String {
     })
 }
 
-fn data_dir(st: &AppState) -> ApiResult<&Path> {
+pub(super) fn data_dir(st: &AppState) -> ApiResult<&Path> {
     if st.data_dir.as_os_str().is_empty() {
         return Err(super::super::invalid("source checks need a data directory").into());
     }
     Ok(&st.data_dir)
 }
 
-fn runtime() -> ApiResult<tokio::runtime::Handle> {
+pub(super) fn runtime() -> ApiResult<tokio::runtime::Handle> {
     tokio::runtime::Handle::try_current()
         .map_err(|_| unreadable("the source download runtime is unavailable"))
 }
 
-fn until(opts: &WriteOptions, time: Duration) -> ApiResult<(Instant, WriteOptions)> {
+pub(super) fn until(opts: &WriteOptions, time: Duration) -> ApiResult<(Instant, WriteOptions)> {
     let deadline = Instant::now()
         .checked_add(time)
         .ok_or(sparkles::Error::Timeout)?;
@@ -224,21 +224,29 @@ pub(in crate::resources) fn read_document(
         let Seen::Changed(now) = answered(&response, known)? else {
             return Ok(None);
         };
-        let mut credit = meter.reserve(0).map_err(|_| staging_busy())?;
-        let mut bytes = Vec::new();
-        while let Some(frame) = response.chunk().await.map_err(download_error)? {
-            let frame = frame.as_ref();
-            if frame.len() > limit - bytes.len() {
-                return Err(fetch_error("the registry document is too large").into());
-            }
-            credit.grow(frame.len()).map_err(|_| staging_busy())?;
-            bytes.extend_from_slice(frame);
-        }
-        let text = String::from_utf8(bytes)
-            .map_err(|_| fetch_error("the registry document is not UTF-8"))?;
+        let text = body_text(&mut response, limit, meter).await?;
         Ok::<_, Failed>(Some((now, text)))
     };
     runtime()?.block_on(until_cancelled(read, &opts))?
+}
+
+/// The body of a registry document as text, of at most `limit` bytes.
+pub(super) async fn body_text(
+    response: &mut Download,
+    limit: usize,
+    meter: &Meter,
+) -> ApiResult<String> {
+    let mut credit = meter.reserve(0).map_err(|_| staging_busy())?;
+    let mut bytes = Vec::new();
+    while let Some(frame) = response.chunk().await.map_err(download_error)? {
+        let frame = frame.as_ref();
+        if frame.len() > limit - bytes.len() {
+            return Err(fetch_error("the registry document is too large"));
+        }
+        credit.grow(frame.len()).map_err(|_| staging_busy())?;
+        bytes.extend_from_slice(frame);
+    }
+    String::from_utf8(bytes).map_err(|_| fetch_error("the registry document is not UTF-8"))
 }
 
 /// Read the file that `now` names into the store and learn its digest. At most `budget`

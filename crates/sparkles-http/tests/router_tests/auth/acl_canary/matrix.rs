@@ -1103,6 +1103,11 @@ pub(super) fn matrix() -> Vec<Row> {
             Unmet,
         ),
         on(
+            "/api/v1/server/catalog/resources/{id}/versions/{version}/pin",
+            "POST",
+            Unmet,
+        ),
+        on(
             "/api/v1/server/catalog/resources/{id}/versions/{version}/mirror",
             "POST",
             Unmet,
@@ -1116,6 +1121,9 @@ pub(super) fn matrix() -> Vec<Row> {
         on("/api/v1/server/catalog/sources/storage", "GET", Above),
         on("/api/v1/server/catalog/sources/plan", "POST", Unmet),
         on("/api/v1/server/catalog/sources/harvest", "POST", Above),
+        on("/api/v1/server/catalog/sources/probe", "POST", Above),
+        on("/api/v1/server/catalog/registries", "GET", Plain)
+            .get(["/api/v1/server/catalog/registries"]),
         on("/api/v1/datasets/{ds}/catalog/load", "POST", Write),
         on(
             "/api/v1/datasets/{ds}/catalog/manifests/{commit}",

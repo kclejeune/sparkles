@@ -4540,6 +4540,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/server/catalog/registries": {
+        parameters: EmptyParameters;
+        /**
+         * List the source registries
+         * @description The built-in and configured registries with their titles and whether each is enabled. Only a server administrator sees the endpoints, since a mirror can be an internal address. The `registries` kind of `/api/v1/server/settings/{kind}` changes them. Needs a catalog grant.
+         */
+        get: operations["listCatalogRegistries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/server/catalog/resources": {
         parameters: EmptyParameters;
         /**
@@ -4789,6 +4804,21 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/server/catalog/resources/{id}/versions/{version}/pin": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Fetch a version's unpinned files and pin their checksums
+         * @description Reads each distribution that has no SHA-256 digest into the source store and records the digest and size that the server computed on the version. Later loads verify the files against these pins. A digest that exists is never replaced, and a version whose files are all pinned answers with an empty list. Every hop must use HTTPS (`502 source-insecure`), except for a loopback address and a resource of `serve --source-insecure-promotion`. Loads and schedules never pin a file themselves. Needs a read-write catalog grant for the resource and accepted terms.
+         */
+        post: operations["pinResourceVersion"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/server/catalog/resources/{id}/versions/{version}/recipe": {
         parameters: EmptyParameters;
         /**
@@ -4840,7 +4870,7 @@ export interface paths {
         put?: never;
         /**
          * Preview harvested catalog entries
-         * @description Supply kind and document, or a configured registry name or obo-foundry. The preview filters sorted candidates before paging and leaves Qleverfile inputs unchanged. Needs a read-write catalog grant.
+         * @description Supply kind and document, or the name of a registry. The preview filters sorted candidates before paging and leaves Qleverfile inputs unchanged. A registry with a search service of its own orders and pages its answers itself. A disabled registry is `409 registry-disabled`. The bundled registry `core` needs no network. Needs a read-write catalog grant.
          */
         post: operations["harvestCatalogSources"];
         delete?: never;
@@ -4858,6 +4888,21 @@ export interface paths {
          * @description Resolves pinned single-graph distributions without downloading. A retired version is refused (`409 version-retired`). Needs a catalog grant for each source, and a hidden source answers as one that does not exist.
          */
         post: operations["planCatalogLoad"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/server/catalog/sources/probe": {
+        parameters: EmptyParameters;
+        get?: never;
+        put?: never;
+        /**
+         * Ask origins for file sizes
+         * @description Asks the origin of each HTTP or HTTPS URL for the size of the file with a `HEAD` request under the outbound policy. The requests carry no operator credential, and nothing is stored. A size that the origin does not state is left out. Needs a read-write catalog grant.
+         */
+        post: operations["probeCatalogSources"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5199,7 +5244,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Get a server settings kind
-         * @description The model configuration (`models`), the notifications (`notifications`), the database connections (`connections`) or the switch for outbound requests (`outbound`): the effective object, the declared layer (`--model-config`, or the settings file's `server` member), the runtime layer, the source of each field, the fields `server.locked` locks and whether the effective object is valid. The `ETag` names the runtime layer. Needs server `admin`.
+         * @description The model configuration (`models`), the notifications (`notifications`), the database connections (`connections`), the switch for outbound requests (`outbound`) or the source registries (`registries`): the effective object, the declared layer (`--model-config`, or the settings file's `server` member), the runtime layer, the source of each field, the fields `server.locked` locks and whether the effective object is valid. The `ETag` names the runtime layer. Needs server `admin`.
          */
         get: operations["getServerSettings"];
         /**
@@ -16078,14 +16123,14 @@ export interface components {
             declared: {
                 [key: string]: unknown;
             };
-            /** @description The effective object. For `models` it is a `ModelsSettings`: `providers`, `roles` and `routing`, from the built-in defaults, `--model-config` and the runtime layer, with the locked fields from the declared configuration. For `notifications` it is a `NotificationsSettings`, for `connections` the database connections that mappings read, and for `outbound` whether the server refuses outbound requests (`disabled`). */
+            /** @description The effective object. For `models` it is a `ModelsSettings`: `providers`, `roles` and `routing`, from the built-in defaults, `--model-config` and the runtime layer, with the locked fields from the declared configuration. For `notifications` it is a `NotificationsSettings`, for `connections` the database connections that mappings read, for `outbound` whether the server refuses outbound requests (`disabled`), and for `registries` the source registries by name. */
             effective: {
                 [key: string]: unknown;
             };
             /** @description The entity tag of the runtime layer, as in the `ETag` header. */
             etag: string;
             /** @enum {string} */
-            kind: "models" | "notifications" | "connections" | "outbound";
+            kind: "models" | "notifications" | "connections" | "outbound" | "registries";
             /** @description The fields that `server.locked` of the settings file locks, without the `models.` prefix. */
             locked: string[];
             /** @description Locked fields whose runtime value is kept but ignored. */
@@ -16448,13 +16493,23 @@ export interface components {
         };
         SourceHarvestPreview: {
             candidates: {
+                /** @description Checksums other than SHA-256 that the registry records. They do not pin a file. */
+                checksums?: {
+                    algorithm: string;
+                    url: string;
+                    value: string;
+                }[];
+                description?: string;
                 distributions: {
                     byteSize?: number;
                     mediaType?: string;
                     sha256?: string;
                     url: string;
                 }[];
+                homepage?: string;
                 id: string;
+                /** @description The licence as the registry names it. */
+                license?: string;
                 namespace: string | null;
                 title: string;
                 version: string | null;
@@ -16472,7 +16527,7 @@ export interface components {
             offset?: number;
             /** @description Match every word as a case-insensitive substring of the candidate metadata. */
             query?: string;
-            /** @description A configured name or obo-foundry. */
+            /** @description The name of a registry, as `GET /api/v1/server/catalog/registries` lists it. */
             registry: string;
         } | {
             document: string;
@@ -16586,6 +16641,20 @@ export interface components {
             /** @description The absolute IRI of the graph. */
             graph: string;
         };
+        /** @description What the origins state about the files. */
+        SourceProbe: {
+            files: {
+                /** @description Absent when the origin does not state it. */
+                byteSize?: number;
+                /** @description Why the origin could not be asked. */
+                error?: string;
+                url: string;
+            }[];
+        };
+        /** @description The files whose sizes to ask for. */
+        SourceProbeRequest: {
+            urls: string[];
+        };
         /** @description A version that upstream serves and the catalog does not have. */
         SourceProposal: {
             /** @description An RFC 3339 time. */
@@ -16657,6 +16726,28 @@ export interface components {
             recommendedIndexes?: {
                 [key: string]: string;
             };
+        };
+        /** @description The source registries. */
+        SourceRegistries: {
+            /** @description Whether the server refuses outbound requests, which leaves the bundled registry. */
+            offline: boolean;
+            registries: components["schemas"]["SourceRegistry"][];
+        };
+        /** @description A registry whose entries the catalog can preview. */
+        SourceRegistry: {
+            /** @description Whether the registry is part of the server. */
+            builtin: boolean;
+            /** @description The public address that a built-in registry has without an override. Only administrators see it. */
+            defaultEndpoint?: string;
+            enabled: boolean;
+            /** @description The address in use. Only administrators see it. */
+            endpoint?: string;
+            /** @enum {string} */
+            kind: "bundled" | "obo-foundry" | "bioregistry" | "lov" | "databus" | "qleverfiles" | "zenodo" | "dataverse" | "ols4" | "ontoportal" | "hugging-face";
+            name: string;
+            /** @description Whether its entries are part of the server, so that browsing them needs no network. */
+            offline: boolean;
+            title: string;
         };
         /** @description The schedule of a resource and what its last check learned. */
         SourceSchedule: {
@@ -16776,7 +16867,7 @@ export interface components {
             finishedAt?: string;
             id: string;
             /** @enum {string} */
-            kind: "source-load" | "source-check" | "source-fetch" | "source-mirror";
+            kind: "source-load" | "source-check" | "source-fetch" | "source-mirror" | "source-pin";
             message?: string;
             /**
              * @description What a running task does now.
@@ -19003,7 +19094,7 @@ export interface components {
         /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
         jsonldFrame: string;
         /** @description The dataset or server-wide settings kind. */
-        kind: "aggregate-errors" | "assistant" | "backup" | "compaction" | "cypher" | "describe" | "evidence" | "forms" | "gate" | "git-sync" | "graphrag" | "index" | "ingest" | "jobs" | "memory" | "ontology-auto" | "paths" | "prefixes" | "quota" | "rdfs" | "reason-auto" | "reason-query" | "replication" | "retention" | "service-cache" | "temporal" | "validation" | "models" | "notifications" | "connections" | "outbound";
+        kind: "aggregate-errors" | "assistant" | "backup" | "compaction" | "cypher" | "describe" | "evidence" | "forms" | "gate" | "git-sync" | "graphrag" | "index" | "ingest" | "jobs" | "memory" | "ontology-auto" | "paths" | "prefixes" | "quota" | "rdfs" | "reason-auto" | "reason-query" | "replication" | "retention" | "service-cache" | "temporal" | "validation" | "models" | "notifications" | "connections" | "outbound" | "registries";
         /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
         licensePolicy: "enforce";
         /** @description The page size. */
@@ -37649,6 +37740,26 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    listCatalogRegistries: {
+        parameters: EmptyParameters;
+        requestBody?: never;
+        responses: {
+            /** @description The registries. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceRegistries"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
     listResources: {
         parameters: {
             query?: {
@@ -38402,6 +38513,53 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    pinResourceVersion: {
+        parameters: {
+            query?: {
+                /** @description Run as a task that reports its progress and accepts cancellation. The timeout starts with the task. */
+                async?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+                /** @description A version of the resource. */
+                version: components["parameters"]["version"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The files that the request pinned. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceFetch"];
+                };
+            };
+            /** @description The task, for async=true. Follow it at `/api/v1/server/tasks/{id}`. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceTask"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
     getCatalogRecipe: {
         parameters: {
             query?: never;
@@ -38467,7 +38625,7 @@ export interface operations {
     listCatalogSources: {
         parameters: {
             query?: {
-                /** @description Include configured registry names without their endpoints. */
+                /** @description Include the names of the enabled registries. */
                 registries?: boolean;
             };
             header?: never;
@@ -38514,6 +38672,7 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
             413: components["responses"]["PayloadTooLarge"];
             502: components["responses"]["BadGateway"];
             503: components["responses"]["Unavailable"];
@@ -38542,6 +38701,32 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    probeCatalogSources: {
+        parameters: EmptyParameters;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceProbeRequest"];
+            };
+        };
+        responses: {
+            /** @description The sizes, in the order of the URLs. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceProbe"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
             503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
@@ -39179,7 +39364,7 @@ export interface operations {
             };
             cookie?: never;
         };
-        /** @description Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`, or `disabled` of `outbound`. */
+        /** @description Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`, `disabled` of `outbound`, or `registries` of `registries`. */
         requestBody: {
             content: {
                 "application/json": Record<string, never>;
@@ -39253,7 +39438,7 @@ export interface operations {
             };
             cookie?: never;
         };
-        /** @description Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`, or `disabled` of `outbound`. */
+        /** @description Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`, `disabled` of `outbound`, or `registries` of `registries`. */
         requestBody: {
             content: {
                 "application/json": Record<string, never>;

@@ -76,6 +76,7 @@ pub fn check_lock(root: &str, p: &[String]) -> Result<(), String> {
         "notifications" => crate::notify::config::check_lock(p),
         "connections" => super::connections::check_lock(p),
         "outbound" => super::switches::check_lock(p),
+        "registries" => crate::resources::harvest::registry::check_lock(p),
         _ => {
             let top = p[0].as_str();
             if !MODELS.members.contains(&top) {
@@ -466,6 +467,12 @@ fn declaration(
         settings
             .get_or_insert_default()
             .declare_outbound(outbound)?;
+    }
+    if let Some(sources) = inline.sources.as_ref().filter(|s| !s.registries.is_empty()) {
+        crate::resources::harvest::registry::declare(
+            settings.get_or_insert_default(),
+            &sources.registries,
+        )?;
     }
     Ok(settings)
 }

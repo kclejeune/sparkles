@@ -227,7 +227,8 @@ impl Local<'_> {
         let mut result =
             json!({"resources":rows,"access":{"admin":true,"create":view.creation_scopes()}});
         if sources {
-            result["registries"] = json!(c.registries.keys().collect::<Vec<_>>());
+            let names = resources::harvest::registry::enabled_in(self.dir, &c.registries);
+            result["registries"] = json!(names.map_err(anyhow::Error::msg)?);
         }
         Ok(result)
     }

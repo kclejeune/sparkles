@@ -21,7 +21,7 @@ fn source_manager(p: &mut Paths) {
     routes! { p, tag = "Catalog", see = "source-manager" => {
         GET "/$/sources" => "listCatalogSources", "List catalog sources"
             .doc("Lists the source resources that the caller's catalog grants show, with their versions and the actions the caller may take. A caller without a catalog grant gets `404 no-such-resource`, which a client reads as a server without a catalog.")
-            .q_bool("registries", "Include configured registry names without their endpoints.")
+            .q_bool("registries", "Include the names of the enabled registries.")
             .ok("Catalog sources.", "ResourceList")
             .errors(&[404, 503]);
 
@@ -37,11 +37,25 @@ fn source_manager(p: &mut Paths) {
             .ok("Resolved plan.", "SourceLoadPlan")
             .errors(&[400, 403, 404, 409, 503]);
 
+        GET "/api/v1/server/catalog/registries" => "listCatalogRegistries", "List the source registries"
+            .doc("The built-in and configured registries with their titles and whether each is enabled. Only a server administrator sees the endpoints, since a mirror can be an internal address. The `registries` kind of `/api/v1/server/settings/{kind}` changes them. Needs a catalog grant.")
+            .see("source-registries")
+            .ok("The registries.", "SourceRegistries")
+            .errors(&[404, 503]);
+
         POST "/$/sources/harvest" => "harvestCatalogSources", "Preview harvested catalog entries"
-            .doc("Supply kind and document, or a configured registry name or obo-foundry. The preview filters sorted candidates before paging and leaves Qleverfile inputs unchanged. Needs a read-write catalog grant.")
+            .doc("Supply kind and document, or the name of a registry. The preview filters sorted candidates before paging and leaves Qleverfile inputs unchanged. A registry with a search service of its own orders and pages its answers itself. A disabled registry is `409 registry-disabled`. The bundled registry `core` needs no network. Needs a read-write catalog grant.")
+            .see("source-registries")
             .json_req("SourceHarvestRequest")
             .ok("Harvest preview.", "SourceHarvestPreview")
-            .errors(&[400, 403, 404, 408, 413, 502, 503]);
+            .errors(&[400, 403, 404, 408, 409, 413, 502, 503]);
+
+        POST "/api/v1/server/catalog/sources/probe" => "probeCatalogSources", "Ask origins for file sizes"
+            .doc("Asks the origin of each HTTP or HTTPS URL for the size of the file with a `HEAD` request under the outbound policy. The requests carry no operator credential, and nothing is stored. A size that the origin does not state is left out. Needs a read-write catalog grant.")
+            .see("trust-on-first-use")
+            .json_req("SourceProbeRequest")
+            .ok("The sizes, in the order of the URLs.", "SourceProbe")
+            .errors(&[400, 403, 404, 408, 503]);
 
         POST "/$/sources/{ds}/load" => "loadCatalogSources", "Replace graphs from pinned sources"
             .doc("Verifies downloads and atomically replaces the recipe's named graphs on main. Needs a read-write catalog grant for each source, Query access and Upload access to every target graph.")
@@ -241,6 +255,13 @@ pub(super) fn resources(p: &mut Paths) {
             .doc("Reads and verifies every distribution of a pinned version without a load, so that a later load needs no request to the origin. Needs a read-write catalog grant for the resource and accepted terms.")
             .see("source-checks")
             .ok("The verified files.", "SourceFetch")
+            .errors(&[400, 403, 404, 408, 409, 502, 503, 507])
+            .pipe(background);
+
+        POST "/api/v1/server/catalog/resources/{id}/versions/{version}/pin" => "pinResourceVersion", "Fetch a version's unpinned files and pin their checksums"
+            .doc("Reads each distribution that has no SHA-256 digest into the source store and records the digest and size that the server computed on the version. Later loads verify the files against these pins. A digest that exists is never replaced, and a version whose files are all pinned answers with an empty list. Every hop must use HTTPS (`502 source-insecure`), except for a loopback address and a resource of `serve --source-insecure-promotion`. Loads and schedules never pin a file themselves. Needs a read-write catalog grant for the resource and accepted terms.")
+            .see("trust-on-first-use")
+            .ok("The files that the request pinned.", "SourceFetch")
             .errors(&[400, 403, 404, 408, 409, 502, 503, 507])
             .pipe(background);
 

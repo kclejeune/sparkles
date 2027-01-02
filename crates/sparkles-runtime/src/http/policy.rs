@@ -166,11 +166,12 @@ pub fn capabilities(st: &AppState) -> Value {
     })
 }
 
-const SERVER_KINDS: [(&str, Domain); 4] = [
+const SERVER_KINDS: [(&str, Domain); 5] = [
     ("models", Domain::Models),
     ("connections", Domain::Connections),
     ("notifications", Domain::Settings),
     ("outbound", Domain::Settings),
+    ("registries", Domain::Settings),
 ];
 
 fn decide(st: &AppState, req: &Request) -> Result<(), ApiError> {

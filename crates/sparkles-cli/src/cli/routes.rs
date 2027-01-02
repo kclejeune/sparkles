@@ -140,6 +140,7 @@ pub(super) const ROUTES: &[(&str, &str, bool)] = &[
     ("dataset catalog lock", "source lock", true),
     ("dataset catalog manifest", "source manifest", true),
     ("dataset catalog mint", "source mint", true),
+    ("dataset catalog pin", "source pin", true),
     ("dataset catalog plan", "source plan", true),
     ("dataset catalog recipe", "source recipe", true),
     ("dataset catalog reload", "source reload", true),

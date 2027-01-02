@@ -3,6 +3,7 @@
 use super::*;
 
 mod mirrors;
+mod pins;
 
 use sparkles_runtime::resources::monitor;
 use std::collections::BTreeMap;

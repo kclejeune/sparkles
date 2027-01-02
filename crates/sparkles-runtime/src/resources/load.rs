@@ -376,8 +376,17 @@ fn check_terms(
     plan: &Plan,
     opts: &WriteOptions,
 ) -> ApiResult<BTreeSet<Pin>> {
+    let pins = plan.files.iter().map(|f| &f.source).collect();
+    check_terms_of(view, catalog, pins, opts)
+}
+
+fn check_terms_of(
+    view: &View,
+    catalog: &CatalogFile,
+    pins: BTreeSet<&Pin>,
+    opts: &WriteOptions,
+) -> ApiResult<BTreeSet<Pin>> {
     let mut restricted = BTreeSet::new();
-    let pins: BTreeSet<&Pin> = plan.files.iter().map(|f| &f.source).collect();
     for pin in pins {
         opts.check()?;
         let report = super::report::license_report(
@@ -419,6 +428,22 @@ fn fetch_error(detail: impl std::fmt::Display) -> crate::http::ApiError {
         StatusCode::BAD_GATEWAY,
         "source-fetch-failed",
         detail.to_string(),
+    )
+}
+
+/// Refuse a request to an origin while the server is offline, before anything is resolved.
+fn online(st: &AppState) -> ApiResult<()> {
+    if st.outbound.switches.offline() {
+        return Err(offline());
+    }
+    Ok(())
+}
+
+fn offline() -> crate::http::ApiError {
+    err_code(
+        StatusCode::CONFLICT,
+        "outbound-disabled",
+        sparkles::outbound::OFFLINE,
     )
 }
 
@@ -579,14 +604,19 @@ pub(super) fn has_credential(data: &Path, url: &str) -> bool {
 /// Operator-provisioned tokens are bound to the exact catalog URL. Never
 /// deserialize a credential from a recipe, or copy one to a manifest or error.
 fn credential(data: &Path, key: &str, required: bool) -> ApiResult<Option<String>> {
+    credential_of(data, key, "bearer", required)
+}
+
+/// A credential of `kind`, which is the extension of its file.
+fn credential_of(data: &Path, key: &str, kind: &str, required: bool) -> ApiResult<Option<String>> {
     let path = data
         .join(".source-credentials")
-        .join(format!("{key}.bearer"));
+        .join(format!("{key}.{kind}"));
     let unavailable = || {
         err_code(
             StatusCode::FORBIDDEN,
             "source-credential-required",
-            "the source requires a valid operator bearer credential",
+            format!("the source requires a valid operator {kind} credential"),
         )
     };
     let file = match File::open(path) {
@@ -611,6 +641,7 @@ fn credential(data: &Path, key: &str, required: bool) -> ApiResult<Option<String
 mod cache;
 mod location;
 mod partial;
+mod pin;
 mod probe;
 #[cfg(test)]
 mod store_tests;
@@ -619,6 +650,7 @@ pub(super) use cache::{Stored, Totals};
 pub(super) use location::Location;
 pub use location::SourceConfig;
 pub(super) use partial::{Held, Transfers};
+pub(super) use pin::{MAX_PROBES, RegistryReader, fetch_and_pin, sizes, unpinned};
 pub(super) use probe::{
     Failed, Seen, Validators, fetch, fetch_new, fetchable, host, probe, read_document,
 };
@@ -1123,14 +1155,18 @@ pub(super) fn not_retired(catalog: &CatalogFile, plan: &Plan) -> ApiResult<()> {
     let pins: BTreeSet<&Pin> = plan.files.iter().map(|f| &f.source).collect();
     for pin in pins {
         if recipe::resolve(catalog, pin)?.1.retired.is_some() {
-            return Err(err_code(
-                StatusCode::CONFLICT,
-                "version-retired",
-                format!("{} {} is retired", pin.resource, pin.version),
-            ));
+            return Err(retired(pin));
         }
     }
     Ok(())
+}
+
+fn retired(pin: &Pin) -> crate::http::ApiError {
+    err_code(
+        StatusCode::CONFLICT,
+        "version-retired",
+        format!("{} {} is retired", pin.resource, pin.version),
+    )
 }
 
 /// Refuse a load that `p` may not start, before a task is listed. Returns the resources

@@ -32,6 +32,7 @@ pub mod server;
 pub mod switches;
 pub mod temporal;
 
+pub use crate::resources::harvest::registry::REGISTRIES;
 pub use evidence::EVIDENCE;
 pub use prefixes::PREFIXES;
 pub use server::MODELS;
@@ -271,7 +272,13 @@ pub static CONNECTIONS: Kind = Kind {
 };
 
 /// Every server-wide kind (§11).
-pub static SERVER_KINDS: [&Kind; 4] = [&MODELS, &NOTIFICATIONS, &CONNECTIONS, &OUTBOUND];
+pub static SERVER_KINDS: [&Kind; 5] = [
+    &MODELS,
+    &NOTIFICATIONS,
+    &CONNECTIONS,
+    &OUTBOUND,
+    &REGISTRIES,
+];
 
 pub fn kind(name: &str) -> Option<&'static Kind> {
     KINDS.iter().copied().find(|k| k.name == name)
@@ -282,6 +289,29 @@ pub fn server_kind(name: &str) -> Option<&'static Kind> {
 }
 
 impl Kind {
+    /// A server-wide kind of another module, whose members stay when a `PATCH` clears
+    /// what the runtime layer says of them.
+    pub(crate) const fn server(
+        name: &'static str,
+        file: &'static str,
+        members: &'static [&'static str],
+        defaults: fn() -> Value,
+        normalize: fn(&Value) -> Result<Value, String>,
+        check: fn(&Value, Providers) -> Result<(), String>,
+    ) -> Kind {
+        Kind {
+            name,
+            scope: Scope::Server,
+            file,
+            members,
+            removable: &[],
+            shared: false,
+            defaults,
+            normalize,
+            check,
+        }
+    }
+
     /// The built-in defaults, the first layer.
     #[cfg_attr(not(feature = "auth"), allow(dead_code))]
     pub fn default_value(&self) -> Value {
@@ -373,6 +403,7 @@ const SERVER_LOCK_ROOTS: &[&str] = &[
     "notifications",
     "connections",
     "outbound",
+    "registries",
     "secrets",
 ];
 
@@ -494,6 +525,11 @@ impl Declared {
         self.server_values.get(kind.name)
     }
 
+    /// Replace the declared layer of the server-wide `kind`.
+    pub(crate) fn declare_server(&mut self, kind: &Kind, v: Value) {
+        self.server_values.insert(kind.name, v);
+    }
+
     /// Whether `server.locked` locks the secret `name`, so that its declared source
     /// applies and the API cannot store a value for it (§11.2).
     pub fn secret_locked(&self, name: &str) -> bool {
@@ -602,7 +638,7 @@ fn parse_server(v: &Value) -> Result<ServerEntry, String> {
         }
         if k != "locked" {
             return Err(format!(
-                "unknown member {k:?}: server holds locked, notifications, connections and outbound"
+                "unknown member {k:?}: server holds locked, notifications, connections, outbound and registries"
             ));
         }
         let list = v

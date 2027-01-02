@@ -282,7 +282,7 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
     }};
     put_obj! { put, "SourceTask", "A source operation that runs as a task.", "source-tasks" => {
         *"id": string(),
-        *"kind": string_enum(&["source-load", "source-check", "source-fetch", "source-mirror"]),
+        *"kind": string_enum(&["source-load", "source-check", "source-fetch", "source-mirror", "source-pin"]),
         *"dataset": string() => "Empty for an operation without a target dataset.",
         *"state": string_enum(&["queued", "running", "done", "failed", "cancelled"]),
         *"startedAt": date_time(),
@@ -463,7 +463,7 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
         "SourceHarvestRequest",
         one_of([
             closed_schema! {
-                *"registry": string() => "A configured name or obo-foundry.",
+                *"registry": string() => "The name of a registry, as `GET /api/v1/server/catalog/registries` lists it.",
                 "query": string() => "Match every word as a case-insensitive substring of the candidate metadata.",
                 "offset": int0() => "Skip this many matching candidates.",
                 "limit": int0() => "Return at most this many candidates.",
@@ -483,17 +483,52 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
             *"title": string(),
             *"version": or_null(string()),
             *"namespace": or_null(string()),
+            "description": string(),
+            "homepage": string(),
+            "license": string() => "The licence as the registry names it.",
             *"distributions": array(closed_schema! {
                 *"url": string(),
                 "mediaType": string(),
                 "byteSize": int(),
                 "sha256": digest(),
             }),
+            "checksums": array(closed_schema! {
+                *"url": string(),
+                *"algorithm": string(),
+                *"value": string(),
+            }) => "Checksums other than SHA-256 that the registry records. They do not pin a file.",
         }),
         *"inputs": array(closed_schema! {
             *"files": strings(),
             *"rdfFormat": string(),
             *"graph": or_null(string()),
+        }),
+    }};
+    put_closed! { put, "SourceRegistry", "A registry whose entries the catalog can preview.", "source-registries" => {
+        *"name": string(),
+        *"title": string(),
+        *"kind": string_enum(&[
+            "bundled", "obo-foundry", "bioregistry", "lov", "databus", "qleverfiles", "zenodo",
+            "dataverse", "ols4", "ontoportal", "hugging-face",
+        ]),
+        *"enabled": boolean(),
+        *"builtin": boolean() => "Whether the registry is part of the server.",
+        *"offline": boolean() => "Whether its entries are part of the server, so that browsing them needs no network.",
+        "endpoint": string() => "The address in use. Only administrators see it.",
+        "defaultEndpoint": string() => "The public address that a built-in registry has without an override. Only administrators see it.",
+    }};
+    put_closed! { put, "SourceRegistries", "The source registries.", "source-registries" => {
+        *"registries": sref_array("SourceRegistry"),
+        *"offline": boolean() => "Whether the server refuses outbound requests, which leaves the bundled registry.",
+    }};
+    put_closed! { put, "SourceProbeRequest", "The files whose sizes to ask for.", "trust-on-first-use" => {
+        *"urls": array(string()).extra("minItems", json!(1)).extra("maxItems", json!(64)),
+    }};
+    put_closed! { put, "SourceProbe", "What the origins state about the files.", "trust-on-first-use" => {
+        *"files": array(closed_schema! {
+            *"url": string(),
+            "byteSize": int() => "Absent when the origin does not state it.",
+            "error": string() => "Why the origin could not be asked.",
         }),
     }};
     put_closed! { put, "VocabularyIriPolicy" => {

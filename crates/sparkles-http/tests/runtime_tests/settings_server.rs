@@ -325,7 +325,13 @@ async fn models_layers_and_routes() {
     let (_, v, _) = send(&f.app, "GET", "/api/v1/server/settings", None).await;
     assert_eq!(
         v["serverKinds"],
-        json!(["models", "notifications", "connections", "outbound"])
+        json!([
+            "models",
+            "notifications",
+            "connections",
+            "outbound",
+            "registries"
+        ])
     );
 }
 

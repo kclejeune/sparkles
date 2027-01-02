@@ -187,7 +187,9 @@ async fn catalog_local_and_remote_search_fetch_install() {
         assert_eq!(run(&["search", "absent"])["resources"], json!([]));
         let sources = run(&["sources"]);
         assert_eq!(sources["resources"][0]["id"], "obo-go");
-        assert_eq!(sources["registries"], json!(["test"]));
+        let registries = sources["registries"].as_array().unwrap();
+        assert_eq!(registries[0], "core");
+        assert!(registries.contains(&json!("test")) && registries.contains(&json!("lov")));
         let preview = run(&["harvest", "test", "--query", "gene", "--limit", "1"]);
         assert_eq!(preview["candidates"][0]["id"], "go");
         assert_eq!(preview["candidates"][0]["distributions"][0]["url"], file);

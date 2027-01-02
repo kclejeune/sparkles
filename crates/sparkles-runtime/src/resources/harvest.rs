@@ -1,37 +1,16 @@
-//! Deterministic previews of public catalog metadata and Qleverfile input rules.
-//! A preview never registers a source or evaluates a command.
+//! Previews of public catalog metadata and Qleverfile input rules: of a document that the
+//! caller supplies here, and of a configured registry in [`adapters`]. A preview never
+//! registers a source or evaluates a command.
 
 use super::{Distribution, Result, invalid};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
-/// A named registry provides metadata for a harvest. Declaration itself
-/// performs no network I/O and installs no catalog entries.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum Registry {
-    OboFoundry { endpoint: String },
-}
+pub(super) mod adapters;
+pub mod registry;
 
-impl Registry {
-    pub(super) fn validate(&self) -> anyhow::Result<()> {
-        let Self::OboFoundry { endpoint } = self;
-        use super::load::Location;
-        anyhow::ensure!(
-            matches!(Location::parse(endpoint), Ok(Location::Http)) && !endpoint.contains('?'),
-            "invalid OBO Foundry registry endpoint"
-        );
-        Ok(())
-    }
-
-    pub fn preview(&self, document: String) -> Result<Preview> {
-        let kind = match self {
-            Self::OboFoundry { .. } => Kind::OboFoundry,
-        };
-        preview(Request { kind, document })
-    }
-}
+pub use registry::{Adapter, Registry};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,7 +47,25 @@ pub struct Candidate {
     title: String,
     pub(super) version: Option<String>,
     namespace: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    homepage: Option<String>,
+    /// the licence as the registry names it
+    #[serde(skip_serializing_if = "Option::is_none")]
+    license: Option<String>,
     pub(super) distributions: Vec<Distribution>,
+    /// what the registry records of files without a SHA-256 digest
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    checksums: Vec<Checksum>,
+}
+
+/// A checksum that does not pin a file, such as the MD5 sum of a repository.
+#[derive(Serialize)]
+pub struct Checksum {
+    url: String,
+    algorithm: String,
+    value: String,
 }
 
 #[derive(Serialize)]
@@ -154,7 +151,11 @@ fn make_candidate(
             template.strip_suffix("$1").map(str::to_owned)
         }),
         id,
+        description: None,
+        homepage: None,
+        license: None,
         distributions: urls.into_iter().map(distribution).collect(),
+        checksums: Vec::new(),
     }
 }
 
@@ -240,7 +241,11 @@ fn json(kind: Kind, value: &Value) -> Result<Vec<Candidate>> {
                     title: version.clone(),
                     version: Some(version),
                     namespace: None,
+                    description: None,
+                    homepage: None,
+                    license: None,
                     distributions,
+                    checksums: Vec::new(),
                 })
                 .collect())
         }
@@ -327,7 +332,11 @@ fn dcat(document: &str) -> Result<Vec<Candidate>> {
                 version: versions.remove(&dataset),
                 id,
                 namespace: None,
+                description: None,
+                homepage: None,
+                license: None,
                 distributions: files,
+                checksums: Vec::new(),
             })
         })
         .collect())
@@ -431,103 +440,19 @@ pub fn preview(request: Request) -> Result<Preview> {
     candidates.sort_by(|a, b| (&a.id, &a.version).cmp(&(&b.id, &b.version)));
     for item in &mut candidates {
         super::list("distributions", &item.distributions)?;
-        item.distributions.sort_by(|a, b| {
-            (&a.url, &a.media_type, a.byte_size, &a.sha256).cmp(&(
-                &b.url,
-                &b.media_type,
-                b.byte_size,
-                &b.sha256,
-            ))
-        });
-        item.distributions.dedup();
+        order(&mut item.distributions);
     }
     Ok(Preview { candidates, inputs })
 }
 
-#[test]
-fn configured_obo_registry_uses_the_foundry_harvester() {
-    use super::Resources;
-    use serde_json::json;
-    let config = |endpoint: &str| {
-        Resources::configured(json!({
-            "format":1, "registries":{"obo":{"kind":"obo-foundry","endpoint":endpoint}}
-        }))
-    };
-    let catalog = config("https://obofoundry.org/registry/ontologies.jsonld").unwrap();
-    let preview = catalog.registries["obo"]
-        .preview(
-            json!({"ontologies":[{"id":"go","ontology_purl":"https://example.org/go.owl"}]})
-                .to_string(),
-        )
-        .unwrap();
-    assert_eq!(preview.candidates[0].id, "go");
-    assert!(
-        serde_json::to_value(catalog.as_ref())
-            .unwrap()
-            .get("registries")
-            .is_none()
-    );
-    for url in ["file:///etc/registry", "https://user:pass@example.org/"] {
-        assert!(config(url).is_err());
-    }
-}
-
-#[test]
-fn builtin_obo_foundry_endpoint_parses_jsonld_registry() {
-    use serde_json::json;
-    assert_eq!(
-        super::manager::OBO_FOUNDRY_ENDPOINT,
-        "https://obofoundry.org/registry/ontologies.jsonld"
-    );
-    Registry::OboFoundry {
-        endpoint: super::manager::OBO_FOUNDRY_ENDPOINT.to_owned(),
-    }
-    .validate()
-    .unwrap();
-    let document = json!({
-        "@context": "https://obofoundry.org/registry/obo_context.jsonld",
-        "ontologies": [
-            {
-                "id": "go",
-                "title": "Gene Ontology",
-                "description": "An ontology for describing the function of genes and gene products.",
-                "activity_status": "active",
-                "homepage": "http://geneontology.org/",
-                "ontology_purl": "http://purl.obolibrary.org/obo/go.owl",
-                "license": {
-                    "url": "http://creativecommons.org/licenses/by/4.0/",
-                    "label": "CC BY 4.0"
-                },
-                "products": [
-                    {
-                        "id": "go.owl",
-                        "ontology_purl": "http://purl.obolibrary.org/obo/go.owl"
-                    }
-                ]
-            },
-            {
-                "id": "obsolete-example",
-                "title": "Obsolete Ontology",
-                "activity_status": "inactive",
-                "is_obsolete": true,
-                "ontology_purl": "http://purl.obolibrary.org/obo/obsolete-example.owl"
-            }
-        ]
-    })
-    .to_string();
-    let result = preview(Request {
-        kind: Kind::OboFoundry,
-        document,
-    })
-    .unwrap();
-    assert_eq!(result.candidates.len(), 1);
-    let go = &result.candidates[0];
-    assert_eq!(go.id, "go");
-    assert_eq!(go.title, "Gene Ontology");
-    assert_eq!(go.distributions.len(), 1);
-    assert_eq!(
-        go.distributions[0].url,
-        "http://purl.obolibrary.org/obo/go.owl"
-    );
-    assert!(result.inputs.is_empty());
+fn order(files: &mut Vec<Distribution>) {
+    files.sort_by(|a, b| {
+        (&a.url, &a.media_type, a.byte_size, &a.sha256).cmp(&(
+            &b.url,
+            &b.media_type,
+            b.byte_size,
+            &b.sha256,
+        ))
+    });
+    files.dedup();
 }

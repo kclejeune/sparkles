@@ -1178,8 +1178,9 @@ pub const SETTINGS: &[SettingsFile] = &[
     server("delete.json", 4),
     // format 2 adds `enabled`, which an older build would not enforce
     server("models.json", 2),
-    // the outbound kill switch (`sparkles-runtime`'s `settings`)
+    // the outbound kill switch, and the source registries (`sparkles-runtime`'s `settings`)
     server("outbound.json", 1),
+    server("registries.json", 1),
     server("notifications.json", 1),
     server("notifications-state.json", 1),
     // watches on entities and their matched commits (`sparkles-runtime`'s `watches`):

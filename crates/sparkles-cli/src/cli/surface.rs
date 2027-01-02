@@ -568,7 +568,21 @@ mod tests {
                             .count(),
                         22
                     );
-                    assert_eq!(leaves(&cmd), 284);
+                    assert_eq!(leaves(&cmd), 285);
+                    // a handler without a route cannot be reached
+                    let handlers = Cli::command();
+                    for handler in handlers
+                        .find_subcommand("source")
+                        .unwrap()
+                        .get_subcommands()
+                        .filter(|c| c.get_name() != "help")
+                    {
+                        let handler = format!("source {}", handler.get_name());
+                        assert!(
+                            ROUTES.iter().any(|(_, name, _)| *name == handler),
+                            "{handler}"
+                        );
+                    }
                     for path in super::super::routes::REMOTE_DATASET {
                         let leaf = path
                             .split_whitespace()

@@ -728,7 +728,7 @@ pub(super) fn assist(p: &mut Paths) {
     let server_body = |o: Op| {
         o.json_inline_body(
             true,
-            "Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`, or `disabled` of `outbound`.",
+            "Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`, `disabled` of `outbound`, or `registries` of `registries`.",
             any_obj(),
         )
         .hdr_str("If-Match", "The `etag` of the runtime layer the change is based on.")
@@ -737,7 +737,7 @@ pub(super) fn assist(p: &mut Paths) {
     };
     routes! { p, tag = "Server" => {
         GET "/api/v1/server/settings/{kind}" => "getServerSettings", "Get a server settings kind"
-            .doc("The model configuration (`models`), the notifications (`notifications`), the database connections (`connections`) or the switch for outbound requests (`outbound`): the effective object, the declared layer (`--model-config`, or the settings file's `server` member), the runtime layer, the source of each field, the fields `server.locked` locks and whether the effective object is valid. The `ETag` names the runtime layer. Needs server `admin`.")
+            .doc("The model configuration (`models`), the notifications (`notifications`), the database connections (`connections`), the switch for outbound requests (`outbound`) or the source registries (`registries`): the effective object, the declared layer (`--model-config`, or the settings file's `server` member), the runtime layer, the source of each field, the fields `server.locked` locks and whether the effective object is valid. The `ETag` names the runtime layer. Needs server `admin`.")
             .see("server-settings")
             .ok("The kind.", "ServerSettingsKind")
             .errors(&[404]);

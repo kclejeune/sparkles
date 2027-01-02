@@ -1,6 +1,7 @@
 //! Source manager routes. Shared operations live in recipe, load, harvest and mint.
 
 use super::grants::{Grants, View};
+use super::harvest::registry;
 use super::{Kind, Pin, load, mint, recipe, task};
 use crate::auth::{Endpoint, Level, Principal};
 use crate::http::params::WriteDeadline;
@@ -33,6 +34,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         )
         .route("/api/v1/server/catalog/sources/plan", post(plan))
         .route("/api/v1/server/catalog/sources/harvest", post(harvest))
+        .route("/api/v1/server/catalog/sources/probe", post(probe_sizes))
+        .route("/api/v1/server/catalog/registries", get(registries))
         .route("/api/v1/datasets/{ds}/catalog/load", post(execute))
         .route(
             "/api/v1/datasets/{ds}/catalog/manifests/{commit}",
@@ -75,6 +78,7 @@ pub async fn no_store(req: Request, next: Next) -> Response {
             "/api/v1/server/catalog/sources",
             "/api/v1/server/catalog/resources",
             "/api/v1/server/catalog/grants",
+            "/api/v1/server/catalog/registries",
         ]
         .into_iter()
         .any(|root| {
@@ -182,12 +186,83 @@ fn sources_with_names(st: &AppState, view: &View, names: bool) -> ApiResult<serd
     view.entered()?;
     let mut catalog = st.resources.read()?;
     catalog.resources.retain(|r| r.input.kind == Kind::Source);
-    let registries = names.then(|| catalog.registries.keys().cloned().collect::<Vec<_>>());
     let mut list = super::http::listing(st, view, catalog);
-    if let Some(names) = registries {
-        list["registries"] = json!(names);
+    if names {
+        let enabled = registry::effective(st)
+            .into_iter()
+            .filter(|(_, r)| r.is_enabled());
+        list["registries"] = enabled.map(|(name, _)| name).collect();
     }
     Ok(list)
+}
+
+/// The registries that the server can browse, and the disabled ones. Only an administrator
+/// sees their addresses.
+pub fn registry_list(st: &AppState, view: &View) -> ApiResult<serde_json::Value> {
+    view.entered()?;
+    let all: Vec<_> = registry::effective(st)
+        .iter()
+        .map(|(name, r)| registry::describe(name, r, view.is_admin()))
+        .collect();
+    Ok(json!({
+        "registries": all,
+        "offline": st.outbound.switches.offline(),
+    }))
+}
+
+/// `GET /api/v1/server/catalog/registries`
+async fn registries(State(st): St, Extension(p): Extension<Principal>) -> ApiResult {
+    let view = view(&st, &p);
+    Ok(Json(registry_list(&st, &view)?).into_response())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Probe {
+    urls: Vec<String>,
+}
+
+/// `POST /api/v1/server/catalog/sources/probe`: the sizes of files that a caller is about
+/// to register, as their origins state them.
+async fn probe_sizes(State(st): St, Extension(p): Extension<Principal>, body: Bytes) -> ApiResult {
+    view(&st, &p).enters_writing()?;
+    let request: Probe = parse(&body)?;
+    if !(1..=load::MAX_PROBES).contains(&request.urls.len()) {
+        return Err(super::invalid(format!("name 1 to {} URLs", load::MAX_PROBES)).into());
+    }
+    blocking(move || {
+        let files = load::sizes(&st, request.urls, &WriteOptions::default())?;
+        Ok(Json(json!({ "files": files })).into_response())
+    })
+    .await
+}
+
+/// `POST /api/v1/server/catalog/resources/{id}/versions/{version}/pin`: read the files of a
+/// version that have no digest, and record their digests and sizes.
+pub(super) async fn pin_version(
+    State(st): St,
+    Path((resource, version)): Path<(String, String)>,
+    Extension(p): Extension<Principal>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> ApiResult {
+    let pin = Pin { resource, version };
+    let wanted = pin.clone();
+    task::respond(
+        st,
+        p,
+        task::PIN,
+        (pin.resource.clone(), String::new()),
+        &uri,
+        &headers,
+        move |st, p| load::unpinned(st, &view(st, p), &pin, &WriteOptions::default()).map(|_| ()),
+        move |st, p, opts, progress| {
+            let files = load::fetch_and_pin(st, p, &wanted, opts, progress)?;
+            super::http::audit("resource_version_pin", &wanted.resource, &p.id());
+            Ok(json!({"resource": wanted.resource, "version": wanted.version, "files": files}))
+        },
+    )
+    .await
 }
 
 async fn plan(State(st): St, Extension(p): Extension<Principal>, body: Bytes) -> ApiResult {
@@ -196,8 +271,6 @@ async fn plan(State(st): St, Extension(p): Extension<Principal>, body: Bytes) ->
     let recipe = recipe::decode(&body)?;
     blocking(move || Ok(Json(load_plan(&st, &view, &recipe)?).into_response())).await
 }
-
-pub(super) const OBO_FOUNDRY_ENDPOINT: &str = "https://obofoundry.org/registry/ontologies.jsonld";
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -212,30 +285,34 @@ pub struct Harvest {
 
 impl Harvest {
     pub fn preview(self, st: &AppState, view: &View) -> ApiResult<super::harvest::Preview> {
-        use super::harvest::{Kind, Registry, Request};
+        use super::harvest::{Adapter, Request, adapters};
         view.enters_writing()?;
         let request = match (self.registry, self.kind, self.document) {
             (None, Some(kind), Some(document)) => Request { kind, document },
             (Some(name), None, None) => {
-                let catalog = st.resources.read()?;
-                let endpoint = match catalog.registries.get(&name) {
-                    Some(Registry::OboFoundry { endpoint }) => endpoint.as_str(),
-                    None if name == "obo-foundry" => OBO_FOUNDRY_ENDPOINT,
-                    None => return Err(super::invalid("unknown registry").into()),
-                };
-                let (_, document) = load::read_document(
-                    st,
-                    endpoint,
-                    None,
-                    super::MAX_FILE_BYTES,
-                    &WriteOptions::default(),
-                )
-                .map_err(|e| e.error)?
-                .ok_or_else(|| super::invalid("registry returned no document"))?;
-                Request {
-                    kind: Kind::OboFoundry,
-                    document,
+                let (_, registry) = registry::effective(st)
+                    .into_iter()
+                    .find(|(n, _)| *n == name)
+                    .ok_or_else(|| super::invalid("unknown registry"))?;
+                if !registry.is_enabled() {
+                    return Err(err_code(
+                        StatusCode::CONFLICT,
+                        "registry-disabled",
+                        format!("the registry {name} is disabled on this server"),
+                    ));
                 }
+                let reader = load::RegistryReader {
+                    st,
+                    endpoint: registry.endpoint.as_deref().unwrap_or_default(),
+                    api_key: registry.kind == Some(Adapter::Ontoportal),
+                    opts: &WriteOptions::default(),
+                };
+                let window = adapters::Window {
+                    query: self.query.as_deref().unwrap_or_default(),
+                    offset: self.offset.unwrap_or_default(),
+                    limit: self.limit,
+                };
+                return adapters::browse(&registry, window, &reader);
             }
             _ => return Err(super::invalid("supply either registry or kind and document").into()),
         };
