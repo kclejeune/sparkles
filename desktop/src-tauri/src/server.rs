@@ -7,6 +7,7 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
+use sparkles_io::{codec::Codec, io::RdfSyntax};
 use sparkles_runtime::config::launch::Target;
 use sparkles_runtime::{
     THREAD_STACK, auth, shutdown,
@@ -446,26 +447,40 @@ impl Server {
     }
 }
 
-pub const EXTENSIONS: &[&str] = &["ttl", "trig", "nt", "nq", "rdf", "jsonld", "owl"];
+/// The RDF file extensions that a native import accepts, alone or before a compression
+/// extension. CSV and TSV tables need mapping options and RDF Patches have their own
+/// route, so the web upload form offers those and this list does not.
+const EXTENSIONS: &[&str] = &[
+    "ttl", "trig", "nt", "nq", "n3", "rdf", "owl", "xml", "jsonld", "ofn", "trix", "rt", "trdf",
+    "rpb", "pbrdf", "rj",
+];
 
-fn content_type(path: &Path) -> Result<&'static str> {
-    Ok(
-        match path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "ttl" => "text/turtle",
-            "trig" => "application/trig",
-            "nt" => "application/n-triples",
-            "nq" => "application/n-quads",
-            "rdf" | "owl" => "application/rdf+xml",
-            "jsonld" => "application/ld+json",
-            _ => anyhow::bail!("Unsupported RDF file: {}", path.display()),
-        },
-    )
+/// The extensions of the native picker. Its filter compares only the last extension of a
+/// name, so `go.owl.gz` is offered as a `gz` file and [`media`] checks what is inside.
+pub fn picker_extensions() -> Vec<&'static str> {
+    let compressed = Codec::ALL
+        .into_iter()
+        .filter_map(|codec| codec.extension().strip_prefix('.'));
+    EXTENSIONS.iter().copied().chain(compressed).collect()
+}
+
+/// The `Content-Type` of a file, and its `Content-Encoding` when the server needs one.
+///
+/// The Graph Store endpoint recognizes gzip, xz, bzip2, zstd and LZ4 bodies by their first
+/// bytes and spools them compressed. Brotli has no such mark, so only its header names it.
+fn media(path: &Path) -> Result<(&'static str, Option<&'static str>)> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let syntax = Path::new(Codec::strip_extension(&name))
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|ext| EXTENSIONS.contains(&ext.as_str()))
+        .and_then(|ext| RdfSyntax::from_extension(&ext))
+        .with_context(|| format!("Unsupported RDF file: {}", path.display()))?;
+    let encoding = Codec::from_extension(Path::new(&*name))
+        .filter(|codec| *codec == Codec::Brotli)
+        .and_then(Codec::content_encoding);
+    Ok((syntax.media_type(), encoding))
 }
 
 impl Session {
@@ -487,18 +502,22 @@ impl Session {
     }
 
     async fn append(&self, dataset: &str, path: &Path) -> Result<()> {
-        let mime = content_type(path)?;
+        let (mime, encoding) = media(path)?;
         ensure!(path.is_file(), "Expected a regular file");
         let file = tokio::fs::File::open(path).await?;
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        let response = client
+        let mut request = client
             .post(format!("{}/{dataset}/data", self.origin))
             .bearer_auth(&self.token)
             .header(header::ORIGIN, &self.origin)
-            .header(header::CONTENT_TYPE, mime)
+            .header(header::CONTENT_TYPE, mime);
+        if let Some(encoding) = encoding {
+            request = request.header(header::CONTENT_ENCODING, encoding);
+        }
+        let response = request
             .body(reqwest::Body::wrap_stream(
                 tokio_util::io::ReaderStream::new(file),
             ))
@@ -910,12 +929,202 @@ mod tests {
         server.wait()
     }
 
+    const MEDIA_TYPES: &[(&str, &str)] = &[
+        ("ttl", "text/turtle"),
+        ("trig", "application/trig"),
+        ("nt", "application/n-triples"),
+        ("nq", "application/n-quads"),
+        ("n3", "text/n3"),
+        ("rdf", "application/rdf+xml"),
+        ("owl", "application/rdf+xml"),
+        ("xml", "application/rdf+xml"),
+        ("jsonld", "application/ld+json"),
+        ("ofn", "text/owl-functional"),
+        ("trix", "application/trix+xml"),
+        ("rt", "application/rdf+thrift"),
+        ("trdf", "application/rdf+thrift"),
+        ("rpb", "application/rdf+protobuf"),
+        ("pbrdf", "application/rdf+protobuf"),
+        ("rj", "application/rdf+json"),
+    ];
+    const COMPRESSIONS: &[(&str, Option<&str>)] = &[
+        ("gz", None),
+        ("xz", None),
+        ("bz2", None),
+        ("zst", None),
+        ("br", Some("br")),
+        ("lz4", None),
+    ];
+
     #[test]
-    fn picker_formats_are_recognized() -> Result<()> {
-        for ext in EXTENSIONS {
-            content_type(Path::new(&format!("example.{ext}")))?;
+    fn files_are_recognized_by_rdf_and_compression_extension() -> Result<()> {
+        assert!(
+            MEDIA_TYPES.iter().map(|(ext, _)| ext).eq(EXTENSIONS.iter()),
+            "every extension is listed above"
+        );
+        for &(ext, mime) in MEDIA_TYPES {
+            for name in [format!("go.{ext}"), format!("GO.v1.{}", ext.to_uppercase())] {
+                assert_eq!(media(Path::new(&name))?, (mime, None), "{name}");
+                for &(compression, encoding) in COMPRESSIONS {
+                    for suffix in [compression.to_owned(), compression.to_uppercase()] {
+                        let name = format!("dir.txt/{name}.{suffix}");
+                        assert_eq!(media(Path::new(&name))?, (mime, encoding), "{name}");
+                    }
+                }
+            }
         }
-        assert!(content_type(Path::new("not-rdf.txt")).is_err());
+        assert_eq!(
+            media(Path::new("example.TrIG.GZ"))?,
+            ("application/trig", None)
+        );
+        for name in [
+            "README.md",
+            "notes.txt",
+            "notes.txt.gz",
+            "table.csv",
+            "table.csv.gz",
+            "change.rdfp",
+            "data.json",
+            "archive.gz",
+            "archive.tar.zst",
+            "data.ttl.gz.gz",
+            "data.ttl.zip",
+            "ttl",
+            "ttl.gz",
+            ".ttl",
+            ".gz",
+            "",
+        ] {
+            assert!(media(Path::new(name)).is_err(), "{name}");
+        }
         Ok(())
+    }
+
+    #[test]
+    fn picker_matches_the_web_upload_form() {
+        let source = include_str!("../../../ui/src/lib/upload.ts");
+        let (_, list) = source
+            .split_once("export const UPLOAD_ACCEPT = [")
+            .expect("the upload form's list");
+        let (list, _) = list.split_once(']').unwrap();
+        let web: std::collections::BTreeSet<_> = list
+            .split('\'')
+            .filter_map(|entry| entry.strip_prefix('.'))
+            // tables and patches, which the upload form handles in its own way
+            .filter(|ext| !["csv", "tsv", "tab", "rdfp", "trp"].contains(ext))
+            .collect();
+        assert_eq!(web, picker_extensions().into_iter().collect());
+        assert!(
+            COMPRESSIONS
+                .iter()
+                .all(|(ext, _)| picker_extensions().contains(ext))
+        );
+    }
+
+    #[test]
+    fn file_associations_name_the_imported_media_types() -> Result<()> {
+        let config: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))?;
+        let mut associated = std::collections::BTreeSet::new();
+        for entry in config["bundle"]["fileAssociations"].as_array().unwrap() {
+            for ext in entry["ext"].as_array().unwrap() {
+                let ext = ext.as_str().unwrap();
+                let (mime, _) = media(Path::new(&format!("example.{ext}")))?;
+                assert_eq!(entry["mimeType"], mime, "{ext}");
+                assert!(associated.insert(ext), "{ext}");
+            }
+        }
+        // generic XML and compressed files belong to other applications
+        let specific = EXTENSIONS.iter().copied().filter(|ext| *ext != "xml");
+        assert_eq!(associated, specific.collect());
+        Ok(())
+    }
+
+    #[test]
+    fn every_format_and_compression_loads_into_an_embedded_server() -> Result<()> {
+        use std::io::Write;
+        const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+        const CLASS: &str = "http://www.w3.org/2002/07/owl#Class";
+        let dir = tempfile::tempdir()?;
+        let mut server = start(&dir.path().join("catalog"))?;
+        let state = server.state.upgrade().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let client = reqwest::blocking::Client::builder().no_proxy().build()?;
+        let export = |target: &str, accept: &str| -> Result<Vec<u8>> {
+            Ok(client
+                .get(format!("{}/{target}", server.session.origin))
+                .header(header::ACCEPT, accept)
+                .bearer_auth(&server.session.token)
+                .send()?
+                .error_for_status()?
+                .bytes()?
+                .to_vec())
+        };
+
+        let triple = format!("<urn:s> <{TYPE}> <{CLASS}>");
+        let seed = dir.path().join("seed.ttl");
+        std::fs::write(&seed, format!("{triple} ."))?;
+        runtime.block_on(server.session.import("main", &seed))?;
+
+        let rdf = dir.path().join("rdf");
+        std::fs::create_dir(&rdf)?;
+        let mut loaded = 0;
+        for &(ext, mime) in MEDIA_TYPES {
+            let body = match ext {
+                "ttl" | "nt" | "n3" => format!("{triple} .\n").into_bytes(),
+                "nq" => format!("{triple} <urn:g> .\n").into_bytes(),
+                "trig" => format!("<urn:g> {{ {triple} }}\n").into_bytes(),
+                "rdf" | "owl" | "xml" => format!(
+                    "<rdf:RDF xmlns:rdf=\"{}\"><rdf:Description rdf:about=\"urn:s\">\
+                     <rdf:type rdf:resource=\"{CLASS}\"/></rdf:Description></rdf:RDF>",
+                    TYPE.strip_suffix("type").unwrap()
+                )
+                .into_bytes(),
+                "jsonld" => format!(r#"{{"@id":"urn:s","@type":"{CLASS}"}}"#).into_bytes(),
+                "ofn" => b"Ontology(Declaration(Class(<urn:s>)))".to_vec(),
+                // Jena's syntaxes, as the server writes them. RDF/JSON holds one graph.
+                _ => export("main/data?default", mime)?,
+            };
+            let graph = if matches!(ext, "nq" | "trig") {
+                " <urn:g>"
+            } else {
+                ""
+            };
+            let expected = format!("{triple}{graph} .");
+            for codec in Codec::ALL {
+                let file = rdf.join(format!("data.{ext}{}", codec.extension()));
+                let mut out = codec.writer(std::fs::File::create(&file)?, None, 1)?;
+                out.write_all(&body)?;
+                out.finish()?;
+                let dataset = format!("{ext}-{}", codec.name());
+                state.create(&dataset, DbType::Mem)?;
+                runtime
+                    .block_on(server.session.import(&dataset, &file))
+                    .with_context(|| file.display().to_string())?;
+                let quads =
+                    String::from_utf8(export(&format!("{dataset}/data"), "application/n-quads")?)?;
+                assert!(
+                    quads.lines().any(|line| line == expected),
+                    "{}: {quads}",
+                    file.display()
+                );
+                loaded += 1;
+            }
+        }
+        assert_eq!(loaded, EXTENSIONS.len() * (COMPRESSIONS.len() + 1));
+
+        for name in ["notes.txt.gz", "archive.gz", "README.md"] {
+            let file = rdf.join(name);
+            std::fs::write(&file, "text")?;
+            let error = runtime
+                .block_on(server.session.import("main", &file))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Unsupported RDF file"), "{error}");
+        }
+        drop(state);
+        server.stop();
+        server.wait()
     }
 }

@@ -30,7 +30,13 @@
       { "ext": ["nt"], "name": "N-Triples", "mimeType": "application/n-triples" },
       { "ext": ["nq"], "name": "N-Quads", "mimeType": "application/n-quads" },
       { "ext": ["rdf", "owl"], "name": "RDF/XML", "mimeType": "application/rdf+xml" },
-      { "ext": ["jsonld"], "name": "JSON-LD", "mimeType": "application/ld+json" }
+      { "ext": ["jsonld"], "name": "JSON-LD", "mimeType": "application/ld+json" },
+      { "ext": ["n3"], "name": "Notation3", "mimeType": "text/n3" },
+      { "ext": ["ofn"], "name": "OWL Functional Syntax", "mimeType": "text/owl-functional" },
+      { "ext": ["trix"], "name": "TriX", "mimeType": "application/trix+xml" },
+      { "ext": ["rt", "trdf"], "name": "RDF Thrift", "mimeType": "application/rdf+thrift" },
+      { "ext": ["rpb", "pbrdf"], "name": "RDF Protobuf", "mimeType": "application/rdf+protobuf" },
+      { "ext": ["rj"], "name": "RDF/JSON", "mimeType": "application/rdf+json" }
     ]
   }
 }

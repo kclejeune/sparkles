@@ -192,7 +192,7 @@ pub fn handle(app: &AppHandle, id: &str) -> Result<()> {
                     app.dialog()
                         .file()
                         .set_title("Open RDF or Ontology File")
-                        .add_filter("RDF and OWL", server::EXTENSIONS)
+                        .add_filter("RDF and OWL", &server::picker_extensions())
                         .pick_files(move |files| {
                             if let Some(files) = files {
                                 let paths = files

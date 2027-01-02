@@ -109,6 +109,12 @@ craneLib.buildPackage (
           "application/n-quads"
           "application/rdf+xml"
           "application/ld+json"
+          "text/n3"
+          "text/owl-functional"
+          "application/trix+xml"
+          "application/rdf+thrift"
+          "application/rdf+protobuf"
+          "application/rdf+json"
         ];
         startupWMClass = "sparkles-desktop";
         terminal = false;

@@ -96,9 +96,26 @@ An unknown owner leaves the directory busy.
 Select a dataset, then use **File → Open RDF or Ontology File**, drop files on
 the window, or open them with Sparkles from the operating system. The confirmation
 names the destination dataset. Each file appends to its main branch in a separate
-Graph Store request. Named graphs survive TriG and N-Quads imports. The picker
-accepts Turtle, TriG, N-Triples, N-Quads, JSON-LD and RDF/XML in `.rdf` or `.owl` files.
+Graph Store request, and named graphs in dataset formats are preserved.
 An error stops the batch and leaves earlier commits intact.
+
+| Format | Extensions |
+|---|---|
+| Turtle and N3, which is read as Turtle | `.ttl`, `.n3` |
+| TriG, N-Triples and N-Quads | `.trig`, `.nt`, `.nq` |
+| RDF/XML | `.rdf`, `.owl`, `.xml` |
+| JSON-LD and RDF/JSON | `.jsonld`, `.rj` |
+| OWL 2 functional-style syntax | `.ofn` |
+| TriX | `.trix` |
+| RDF Thrift and RDF Protobuf | `.rt`, `.trdf`, `.rpb`, `.pbrdf` |
+
+Each format can carry one compression extension, which is `.gz`, `.xz`, `.bz2`,
+`.zst`, `.br` or `.lz4`, as in `go.owl.gz`. The picker also lists other
+compressed files because its filter checks only the last extension. Importing one
+without an RDF extension such as `notes.txt.gz` reports an unsupported file. The
+operating system associates Sparkles with the RDF extensions except `.xml`, and
+with no compressed files. CSV and TSV tables and RDF Patches are imported through
+the dataset page's upload form.
 
 ## Local recovery
 

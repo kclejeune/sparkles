@@ -25,6 +25,7 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sparkles-client = { path = "../../crates/sparkles-client", default-features = false, features = ["native-credentials"] }
+sparkles-io = { path = "../../crates/sparkles-io", default-features = false }
 sparkles-runtime = { path = "../../crates/sparkles-runtime", default-features = false, features = ["auth"] }
 sparkles-http = { path = "../../crates/sparkles-http", default-features = false, features = ["auth", "ontology", "shacl", "shex", "text", "geo", "fmt", "graphql"] }
 subtle = "2"
