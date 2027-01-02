@@ -133,6 +133,66 @@ pinned toolchain.
   The wrapper preserves existing linker settings; linker and incremental experiments must
   record their settings and use separate targets.
 
+### Parallel worktrees on one host
+
+Several worktrees can build on one host at the same time. They share compiled crates when
+they resolve the same features, and they compete for memory and disk.
+
+Cargo unifies features over the selected packages, so the selection decides which build of
+`sparkles-core` a command needs. Select the workspace and narrow the target to reuse the
+builds of `mise run test` and the batch gate:
+
+```sh
+mbx test --workspace --test w3c                        # one integration test target
+mbx nextest run --workspace --test w3c -E 'test(name)' # some of its tests
+```
+
+- **Workspace selection:** these commands compile only the units that the named target
+  needs, and each unit matches the full workspace test build.
+- **Package selection:** `-p <crate>` resolves features for that crate alone, which usually
+  compiles a second `sparkles-core` and part of its dependencies. It suits unit tests, such
+  as `mbx test -p sparkles-core --all-features --lib`, since `--workspace --lib` compiles the
+  unit tests of every crate.
+- **`--all-features`:** with `-p`, this flag enables the features of the named crate and not
+  those that the server enables in its dependencies. `-p sparkles-core` needs it for the
+  tests behind `text`, `geo` and the other optional features. Leave it out with
+  `--workspace`, where it changes third-party features below `sparkles-core` and stops the
+  build from matching the gate's.
+- **Separate workspaces:** the binding crates and `desktop/src-tauri` repeat the root's dev
+  and test profiles so that they reuse its third-party builds. They compile their own
+  `sparkles-core` when they enable other features.
+  `scripts/bench-tests/test_binding_sources.py` checks the profiles.
+
+The compiler of the `sparkles-core` test harness alone peaks at about 8.6 GiB, so parallel
+builds can push a 32 GiB host into swap. Take the host's heavy lock around builds and test
+runs there, with a cap on compiler jobs and memory:
+
+```sh
+mkdir -p ~/lanes
+flock ~/lanes/.heavy.lock systemd-run --user --scope \
+  -p MemoryMax=12G -p MemorySwapMax=2G -p OOMPolicy=continue \
+  env CARGO_BUILD_JOBS=4 mbx test --workspace --test w3c
+```
+
+The batch gate, `scripts/remote-ci.sh` and `scripts/test-partitioned.sh` take the same lock
+on the hosts where they build. Run them without the outer `flock`, since a nested
+acquisition waits for itself.
+
+Boxington collects managed targets and then shared cache objects whenever free disk falls
+below `gc.min_free_size`, even when the cache is far below its size budget. Every worktree
+then recompiles crates that it could have restored. Remove finished worktrees regularly to
+keep free space well above that floor. Removal also deletes ignored files such as
+`.artifacts`, so copy out any evidence first.
+
+```sh
+git worktree list                  # find worktrees whose branches have landed
+mbx cache remove <path>            # drop the worktree's managed target and cache claims
+git worktree remove <path>         # refuses a worktree with uncommitted or untracked files
+git worktree prune                 # clear records of directories that are already gone
+mbx settings get gc.min_free_size  # compare with the free space that df reports
+mise run cache:stats
+```
+
 ### Browser formatter and Docker builds
 
 The optional formatter WebAssembly module lets the UI format text in the browser.

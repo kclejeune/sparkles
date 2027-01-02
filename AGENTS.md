@@ -26,7 +26,11 @@ adds to this file and does not override it.
 - Keep validation evidence and benchmark data in `.artifacts`, outside compiler targets.
 - [Building from source](docs/DEVELOPMENT.md#building-from-source) covers installation,
   adoption of existing targets, leases and cache experiments.
-- Prefer targeted runs such as `mbx test -p <crate> --test <name>` while iterating.
+- Prefer targeted runs such as `mbx test --workspace --test <name>` while iterating. Its
+  workspace feature set reuses the `sparkles-core` build of other lanes and the gate, which
+  `-p <crate>` and `--all-features` usually do not. On a 32 GiB host shared by several
+  worktrees, run builds under the heavy lock and remove finished worktrees, as
+  [parallel worktrees](docs/DEVELOPMENT.md#parallel-worktrees-on-one-host) describes.
   `scripts/ci.sh --fast` checks formatting, shell scripts, doc paths, the API and the
   workspace's Clippy and Rust tests. `scripts/ci.sh` runs every check, and the
   conformance suites run with `mise run test:w3c`, `test:shacl` and `test:shex`.
