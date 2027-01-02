@@ -155,11 +155,12 @@ fn connect(app: &AppHandle, window: server::Window, select: Select) -> StatusCod
 }
 
 pub fn sign_in(app: &AppHandle, label: &str) -> Result<()> {
-    let request = request(app, label).context("No active instance")?;
-    let title = workspaces(app)
+    // One lock covers both reads, so a closing window cannot drop the title.
+    let (request, title) = workspaces(app)
         .views
         .get(label)
-        .and_then(|view| view.title.clone());
+        .and_then(|view| Some((view.launch()?.clone(), view.title.clone())))
+        .context("No active instance")?;
     let Target::Remote(base) = &request.selected.target else {
         anyhow::bail!("Select a remote instance to sign in")
     };
