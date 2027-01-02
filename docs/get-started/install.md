@@ -41,10 +41,10 @@ The GitHub release archives for Apple Silicon macOS and Linux (`x86_64` and
 mise use -g github:kclejeune/sparkles
 ```
 
-To pin Sparkles to version `0.1.1-rc.3` for one project, run this command in the project directory.
+To pin Sparkles to version `0.1.1` for one project, run this command in the project directory.
 
 ```sh
-mise use github:kclejeune/sparkles@0.1.1-rc.3
+mise use github:kclejeune/sparkles@0.1.1
 ```
 
 ## Nix and containers

@@ -1921,8 +1921,8 @@ Docker execution, and receipts record the selected numeric user for both process
 
 ```sh
 mise run server:artifact:smoke -- \
-  .artifacts/server-candidate/sparkles-0.1.1-rc.3-x86_64-unknown-linux-gnu.tar.gz \
-  .artifacts/server-candidate/SHA256SUMS 0.1.1-rc.3 rocky8 .artifacts/server-smoke-rocky8
+  .artifacts/server-candidate/sparkles-0.1.1-x86_64-unknown-linux-gnu.tar.gz \
+  .artifacts/server-candidate/SHA256SUMS 0.1.1 rocky8 .artifacts/server-smoke-rocky8
 ```
 
 Repeat with `debian11` and a separate output directory. The Debian and Alpine
@@ -1967,8 +1967,8 @@ Replace the example version and target with the selected release.
 ```sh
 gh attestation verify SHA256SUMS --bundle SHA256SUMS.sigstore.json --repo kclejeune/sparkles
 sha256sum --check --ignore-missing SHA256SUMS
-gh attestation verify sparkles-0.1.1-rc.3-x86_64-unknown-linux-gnu.tar.gz --repo kclejeune/sparkles
-gh attestation verify oci://ghcr.io/kclejeune/sparkles:0.1.1-rc.3 --repo kclejeune/sparkles
+gh attestation verify sparkles-0.1.1-x86_64-unknown-linux-gnu.tar.gz --repo kclejeune/sparkles
+gh attestation verify oci://ghcr.io/kclejeune/sparkles:0.1.1 --repo kclejeune/sparkles
 ```
 
 ## Engineering invariants

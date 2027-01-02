@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+## [0.1.1] - 2027-01-02
+
+### Changes since 0.1.1-rc.3
+
+- Windows builds that include encryption now open local backup directories without the “Access is denied” error that prevented backups in Desktop and on the server.
+- The README describes the project's development status without tying it to a release number. The feature tables link to the guides for details.
+- Windows Desktop builds use four Cargo jobs. On GitHub-hosted runners, release builds can reuse compiled objects that a manual build on `main` saved in the GitHub Actions cache.
+
+### Configuration
+
+- Configuration files can contribute distinct names to the same map of instances, datasets, prefixes, model providers, registries or connections. If two files define the same name, the error identifies both files. The CLI shows the source of each entry alongside its effective value.
+- Sparkles resolves dashboard directories relative to the file that declares them. `SPARKLES_DASHBOARD_DIRS` overrides the configured directories, and `serve --dashboard-dir` takes precedence over both.
+
+### Workbench and Desktop
+
+- The workbench saves dashboard versions and applies each viewer's access rights when it runs the panels. The view editor includes an explorer for query results.
+- Local Desktop workspaces support Ask, agent memory, GraphRAG, document ingestion, Cypher and scheduled backups. Each workspace uses its own model providers and keys for embeddings.
+- Desktop imports compressed RDF files and offers optional checks for signed updates. Homebrew, Debian and Nix installations receive updates through their package managers.
+
+### Built-in registries, offline mode and AI settings
+
+- The catalog includes source registries for vocabularies, ontologies and datasets. Each registry can be disabled or redirected to a mirror. The bundled `core` registry lists vocabularies without a network connection.
+- When a registry omits a checksum, the registry browser and the CLI can download the file and record its SHA-256 digest and size. Subsequent loads verify the digest.
+- `serve --offline` blocks all outbound requests, including those to loopback addresses. `serve --disable-ai` blocks calls to model providers. Embedding models that run in the server process keep working.
+
+### Loading and execution
+
+- Sparkles parses compressed and streamed RDF/XML and documents with `rdf:ID` on several threads. The parser holds at most 64 MiB of document pieces in memory.
+- The bulk loader merges wide permutation runs in parallel. Parallel grouping reduced execution time at 4 and 12 threads in the Intel benchmarks and used more peak memory.
+
+### APIs and clients
+
+- The Rust client provides typed methods for durable jobs, GraphRAG reports, change and merge requests, history retention, change feeds and cancellable ontology searches.
+- The prefixes API, the CLI and the language server offer offline prefix packs and discover the namespaces in a dataset. The OpenAPI description also covers the model catalog and accepts any JSON value for `JobClaimed.payload`, including `null`.
+
+### Format
+
+The store and catalog formats are unchanged from `0.1.0`. Sparkles writes `models.json` in format 2 when it contains the `enabled` switch. Older builds refuse format 2 so they cannot silently ignore the switch.
+
+### Compatibility
+
+As in `0.1.0`, the Node.js type annotation for `Dataset.queries.run` imports `QueryOptions` from `@sparkles-db/common`. The earlier change from `@sparkles-rdf/common` did not affect runtime behavior.
+
 ## [0.1.1-rc.3] - 2027-01-02
 
 ### Workbench and Desktop
