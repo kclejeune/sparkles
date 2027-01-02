@@ -114,6 +114,28 @@ fn open(app: &AppHandle, path: std::path::PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// The extensions of the import picker's filter. GTK matches them as case-sensitive globs,
+/// so on Linux each letter becomes a class such as `[gG]` and `example.TrIG.GZ` is offered.
+/// The pickers of macOS and Windows ignore case and take plain extensions.
+fn picker_patterns() -> Vec<String> {
+    let extensions = server::picker_extensions().into_iter();
+    if cfg!(target_os = "linux") {
+        extensions.map(any_case).collect()
+    } else {
+        extensions.map(Into::into).collect()
+    }
+}
+
+fn any_case(extension: &str) -> String {
+    extension
+        .chars()
+        .map(|c| match c.to_ascii_uppercase() {
+            upper if upper != c => format!("[{c}{upper}]"),
+            _ => c.to_string(),
+        })
+        .collect()
+}
+
 pub fn handle(app: &AppHandle, id: &str) -> Result<()> {
     match id {
         "quit" => crate::closing::request(app, None, 0),
@@ -189,10 +211,12 @@ pub fn handle(app: &AppHandle, id: &str) -> Result<()> {
                     });
                 }
                 "import" => {
+                    let patterns = picker_patterns();
+                    let patterns: Vec<_> = patterns.iter().map(String::as_str).collect();
                     app.dialog()
                         .file()
                         .set_title("Open RDF or Ontology File")
-                        .add_filter("RDF and OWL", &server::picker_extensions())
+                        .add_filter("RDF and OWL", &patterns)
                         .pick_files(move |files| {
                             if let Some(files) = files {
                                 let paths = files
@@ -227,4 +251,27 @@ pub fn handle(app: &AppHandle, id: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picker_filter_ignores_case() {
+        assert_eq!(any_case("gz"), "[gG][zZ]");
+        assert_eq!(any_case("bz2"), "[bB][zZ]2");
+        assert_eq!(any_case("n3"), "[nN]3");
+
+        let patterns = picker_patterns();
+        let extensions = server::picker_extensions();
+        assert_eq!(patterns.len(), extensions.len());
+        for (pattern, extension) in patterns.iter().zip(extensions) {
+            if cfg!(target_os = "linux") {
+                assert_eq!(*pattern, any_case(extension));
+            } else {
+                assert_eq!(pattern, extension);
+            }
+        }
+    }
 }
