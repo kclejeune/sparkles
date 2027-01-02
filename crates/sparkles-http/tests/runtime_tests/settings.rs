@@ -728,6 +728,7 @@ async fn models_reload() {
     let args = sparkles_runtime::models::ModelArgs {
         model_config: Some(cfg.clone()),
         model_secret: Vec::new(),
+        ..Default::default()
     };
     let mut st = AppState::new(
         &dir.path().join("data"),

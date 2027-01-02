@@ -714,7 +714,7 @@ async fn get_kind(
         }
         let rt = runtime(&st, &ds, kind)
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-        let models = st.models();
+        let models = st.configured_models();
         let r = resolve_with_index_codec(
             kind,
             &st.settings.declared(),

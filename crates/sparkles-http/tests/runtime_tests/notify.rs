@@ -687,7 +687,7 @@ async fn the_settings_kind_has_layers_and_locks() {
     let (_, v) = f.send("GET", "/api/v1/server/settings", None).await;
     assert_eq!(
         v["serverKinds"],
-        json!(["models", "notifications", "connections"])
+        json!(["models", "notifications", "connections", "outbound"])
     );
 }
 

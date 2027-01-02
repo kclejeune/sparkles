@@ -1340,6 +1340,8 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     st.max_bulk_preview_quads = max_bulk_preview_quads;
     st.allow_service = !no_service;
     st.outbound = outbound.policy()?;
+    // the identity provider's and the telemetry exporters' clients follow the same switches
+    sparkles::outbound::set_process_switches(st.outbound.switches.clone());
     // embedding requests go through the same outbound policy
     // the model store and the providers of the model configuration, which a vector
     // index may name instead of a URL (spec F12)
@@ -1355,7 +1357,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     st.local_models = Some(local_models);
     sparkles::vector::embed::set_environment(sparkles::vector::embed::Environment {
         enabled: !no_embedding,
-        outbound: st.outbound.clone(),
+        outbound: st.outbound.for_ai(),
         secrets: vector_cmd::parse_secrets(&embedding_secret)?,
         providers: Some(providers.clone()),
     });
@@ -1379,7 +1381,7 @@ pub fn run(args: ServeArgs, ctx: ServeContext<'_>) -> Result<()> {
     settings::server::start_with(&mut st, settings.as_deref(), &models, &inline)?;
     #[cfg(feature = "backup")]
     settings::secrets::record_inventory(&st)?;
-    if let (Some(local), Some(m)) = (&st.local_models, st.models()) {
+    if let (Some(local), Some(m)) = (&st.local_models, st.configured_models()) {
         local.validate_manifests(&m.config)?;
     }
     #[cfg(feature = "mcp")]

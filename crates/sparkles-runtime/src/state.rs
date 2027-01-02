@@ -1693,9 +1693,24 @@ impl AppState {
         }
     }
 
-    /// The model providers of this moment. A request keeps the ones it started with
-    /// when a reload replaces them.
+    /// The model providers that features may use: [`configured_models`](Self::configured_models),
+    /// and none while `models.enabled` is `false`.
     pub fn models(&self) -> Option<Arc<crate::models::Models>> {
+        self.configured_models().filter(|m| m.config.is_enabled())
+    }
+
+    /// Why [`models`](Self::models) has no providers.
+    pub fn no_models(&self) -> &'static str {
+        if self.outbound.switches.ai_disabled() {
+            sparkles::outbound::AI_DISABLED
+        } else {
+            "this server has no model providers (serve --model-config)"
+        }
+    }
+
+    /// The model providers of this moment, whether or not AI features are enabled. A
+    /// request keeps the ones it started with when a reload replaces them.
+    pub fn configured_models(&self) -> Option<Arc<crate::models::Models>> {
         crate::reload::request_models(self).unwrap_or_else(|| self.models.load_full())
     }
 

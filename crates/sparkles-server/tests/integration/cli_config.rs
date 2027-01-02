@@ -594,6 +594,7 @@ fn obo_registry_is_a_declared_source_in_the_schema_and_plan() {
         registry["oneOf"][0]["properties"]["kind"]["const"],
         "obo-foundry"
     );
+    assert!(schema["$defs"]["OutboundSettings"].is_object());
     std::fs::write(d.path().join("root.yml"),
         "version: 1\nsources:\n  registries:\n    obo: {kind: obo-foundry, endpoint: https://obofoundry.org/registry/ontologies.jsonld}\n").unwrap();
     let result = run(

@@ -30,6 +30,8 @@ use sparkles_runtime::settings::*;
 use sparkles_runtime::state::DbType;
 use tower::ServiceExt;
 
+mod switches;
+
 /// A model configuration: `claude` (anthropic, key `anthropic`) and `local` (openai at
 /// `local`), with `local/m` drafting.
 fn declared_models(local: &str) -> Value {
@@ -81,6 +83,7 @@ fn open(
     let args = sparkles_runtime::models::ModelArgs {
         model_config,
         model_secret: secrets.to_vec(),
+        ..Default::default()
     };
     server::start(&mut st, settings_file.as_deref(), &args).unwrap();
     let st = Arc::new(st);
@@ -322,7 +325,7 @@ async fn models_layers_and_routes() {
     let (_, v, _) = send(&f.app, "GET", "/api/v1/server/settings", None).await;
     assert_eq!(
         v["serverKinds"],
-        json!(["models", "notifications", "connections"])
+        json!(["models", "notifications", "connections", "outbound"])
     );
 }
 
@@ -1042,6 +1045,7 @@ async fn restarts_keep_the_runtime_layer() {
     let args = sparkles_runtime::models::ModelArgs {
         model_config: Some(dir.path().join("models.json")),
         model_secret: Vec::new(),
+        ..Default::default()
     };
     reload(&st, &args);
     assert_eq!(
@@ -1164,6 +1168,7 @@ fn open_sealed(
     let args = sparkles_runtime::models::ModelArgs {
         model_config: Some(f),
         model_secret: Vec::new(),
+        ..Default::default()
     };
     server::start(&mut st, None, &args)?;
     let st = Arc::new(st);

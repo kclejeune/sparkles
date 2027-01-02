@@ -34,6 +34,9 @@ pub struct Deployment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Dashboards")]
     pub dashboards: Option<Dashboards>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "crate::settings::switches::OutboundSettings")]
+    pub outbound: Option<crate::settings::switches::OutboundSettings>,
     #[serde(default)]
     #[schemars(with = "String")]
     pub default_instance: Option<String>,

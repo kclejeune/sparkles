@@ -24,8 +24,9 @@ pub fn routes() -> Router<Arc<AppState>> {
 
 /// The providers and role lists, which are empty without `--model-config`, and the bundled
 /// model catalog (spec C38), which an administrator may pick models from in either case.
+/// `enabled` is `false` while AI features are turned off, which hides no provider.
 async fn list(State(st): St) -> Json<Value> {
-    let mut out = match st.models() {
+    let mut out = match st.configured_models() {
         Some(m) => {
             let mut v = m.describe();
             v["configured"] = true.into();
@@ -38,6 +39,7 @@ async fn list(State(st): St) -> Json<Value> {
         }
         None => json!({ "configured": false, "providers": [], "roles": {} }),
     };
+    out["enabled"] = (!st.outbound.switches.ai_disabled()).into();
     out["catalog"] = super::catalog::description().clone();
     Json(out)
 }
@@ -56,11 +58,14 @@ async fn test(
     AdminBody(body): AdminBody,
 ) -> ApiResult<Json<Value>> {
     let Some(models) = st.models() else {
-        return Err(err_code(
-            StatusCode::NOT_FOUND,
-            "no-models",
-            "this server has no model providers (serve --model-config)",
-        ));
+        if st.outbound.switches.ai_disabled() {
+            return Err(err_code(
+                StatusCode::CONFLICT,
+                "ai-disabled",
+                st.no_models(),
+            ));
+        }
+        return Err(err_code(StatusCode::NOT_FOUND, "no-models", st.no_models()));
     };
     let b: TestBody = if body.iter().all(u8::is_ascii_whitespace) {
         TestBody::default()

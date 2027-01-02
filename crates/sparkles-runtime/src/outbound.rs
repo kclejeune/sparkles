@@ -16,6 +16,11 @@ use std::time::Duration;
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct OutboundArgs {
+    /// Refuse every outbound network request: SERVICE, LOAD, owl:imports, source
+    /// registries, notifications, replication, identity providers and AI providers,
+    /// loopback ones included
+    #[arg(long)]
+    pub offline: bool,
     /// Let outbound HTTP reach loopback, private (RFC 1918), shared (100.64.0.0/10)
     /// and unique-local (fc00::/7) addresses (the local command default).
     /// Link-local addresses (169.254.169.254) need --outbound-allow.
@@ -106,7 +111,7 @@ impl OutboundArgs {
             .context("--outbound-timeout exceeds the supported range")?;
         let request_timeout = Duration::try_from_secs_f64(request_timeout)
             .context("--outbound-request-timeout exceeds the supported range")?;
-        Ok(OutboundPolicy {
+        let policy = OutboundPolicy {
             allow_private: (allow_private || self.outbound_allow_private)
                 && !self.outbound_block_private,
             allow,
@@ -119,7 +124,9 @@ impl OutboundArgs {
             service_bulk_max: self.service_bulk_max,
             service_parallel_max: self.service_parallel_max,
             ..Default::default()
-        })
+        };
+        policy.switches.set_offline(self.offline);
+        Ok(policy)
     }
 }
 

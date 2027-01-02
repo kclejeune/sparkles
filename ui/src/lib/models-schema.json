@@ -826,6 +826,12 @@
     "additionalProperties": false,
     "description": "The model configuration of `--model-config` and of the `models` kind of `/api/v1/server/settings/models`: providers, role lists and routing. The web UI builds its form from this schema.",
     "properties": {
+      "enabled": {
+        "default": true,
+        "description": "Whether the server calls models. Turned off, it refuses every request that needs a model and keeps the configuration.",
+        "title": "AI features",
+        "type": "boolean"
+      },
       "providers": {
         "additionalProperties": {
           "$ref": "#/components/schemas/ModelProviderSettings"
@@ -943,6 +949,7 @@
     "title": "Model configuration",
     "type": "object",
     "x-sparkles-order": [
+      "enabled",
       "providers",
       "roles",
       "routing"

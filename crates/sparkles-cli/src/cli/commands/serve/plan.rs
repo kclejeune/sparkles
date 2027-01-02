@@ -97,7 +97,8 @@ pub(crate) fn schema() -> Value {
             "connections":{
                 "type":"object", "additionalProperties":false,
                 "properties":{"connections":{"type":"object","additionalProperties":sqlite}}
-            }
+            },
+            "outbound":{"$ref":"#/$defs/OutboundSettings"}
         }
     });
     let mut entry = json!({"locked":locks});
@@ -112,7 +113,7 @@ pub(crate) fn schema() -> Value {
         ),
         (
             "models",
-            json!({"type":"object","properties":{"providers":object,"roles":object,"routing":object},"additionalProperties":false}),
+            json!({"type":"object","properties":{"enabled":{"type":"boolean"},"providers":object,"roles":object,"routing":object},"additionalProperties":false}),
         ),
         ("rateLimits", rate),
         (
@@ -426,6 +427,7 @@ pub(crate) fn compile(
     }
     let (deployment, published) = decode(&mut docs, false)?;
     a.inline.published = published;
+    a.inline.outbound = deployment.outbound.clone();
     a.config_files = docs.files;
     let mut provenance = BTreeMap::new();
     let mut pinned = deployment.pinned.clone();
@@ -1151,6 +1153,7 @@ pub(crate) fn compile(
         ("defaultInstance", json!(deployment.default_instance)),
         ("startupInstance", json!(deployment.startup_instance)),
         ("storage", json!(deployment.storage)),
+        ("outbound", json!(deployment.outbound)),
     ] {
         if let Some(src) = origin(field) {
             plan[field] = value;
@@ -1328,7 +1331,7 @@ pub(crate) fn effective(mut plan: Value, fallback: Layout) -> Result<Value> {
             leaves(key, v, &src, &declared, &mut provenance);
         }
     }
-    for field in ["storage", "instances", "web", "dashboards"] {
+    for field in ["storage", "instances", "web", "dashboards", "outbound"] {
         if let Some(value) = plan.get(field) {
             leaves(field, value, &json!("default"), &declared, &mut provenance);
         }

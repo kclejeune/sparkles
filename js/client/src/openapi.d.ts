@@ -5199,7 +5199,7 @@ export interface paths {
         parameters: EmptyParameters;
         /**
          * Get a server settings kind
-         * @description The model configuration (`models`) or the notifications (`notifications`): the effective object, the declared layer (`--model-config`, or the settings file's `server.notifications`), the runtime layer, the source of each field, the fields `server.locked` locks and whether the effective object is valid. The `ETag` names the runtime layer. Needs server `admin`.
+         * @description The model configuration (`models`), the notifications (`notifications`), the database connections (`connections`) or the switch for outbound requests (`outbound`): the effective object, the declared layer (`--model-config`, or the settings file's `server` member), the runtime layer, the source of each field, the fields `server.locked` locks and whether the effective object is valid. The `ETag` names the runtime layer. Needs server `admin`.
          */
         get: operations["getServerSettings"];
         /**
@@ -12816,6 +12816,8 @@ export interface components {
             catalog: components["schemas"]["ModelCatalog"];
             /** @description Whether the server runs with `--model-config`. */
             configured: boolean;
+            /** @description Whether the server calls models. `false` with `--disable-ai` or `enabled: false` in the `models` settings. */
+            enabled: boolean;
             local?: {
                 arch?: string;
                 dimension?: number;
@@ -13062,6 +13064,12 @@ export interface components {
          * @description The model configuration of `--model-config` and of the `models` kind of `/api/v1/server/settings/models`: providers, role lists and routing. The web UI builds its form from this schema.
          */
         ModelsSettings: {
+            /**
+             * AI features
+             * @description Whether the server calls models. Turned off, it refuses every request that needs a model and keeps the configuration.
+             * @default true
+             */
+            enabled: boolean;
             /**
              * Providers
              * @description Providers by name. Names can contain only letters, digits and the characters _ - .
@@ -16070,14 +16078,14 @@ export interface components {
             declared: {
                 [key: string]: unknown;
             };
-            /** @description The effective object. For `models` it is a `ModelsSettings`: `providers`, `roles` and `routing`, from the built-in defaults, `--model-config` and the runtime layer, with the locked fields from the declared configuration. For `notifications` it is a `NotificationsSettings`, and for `connections` the database connections that mappings read. */
+            /** @description The effective object. For `models` it is a `ModelsSettings`: `providers`, `roles` and `routing`, from the built-in defaults, `--model-config` and the runtime layer, with the locked fields from the declared configuration. For `notifications` it is a `NotificationsSettings`, for `connections` the database connections that mappings read, and for `outbound` whether the server refuses outbound requests (`disabled`). */
             effective: {
                 [key: string]: unknown;
             };
             /** @description The entity tag of the runtime layer, as in the `ETag` header. */
             etag: string;
             /** @enum {string} */
-            kind: "models" | "notifications" | "connections";
+            kind: "models" | "notifications" | "connections" | "outbound";
             /** @description The fields that `server.locked` of the settings file locks, without the `models.` prefix. */
             locked: string[];
             /** @description Locked fields whose runtime value is kept but ignored. */
@@ -18995,7 +19003,7 @@ export interface components {
         /** @description The frame of `jsonld=frame`: JSON, or the IRI of a document registered with `serve --jsonld-context`. */
         jsonldFrame: string;
         /** @description The dataset or server-wide settings kind. */
-        kind: "aggregate-errors" | "assistant" | "backup" | "compaction" | "cypher" | "describe" | "evidence" | "forms" | "gate" | "git-sync" | "graphrag" | "index" | "ingest" | "jobs" | "memory" | "ontology-auto" | "paths" | "prefixes" | "quota" | "rdfs" | "reason-auto" | "reason-query" | "replication" | "retention" | "service-cache" | "temporal" | "validation" | "models" | "notifications" | "connections";
+        kind: "aggregate-errors" | "assistant" | "backup" | "compaction" | "cypher" | "describe" | "evidence" | "forms" | "gate" | "git-sync" | "graphrag" | "index" | "ingest" | "jobs" | "memory" | "ontology-auto" | "paths" | "prefixes" | "quota" | "rdfs" | "reason-auto" | "reason-query" | "replication" | "retention" | "service-cache" | "temporal" | "validation" | "models" | "notifications" | "connections" | "outbound";
         /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
         licensePolicy: "enforce";
         /** @description The page size. */
@@ -38812,6 +38820,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             default: components["responses"]["Error"];
         };
     };
@@ -39170,7 +39179,7 @@ export interface operations {
             };
             cookie?: never;
         };
-        /** @description Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`. */
+        /** @description Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`, or `disabled` of `outbound`. */
         requestBody: {
             content: {
                 "application/json": Record<string, never>;
@@ -39244,7 +39253,7 @@ export interface operations {
             };
             cookie?: never;
         };
-        /** @description Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`. */
+        /** @description Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`, or `disabled` of `outbound`. */
         requestBody: {
             content: {
                 "application/json": Record<string, never>;

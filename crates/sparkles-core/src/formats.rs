@@ -1176,7 +1176,10 @@ pub const SETTINGS: &[SettingsFile] = &[
     // the data directory
     server("config.json", 3),
     server("delete.json", 4),
-    server("models.json", 1),
+    // format 2 adds `enabled`, which an older build would not enforce
+    server("models.json", 2),
+    // the outbound kill switch (`sparkles-runtime`'s `settings`)
+    server("outbound.json", 1),
     server("notifications.json", 1),
     server("notifications-state.json", 1),
     // watches on entities and their matched commits (`sparkles-runtime`'s `watches`):
@@ -1555,7 +1558,8 @@ fn settings_max_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
 /// when a client certificate owns one of them.
 /// `queries.json` is format 4 when a kept version is a GraphQL definition, and otherwise
 /// format 3. The GraphQL catalog chooses the format of `graphql.json` itself.
-/// `graphrag.json` is format 2 when it holds named configurations.
+/// `graphrag.json` is format 2 when it holds named configurations, and `models.json` when
+/// it holds `enabled`.
 fn settings_stamp_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
     if s.name == "queries.json" {
         let graphql = |entries: &serde_json::Value| {
@@ -1606,6 +1610,9 @@ fn settings_stamp_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
             return 2;
         }
         return 3;
+    }
+    if s.name == "models.json" {
+        return if v.get("enabled").is_some() { 2 } else { 1 };
     }
     if s.name == "graphrag.json" {
         let named = ["configurations", "defaultConfiguration"]

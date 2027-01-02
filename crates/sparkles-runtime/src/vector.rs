@@ -110,7 +110,7 @@ fn unknown(name: &str) -> crate::http::ApiError {
 /// of the model configuration: the model's state and memory (spec F12).
 fn with_local(st: &crate::state::AppState, s: &VectorIndexStatus) -> J {
     let mut v = serde_json::to_value(s).unwrap_or_default();
-    if let (Some(e), Some(l), Some(m)) = (&s.embedding, &st.local_models, st.models())
+    if let (Some(e), Some(l), Some(m)) = (&s.embedding, &st.local_models, st.configured_models())
         && let Some(p) = &e.config.provider
         && let Some(j) = l.describe_one(&m.config, p, &e.config.model)
     {
@@ -221,7 +221,7 @@ fn infer_dimension(
         embedding.and_then(|e| e.provider.as_deref()),
         embedding.map(|e| e.model.as_str()),
         &st.local_models,
-        st.models(),
+        st.configured_models(),
     ) {
         (Some(p), Some(model), Some(l), Some(m)) => l
             .describe_one(&m.config, p, model)

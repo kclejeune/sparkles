@@ -68,6 +68,10 @@ pub struct ModelArgs {
     /// NAME=file:PATH (repeatable)
     #[arg(long, value_name = "NAME=SOURCE")]
     pub model_secret: Vec<String>,
+    /// Turn every AI feature off and refuse the requests to AI providers, whatever the
+    /// model configuration and the runtime settings say
+    #[arg(long)]
+    pub disable_ai: bool,
 }
 
 impl ModelArgs {
@@ -510,7 +514,7 @@ impl Models {
             config,
             revision: uuid::Uuid::new_v4(),
             secrets,
-            outbound,
+            outbound: outbound.for_ai(),
             runtime: Arc::new(runtime),
             levels: Default::default(),
             status: Default::default(),

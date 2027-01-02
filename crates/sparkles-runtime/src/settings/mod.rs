@@ -29,11 +29,13 @@ pub mod paths;
 pub mod prefixes;
 pub mod secrets;
 pub mod server;
+pub mod switches;
 pub mod temporal;
 
 pub use evidence::EVIDENCE;
 pub use prefixes::PREFIXES;
 pub use server::MODELS;
+pub use switches::OUTBOUND;
 
 use crate::models::Models;
 use crate::state::{AppState, Dataset};
@@ -269,7 +271,7 @@ pub static CONNECTIONS: Kind = Kind {
 };
 
 /// Every server-wide kind (§11).
-pub static SERVER_KINDS: [&Kind; 3] = [&MODELS, &NOTIFICATIONS, &CONNECTIONS];
+pub static SERVER_KINDS: [&Kind; 4] = [&MODELS, &NOTIFICATIONS, &CONNECTIONS, &OUTBOUND];
 
 pub fn kind(name: &str) -> Option<&'static Kind> {
     KINDS.iter().copied().find(|k| k.name == name)
@@ -360,11 +362,19 @@ pub struct Declared {
     server_values: BTreeMap<&'static str, Value>,
     /// Source connection metadata, separate from SQLite mapping connections.
     pub source_connections: BTreeMap<String, connections::SourceConnection>,
+    /// `--disable-ai`, which declares `models.enabled` false and locks it
+    ai_disabled: bool,
 }
 
 /// The names that `server.locked` may start with: the server-wide kinds and the
 /// secrets of the model configuration and the notification channels.
-const SERVER_LOCK_ROOTS: &[&str] = &["models", "notifications", "connections", "secrets"];
+const SERVER_LOCK_ROOTS: &[&str] = &[
+    "models",
+    "notifications",
+    "connections",
+    "outbound",
+    "secrets",
+];
 
 impl Declared {
     /// Read a settings file: its form, the members it may hold, and every effective
@@ -472,6 +482,10 @@ impl Declared {
                 out.push(p.clone());
             }
         }
+        let disabled = vec!["disabled".to_string()];
+        if kind.name == OUTBOUND.name && self.offline() && !out.contains(&disabled) {
+            out.push(disabled);
+        }
         out
     }
 
@@ -574,15 +588,12 @@ type ServerEntry = (Vec<(String, Vec<String>)>, BTreeMap<&'static str, Value>);
 /// `--model-config`, not here.
 fn parse_server(v: &Value) -> Result<ServerEntry, String> {
     let Value::Object(m) = v else {
-        return Err("an object with locked and notifications".into());
+        return Err("an object with locked and the declared server-wide kinds".into());
     };
     let mut out = Vec::new();
     let mut values = BTreeMap::new();
     for (k, v) in m {
-        if let Some(kind) = [&NOTIFICATIONS, &CONNECTIONS]
-            .into_iter()
-            .find(|kind| kind.name == k)
-        {
+        if let Some(kind) = server_kind(k).filter(|kind| kind.name != MODELS.name) {
             if !v.is_object() {
                 return Err(format!("{k}: an object"));
             }
@@ -591,7 +602,7 @@ fn parse_server(v: &Value) -> Result<ServerEntry, String> {
         }
         if k != "locked" {
             return Err(format!(
-                "unknown member {k:?}: server holds locked, notifications and connections"
+                "unknown member {k:?}: server holds locked, notifications, connections and outbound"
             ));
         }
         let list = v
@@ -1020,6 +1031,8 @@ pub struct Settings {
     locks: Mutex<HashMap<LockKey, Arc<Mutex<()>>>>,
     /// the layers of the server-wide kinds and the runtime secrets (§11)
     pub server: server::ServerLayers,
+    /// the switches of the command line
+    forced: switches::Forced,
 }
 
 pub(crate) type DeclarationUpdate<'a> = parking_lot::RwLockWriteGuard<'a, ()>;
@@ -1139,7 +1152,9 @@ impl Settings {
     }
 
     fn publish_declared(&self, mut d: Arc<Declared>, _guard: &DeclarationUpdate<'_>) {
-        Arc::make_mut(&mut d).index_defaults = self.declared.load().index_defaults;
+        let declared = Arc::make_mut(&mut d);
+        declared.index_defaults = self.declared.load().index_defaults;
+        declared.force(self.forced);
         self.declared.store(d);
     }
 
@@ -1389,7 +1404,7 @@ pub fn try_resolved(st: &AppState, ds: &Dataset, kind: &'static Kind) -> anyhow:
 }
 
 fn resolved_with(st: &AppState, ds: &Dataset, kind: &'static Kind, rt: Value) -> Resolved {
-    let models = st.models();
+    let models = st.configured_models();
     resolve_with_index_codec(
         kind,
         &st.settings.declared(),
@@ -1415,7 +1430,7 @@ pub fn try_effective<T: Typed>(
 ) -> Result<T, String> {
     let rt = runtime(st, ds, kind)
         .map_err(|e| format!("reading {} of {}: {e:#}", kind.file, ds.name))?;
-    let models = st.models();
+    let models = st.configured_models();
     let r = resolve_with_index_codec(
         kind,
         &st.settings.declared(),

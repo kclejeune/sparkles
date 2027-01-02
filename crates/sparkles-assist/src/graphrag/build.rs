@@ -1490,7 +1490,11 @@ impl Run<'_> {
         }
         self.settings.check().map_err(RunError::Refused)?;
         let models = self.st.models().ok_or_else(|| {
-            RunError::Refused("the server has no model providers configured".into())
+            RunError::Refused(if self.st.outbound.switches.ai_disabled() {
+                self.st.no_models().into()
+            } else {
+                "the server has no model providers configured".into()
+            })
         })?;
         let pairs = self.pairs(&models);
         let assistant: crate::assistant::AssistantSettings =

@@ -1,4 +1,5 @@
-//! Server-wide settings (spec C19 §11): the `models` kind.
+//! Server-wide settings (spec C19 §11): the layers of every server-wide kind and the
+//! `models` kind.
 //!
 //! The effective model configuration is C18's built-in defaults, then the declared
 //! configuration of `--model-config`, then the runtime layer in `<dataDir>/models.json`,
@@ -14,6 +15,7 @@
 
 use super::http::{Op, Write, if_match, op_of, plan};
 use super::merge::path_string;
+use super::switches::{Forced, Positions};
 use super::{Declared, Kind, Providers, Resolved, Scope, read_file, resolve_layers};
 use crate::http::{ApiResult, err, errors::blocking_live};
 use crate::models::{ModelArgs, Models, ModelsConfig, PROVIDER_MEMBERS, Role, TLS_MEMBERS};
@@ -32,7 +34,7 @@ pub static MODELS: Kind = Kind {
     name: "models",
     scope: Scope::Server,
     file: MODELS_FILE,
-    members: &["providers", "roles", "routing"],
+    members: &["enabled", "providers", "roles", "routing"],
     removable: &["providers"],
     shared: false,
     defaults: models_defaults,
@@ -73,6 +75,7 @@ pub fn check_lock(root: &str, p: &[String]) -> Result<(), String> {
         }
         "notifications" => crate::notify::config::check_lock(p),
         "connections" => super::connections::check_lock(p),
+        "outbound" => super::switches::check_lock(p),
         _ => {
             let top = p[0].as_str();
             if !MODELS.members.contains(&top) {
@@ -82,6 +85,10 @@ pub fn check_lock(root: &str, p: &[String]) -> Result<(), String> {
                 ));
             }
             match top {
+                "enabled" if p.len() > 1 => {
+                    return Err("models.enabled is one field".into());
+                }
+                "enabled" => {}
                 "providers" => {
                     if let Some(m) = p.get(2)
                         && !PROVIDER_MEMBERS.contains(&m.as_str())
@@ -293,28 +300,36 @@ impl ServerLayers {
         Ok(())
     }
 
-    /// Whether anything configures models: `--model-config` or a runtime layer.
+    /// Whether anything configures models: `--model-config` or a runtime layer. The
+    /// switch `enabled` alone configures none.
     fn configured(&self, runtime: &Value) -> bool {
-        self.values().declared.is_some() || runtime.as_object().is_some_and(|m| !m.is_empty())
+        let switch = |m: &Map<String, Value>| m.len() == 1 && m.contains_key("enabled");
+        let layer = |v: &Value| v.as_object().filter(|m| !switch(m)).cloned();
+        self.values().declared.as_deref().and_then(layer).is_some()
+            || layer(runtime).is_some_and(|m| !m.is_empty())
     }
 }
 
-/// The layers of `models` with the locks of `d`.
-fn resolve_models(server: &ServerLayers, d: &Declared, runtime: Value) -> Resolved {
+/// The layers of `models` with the locks of `d`. A declared `enabled: false` is locked,
+/// so that no runtime change enables AI features that the operator disabled.
+pub(super) fn resolve_models(server: &ServerLayers, d: &Declared, runtime: Value) -> Resolved {
     let values = server.values();
-    let layers: Vec<&Value> = values.declared.as_deref().into_iter().collect();
-    resolve_layers(
-        &MODELS,
-        &layers,
-        d.server_locked(&MODELS),
-        runtime,
-        Providers::Unchecked,
-    )
+    let forced = json!({ "enabled": false });
+    let mut layers: Vec<&Value> = values.declared.as_deref().into_iter().collect();
+    if d.ai_disabled {
+        layers.push(&forced);
+    }
+    let mut locked = d.server_locked(&MODELS);
+    let field = vec!["enabled".to_string()];
+    if layers.last().is_some_and(|v| v["enabled"] == false) && !locked.contains(&field) {
+        locked.push(field);
+    }
+    resolve_layers(&MODELS, &layers, locked, runtime, Providers::Unchecked)
 }
 
 /// A server-wide kind other than `models` with the locks of `d`: its built-in defaults,
 /// the settings file's `server.<kind>` and its runtime layer (spec C21 §5.2).
-fn resolve_other(kind: &'static Kind, d: &Declared, runtime: Value) -> Resolved {
+pub(super) fn resolve_other(kind: &'static Kind, d: &Declared, runtime: Value) -> Resolved {
     let layers: Vec<&Value> = d.server_value(kind).into_iter().collect();
     resolve_layers(
         kind,
@@ -385,7 +400,7 @@ fn candidate(
     let (sources, runtime_secrets) = secret_sources(layers, d);
     let mut m = Models::new(cfg, sources, st.outbound.clone());
     m.set_runtime_secrets(runtime_secrets, st.settings.server.sealing.clone());
-    if let Some(old) = st.models() {
+    if let Some(old) = st.configured_models() {
         m.inherit(&old);
     }
     Ok(Some(Arc::new(m)))
@@ -412,7 +427,7 @@ fn apply_or_declared(st: &AppState, d: &Declared) -> Result<(), String> {
                 target: "sparkles::settings::server",
                 "the runtime model settings do not apply, the declared configuration is used until they are changed: {e}"
             );
-            if st.models().is_none() {
+            if st.configured_models().is_none() {
                 build(st, d, Value::Object(Map::new()))?;
             }
             Err(e)
@@ -447,6 +462,11 @@ fn declaration(
     if let Some(connections) = &inline.connections {
         super::connections::declare(settings.get_or_insert_default(), connections.clone())?;
     }
+    if let Some(outbound) = &inline.outbound {
+        settings
+            .get_or_insert_default()
+            .declare_outbound(outbound)?;
+    }
     Ok(settings)
 }
 
@@ -458,7 +478,11 @@ pub fn preview_with(
     inline: &crate::config::Inline,
     no_preflight: bool,
 ) -> anyhow::Result<Option<Models>> {
-    let d = declaration(settings.filter(|_| !no_preflight), inline)?.unwrap_or_default();
+    let mut d = declaration(settings.filter(|_| !no_preflight), inline)?.unwrap_or_default();
+    d.force(Forced {
+        offline: outbound.switches.offline(),
+        ai_disabled: args.disable_ai,
+    });
     let mut layers = ServerLayers::default();
     layers.set_dir(data);
     if !no_preflight || args.model_config.is_none() {
@@ -506,10 +530,18 @@ pub fn start_with(
     args: &ModelArgs,
     inline: &crate::config::Inline,
 ) -> anyhow::Result<()> {
-    let declared = declaration(settings, inline)?;
+    let mut declared = declaration(settings, inline)?;
+    let forced = Forced {
+        offline: st.outbound.switches.offline(),
+        ai_disabled: args.disable_ai,
+    };
+    if forced != Forced::default() {
+        declared.get_or_insert_default().force(forced);
+    }
     // the stores' prefix filters hold the handle, so it is kept
     let mut s = super::Settings {
         declared: st.settings.declared.clone(),
+        forced,
         ..Default::default()
     };
     if let Some(d) = declared {
@@ -531,11 +563,12 @@ pub fn start_with(
     st.resources.set_declared(inline.sources.clone());
     st.settings = s;
     let d = st.settings.declared();
+    Positions::of(&st.settings.server, &d).apply(st);
     if let Err(e) = apply_or_declared(st, &d) {
         st.settings.models_reloaded(Err(e));
     }
     if settings.is_some() || inline.settings.is_some() {
-        d.validate(Providers::Checked(st.models().as_deref()))
+        d.validate(Providers::Checked(st.configured_models().as_deref()))
             .map_err(|e| {
                 anyhow::anyhow!(
                     "settings file {}: {e}",
@@ -596,7 +629,7 @@ pub(crate) fn prepare<'a>(
             status.error_at = Some(super::now());
         }
     };
-    let d = if let Some(c) = root {
+    let mut d = if let Some(c) = root {
         Arc::new(
             declaration(c.settings.as_deref(), inline)
                 .map_err(|e| rejected("invalid declared settings", e))
@@ -612,6 +645,10 @@ pub(crate) fn prepare<'a>(
     } else {
         settings.declared()
     };
+    if settings.forced != Forced::default() {
+        Arc::make_mut(&mut d).force(settings.forced);
+    }
+    let positions = Positions::of(&layers, &d);
     let models = candidate(st, &layers, &d, layers.runtime_of(&MODELS))
         .map_err(|_| anyhow::anyhow!("model provider validation failed"))?;
     d.validate(Providers::Checked(models.as_deref()))
@@ -625,6 +662,7 @@ pub(crate) fn prepare<'a>(
     Ok(move |declarations: Option<&super::DeclarationUpdate<'_>>| {
         settings.server.values.store(layers.values.into_inner());
         st.set_models(models);
+        positions.apply(st);
         if let Some(guard) = declarations {
             settings.publish_declared(d, guard);
             let mut s = settings.status.lock();
@@ -717,6 +755,9 @@ pub async fn write(
             && let Err(e) = apply_with(&st, &d)
         {
             tracing::error!(target: "sparkles::settings::server", "model configuration not rebuilt: {e}");
+        }
+        if [MODELS.name, super::OUTBOUND.name].contains(&kind.name) {
+            Positions::of(&st.settings.server, &d).apply(&st);
         }
         let fields = changed(&cur.effective, &r.effective);
         tracing::info!(

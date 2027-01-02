@@ -21,6 +21,7 @@ const SERVER_FILES: &[&str] = &[
     "source-state.json",
     "governance.json",
     "connections.json",
+    "outbound.json",
     "auth/tokens.json",
     "backup/repositories.json",
     "backup/policies.json",

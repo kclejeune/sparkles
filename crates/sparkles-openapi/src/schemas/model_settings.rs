@@ -306,8 +306,9 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
     .desc("When a question starts at the second entry of a role list instead of the first.");
 
     let settings = ordered(
-        &["providers", "roles", "routing"],
+        &["enabled", "providers", "roles", "routing"],
         props! {
+            "enabled": titled(boolean(), "AI features", "Whether the server calls models. Turned off, it refuses every request that needs a model and keeps the configuration.").default_val(true),
             "providers": map_of(sref("ModelProviderSettings"))
                 .title("Providers")
                 .desc("Providers by name. Names can contain only letters, digits and the characters _ - .")

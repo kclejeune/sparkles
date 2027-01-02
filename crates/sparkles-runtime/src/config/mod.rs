@@ -181,6 +181,7 @@ pub struct Inline {
     pub models: Option<Value>,
     pub rate_limits: Option<Value>,
     pub connections: Option<Value>,
+    pub outbound: Option<crate::settings::switches::OutboundSettings>,
     pub sources: Option<std::sync::Arc<crate::resources::CatalogFile>>,
 }
 

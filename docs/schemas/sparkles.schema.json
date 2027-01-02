@@ -377,6 +377,18 @@
       ],
       "type": "object"
     },
+    "OutboundSettings": {
+      "additionalProperties": false,
+      "description": "The effective `outbound` object as its type.",
+      "properties": {
+        "disabled": {
+          "default": false,
+          "description": "Refuse every outbound network request, loopback destinations included.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "Ownership": {
       "description": "Who may change a resource's data. This build keeps owned resources only.",
       "enum": [
@@ -1882,6 +1894,9 @@
         {
           "additionalProperties": false,
           "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
             "providers": {
               "type": "object"
             },
@@ -1895,6 +1910,9 @@
           "type": "object"
         }
       ]
+    },
+    "outbound": {
+      "$ref": "#/$defs/OutboundSettings"
     },
     "pinned": {
       "default": [],
@@ -2114,6 +2132,9 @@
                 },
                 "notifications": {
                   "type": "object"
+                },
+                "outbound": {
+                  "$ref": "#/$defs/OutboundSettings"
                 }
               },
               "type": "object"

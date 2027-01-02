@@ -358,7 +358,7 @@ pub fn ask_status(st: &AppState, s: &AssistantSettings) -> Result<(), &'static s
         return Err("this server is built without the mcp feature, which asking needs");
     }
     let Some(m) = st.models() else {
-        return Err("this server has no model providers (serve --model-config)");
+        return Err(st.no_models());
     };
     if !s.enabled {
         return Err(

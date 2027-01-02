@@ -34,6 +34,7 @@ const SETTING_KINDS: &[&str] = &[
     "models",
     "notifications",
     "connections",
+    "outbound",
 ];
 
 const NOTIFY_MEMBERS: &[&str] = &[

@@ -552,7 +552,7 @@ pub(super) fn assist(p: &mut Paths) {
             .see("model-providers")
             .json_body_desc(false, "A `ModelTestRequest`.", "ModelTestRequest")
             .ok("The outcome.", "ModelTestResult")
-            .errors(&[400, 404]);
+            .errors(&[400, 404, 409]);
 
         GET "/$/models/usage" => "modelUsage", "Model usage by dataset"
             .doc("The routing counters of the last `days` days by dataset: asks, answers by role, pair and feedback, escalations by role and signal, feedback by complexity bucket, and tokens with the estimated cost by pair. The counters live in memory and start again when the server restarts.")
@@ -728,7 +728,7 @@ pub(super) fn assist(p: &mut Paths) {
     let server_body = |o: Op| {
         o.json_inline_body(
             true,
-            "Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`.",
+            "Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`, or `disabled` of `outbound`.",
             any_obj(),
         )
         .hdr_str("If-Match", "The `etag` of the runtime layer the change is based on.")
@@ -737,7 +737,7 @@ pub(super) fn assist(p: &mut Paths) {
     };
     routes! { p, tag = "Server" => {
         GET "/api/v1/server/settings/{kind}" => "getServerSettings", "Get a server settings kind"
-            .doc("The model configuration (`models`) or the notifications (`notifications`): the effective object, the declared layer (`--model-config`, or the settings file's `server.notifications`), the runtime layer, the source of each field, the fields `server.locked` locks and whether the effective object is valid. The `ETag` names the runtime layer. Needs server `admin`.")
+            .doc("The model configuration (`models`), the notifications (`notifications`), the database connections (`connections`) or the switch for outbound requests (`outbound`): the effective object, the declared layer (`--model-config`, or the settings file's `server` member), the runtime layer, the source of each field, the fields `server.locked` locks and whether the effective object is valid. The `ETag` names the runtime layer. Needs server `admin`.")
             .see("server-settings")
             .ok("The kind.", "ServerSettingsKind")
             .errors(&[404]);

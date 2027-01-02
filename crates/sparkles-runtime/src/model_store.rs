@@ -63,7 +63,7 @@ pub fn download_policy(base: &OutboundPolicy) -> OutboundPolicy {
         max_request_bytes: 64 << 30,
         timeout: Duration::from_secs(6 * 3600),
         request_timeout: Duration::from_secs(6 * 3600),
-        ..base.clone()
+        ..base.for_ai()
     }
 }
 
@@ -568,11 +568,13 @@ impl ServerProviders {
 
 impl Providers for ServerProviders {
     fn resolve(&self, provider: &str, model: &str) -> Result<Target, CallError> {
+        // a model of this process runs without the network, so the AI switch leaves it,
+        // and the outbound policy refuses the requests to the others
         let models = self
             .state
             .get()
             .and_then(Weak::upgrade)
-            .and_then(|st| st.models())
+            .and_then(|st| st.configured_models())
             .ok_or_else(|| {
                 CallError::Fatal(format!(
                     "the server has no model configuration, so the provider {provider:?} is unknown"

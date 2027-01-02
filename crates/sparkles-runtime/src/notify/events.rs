@@ -205,7 +205,9 @@ pub fn scratch_expiring(st: &Arc<AppState>, name: &str, now: DateTime<Utc>) -> O
 /// budget. Once per provider until the count falls below the budget again, which it
 /// does at midnight UTC.
 pub fn model_budgets(st: &Arc<AppState>, now: DateTime<Utc>) {
-    let Some(m) = st.models() else { return };
+    let Some(m) = st.configured_models() else {
+        return;
+    };
     let d = m.describe();
     for p in d["providers"].as_array().into_iter().flatten() {
         let Some(name) = p["name"].as_str() else {

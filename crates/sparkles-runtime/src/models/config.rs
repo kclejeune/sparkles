@@ -596,6 +596,9 @@ pub struct Routing {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ModelsConfig {
+    /// `false` turns every AI feature off and refuses the requests to the providers
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderConfig>,
     #[serde(default)]
@@ -849,18 +852,18 @@ impl ModelsConfig {
     }
 
     /// Check the bare form of a configuration, as the `models` settings kind holds it:
-    /// only `providers`, `roles` and `routing` at the top.
+    /// only `enabled`, `providers`, `roles` and `routing` at the top.
     pub fn from_value(v: &serde_json::Value) -> Result<ModelsConfig> {
         let Some(m) = v.as_object() else {
             bail!("the model configuration must be a JSON object");
         };
         if let Some(k) = m
             .keys()
-            .find(|k| !matches!(k.as_str(), "providers" | "roles" | "routing"))
+            .find(|k| !matches!(k.as_str(), "enabled" | "providers" | "roles" | "routing"))
         {
             fail!(
                 [k],
-                "unknown field `{k}`, expected one of providers, roles, routing"
+                "unknown field `{k}`, expected one of enabled, providers, roles, routing"
             );
         }
         known_members(v)?;
@@ -869,6 +872,11 @@ impl ModelsConfig {
         let cfg: ModelsConfig = serde_json::from_value(v.clone())?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Whether features may use the providers.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
     }
 
     /// The checks of §3.4 and §3.7.

@@ -1076,6 +1076,7 @@ fn models(put: &mut dyn FnMut(&str, J)) {
     };
     put_obj! { put, "ModelProviders", "The model providers, their models and the role lists.", a => {
         *"configured": boolean() => "Whether the server runs with `--model-config`.",
+        *"enabled": boolean() => "Whether the server calls models. `false` with `--disable-ai` or `enabled: false` in the `models` settings.",
         *"providers": array(provider),
         *"roles": role_map(pair),
         "routing": any_object("The routing settings of the configuration."),
@@ -1250,8 +1251,8 @@ fn server_settings(put: &mut dyn FnMut(&str, J)) {
     let source = string_enum(&["default", "declared", "runtime", "locked"]);
     put_obj! { put, "ServerSettingsKind", "A server-wide settings kind with its layers and sources.", "server-settings" => {
         *"scope": string_enum(&["server"]),
-        *"kind": string_enum(&["models", "notifications", "connections"]),
-        *"effective": any_object("The effective object. For `models` it is a `ModelsSettings`: `providers`, `roles` and `routing`, from the built-in defaults, `--model-config` and the runtime layer, with the locked fields from the declared configuration. For `notifications` it is a `NotificationsSettings`, and for `connections` the database connections that mappings read."),
+        *"kind": string_enum(&["models", "notifications", "connections", "outbound"]),
+        *"effective": any_object("The effective object. For `models` it is a `ModelsSettings`: `providers`, `roles` and `routing`, from the built-in defaults, `--model-config` and the runtime layer, with the locked fields from the declared configuration. For `notifications` it is a `NotificationsSettings`, for `connections` the database connections that mappings read, and for `outbound` whether the server refuses outbound requests (`disabled`)."),
         *"declared": any_object("The model configuration of `--model-config`."),
         *"runtime": any_object("The runtime layer kept in `<dataDir>/models.json`. `null` for a provider removes a declared provider."),
         *"sources": map_of(source) => "The source of each field of `effective`, by dotted path such as `providers.claude.endpoint`.",

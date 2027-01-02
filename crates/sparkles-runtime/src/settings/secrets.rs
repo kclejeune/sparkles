@@ -1141,7 +1141,7 @@ pub fn known_values(
             seen.insert(trimmed);
         }
     };
-    if let Some(m) = st.models() {
+    if let Some(m) = st.configured_models() {
         for v in m.known_secret_values() {
             push(v);
         }
@@ -1198,7 +1198,7 @@ async fn list(State(st): St) -> ApiResult<Json<Value>> {
         let declared = layers.secret_sources();
         let stored = layers.secrets_dir().map(|p| stored(&p)).unwrap_or_default();
         let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        if let Some(m) = st.models() {
+        if let Some(m) = st.configured_models() {
             for (provider, p) in &m.config.providers {
                 for name in p.secret_names() {
                     let u = users.entry(name.to_string()).or_default();

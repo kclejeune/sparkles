@@ -325,7 +325,8 @@
             "validation",
             "models",
             "notifications",
-            "connections"
+            "connections",
+            "outbound"
           ],
           "type": "string"
         }
@@ -24082,6 +24083,10 @@
             "description": "Whether the server runs with `--model-config`.",
             "type": "boolean"
           },
+          "enabled": {
+            "description": "Whether the server calls models. `false` with `--disable-ai` or `enabled: false` in the `models` settings.",
+            "type": "boolean"
+          },
           "local": {
             "items": {
               "properties": {
@@ -24645,6 +24650,7 @@
         },
         "required": [
           "configured",
+          "enabled",
           "providers",
           "roles",
           "catalog"
@@ -24880,6 +24886,12 @@
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#server-settings"
         },
         "properties": {
+          "enabled": {
+            "default": true,
+            "description": "Whether the server calls models. Turned off, it refuses every request that needs a model and keeps the configuration.",
+            "title": "AI features",
+            "type": "boolean"
+          },
           "providers": {
             "additionalProperties": {
               "$ref": "#/components/schemas/ModelProviderSettings"
@@ -24997,6 +25009,7 @@
         "title": "Model configuration",
         "type": "object",
         "x-sparkles-order": [
+          "enabled",
           "providers",
           "roles",
           "routing"
@@ -34733,7 +34746,7 @@
           },
           "effective": {
             "additionalProperties": true,
-            "description": "The effective object. For `models` it is a `ModelsSettings`: `providers`, `roles` and `routing`, from the built-in defaults, `--model-config` and the runtime layer, with the locked fields from the declared configuration. For `notifications` it is a `NotificationsSettings`, and for `connections` the database connections that mappings read.",
+            "description": "The effective object. For `models` it is a `ModelsSettings`: `providers`, `roles` and `routing`, from the built-in defaults, `--model-config` and the runtime layer, with the locked fields from the declared configuration. For `notifications` it is a `NotificationsSettings`, for `connections` the database connections that mappings read, and for `outbound` whether the server refuses outbound requests (`disabled`).",
             "type": "object"
           },
           "etag": {
@@ -34744,7 +34757,8 @@
             "enum": [
               "models",
               "notifications",
-              "connections"
+              "connections",
+              "outbound"
             ],
             "type": "string"
           },
@@ -95630,6 +95644,9 @@
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
           "default": {
             "$ref": "#/components/responses/Error"
           }
@@ -96570,7 +96587,7 @@
         "x-sparkles-permission": "server-admin"
       },
       "get": {
-        "description": "The model configuration (`models`) or the notifications (`notifications`): the effective object, the declared layer (`--model-config`, or the settings file's `server.notifications`), the runtime layer, the source of each field, the fields `server.locked` locks and whether the effective object is valid. The `ETag` names the runtime layer. Needs server `admin`.",
+        "description": "The model configuration (`models`), the notifications (`notifications`), the database connections (`connections`) or the switch for outbound requests (`outbound`): the effective object, the declared layer (`--model-config`, or the settings file's `server` member), the runtime layer, the source of each field, the fields `server.locked` locks and whether the effective object is valid. The `ETag` names the runtime layer. Needs server `admin`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#server-settings"
         },
@@ -96642,7 +96659,7 @@
               }
             }
           },
-          "description": "Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`.",
+          "description": "Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`, or `disabled` of `outbound`.",
           "required": true
         },
         "responses": {
@@ -96734,7 +96751,7 @@
               }
             }
           },
-          "description": "Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`.",
+          "description": "Fields of the kind: `providers`, `roles` and `routing` of `models` (`ModelsSettings`), or `enabled`, `server`, `baseUrl`, `repeatEvery`, `channels`, `routes`, `delivery` and `watches` of `notifications`, or `disabled` of `outbound`.",
           "required": true
         },
         "responses": {
