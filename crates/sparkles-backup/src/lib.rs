@@ -106,6 +106,9 @@ pub struct OpenEnv {
     /// addresses (`None`: anywhere; the server sets it for repositories registered
     /// through its API)
     pub outbound: Option<sparkles_core::outbound::OutboundPolicy>,
+    /// refuse to open an `s3`, `gcs` or `azure` repository while these say offline,
+    /// wherever it was configured
+    pub switches: Option<Arc<sparkles_core::outbound::Switches>>,
     /// count this repository's object requests here (`None`: counters of its own,
     /// [`Repository::requests`]); a server keeps one per repository name, so the
     /// counts survive reopening
@@ -122,6 +125,7 @@ impl Default for OpenEnv {
             server_id: String::new(),
             store: None,
             outbound: None,
+            switches: None,
             requests: None,
         }
     }

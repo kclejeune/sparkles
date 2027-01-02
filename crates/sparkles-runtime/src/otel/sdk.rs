@@ -1,10 +1,14 @@
 //! The OpenTelemetry SDK side of [`super`]: providers, exporters, span and metric hooks.
 
+#[path = "online.rs"]
+mod online;
+
 use super::Settings;
 use crate::obs::{Op, Outcome, RequestReport};
 use crate::state::AppState;
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, header};
+use online::Online;
 use opentelemetry::metrics::{Histogram, Meter, MeterProvider as _};
 use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
 use opentelemetry::trace::{
@@ -255,7 +259,7 @@ impl Providers {
             };
             Some(
                 SdkTracerProvider::builder()
-                    .with_batch_exporter(e)
+                    .with_batch_exporter(Online(e))
                     .with_resource(res.clone())
                     .build(),
             )
@@ -274,7 +278,7 @@ impl Providers {
             };
             Some(
                 meter_provider_builder(settings.metrics_max_datasets)
-                    .with_periodic_exporter(e)
+                    .with_periodic_exporter(Online(e))
                     .with_resource(res.clone())
                     .build(),
             )
@@ -293,7 +297,7 @@ impl Providers {
             };
             Some(
                 SdkLoggerProvider::builder()
-                    .with_batch_exporter(e)
+                    .with_batch_exporter(Online(e))
                     .with_resource(res)
                     .build(),
             )

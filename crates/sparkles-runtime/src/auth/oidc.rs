@@ -260,6 +260,7 @@ impl Oidc {
             ("redirect_uri", self.settings.redirect_url.as_str()),
             ("code_verifier", verifier),
         ];
+        jwt::online()?;
         let mut req = self.http.post(&m.token_endpoint);
         match &self.settings.client_secret {
             Some(secret)
@@ -333,6 +334,7 @@ impl Oidc {
 
     async fn userinfo(&self, url: &str, access_token: &str) -> Result<Map<String, J>> {
         check_url("userinfo_endpoint", url)?;
+        jwt::online()?;
         let r = self
             .http
             .get(url)

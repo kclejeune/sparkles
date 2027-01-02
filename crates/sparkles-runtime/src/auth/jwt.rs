@@ -425,11 +425,17 @@ pub async fn read_capped(mut r: reqwest::Response, what: &str) -> Result<Vec<u8>
     Ok(body)
 }
 
+/// Refuse a request to the identity provider while the server is offline.
+pub fn online() -> Result<()> {
+    sparkles::outbound::check_process_online().map_err(|e| anyhow::anyhow!("{e}"))
+}
+
 /// GET a JSON document (no redirects are followed: the client is built without them).
 pub async fn get_json<T: serde::de::DeserializeOwned>(
     http: &reqwest::Client,
     url: &str,
 ) -> Result<T> {
+    online()?;
     let r = http
         .get(url)
         .header(reqwest::header::ACCEPT, "application/json")

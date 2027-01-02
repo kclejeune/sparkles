@@ -80,6 +80,9 @@ pub fn build_client(
     outbound: Option<&OutboundPolicy>,
 ) -> Result<reqwest::Client> {
     validate_primary_url(&spec.primary, spec.allow_http)?;
+    if let Some(policy) = outbound {
+        policy.check_enabled().map_err(|e| anyhow!("{e}"))?;
+    }
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))

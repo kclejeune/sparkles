@@ -20,6 +20,11 @@
 //! in [`OutboundPolicy::allow`] opens the addresses it covers; a host name in the
 //! allowlist does not open non-public addresses.
 //!
+//! [`OutboundPolicy::switches`] turns requests off while the process runs: every clone of a
+//! policy shares them, so one change refuses the next request of every feature. Offline
+//! mode refuses every destination, loopback included, and the AI switch refuses the
+//! requests of policies that [`OutboundPolicy::for_ai`] marks.
+//!
 //! Error messages name what the caller sent (the URL, its host) but never an address a
 //! name resolved to or the underlying connection error: those are logged (target
 //! `sparkles::outbound`) for the operator.
@@ -258,6 +263,65 @@ fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     }
 }
 
+/// The refusal of every request while the offline switch is on.
+pub const OFFLINE: &str = "outbound network access is disabled (offline mode)";
+/// The refusal of a request to an AI provider while the AI switch is off.
+pub const AI_DISABLED: &str = "AI features are disabled on this server";
+
+/// The kill switches that the clones of one policy share. A change applies to the next
+/// request, redirect hop and name lookup of each of them.
+#[derive(Debug, Default)]
+pub struct Switches {
+    offline: AtomicBool,
+    ai_disabled: AtomicBool,
+}
+
+impl Switches {
+    /// Whether every outbound request is refused.
+    pub fn offline(&self) -> bool {
+        self.offline.load(Ordering::SeqCst)
+    }
+
+    pub fn set_offline(&self, offline: bool) {
+        self.offline.store(offline, Ordering::SeqCst);
+    }
+
+    /// Whether requests to AI providers are refused.
+    pub fn ai_disabled(&self) -> bool {
+        self.ai_disabled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_ai_disabled(&self, disabled: bool) {
+        self.ai_disabled.store(disabled, Ordering::SeqCst);
+    }
+}
+
+static PROCESS: OnceLock<Arc<Switches>> = OnceLock::new();
+
+/// Make `switches` those of the process's clients that follow no policy: the identity
+/// provider's and the telemetry exporters'. `serve` passes its policy's switches. Returns
+/// `false` (and changes nothing) when they were already set.
+pub fn set_process_switches(switches: Arc<Switches>) -> bool {
+    PROCESS.set(switches).is_ok()
+}
+
+/// Refuse while the switches of [`set_process_switches`] say offline.
+pub fn check_process_online() -> Result<(), Failure> {
+    match PROCESS.get() {
+        Some(s) if s.offline() => Err(Failure::Refused(OFFLINE.into())),
+        _ => Ok(()),
+    }
+}
+
+/// What the requests of a policy are for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Purpose {
+    #[default]
+    General,
+    /// Model providers, embeddings and model downloads, which the AI switch also refuses.
+    Ai,
+}
+
 /// The network policy of outbound requests (see the [module docs](self)).
 #[derive(Clone)]
 pub struct OutboundPolicy {
@@ -293,6 +357,10 @@ pub struct OutboundPolicy {
     /// How the requests check the certificates of `https` servers. The default trusts
     /// the system's roots and verifies every certificate.
     pub tls: TlsOptions,
+    /// The kill switches, shared with every clone.
+    pub switches: Arc<Switches>,
+    /// Whether the AI switch applies to the requests.
+    pub purpose: Purpose,
 }
 
 /// The certificate checks of a policy's `https` requests, such as those of one model
@@ -358,6 +426,27 @@ impl OutboundPolicy {
         self.max_request_bytes = bytes;
         self
     }
+
+    /// This policy for requests to AI providers, which the AI switch also refuses.
+    pub fn for_ai(&self) -> Self {
+        Self {
+            purpose: Purpose::Ai,
+            ..self.clone()
+        }
+    }
+
+    /// Refuse while a kill switch covers this policy's requests. Every destination check
+    /// starts here. A client that connects without one, such as an object store's with an
+    /// address as its endpoint, calls it before each operation.
+    pub fn check_enabled(&self) -> Result<(), Failure> {
+        if self.switches.offline() {
+            return Err(Failure::Refused(OFFLINE.into()));
+        }
+        if self.purpose == Purpose::Ai && self.switches.ai_disabled() {
+            return Err(Failure::Refused(AI_DISABLED.into()));
+        }
+        Ok(())
+    }
 }
 
 impl Default for OutboundPolicy {
@@ -376,6 +465,8 @@ impl Default for OutboundPolicy {
             service_parallel_max: DEFAULT_SERVICE_PARALLEL_MAX,
             resolver: Arc::new(SystemResolver),
             tls: TlsOptions::default(),
+            switches: Arc::default(),
+            purpose: Purpose::General,
         }
     }
 }
@@ -395,6 +486,8 @@ impl fmt::Debug for OutboundPolicy {
             .field("service_bulk_max", &self.service_bulk_max)
             .field("service_parallel_max", &self.service_parallel_max)
             .field("tls", &self.tls)
+            .field("switches", &self.switches)
+            .field("purpose", &self.purpose)
             .finish_non_exhaustive()
     }
 }
@@ -803,7 +896,8 @@ pub struct SourceTarget {
 pub struct SourceClient {
     policy: OutboundPolicy,
     url: Url,
-    bearer: Option<String>,
+    authorization: Option<reqwest::header::HeaderValue>,
+    accept: &'static str,
     deadline: Instant,
     client: reqwest::Client,
     failed: Arc<Mutex<Option<Failure>>>,
@@ -824,11 +918,25 @@ fn place(u: &Url) -> String {
 }
 
 impl SourceClient {
+    /// The media types that the requests ask for, in place of any.
+    pub fn accepting(mut self, accept: &'static str) -> Self {
+        self.accept = accept;
+        self
+    }
+
     /// Fetch the catalog URL from `offset`, following redirects as the policy allows.
     pub async fn get(&self, offset: u64) -> crate::Result<Download> {
         let range = (offset != 0).then(|| format!("bytes={offset}-"));
         self.hops.lock().clear();
         self.send(self.url.clone(), range, &[]).await
+    }
+
+    /// Ask for the headers of the catalog URL alone, following redirects as
+    /// [`get`](Self::get) does.
+    pub async fn head(&self) -> crate::Result<Download> {
+        self.hops.lock().clear();
+        self.dispatch(reqwest::Method::HEAD, self.url.clone(), None, &[])
+            .await
     }
 
     /// Ask whether the catalog URL still serves the representation that these validators
@@ -881,14 +989,29 @@ impl SourceClient {
         range: Option<String>,
         conditions: &[(reqwest::header::HeaderName, Option<&str>)],
     ) -> crate::Result<Download> {
+        self.dispatch(reqwest::Method::GET, url, range, conditions)
+            .await
+    }
+
+    async fn dispatch(
+        &self,
+        method: reqwest::Method,
+        url: Url,
+        range: Option<String>,
+        conditions: &[(reqwest::header::HeaderName, Option<&str>)],
+    ) -> crate::Result<Download> {
+        // the client keeps connections, so a later request may resolve no name
+        self.policy
+            .check_enabled()
+            .map_err(|f| crate::Error::Invalid(f.to_string()))?;
         #[cfg(any(test, feature = "failpoints"))]
         if probe::intercept(url.as_str()) {
             return Err(crate::Error::invalid("owned test refused outbound send"));
         }
         let mut request = self
             .client
-            .get(url)
-            .header("Accept", "*/*")
+            .request(method, url)
+            .header("Accept", self.accept)
             .header("Accept-Encoding", "identity");
         if let Some(range) = range {
             request = request.header(reqwest::header::RANGE, range);
@@ -898,8 +1021,8 @@ impl SourceClient {
                 request = request.header(name, *value);
             }
         }
-        if let Some(token) = &self.bearer {
-            request = request.bearer_auth(token);
+        if let Some(credential) = &self.authorization {
+            request = request.header(reqwest::header::AUTHORIZATION, credential.clone());
         }
         if let Some(hook) = HOOK.get() {
             let mut headers = Vec::new();
@@ -945,6 +1068,7 @@ impl OutboundPolicy {
     }
 
     fn check_parsed(&self, u: &Url) -> Result<(), Failure> {
+        self.check_enabled()?;
         if !matches!(u.scheme(), "http" | "https") {
             return Err(Failure::Failed(format!(
                 "unsupported scheme '{}' (only http and https)",
@@ -969,6 +1093,7 @@ impl OutboundPolicy {
 
     /// Resolve a host name and check every address; the addresses to connect to.
     pub fn check_host(&self, host: &str) -> Result<Vec<IpAddr>, Failure> {
+        self.check_enabled()?;
         let addrs = self.resolver.resolve(host).map_err(|e| {
             tracing::info!(target: "sparkles::outbound", host, error = %e, "cannot resolve");
             Failure::Failed(format!("cannot resolve {host}"))
@@ -1550,15 +1675,36 @@ impl OutboundPolicy {
         deadline: Instant,
         bearer: Option<&str>,
     ) -> crate::Result<SourceClient> {
-        let checked = self.check_source_url(url, bearer.is_some())?;
+        let credential = bearer.map(|token| format!("Bearer {token}"));
+        self.source_client_authorized(url, deadline, credential.as_deref())
+    }
+
+    /// [`source_client`](Self::source_client) with the whole value of the `Authorization`
+    /// header, for services with a scheme of their own such as `apikey token=KEY`.
+    pub fn source_client_authorized(
+        &self,
+        url: &str,
+        deadline: Instant,
+        credential: Option<&str>,
+    ) -> crate::Result<SourceClient> {
+        let checked = self.check_source_url(url, credential.is_some())?;
+        let authorization = credential
+            .map(|c| {
+                let mut value = reqwest::header::HeaderValue::from_str(c)
+                    .map_err(|_| crate::Error::invalid("invalid source credential"))?;
+                value.set_sensitive(true);
+                Ok::<_, crate::Error>(value)
+            })
+            .transpose()?;
         let failed = Arc::new(Mutex::new(None));
         let hops = Hops::default();
         Ok(SourceClient {
             policy: self.clone(),
             url: checked,
-            bearer: bearer.map(str::to_owned),
+            client: self.async_client(authorization.is_some(), url, deadline, &failed, &hops)?,
+            authorization,
+            accept: "*/*",
             deadline,
-            client: self.async_client(bearer.is_some(), url, deadline, &failed, &hops)?,
             failed,
             hops,
         })
@@ -2977,6 +3123,151 @@ mod tests {
     /// A response past the policy's ceiling is charged to the request's byte budget for
     /// the bytes read before it is refused, so repeated oversized responses spend the
     /// shared budget and the budget then refuses the request.
+    #[test]
+    fn switches_refuse_the_next_request_of_every_clone() {
+        let general = OutboundPolicy {
+            allow_private: true,
+            ..policy(&[("public.test", &["93.184.216.34"])])
+        };
+        let (ai, clone) = (general.for_ai(), general.clone());
+        let destinations = [
+            "http://public.test/",
+            "http://93.184.216.34/",
+            "http://127.0.0.1/",
+            "http://[::1]/",
+        ];
+        let refusals = |p: &OutboundPolicy| -> Vec<_> {
+            let urls = destinations.iter().map(|u| p.check_url(u).err());
+            let refusal = |f: Failure| match f {
+                Failure::Refused(m) => m,
+                other => panic!("{other:?}"),
+            };
+            urls.chain([p.check_host("public.test").err()])
+                .map(|f| f.map(refusal))
+                .collect()
+        };
+        let all = |m: &str| vec![Some(m.to_owned()); destinations.len() + 1];
+        let none = vec![None; destinations.len() + 1];
+        assert_eq!(refusals(&general), none);
+
+        general.switches.set_ai_disabled(true);
+        assert_eq!(refusals(&general), none);
+        assert_eq!(refusals(&ai), all(AI_DISABLED));
+
+        clone.switches.set_offline(true);
+        for p in [&general, &ai, &clone] {
+            assert_eq!(refusals(p), all(OFFLINE));
+        }
+        general.switches.set_offline(false);
+        general.switches.set_ai_disabled(false);
+        for p in [&general, &ai, &clone] {
+            assert_eq!(refusals(p), none);
+        }
+    }
+
+    /// Local models without external access: the allowlist of the documented recipe.
+    #[test]
+    fn a_loopback_allowlist_opens_local_models_alone() {
+        let names = policy(&[
+            ("api.test", &["93.184.216.34"]),
+            ("local.test", &["127.0.0.1"]),
+        ]);
+        let p = OutboundPolicy {
+            allow: ["127.0.0.0/8", "::1/128"]
+                .map(|a| a.parse().unwrap())
+                .into(),
+            ..names
+        }
+        .for_ai();
+        for url in ["http://127.0.0.1:11434/v1", "http://[::1]:8000/v1"] {
+            assert!(p.check_url(url).is_ok(), "{url}");
+        }
+        assert!(p.check_host("local.test").is_ok());
+        refused(p.check_host("api.test"));
+        refused(p.check_url("http://93.184.216.34/"));
+        refused(p.check_url("http://10.0.0.1/"));
+    }
+
+    /// Serves one response per connection, after `before` ran.
+    fn respond(answer: String, before: impl Fn(&str) + Send + 'static) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut head = String::new();
+                let mut reader = BufReader::new(&stream);
+                while !head.ends_with("\r\n\r\n") && reader.read_line(&mut head).unwrap_or(0) > 0 {}
+                before(&head);
+                let _ = (&stream).write_all(answer.as_bytes());
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn a_switch_stops_a_redirect_and_a_kept_connection() {
+        let base = OutboundPolicy {
+            allow_private: true,
+            ..Default::default()
+        };
+        let reached = Arc::new(AtomicU64::new(0));
+        let hits = reached.clone();
+        let target = respond(
+            "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".into(),
+            move |_| {
+                hits.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let switches = base.switches.clone();
+        let from = respond(
+            format!("HTTP/1.1 302 Found\r\nlocation: {target}\r\ncontent-length: 0\r\n\r\n"),
+            move |_| switches.set_offline(true),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let client = base.source_client(&from, deadline, None).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // the first hop was allowed, and the second is checked again
+        assert!(rt.block_on(client.get(0)).is_err());
+        // the client has an open connection by now
+        let again = rt.block_on(client.get(0)).err().unwrap();
+        assert!(again.to_string().contains(OFFLINE), "{again}");
+        assert!(base.source_client(&from, deadline, None).is_err());
+        assert_eq!(reached.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_source_client_asks_for_headers_with_its_credential() {
+        let seen = Arc::new(Mutex::new(String::new()));
+        let log = seen.clone();
+        let url = respond(
+            "HTTP/1.1 200 OK\r\ncontent-length: 42\r\n\r\n".into(),
+            move |head| *log.lock() = head.to_ascii_lowercase(),
+        );
+        let base = OutboundPolicy {
+            allow_private: true,
+            ..Default::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let client = base
+            .source_client_authorized(&url, deadline, Some("apikey token=K"))
+            .unwrap()
+            .accepting("application/json");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let answer = rt.block_on(client.head()).unwrap();
+        assert_eq!(answer.header("content-length"), Some("42"));
+        let head = seen.lock().clone();
+        assert!(head.starts_with("head / "), "{head}");
+        assert!(head.contains("authorization: apikey token=k\r\n"), "{head}");
+        assert!(head.contains("accept: application/json\r\n"), "{head}");
+    }
+
     #[test]
     fn oversized_responses_spend_the_shared_byte_budget() {
         use std::io::Write;

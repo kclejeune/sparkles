@@ -1681,6 +1681,12 @@ fn run_job(
         Err(why) => return fail_now(why),
     };
 
+    if remote_cfg.fetch_remote.is_some()
+        && let Err(why) = st.outbound.check_enabled()
+    {
+        return fail_now(why.to_string());
+    }
+
     // Before each dataset change, and while a long preparation runs, the lease is
     // renewed, which also fails when the run was cancelled or its lease expired, and the
     // renewed version is the one later publication and failure expect. Right before a

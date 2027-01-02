@@ -220,6 +220,7 @@ impl BackupState {
             server_id: self.server_id.clone(),
             store: self.stores.lock().get(&cfg.name).cloned(),
             outbound: (source == ConfigSource::Api).then(|| self.outbound.read().clone()),
+            switches: Some(self.outbound.read().switches.clone()),
             requests: Some(
                 self.requests
                     .lock()

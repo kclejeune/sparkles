@@ -996,6 +996,12 @@ impl Repository {
         } else {
             None
         };
+        if env.store.is_none()
+            && matches!(cfg.kind, RepoType::S3 | RepoType::Gcs | RepoType::Azure)
+            && env.switches.as_ref().is_some_and(|s| s.offline())
+        {
+            return Err(invalid("type", sparkles_core::outbound::OFFLINE));
+        }
         #[cfg(feature = "s3")]
         let mut s3_controls = None;
         let (inner, attempts) = match &env.store {
