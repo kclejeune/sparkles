@@ -4,7 +4,7 @@ description: Concise capability index mapping every Sparkles feature area to its
 
 # Feature index
 
-Sparkles 0.1.1-rc.3 is a single-writer RDF database built in Rust. It
+Sparkles is a single-writer RDF database built in Rust. It
 combines SPARQL 1.0 to 1.2 querying, OWL 2 reasoning, SHACL and ShEx validation, hybrid
 search, versioned branches, AI agent memory, and a browser workbench over one core engine.
 Follow the [Quick start](get-started/quick-start.md) for a first run, or read
@@ -27,8 +27,8 @@ Follow the [Quick start](get-started/quick-start.md) for a first run, or read
 | [Columnar storage and bulk loading](features/storage-and-loading.md) | Seven compressed quad indexes, group-commit WAL, online compaction, quotas, CSVW, R2RML/RML/YARRRML, and RDF 1.2. |
 | [Commits, snapshots, and time travel](features/versions-and-branches.md) | Gap-free commits, read receipts, point-in-time queries, snapshot pins, change feeds, and diffs. |
 | [Zero-copy branches, gates, and Git](features/versions-and-branches.md) | Isolated branches, three-way merges, gate suites, RDF Patch, `.spkx` archives, and Git sync. |
-| [Source registries](API.md#source-registries) | Built-in and configured registries of ontologies and datasets can be browsed, read from a mirror or disabled. The bundled vocabularies need no network. |
-| [Pinning on first use](API.md#trust-on-first-use) | The server can download a file without a published checksum once, on request, and record its SHA-256 digest. Every later load is verified against it. |
+| [Source registries](API.md#source-registries) | Built-in and configured ontology and dataset registries can be browsed, read from a mirror or disabled. Bundled vocabularies need no network. |
+| [Pinning on first use](API.md#trust-on-first-use) | On request, a first download without a published checksum records the SHA-256 digest that verifies every later load. |
 | [Storage engine internals](reference/architecture/storage-engine.md) | 64-bit tagged term IDs, Formats 5–7, S3 tiering, and cold-read prefetching. |
 
 ## Querying, search, and graphs
@@ -66,12 +66,12 @@ Follow the [Quick start](get-started/quick-start.md) for a first run, or read
 | Capability | Scope |
 |---|---|
 | [Embedded libraries and HTTP clients](reference/libraries/README.md) | In-process Rust, Python (`sparkles.aio`, Arrow), Node.js (RDF/JS), and JVM (Jena) bindings plus HTTP. |
-| [Desktop workspaces](../desktop/README.md#included-features) | Local workspaces run Ask, memory, ingestion, Cypher, mappings and backups in process. Local inference, OCR and network listeners are left out. |
+| [Desktop workspaces](../desktop/README.md#included-features) | Local workspaces run Ask, memory, ingestion, Cypher, mappings and backups in process, without local inference, OCR or network listeners. |
 | [Desktop recovery](../desktop/README.md#local-recovery) | Native confirmation protects preference reset and data removal in workspaces that Desktop created and owns. |
 | [Desktop updates](../desktop/README.md#updates) | Opt-in checks verify signed releases before installation. Package manager installations show the upgrade command. |
 | [Workbench launch](USAGE.md#workbench-launch) | Desktop and the CLI share [saved logins](USAGE.md#saved-logins) and recognize [running local owners](USAGE.md#running-local-owners). |
-| [Server configuration](USAGE.md#deployment-limits) | JSONC/YAML files define [named CLI instances](USAGE.md#named-instances) and [published workbenches](deploy/configure.md#published-workbenches). Each hostname authenticates its own browser session. The CLI and [Desktop](../desktop/README.md#storage-layout) share native and XDG configuration discovery. |
-| [Offline mode](USAGE.md#offline-mode) | One switch refuses every outbound request, and stored source files keep loading. [Another](API.md#kill-switches) turns off the AI features that call a provider but not in-process embedding models. |
+| [Server configuration](USAGE.md#deployment-limits) | JSONC/YAML files define [named CLI instances](USAGE.md#named-instances) and [published workbenches](deploy/configure.md#published-workbenches) with per-hostname browser sessions. The CLI and [Desktop](../desktop/README.md#storage-layout) share native and XDG configuration discovery. |
+| [Offline mode](USAGE.md#offline-mode) | One switch refuses every outbound request while stored source files keep loading. [Another](API.md#kill-switches) disables provider-backed AI but keeps in-process embeddings. |
 | [Packaging and deployment](deploy/choose-a-deployment.md) | Single binary, Debian/OCR Docker images, Compose, Helm chart, NixOS, and Home Manager. |
 | [Security, TLS, and access control](deploy/access-control.md) | Pinned settings, [online sealing key rotation](USAGE.md#rotating-the-sealing-key-online), hybrid TLS 1.3, mTLS/PKCS#11, OIDC, tokens, and grants. |
 | [Backups, replication, and monitoring](deploy/backup-and-replication.md) | Encrypted local/S3 backups, async `main` replicas, readiness probes, Prometheus, OpenTelemetry, and webhooks. |

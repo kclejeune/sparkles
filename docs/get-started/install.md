@@ -4,7 +4,7 @@ description: Install Sparkles with Homebrew, mise, Nix, Docker Compose, or a Car
 
 # Installation
 
-One `sparkles` binary ships the Fuseki-compatible HTTP server, the `/ui/` browser workbench, and standalone CLI commands for bulk loads, backups, dumps, and integrity checks. Sparkles 0.1.1-rc.3 ships a versioned on-disk format. Run `sparkles tools version` to inspect an installed binary, and back up existing data directories before upgrading across minor `0.x` versions.
+One `sparkles` binary ships the Fuseki-compatible HTTP server, the `/ui/` browser workbench, and standalone CLI commands for bulk loads, backups, dumps, and integrity checks. Sparkles ships a versioned on-disk format. Run `sparkles tools version` to inspect an installed binary, and back up existing data directories before upgrading across minor `0.x` versions.
 
 ## Homebrew (macOS and Linux)
 

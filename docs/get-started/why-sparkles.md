@@ -42,7 +42,7 @@ Start with [Installation](install.md) and the [Quick start](quick-start.md) to r
 
 ## Boundaries and alternatives
 
-Sparkles 0.1.1-rc.3 uses one writer per dataset with optional asynchronous read replicas. Pick another engine when a workload requires capabilities outside Sparkles' current scope or measured scale:
+Sparkles uses one writer per dataset with optional asynchronous read replicas. Pick another engine when a workload requires capabilities outside Sparkles' current scope or measured scale:
 
 - **Apache Jena:** custom Java ARQ modules and deep JVM integration.
 - **QLever:** proven multi-billion-triple analytical endpoints at full Wikidata scale.

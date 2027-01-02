@@ -10,7 +10,7 @@ For an existing database, check which process owns it before running a command. 
 Use [local commands](#command-line-tools) or an [embedded library](#embedded-libraries-and-clients)
 when the application owns it.
 
-Sparkles 0.1.1-rc.3 ships a versioned on-disk format and versioned
+Sparkles ships a versioned on-disk format and versioned
 HTTP, CLI, and language-binding interfaces. Readers verify format versions and refuse
 unknown versions cleanly. Take a backup or snapshot before upgrading across minor `0.x`
 versions, inspect the installed build with `sparkles tools version`, and

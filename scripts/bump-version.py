@@ -16,12 +16,6 @@ NPM_PLATFORMS = (
     "darwin-arm64", "win32-x64-msvc", "win32-arm64-msvc",
 )
 DESKTOP = "desktop/src-tauri"
-STATUS = (
-    "README.md", "docs/README.md", "docs/CAPABILITIES.md", "docs/DEVELOPMENT.md",
-    "docs/FEATURES.md", "docs/USAGE.md", "docs/get-started/README.md",
-    "docs/get-started/install.md", "docs/get-started/why-sparkles.md",
-    "docs/deploy/monitoring-and-upgrades.md", "website/src/content/partials/status.mdx",
-)
 
 
 def require(condition, message):
@@ -174,8 +168,6 @@ def plan(root, version=None, tag=None):
         field(path, r'^ +app\.kubernetes\.io/version: "(.*)"$', count)
     field("deploy/kustomize/base/statefulset.yaml", r"^ +image: ghcr\.io/kclejeune/sparkles:(.*)$", 2)
 
-    for path in STATUS:
-        field(path, r"Sparkles ([0-9]\S*) (?:ships|uses|is) ")
     field("website/src/pages/index.astro", r"\bv(\S+) · Apache-2\.0")
     field("docs/get-started/install.md", r"To pin Sparkles to version `([^`]+)`")
     field("docs/get-started/install.md", r"^mise use github:kclejeune/sparkles@(\S+)$")

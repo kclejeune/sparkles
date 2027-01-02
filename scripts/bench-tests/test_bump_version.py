@@ -195,6 +195,14 @@ class BumpVersion(unittest.TestCase):
                 self.assertEqual(before, self.snapshot())
                 file.write_text(text)
 
+    def test_status_prose_names_no_version(self):
+        pages = [ROOT / "README.md", ROOT / "website/src/content/partials/status.mdx"]
+        for pattern in ("*.md", "get-started/*.md", "deploy/*.md"):
+            pages.extend((ROOT / "docs").glob(pattern))
+        for page in pages:
+            with self.subTest(page=page.relative_to(ROOT)):
+                self.assertNotRegex(page.read_text(), r"Sparkles [0-9]\S* (?:ships|uses|is) ")
+
     def test_changelog_requires_one_current_entry_before_history(self):
         log = self.root / "CHANGELOG.md"
         original = log.read_text()

@@ -1,12 +1,12 @@
 ---
-description: What Sparkles is, its 0.1.x release status, and fast paths for Fuseki migrators, AI builders, ontologists, and self-hosting engineers.
+description: What Sparkles is, its release status, and fast paths for Fuseki migrators, AI builders, ontologists, and self-hosting engineers.
 ---
 
 # Get started
 
 Sparkles is an Apache-2.0 Rust RDF database that ships as one binary. It bundles a columnar quad store, SPARQL 1.2 and read-only openCypher engines, OWL 2 reasoning, SHACL and ShEx validation, versioned branches, embedded search, an MCP server, and a browser workbench. It implements Apache Jena Fuseki HTTP protocols and embeds as a library in Rust, Python, JVM, and Node.js applications.
 
-Sparkles 0.1.1-rc.3 ships versioned on-disk, HTTP, CLI, and library interfaces. Readers check format versions and refuse unknown versions cleanly. Back up existing stores before upgrading across minor `0.x` versions.
+Sparkles ships versioned on-disk, HTTP, CLI, and library interfaces. Readers check format versions and refuse unknown versions cleanly. Back up existing stores before upgrading across minor `0.x` versions.
 
 Start with [Why Sparkles](why-sparkles.md), [Installation](install.md), and the [Quick start](quick-start.md), or review the [Feature index](../FEATURES.md) and [Limits and tradeoffs](../reference/limits.md).
 
