@@ -100,6 +100,51 @@ fn req(method: &str, uri: &str, body: Value) -> Request<Body> {
         .unwrap()
 }
 
+/// A server that starts to drain ends the tasks that wait or work, and admits no other, so
+/// that none keeps its datasets open.
+#[tokio::test]
+async fn a_drain_ends_pending_tasks_and_refuses_new_ones() {
+    use super::maintain::{self, Job, RetentionRequest};
+    use sparkles_runtime::startup::{StopFlag, begin_shutdown};
+    let m = proposals_mock();
+    let (st, app) = app(Some([&m.url(), &m.url()]));
+    enable(&app).await;
+    let settings = "/api/v1/datasets/org/settings/ingest";
+    let (s, v) = send(&app, req("PATCH", settings, json!({ "confirmTokens": 10 }))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ingestions = "/api/v1/datasets/org/ai/ingestions";
+    let body = json!({ "text": NOTES, "format": "text/markdown", "title": "Notes" });
+    let v = ingest(&app, req("POST", ingestions, body.clone())).await;
+    assert_eq!(v["status"], "awaiting-confirmation", "{v}");
+    let running = Arc::new(super::Task::new(
+        "org",
+        "local",
+        json!({ "kind": "retention" }),
+    ));
+    super::runtime(&st).add(running.clone()).unwrap();
+
+    begin_shutdown(&st, &StopFlag::unset());
+    assert!(running.cancel.load(std::sync::atomic::Ordering::Relaxed));
+    let v = wait(&app, v["id"].as_str().unwrap()).await;
+    assert_eq!(v["status"], "cancelled", "{v}");
+    let (s, v) = send(&app, req("POST", ingestions, body)).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    let job = Job::Retention(RetentionRequest {
+        dataset: "org".into(),
+        ..Default::default()
+    });
+    let p = crate::auth::Principal::local();
+    let refused = maintain::start(&st, p, job, Duration::from_secs(60), String::new());
+    assert_eq!(refused.unwrap_err(), "server draining");
+    // the task's thread has let go of the state
+    drop(app);
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while Arc::strong_count(&st) > 1 {
+        assert!(std::time::Instant::now() < end, "a task holds the state");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// A multipart part: field, file name, content type and bytes.
 type Part<'a> = (&'a str, Option<&'a str>, Option<&'a str>, &'a [u8]);
 

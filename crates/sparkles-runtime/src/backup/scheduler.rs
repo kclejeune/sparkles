@@ -6,7 +6,10 @@
 
 use crate::state::AppState;
 use chrono::{DateTime, TimeDelta, Utc};
+use parking_lot::Mutex;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Weak};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// The longest the scheduler sleeps between evaluations.
@@ -20,9 +23,10 @@ const HISTORY_EVERY: TimeDelta = TimeDelta::hours(1);
 /// The scheduler's time source.
 pub trait Clock: Send + Sync {
     fn now(&self) -> DateTime<Utc>;
-    /// Sleep for `d` (a test clock may advance instead).
-    fn sleep(&self, d: std::time::Duration) {
-        std::thread::sleep(d);
+    /// Sleep for `d` (a test clock may advance instead). `false` as soon as `stop`
+    /// disconnects, which ends the scheduler.
+    fn sleep(&self, d: Duration, stop: &mpsc::Receiver<()>) -> bool {
+        stop.recv_timeout(d) == Err(RecvTimeoutError::Timeout)
     }
 }
 
@@ -35,31 +39,53 @@ impl Clock for SystemClock {
     }
 }
 
-/// Start the scheduler thread (a no-op on a server without `AppState::backup`). The
-/// thread holds the state weakly and ends once it is dropped. `clock` also becomes the
-/// time source of the policy routes (`nextRun`, previews, run times).
-pub fn spawn(st: Arc<AppState>, clock: Arc<dyn Clock>) {
-    let Some(b) = &st.backup else { return };
-    b.policies.set_clock(clock.clone());
-    let weak = Arc::downgrade(&st);
-    drop(st);
-    let spawned = std::thread::Builder::new()
-        .name("backup-scheduler".into())
-        .spawn(move || run(weak, clock));
-    if let Err(e) = spawned {
-        tracing::error!(target: "sparkles::backup", "cannot start the policy scheduler: {e}");
+/// The scheduler thread of a server, if one runs. Dropping the sender wakes the thread
+/// and ends it, which a dropped state does too.
+#[derive(Default)]
+pub(super) struct Running(Mutex<Option<(mpsc::Sender<()>, JoinHandle<()>)>>);
+
+impl Running {
+    /// End the thread and wait for it. An evaluation in progress finishes first.
+    pub(super) fn stop(&self) {
+        let running = self.0.lock().take();
+        if let Some((stop, thread)) = running {
+            drop(stop);
+            let _ = thread.join();
+        }
+    }
+
+    pub(super) fn is_running(&self) -> bool {
+        (self.0.lock().as_ref()).is_some_and(|(_, thread)| !thread.is_finished())
     }
 }
 
-fn run(weak: Weak<AppState>, clock: Arc<dyn Clock>) {
-    clock.sleep(STARTUP_DELAY);
+/// Start the scheduler thread (a no-op on a server without `AppState::backup`), in place
+/// of one that runs. The thread holds the state weakly and ends once it is dropped, or
+/// with [`BackupState::stop_scheduler`](super::BackupState::stop_scheduler). `clock` also
+/// becomes the time source of the policy routes (`nextRun`, previews, run times).
+pub fn spawn(st: Arc<AppState>, clock: Arc<dyn Clock>) {
+    let Some(b) = &st.backup else { return };
+    b.scheduler.stop();
+    b.policies.set_clock(clock.clone());
+    let weak = Arc::downgrade(&st);
+    let (stop, stopped) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("backup-scheduler".into())
+        .spawn(move || run(weak, clock, stopped));
+    match spawned {
+        Ok(thread) => *b.scheduler.0.lock() = Some((stop, thread)),
+        Err(e) => {
+            tracing::error!(target: "sparkles::backup", "cannot start the policy scheduler: {e}");
+        }
+    }
+}
+
+fn run(weak: Weak<AppState>, clock: Arc<dyn Clock>, stop: mpsc::Receiver<()>) {
     let mut s = Scheduler::default();
-    loop {
+    let mut wait = STARTUP_DELAY;
+    while clock.sleep(wait, &stop) {
         let Some(st) = weak.upgrade() else { return };
-        let now = clock.now();
-        let wait = s.step(&st, now);
-        drop(st);
-        clock.sleep(wait);
+        wait = s.step(&st, clock.now());
     }
 }
 

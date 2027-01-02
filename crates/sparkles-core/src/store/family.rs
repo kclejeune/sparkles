@@ -75,6 +75,8 @@ pub(crate) struct Family {
     // thread. The branch UUID is meaningful only within this opening.
     pub(super) transaction_callers: Mutex<Vec<(uuid::Uuid, std::thread::ThreadId)>>,
     pub(super) index_settings: super::index_settings::State,
+    /// The embedding environment set on main, which a branch without its own uses.
+    pub(super) embedding: crate::vector::embed::worker::EnvironmentSlot,
     /// The managed-graph registry every member admits its commits against (see
     /// [`crate::managed`]). One registry serves main and every branch, including those
     /// created before it was enabled, so they cannot diverge. Shared with snapshots via
@@ -108,6 +110,7 @@ impl Family {
             gate: Arc::new(FamilyGate::default()),
             transaction_callers: Default::default(),
             index_settings: Default::default(),
+            embedding: Default::default(),
             managed: Arc::new(ManagedSlot::empty()),
             managed_change: Mutex::new(()),
             holds: Default::default(),

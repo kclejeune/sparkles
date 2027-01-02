@@ -82,6 +82,10 @@ fn on_restore_detach(st: &AppState, name: &str) {
     graphrag::runtime(st).detach_circuit(name);
 }
 
+fn on_drain(st: &AppState) {
+    ingest::runtime(st).stop();
+}
+
 /// Complete [`McpHooks`] table combining `sparkles-mcp` and `sparkles-assist` callbacks
 /// (metrics, memory review inbox, branch notifications, GraphRAG inbox/lifecycle), ready
 /// for explicit injection via [`AppStateBuilder::with_mcp_hooks`].
@@ -94,6 +98,7 @@ pub fn mcp_hooks() -> McpHooks {
         on_reserve_restore: Some(on_reserve_restore),
         on_restore_cancel: Some(on_restore_cancel),
         on_restore_detach: Some(on_restore_detach),
+        on_drain: Some(on_drain),
         ..Default::default()
     })
 }

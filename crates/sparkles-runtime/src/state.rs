@@ -843,6 +843,8 @@ pub struct McpHooks {
     pub on_reserve_restore: Option<fn(&AppState, &str)>,
     pub on_restore_cancel: Option<fn(&AppState, &str)>,
     pub on_restore_detach: Option<fn(&AppState, &str)>,
+    /// runs when the server starts to drain, to end work that the task list does not hold
+    pub on_drain: Option<fn(&AppState)>,
 }
 
 impl McpHooks {
@@ -878,6 +880,9 @@ impl McpHooks {
         }
         if other.on_restore_detach.is_some() {
             self.on_restore_detach = other.on_restore_detach;
+        }
+        if other.on_drain.is_some() {
+            self.on_drain = other.on_drain;
         }
         self
     }
@@ -915,6 +920,9 @@ impl McpHooks {
         if self.on_restore_detach.is_none() {
             self.on_restore_detach = defaults.on_restore_detach;
         }
+        if self.on_drain.is_none() {
+            self.on_drain = defaults.on_drain;
+        }
         self
     }
 
@@ -930,6 +938,7 @@ impl McpHooks {
             || (self.on_reserve_restore.is_none() && defaults.on_reserve_restore.is_some())
             || (self.on_restore_cancel.is_none() && defaults.on_restore_cancel.is_some())
             || (self.on_restore_detach.is_none() && defaults.on_restore_detach.is_some())
+            || (self.on_drain.is_none() && defaults.on_drain.is_some())
     }
 }
 
@@ -3070,6 +3079,9 @@ impl AppState {
         for (id, _, work) in pending {
             drop(work);
             finish(&self.tasks, &id, Err(sparkles::Error::Cancelled.into()));
+        }
+        if let Some(f) = self.mcp_hooks().on_drain {
+            f(self);
         }
     }
 

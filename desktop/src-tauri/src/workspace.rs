@@ -840,6 +840,33 @@ mod tests {
         Ok(release)
     }
 
+    /// An ingestion waits up to a day for the confirmation of its estimate. Closing the
+    /// last window and quitting both end it.
+    #[test]
+    fn a_pending_confirmation_holds_up_neither_close_nor_quit() -> Result<()> {
+        use sparkles_assist::ingest::Status;
+        for quit in [false, true] {
+            let root = tempfile::tempdir()?;
+            let path = root.path().canonicalize()?;
+            let mut work = Workspaces::new(path.join("recent.json"))?;
+            let (label, _, _) = work.open(&path, Router::new(), Router::new())?;
+            let task = crate::embedded::tests::pending_ingestion(&work.servers[&path])?;
+            if quit {
+                work.begin_shutdown()
+                    .wait(|| panic!("the ingestion holds up the quit"))?;
+            } else {
+                work.close(&label);
+                work.reap(SHUTDOWN_WAIT)?;
+                assert!(work.draining.is_empty(), "the ingestion holds the catalog");
+                work.open(&path, Router::new(), Router::new())?;
+                work.begin_shutdown()
+                    .wait(|| panic!("unexpected shutdown timeout"))?;
+            }
+            assert_eq!(task.state.lock().status, Status::Cancelled);
+        }
+        Ok(())
+    }
+
     #[test]
     fn overdue_maintenance_keeps_the_workspace_draining_until_catalog_release() -> Result<()> {
         let root = tempfile::tempdir()?;

@@ -28,7 +28,9 @@
 //! that are each a little-endian `u64` or a length-prefixed byte string. Nothing in it is
 //! trusted beyond its framing: a reply that cannot be read is a failed conversion.
 
-use super::convert::{Converted, EmbeddedImage, Format, Options, PageReason, Refusal};
+use super::convert::{
+    Converted, EmbeddedImage, Format, NoResult, Options, PageReason, Refusal, cancelled, receive,
+};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -225,8 +227,9 @@ fn failed(m: impl Into<String>) -> Refusal {
 }
 
 /// Run `job` on `bytes` in a child process and wait for it until `o`'s deadline and
-/// [`GRACE`]. The caller holds the worker slot. `Err(None)` means no child could be
-/// started, and the caller may convert in process instead.
+/// [`GRACE`], or until `o`'s cancel, either of which kills the child. The caller holds the
+/// worker slot. `Err(None)` means no child could be started, and the caller may convert in
+/// process instead.
 pub fn run(iso: &Isolation, job: Job, bytes: &[u8], o: &Options) -> Result<Reply, Option<Refusal>> {
     let left = o.deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
@@ -306,8 +309,7 @@ pub fn run(iso: &Isolation, job: Job, bytes: &[u8], o: &Options) -> Result<Reply
             let r = (&mut stdout).take(cap as u64 + 1).read_to_end(&mut out);
             let _ = tx.send(r.map(|_| out));
         });
-        let left = wait_until.saturating_duration_since(Instant::now());
-        let got = rx.recv_timeout(left);
+        let got = receive(&rx, wait_until, &o.cancel);
         // a child that has answered or overrun ends here, which closes both pipes and
         // ends the two threads
         let status = match &got {
@@ -352,8 +354,9 @@ pub fn run(iso: &Isolation, job: Job, bytes: &[u8], o: &Options) -> Result<Reply
         with_stderr(r, &err_text.1)
     };
     match got {
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(Some(timeout())),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Some(failure(
+        Err(NoResult::Timeout) => Err(Some(timeout())),
+        Err(NoResult::Cancelled) => Err(Some(cancelled())),
+        Err(NoResult::Gone) => Err(Some(failure(
             "could not be read",
             Refusal::new(
                 "conversion-failed",
@@ -1101,6 +1104,28 @@ mod tests {
         assert_eq!(e.code, "conversion-timeout");
         assert!(
             started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    // A cancel, such as that of a server that drains, kills the child long before the
+    // deadline.
+    #[cfg(feature = "office")]
+    #[test]
+    fn a_cancel_kills_a_hung_child() {
+        let o = options(Duration::from_secs(600), Default::default());
+        let started = Instant::now();
+        let e = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                o.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            run(&shell("sleep 30"), JOB, b"x", &o).unwrap_err().unwrap()
+        });
+        assert_eq!(e.code, "cancelled");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
             "{:?}",
             started.elapsed()
         );

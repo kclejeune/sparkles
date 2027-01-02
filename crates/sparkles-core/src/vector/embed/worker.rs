@@ -720,6 +720,9 @@ fn forget(oldest: &mut BTreeMap<u64, usize>, seq: u64) {
     }
 }
 
+/// An embedding environment that several stores read, if one is set.
+pub(crate) type EnvironmentSlot = Arc<parking_lot::RwLock<Option<Arc<Environment>>>>;
+
 /// The embedding state of a store, shared with its worker thread.
 #[derive(Default)]
 pub struct Embedder {
@@ -730,8 +733,10 @@ pub struct Embedder {
     closed: AtomicBool,
     /// worker threads running
     attached: AtomicUsize,
-    /// overrides the process's environment
+    /// overrides the dataset's environment
     pub(crate) env: parking_lot::RwLock<Option<Arc<Environment>>>,
+    /// overrides the process's environment for the dataset and its branches
+    dataset_env: EnvironmentSlot,
     /// vectors of inputs and query texts by (identity, input)
     pub(crate) cache: QueryCache,
     /// round robin over the indexes
@@ -771,8 +776,19 @@ impl Drop for Attached {
 }
 
 impl Embedder {
+    /// The state of a store whose dataset keeps its environment in `dataset_env`.
+    pub(crate) fn of_dataset(dataset_env: EnvironmentSlot) -> Embedder {
+        Embedder {
+            dataset_env,
+            ..Default::default()
+        }
+    }
+
+    /// The environment of this store, else of its dataset, else of the process.
     pub fn env(&self) -> Arc<Environment> {
-        self.env.read().clone().unwrap_or_else(super::environment)
+        let own = self.env.read().clone();
+        own.or_else(|| self.dataset_env.read().clone())
+            .unwrap_or_else(super::environment)
     }
 
     pub(crate) fn attach(self: &Arc<Self>) -> Attached {

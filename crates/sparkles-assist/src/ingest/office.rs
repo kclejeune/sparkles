@@ -9,10 +9,13 @@
 //! conversions of PDF and Office files run at once.
 
 use super::PdfRuntime;
-use super::convert::{Converted, EmbeddedImage, Format, Options, Refusal};
+use super::convert::{
+    Converted, EmbeddedImage, Format, NoResult, Options, Refusal, cancelled, receive,
+};
 use super::isolate::{self, Job, Reply};
 use crate::mcp::memory::ingest::normalize;
 use sparkles_office::{Error, Limits};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
 fn format_of(f: Format) -> sparkles_office::Format {
@@ -68,7 +71,10 @@ fn run<T: Send + 'static>(
     from_child: impl FnOnce(Reply) -> Option<T>,
     f: impl FnOnce(&[u8]) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Refusal> {
-    let Some(slot) = PdfRuntime::acquire(&o.pdf, o.deadline) else {
+    let Some(slot) = PdfRuntime::acquire(&o.pdf, o.deadline, &o.cancel) else {
+        if o.cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
         return Err(Refusal::new(
             "conversion-timeout",
             504,
@@ -112,17 +118,15 @@ fn run<T: Send + 'static>(
             "no thread could be started for the conversion",
         ));
     }
-    let left = o
-        .deadline
-        .saturating_duration_since(std::time::Instant::now());
-    match rx.recv_timeout(left) {
+    match receive(&rx, o.deadline, &o.cancel) {
         Ok(Ok(r)) => r.map_err(refusal),
         Ok(Err(_)) => Err(Refusal::new(
             "conversion-failed",
             422,
             "the document could not be read: the converter stopped on it",
         )),
-        Err(_) => Err(Refusal::new(
+        Err(NoResult::Cancelled) => Err(cancelled()),
+        Err(NoResult::Timeout | NoResult::Gone) => Err(Refusal::new(
             "conversion-timeout",
             504,
             "the document's conversion did not end before the deadline",

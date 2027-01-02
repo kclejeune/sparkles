@@ -172,7 +172,7 @@ async fn create(
         )
     })?;
     if let Some(e) = &cfg.embedding {
-        check_embedding(&sparkles::vector::embed::environment(), e).map_err(|m| {
+        check_embedding(&ds.store.embedder().env(), e).map_err(|m| {
             err(
                 StatusCode::BAD_REQUEST,
                 format!("invalid vector index configuration: embedding.{m}"),
@@ -371,11 +371,11 @@ pub fn check_embedding(
 /// Start the embedding worker of `ds` if it has an index that embeds and none runs
 /// (not on a read-only server, or with `--no-embedding`).
 pub fn ensure_worker(st: &Arc<crate::state::AppState>, ds: &Arc<crate::state::Dataset>) {
-    if st.read_only || !sparkles::vector::embed::environment().enabled {
+    if st.read_only {
         return;
     }
     let shared = ds.store.embedder();
-    if !shared.active() || !shared.claim_spawn() {
+    if !shared.env().enabled || !shared.active() || !shared.claim_spawn() {
         return;
     }
     let weak = Arc::downgrade(ds);

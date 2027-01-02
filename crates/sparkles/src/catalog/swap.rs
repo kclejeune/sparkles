@@ -697,6 +697,73 @@ mod tests {
         assert!(db.join(".kept-ds-7").join("dataset.json").exists());
     }
 
+    /// However a dataset enters the catalog, its embedding requests use the catalog's
+    /// environment and not that of the process.
+    #[test]
+    fn every_opened_dataset_gets_the_catalogs_embedding_environment() {
+        use crate::vector::embed::{Environment, SecretSource};
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        drop(st.create("open", &CreateDataset::default()).unwrap());
+        let environment = || Environment {
+            secrets: [("mine".into(), SecretSource::Env("MINE".into()))].into(),
+            ..Default::default()
+        };
+        let check = |st: &Catalog, names: &[&str]| {
+            for name in names {
+                let ds = st.get(name).unwrap();
+                let env = ds.store().embedder().env();
+                assert!(env.secrets.contains_key("mine"), "{name}");
+            }
+        };
+        st.set_embedding_environment(Some(environment()));
+        drop(st.create("created", &CreateDataset::default()).unwrap());
+        let memory = CreateDataset {
+            kind: super::super::DatasetKind::Memory,
+            ..Default::default()
+        };
+        drop(st.create("memory", &memory).unwrap());
+        restored(other.path(), 1);
+        drop(st.attach_existing("attached", other.path()).unwrap());
+        for (from, to) in [("created", "cloned"), ("memory", "cloned-memory")] {
+            let ctl = crate::task::Control::default();
+            drop(
+                st.clone_dataset(from, to, &Default::default(), &ctl)
+                    .unwrap(),
+            );
+        }
+        drop(st.rename("created", "renamed").unwrap());
+        let databases = dir.path().join("databases");
+        let tmp = databases.join(".restore-new-3");
+        restored(&tmp, 1);
+        let r = st.reserve("new", ReservationKind::Restore, "3").unwrap();
+        drop(publish_new(&st, r, &tmp).unwrap());
+        let tmp = databases.join(".restore-open-4");
+        restored(&tmp, 1);
+        drop(replace_in_place(&st, "open", &tmp, "4", false).unwrap());
+        check(
+            &st,
+            &[
+                "open",
+                "memory",
+                "attached",
+                "cloned",
+                "cloned-memory",
+                "renamed",
+                "new",
+            ],
+        );
+        drop(st);
+        let (st, pending) =
+            Catalog::open_deferred(dir.path(), StoreOptions::default().into()).unwrap();
+        st.set_embedding_environment(Some(environment()));
+        for name in &pending {
+            st.open_registered(name).unwrap();
+        }
+        check(&st, &["open", "cloned", "renamed", "new"]);
+    }
+
     #[test]
     fn a_transient_built_in_owner_at_the_proof_is_waited_for() {
         use std::cell::RefCell;

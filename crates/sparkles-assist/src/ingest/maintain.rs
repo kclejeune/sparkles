@@ -996,7 +996,7 @@ async fn post_consolidate(
         deadline(b.deadline_seconds)?,
         super::http::request_id(&headers),
     )
-    .map_err(|m| err_code(StatusCode::TOO_MANY_REQUESTS, "too-many-tasks", m))?;
+    .map_err(|m| super::http::not_admitted(&st, m))?;
     Ok(accepted(&d.name, &task))
 }
 
@@ -1040,7 +1040,7 @@ async fn post_retention(
         deadline(b.deadline_seconds)?,
         super::http::request_id(&headers),
     )
-    .map_err(|m| err_code(StatusCode::TOO_MANY_REQUESTS, "too-many-tasks", m))?;
+    .map_err(|m| super::http::not_admitted(&st, m))?;
     Ok(accepted(&d.name, &task))
 }
 

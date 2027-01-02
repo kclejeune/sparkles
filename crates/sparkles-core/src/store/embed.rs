@@ -512,9 +512,15 @@ impl Store {
 
     /// Use `env` for this store's embedding requests instead of the process's
     /// ([`set_environment`](crate::vector::embed::set_environment)); `None` goes back to
-    /// it.
+    /// it. The branches of a dataset use the environment of its `main`, including those
+    /// opened later, unless one is set on the branch's own store.
     pub fn set_embedding_environment(&self, env: Option<Environment>) {
-        *self.embed.env.write() = env.map(Arc::new);
+        let env = env.map(Arc::new);
+        if self.is_branch() {
+            *self.embed.env.write() = env;
+        } else {
+            *self.family.embedding.write() = env;
+        }
         self.embed.notify();
     }
 

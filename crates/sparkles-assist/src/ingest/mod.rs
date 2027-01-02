@@ -234,14 +234,21 @@ impl PdfRuntime {
         self.ocr.as_ref()
     }
 
-    /// A worker slot, waiting until `deadline` for one.
+    /// A worker slot, waiting until `deadline` or a cancel for one.
     #[cfg(any(feature = "pdf", feature = "office"))]
-    pub fn acquire(this: &Arc<PdfRuntime>, deadline: Instant) -> Option<PdfSlot> {
+    pub fn acquire(
+        this: &Arc<PdfRuntime>,
+        deadline: Instant,
+        cancel: &AtomicBool,
+    ) -> Option<PdfSlot> {
         let mut used = this.used.lock();
         while *used >= this.max {
-            if this.cv.wait_until(&mut used, deadline).timed_out() && *used >= this.max {
+            let now = Instant::now();
+            if now >= deadline || cancel.load(Ordering::Relaxed) {
                 return None;
             }
+            let until = deadline.min(now + convert::CANCEL_POLL);
+            this.cv.wait_until(&mut used, until);
         }
         *used += 1;
         Some(PdfSlot(this.clone()))
@@ -484,9 +491,17 @@ impl Task {
         }
     }
 
-    /// Wake a waiting task after a confirmation or a cancel.
+    /// Wake a waiting task after a confirmation or a cancel. It takes the state's lock, so
+    /// that a task that has just read the cancel flag is already waiting when it is woken.
     pub fn wake(&self) {
+        let _state = self.state.lock();
         self.cv.notify_all();
+    }
+
+    /// Ask the task to stop, and wake it if it waits for its confirmation.
+    pub fn stop(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.wake();
     }
 
     pub fn json(&self) -> Value {
@@ -525,6 +540,8 @@ impl Task {
 pub struct Runtime {
     pub pdf: Arc<PdfRuntime>,
     tasks: Mutex<BTreeMap<String, Arc<Task>>>,
+    /// the server drains: changed and read under the lock of `tasks`
+    stopped: AtomicBool,
 }
 
 /// Access the [`Runtime`] stored on `st`, lazily initializing a default one without
@@ -573,13 +590,31 @@ impl Runtime {
         Runtime {
             pdf: Arc::new(pdf_runtime(args)),
             tasks: Mutex::default(),
+            stopped: AtomicBool::new(false),
+        }
+    }
+
+    /// Stop every ingestion and maintenance task, and refuse new ones. A server calls it
+    /// when it starts to drain. Without it a task that waits for its confirmation would
+    /// hold the datasets open for up to [`CONFIRM_WAIT`].
+    pub fn stop(&self) {
+        let tasks = self.tasks.lock();
+        self.stopped.store(true, Ordering::Relaxed);
+        for t in tasks.values() {
+            let active = t.state.lock().status.active();
+            if active {
+                t.stop();
+            }
         }
     }
 
     /// Add a task, dropping finished ones past their time or past [`MAX_TASKS`]:
-    /// `Err` when [`MAX_ACTIVE`] tasks run already.
+    /// `Err` when [`MAX_ACTIVE`] tasks run already or the server drains.
     pub fn add(&self, task: Arc<Task>) -> Result<(), String> {
         let mut tasks = self.tasks.lock();
+        if self.stopped.load(Ordering::Relaxed) {
+            return Err("server draining".into());
+        }
         tasks.retain(|_, t| {
             let s = t.state.lock();
             s.status.active() || s.finished_at.is_none_or(|f| f.elapsed() < KEEP_FINISHED)

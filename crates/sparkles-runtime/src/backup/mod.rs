@@ -95,6 +95,7 @@ pub struct BackupState {
     pub requests: Mutex<BTreeMap<String, Arc<RequestStats>>>,
     /// the consecutive failures of the background refreshes
     pub refreshes: refresh::Refreshes,
+    scheduler: scheduler::Running,
 }
 
 impl BackupState {
@@ -144,7 +145,19 @@ impl BackupState {
             policies,
             requests: Mutex::new(BTreeMap::new()),
             refreshes: refresh::Refreshes::default(),
+            scheduler: Default::default(),
         })
+    }
+
+    /// End the policy scheduler and wait for its thread. A program that closes one server
+    /// and keeps running calls it, so that no thread sleeps on behalf of a closed one.
+    pub fn stop_scheduler(&self) {
+        self.scheduler.stop();
+    }
+
+    /// Whether the thread of the policy scheduler runs.
+    pub fn scheduler_running(&self) -> bool {
+        self.scheduler.is_running()
     }
 
     /// The server's runtime (`None` before [`start`], e.g. in router tests that did not

@@ -430,7 +430,7 @@ pub struct Options {
     pub max_text: usize,
     /// when the conversion must end
     pub deadline: Instant,
-    /// set to stop the conversion of an HTML page, which runs in this process
+    /// set to stop the conversion
     pub cancel: Arc<AtomicBool>,
     /// the PDF workers and the OCR configuration of the server
     pub pdf: Arc<super::PdfRuntime>,
@@ -566,6 +566,45 @@ fn composes(part: &str, next: char) -> bool {
     nfc(&format!("{last}{next}")) != format!("{last}{}", nfc(&next))
 }
 
+/// How often a wait for a conversion looks at its cancel flag.
+#[cfg(any(feature = "pdf", feature = "office"))]
+pub(super) const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Why a conversion gave no result.
+#[cfg(any(feature = "pdf", feature = "office"))]
+pub(super) enum NoResult {
+    Timeout,
+    Cancelled,
+    /// the converter ended without one
+    Gone,
+}
+
+/// The result of a conversion on `rx`, waiting until `until` or `cancel`.
+#[cfg(any(feature = "pdf", feature = "office"))]
+pub(super) fn receive<T>(
+    rx: &std::sync::mpsc::Receiver<T>,
+    until: Instant,
+    cancel: &AtomicBool,
+) -> Result<T, NoResult> {
+    use std::sync::mpsc::RecvTimeoutError;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left.min(CANCEL_POLL)) {
+            Ok(v) => return Ok(v),
+            Err(RecvTimeoutError::Disconnected) => return Err(NoResult::Gone),
+            Err(RecvTimeoutError::Timeout) if cancel.load(Ordering::Relaxed) => {
+                return Err(NoResult::Cancelled);
+            }
+            Err(RecvTimeoutError::Timeout) if left.is_zero() => return Err(NoResult::Timeout),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+pub(super) fn cancelled() -> Refusal {
+    Refusal::new("cancelled", 503, "the ingestion was cancelled")
+}
+
 /// A page as normalized Markdown, within the deadline, until the cancel and up to a size
 /// that normalization could still bring under the limit.
 fn html(text: &str, o: &Options) -> Result<super::html::Page, Refusal> {
@@ -587,7 +626,7 @@ fn html(text: &str, o: &Options) -> Result<super::html::Page, Refusal> {
         })
     });
     page.map_err(|stop| match stop {
-        Stop::Cancelled => Refusal::new("cancelled", 503, "the ingestion was cancelled"),
+        Stop::Cancelled => cancelled(),
         Stop::Timeout => Refusal::new(
             "conversion-timeout",
             504,

@@ -288,7 +288,9 @@ waits up to 5 seconds for cancelled requests to stop. It then writes what it kee
 memory, such as the last-used times of API tokens, and exits. `--shutdown-grace 0`
 cancels the requests in flight at once. Background tasks, such as a compaction, are not
 waited for. Their commits are atomic, so a task cut short by the exit leaves the dataset
-as it was before the task.
+as it was before the task. Document ingestions and the maintenance tasks of agent memory are
+cancelled when the drain starts, including an ingestion that waits for a confirmation, and
+new ones get `503`.
 
 ### Request ids and the access log
 

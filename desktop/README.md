@@ -259,16 +259,22 @@ server deployment's access policy.
 ## Included features
 
 Local workspaces run the features of `sparkles serve`, and every page of the
-workbench sidebar works in Desktop. The build includes the following parts.
+workbench sidebar works in Desktop.
 
-- **Query and modeling:** SPARQL, Cypher, GraphQL, ontology editing, reasoning,
-  SHACL, ShEx, text search with the `ja-dict`, `ko-dict` and `zh-dict`
-  analyzers, GeoSPARQL with the EPSG registry, formatting and mappings that
-  read SQLite and Parquet.
-- **Ask and memory:** Ask, agent memory, GraphRAG and the ingestion of text,
-  PDF and Office documents.
-- **Operations:** encrypted and unencrypted backups, backup policies, jobs,
-  watches, notifications, the source catalog and saved server settings.
+- Queries can use SPARQL, Cypher and GraphQL. Text search includes the
+  `ja-dict`, `ko-dict` and `zh-dict` analyzers, and GeoSPARQL includes the EPSG
+  registry.
+- The modeling pages cover ontology editing, reasoning, SHACL, ShEx and
+  formatting, and mappings can read SQLite and Parquet files.
+- Ask, agent memory and GraphRAG are available, and ingestion accepts text, PDF
+  and Office documents.
+- Administration covers backups with their policies, jobs, watches,
+  notifications, the source catalog and the saved server settings.
+
+Desktop creates unencrypted backups. An encrypted repository needs a
+[backup configuration file](../docs/USAGE.md#encrypted-repositories) from the
+operator of a server, and Desktop has no setting to load one. Roadmap
+[item 746](../docs/ROADMAP-DETAILS.md#graph-interaction-ui) tracks that support.
 
 Ask and GraphRAG need a model provider. Add one under **Admin → Server**, and
 then enable the assistant in the settings of the dataset. Providers, their
@@ -287,9 +293,13 @@ outbound policy, which refuses private and loopback addresses. A model server
 on the same computer, such as Ollama, therefore needs `sparkles serve` with
 `--outbound-allow-private` and a [remote window](#remote-instances).
 
-All open workspaces share one process. When two of them define a model provider
-under the same name with different endpoints or keys, vector indexes that name
-it stop embedding until one workspace is closed or the provider is renamed.
+All open workspaces share one process, and each one uses only its own model
+providers and keys. A vector index that names a provider which its workspace
+does not define reports an error and sends no text.
+
+Closing the last window of a workspace, or quitting, cancels its running
+ingestion and memory maintenance tasks. An ingestion that waits for the
+confirmation of its estimate is cancelled too and has to be started again.
 
 The build leaves out the following features on purpose.
 

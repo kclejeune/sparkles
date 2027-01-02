@@ -322,6 +322,8 @@ pub(crate) struct Inner {
     databases: Option<RecoveryDir>,
     options: RwLock<CatalogOptions>,
     index_settings_sources: RwLock<Option<IndexSettingsSources>>,
+    /// the embedding environment of every dataset (`None`: the process's)
+    embedding: RwLock<Option<crate::vector::embed::Environment>>,
     /// the caches every dataset opened by this catalog reads through
     caches: Option<SharedCaches>,
     /// the pool its datasets' queries take grants from
@@ -593,6 +595,7 @@ impl Catalog {
                 pool: options.pool(),
                 options: RwLock::new(options),
                 index_settings_sources: Default::default(),
+                embedding: Default::default(),
                 entries: Arc::new(RwLock::new(BTreeMap::new())),
                 reservations: Mutex::new(BTreeMap::new()),
                 detached: Mutex::new(BTreeMap::new()),
@@ -874,6 +877,7 @@ impl Catalog {
                 pool: options.pool(),
                 options: RwLock::new(options),
                 index_settings_sources: Default::default(),
+                embedding: Default::default(),
                 entries: Arc::new(RwLock::new(BTreeMap::new())),
                 reservations: Mutex::new(BTreeMap::new()),
                 detached: Mutex::new(BTreeMap::new()),
@@ -922,6 +926,19 @@ impl Catalog {
                 .dataset
                 .store()
                 .set_index_settings_source(source(name));
+        }
+    }
+    /// Use `env` for the embedding requests of every dataset of this catalog, instead of
+    /// the process's environment ([`crate::vector::embed::set_environment`]). It applies
+    /// to the datasets open now and to each one that is created, attached, opened,
+    /// cloned or restored later, before the catalog publishes it. A process that opens
+    /// several catalogs keeps their providers and secrets apart this way. Call it before
+    /// other threads use the catalog, since a dataset that opens meanwhile can miss it.
+    pub fn set_embedding_environment(&self, env: Option<crate::vector::embed::Environment>) {
+        *self.inner.embedding.write() = env.clone();
+        for entry in self.inner.entries.read().values() {
+            let store = entry.dataset.store();
+            store.set_embedding_environment(env.clone());
         }
     }
     pub fn dir(&self) -> Option<&Path> {
@@ -1244,6 +1261,11 @@ impl Catalog {
             store.set_index_settings_source(source);
         }
     }
+    fn apply_embedding_environment(&self, store: &Store) {
+        if let Some(env) = self.inner.embedding.read().clone() {
+            store.set_embedding_environment(Some(env));
+        }
+    }
     fn open_dataset(&self, name: &str, kind: DatasetKind, loc: Option<&Path>) -> Result<Dataset> {
         let mut opts = self.dataset_options(name);
         if let Some(c) = &self.inner.caches {
@@ -1253,6 +1275,7 @@ impl Catalog {
             DatasetKind::Memory => {
                 let store = Store::in_memory(opts.store.clone());
                 self.apply_index_settings_source(name, &store);
+                self.apply_embedding_environment(&store);
                 Ok(Dataset::from_store_with(store, opts))
             }
             DatasetKind::Persistent => {
@@ -1267,6 +1290,7 @@ impl Catalog {
                     opening,
                     self.index_settings_source(name),
                 )?;
+                self.apply_embedding_environment(&store);
                 Dataset::try_from_store_with(store, opts)
             }
         }
@@ -1305,6 +1329,7 @@ impl Catalog {
         opening.replay_progress = self.replay_progress(name);
         let store = Store::open_existing(root, opening, expected)?;
         self.apply_index_settings_source(name, &store);
+        self.apply_embedding_environment(&store);
         Dataset::try_from_store_with(store, opts)
     }
     fn require_determinate_registry(&self, name: &str) -> Result<()> {
@@ -2363,6 +2388,7 @@ impl Catalog {
             ..self.dataset_options(name)
         };
         self.apply_index_settings_source(name, &store);
+        self.apply_embedding_environment(&store);
         let ds = Dataset::from_store_with(store, opts);
         ds.state().restore_reasoning(reasoning)?;
         self.inner.entries.write().insert(

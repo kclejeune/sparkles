@@ -883,3 +883,42 @@ fn a_write_after_a_commit_past_the_pair_limit_reads_its_inputs_again() {
     assert_ne!(vector_of_zz(&h), first);
     assert_eq!(h.parity(), MAX_QUERY_PAIRS + 2);
 }
+
+/// A branch uses the environment of its dataset, whether it was open when that was set or
+/// not, unless it has one of its own.
+#[test]
+fn a_branch_uses_the_environment_of_its_dataset() {
+    let named = |name: &str| Environment {
+        secrets: [(
+            name.into(),
+            crate::vector::embed::SecretSource::Env(name.into()),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let secret = |s: &Store| s.embedder().env().secrets.keys().next().cloned();
+    let dir = tempfile::tempdir().unwrap();
+    for main in [
+        Store::in_memory(StoreOptions::default()),
+        Store::open(dir.path(), StoreOptions::default()).unwrap(),
+    ] {
+        let branch = |name: &str| {
+            main.create_branch(name, &Default::default()).unwrap();
+            main.branch(name).unwrap()
+        };
+        let early = branch("early");
+        main.set_embedding_environment(Some(named("dataset")));
+        let late = branch("late");
+        for s in [&early, &late] {
+            assert_eq!(secret(s).as_deref(), Some("dataset"));
+        }
+        late.set_embedding_environment(Some(named("branch")));
+        assert_eq!(secret(&late).as_deref(), Some("branch"));
+        assert_eq!(secret(&main).as_deref(), Some("dataset"));
+        late.set_embedding_environment(None);
+        main.set_embedding_environment(None);
+        for s in [&main, &early, &late] {
+            assert_eq!(secret(s), None);
+        }
+    }
+}

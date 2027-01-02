@@ -5068,7 +5068,9 @@ impl Store {
             text_lifecycle: Default::default(),
             geo: Default::default(),
             vector: Default::default(),
-            embed: Default::default(),
+            embed: Arc::new(crate::vector::embed::Embedder::of_dataset(
+                family.embedding.clone(),
+            )),
             deltas: Default::default(),
             history: None,
             mem_history,
@@ -5871,7 +5873,9 @@ impl Store {
             text_lifecycle: Default::default(),
             geo: Default::default(),
             vector: Default::default(),
-            embed: Default::default(),
+            embed: Arc::new(crate::vector::embed::Embedder::of_dataset(
+                family.embedding.clone(),
+            )),
             deltas: Default::default(),
             history: history_arc,
             mem_history: None,

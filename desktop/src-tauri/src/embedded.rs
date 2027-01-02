@@ -1,10 +1,7 @@
 //! The server state and routes of a local workspace: what `sparkles serve` composes with its
 //! default flags, without the network-facing parts.
 use anyhow::Result;
-use sparkles::{
-    outbound::OutboundPolicy,
-    vector::embed::{self, Providers, Target, client::CallError},
-};
+use sparkles::{outbound::OutboundPolicy, vector::embed};
 use sparkles_assist::ingest;
 use sparkles_runtime::{
     assistant, backup, jobs,
@@ -16,7 +13,7 @@ use sparkles_runtime::{
 use std::{
     ffi::{OsStr, OsString},
     path::Path,
-    sync::{Arc, Mutex, Once, Weak, mpsc},
+    sync::{Arc, Once, mpsc},
     thread,
     time::Duration,
 };
@@ -43,6 +40,16 @@ pub fn open(path: &Path, outbound: OutboundPolicy) -> Result<Arc<AppState>> {
         st.outbound.clone(),
     ));
     st.local_models = Some(models.clone());
+    // One process serves every open workspace. Each catalog gets its own environment, and
+    // that of the process stays without providers, so an index reaches only the providers
+    // and keys of its own workspace.
+    let providers = Arc::new(ServerProviders::new(models));
+    st.catalog
+        .set_embedding_environment(Some(embed::Environment {
+            outbound: st.outbound.clone(),
+            providers: Some(providers.clone()),
+            ..Default::default()
+        }));
     // The workspace still opens when its server-wide configuration is unusable, such as with a
     // secrets key that only a deployment has. Locking it keeps what could not be read.
     for loaded in [backups(&mut st), configuration(&mut st)] {
@@ -58,7 +65,7 @@ pub fn open(path: &Path, outbound: OutboundPolicy) -> Result<Arc<AppState>> {
     st.auto_reason = Some(reasoning::AutoReason::per_dataset());
     ingest::set_runtime(&mut st, ingest::Runtime::new(&Default::default()));
     let st = Arc::new(st);
-    register(&st, models);
+    providers.attach(&st);
     Ok(st)
 }
 
@@ -104,13 +111,16 @@ impl Schedules {
         })
     }
 
-    /// Drop `st` after every other holder, so that its stores are closed when this returns. Call
-    /// it once the runtime is gone. A thread that dropped the state last would still be closing
+    /// End the schedule threads, and drop `st` after every other holder, so that its stores are
+    /// closed when this returns. Call it once the state drains and the runtime is gone. A thread that dropped the state last would still be closing
     /// stores after the catalog has reported its release.
     pub fn close(mut self, mut st: Arc<AppState>) {
         if let Some((stop, follower)) = self.follower.take() {
             drop(stop);
             let _ = follower.join();
+        }
+        if let Some(backup) = &st.backup {
+            backup.stop_scheduler();
         }
         while let Err(shared) = Arc::try_unwrap(st) {
             st = shared;
@@ -149,91 +159,18 @@ fn use_dictionaries(path: &Path) {
     }
 }
 
-type Open = (Weak<AppState>, Arc<ServerProviders>);
-
-/// The providers that vector indexes name. One process serves every open workspace, while the
-/// embedding environment belongs to the process and does not say which workspace asks.
-#[derive(Default)]
-struct Workspaces(Mutex<Vec<Open>>);
-
-impl std::fmt::Debug for Workspaces {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Workspaces")
-    }
-}
-
-impl Workspaces {
-    fn add(&self, st: &Arc<AppState>, models: Arc<LocalModels>) {
-        let providers = Arc::new(ServerProviders::new(models));
-        providers.attach(st);
-        let mut open = self.0.lock().unwrap();
-        open.retain(|(st, _)| st.strong_count() > 0);
-        open.push((Arc::downgrade(st), providers));
-    }
-}
-
-impl Providers for Workspaces {
-    /// The one target that the open workspaces agree on. Text never goes to an endpoint that
-    /// another workspace configured under the same provider name.
-    fn resolve(&self, provider: &str, model: &str) -> Result<Target, CallError> {
-        let defining: Vec<_> = self
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(st, _)| {
-                st.upgrade()
-                    .and_then(|st| st.models())
-                    .is_some_and(|m| m.config.providers.contains_key(provider))
-            })
-            .map(|(_, p)| p.clone())
-            .collect();
-        let Some((first, others)) = defining.split_first() else {
-            return Err(CallError::Fatal(format!(
-                "no open workspace defines the model provider {provider:?}"
-            )));
-        };
-        let target = first.resolve(provider, model)?;
-        for other in others {
-            let same = match (&target, other.resolve(provider, model)?) {
-                (Target::Remote { url, bearer }, Target::Remote { url: u, bearer: b }) => {
-                    *url == u && *bearer == b
-                }
-                _ => false,
-            };
-            if !same {
-                return Err(CallError::Fatal(format!(
-                    "open workspaces define the model provider {provider:?} differently. Close \
-                     the other workspace or rename one provider"
-                )));
-            }
-        }
-        Ok(target)
-    }
-}
-
-fn register(st: &Arc<AppState>, models: Arc<LocalModels>) {
-    static OPEN: Mutex<Option<Arc<Workspaces>>> = Mutex::new(None);
-    let mut open = OPEN.lock().unwrap();
-    let workspaces = open.get_or_insert_with(|| {
-        let workspaces = Arc::new(Workspaces::default());
-        embed::set_environment(embed::Environment {
-            providers: Some(workspaces.clone()),
-            ..Default::default()
-        });
-        workspaces
-    });
-    workspaces.add(st, models);
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::server::Server;
-    use axum::{Json, Router, http::Method, http::StatusCode, http::header, routing::post};
+    use axum::{
+        Json, Router,
+        http::{HeaderMap, Method, StatusCode, Uri, header},
+        routing::post,
+    };
     use serde_json::{Value, json};
     use sparkles_runtime::config::launch;
-    use std::{collections::BTreeSet, time::Instant};
+    use std::{collections::BTreeSet, sync::Mutex, time::Instant};
 
     type Client = reqwest::blocking::Client;
 
@@ -656,40 +593,165 @@ mod tests {
         Ok(())
     }
 
+    /// Every workspace runs in this process. An index that names a provider which only
+    /// another workspace defines fails, and a name that both define stays with its own
+    /// workspace's endpoint and key. This holds for each dataset and branch, whenever it
+    /// was opened.
     #[test]
-    fn a_provider_name_never_reaches_the_endpoint_of_another_workspace() -> Result<()> {
-        let workspaces = Workspaces::default();
-        let add = |name: &str, endpoint: &str| -> Result<(tempfile::TempDir, Arc<AppState>)> {
-            let dir = tempfile::tempdir()?;
-            let mut st = AppState::new(dir.path(), Default::default(), Duration::from_secs(30))?;
-            let config = json!({"providers": {name: {"kind": "openai", "endpoint": endpoint}}});
-            let layer = dir.path().join("config.models.json");
-            std::fs::write(&layer, json!({"models": config}).to_string())?;
-            let args = sparkles_runtime::models::ModelArgs {
-                model_config: Some(layer),
-                ..Default::default()
-            };
-            settings::server::start(&mut st, None, &args)?;
-            let st = Arc::new(st);
-            let models = LocalModels::new(dir.path().into(), Download::Off, Default::default());
-            workspaces.add(&st, Arc::new(models));
-            Ok((dir, st))
+    fn a_workspace_never_uses_the_provider_of_another() -> Result<()> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let received: Arc<Mutex<Vec<String>>> = Arc::default();
+        let record = received.clone();
+        let model = move |uri: Uri, headers: HeaderMap, Json(body): Json<Value>| async move {
+            let key = headers[header::AUTHORIZATION].to_str().unwrap();
+            let input = body["input"].as_array().unwrap();
+            let call = format!("{uri} {key} {}", body["input"]);
+            record.lock().unwrap().push(call);
+            let vector = |index| json!({"index": index, "embedding": [1.0, 0.0, 0.0]});
+            Json(json!({"data": (0..input.len()).map(vector).collect::<Vec<_>>()}))
         };
-        let url = |provider: &str| match workspaces.resolve(provider, "m") {
-            Ok(Target::Remote { url, .. }) => Ok(url),
-            Ok(Target::Local(_)) => unreachable!(),
-            Err(e) => Err(e.to_string()),
+        let model = Router::new().fallback(post(model));
+        let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        runtime.spawn(axum::serve(listener, model).into_future());
+
+        let allowed = OutboundPolicy {
+            allow_private: true,
+            ..Default::default()
         };
-        let _one = add("shared", "https://one.example/v1")?;
-        let _own = add("own", "https://own.example/v1")?;
-        assert_eq!(url("own").unwrap(), "https://own.example/v1/embeddings");
-        assert!(url("missing").unwrap_err().contains("no open workspace"));
-        let _same = add("shared", "https://one.example/v1")?;
-        assert_eq!(url("shared").unwrap(), "https://one.example/v1/embeddings");
-        let other = add("shared", "https://two.example/v1")?;
-        assert!(url("shared").unwrap_err().contains("differently"));
-        drop(other);
-        assert_eq!(url("shared").unwrap(), "https://one.example/v1/embeddings");
+        let define = |st: &AppState, name: &str| -> Result<()> {
+            let config = json!({"providers": {"gateway": {
+                "kind": "openai", "endpoint": format!("{origin}/{name}"),
+                "apiKey": {"secret": "key"},
+            }}});
+            let file = st.data_dir.join("key");
+            std::fs::write(&file, format!("key-of-{name}"))?;
+            st.set_models(Some(Arc::new(sparkles_runtime::models::Models::new(
+                sparkles_runtime::models::ModelsConfig::parse(&config.to_string())?,
+                [("key".into(), embed::SecretSource::File(file))].into(),
+                allowed.clone(),
+            ))));
+            Ok(())
+        };
+        let embed = |ds: &sparkles::Dataset, text: &str| -> Result<embed::EmbeddingStatus> {
+            ds.load_str(
+                &format!("<urn:{text}> <urn:label> \"{text}\" ."),
+                sparkles::io::RdfFormat::NTriples,
+            )?;
+            let vectors = ds.indexes().vector();
+            let config = json!({"predicate": "urn:vector", "dimension": 3, "embedding": {
+                "provider": "gateway", "model": "m", "predicates": ["urn:label"],
+            }});
+            vectors.put("v", serde_json::from_value(config)?)?;
+            ds.store().retry_embedding();
+            let _ = vectors.embed_until_idle(Duration::from_secs(5));
+            Ok(vectors.embedding_status("v").unwrap())
+        };
+        let (one, two) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let one = open(one.path(), allowed.clone())?;
+        let first = one.create("first", state::DbType::Persistent)?;
+        first.dataset.create_branch("early", &Default::default())?;
+        let two = open(two.path(), allowed.clone())?;
+        define(&two, "two")?;
+        let other = two.create("other", state::DbType::Persistent)?;
+        // created while the other workspace is open
+        let later = one.create("later", state::DbType::Mem)?;
+        let early = first.dataset.branch("early")?;
+        for ds in [&first.dataset, &later.dataset, &early] {
+            let status = embed(ds, "private")?;
+            let error = status.last_error.expect("no provider").message;
+            assert!(error.contains("no model configuration"), "{error}");
+            assert_eq!(status.embedded, 0);
+            let query = sparkles::store::embed_texts(
+                &ds.store().snapshot(),
+                "urn:vector",
+                &["private"],
+                true,
+            );
+            assert!(query.is_err());
+        }
+        assert!(received.lock().unwrap().is_empty(), "{received:?}");
+
+        assert_eq!(embed(&other.dataset, "theirs")?.embedded, 1);
+        define(&one, "one")?;
+        assert!(embed(&first.dataset, "ours")?.embedded > 0);
+        let received = received.lock().unwrap();
+        let calls = |name: &str| {
+            let start = format!("/{name}/embeddings Bearer key-of-{name} ");
+            let calls = received.iter().filter_map(|c| c.strip_prefix(&start));
+            calls.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(calls("two"), r#"["theirs"]"#, "{received:?}");
+        let ours = calls("one");
+        assert!(ours.contains("ours") && ours.contains("private"), "{ours}");
+        assert!(
+            received
+                .iter()
+                .all(|c| !c.starts_with("/two") || c.contains("theirs"))
+        );
         Ok(())
+    }
+
+    /// The scheduler sleeps for up to a minute between its evaluations, which must not
+    /// leave a thread behind for each workspace that was open.
+    #[test]
+    fn closing_a_workspace_ends_its_backup_scheduler() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for _ in 0..2 {
+            let server = start(dir.path())?;
+            let backup = server.state.upgrade().unwrap().backup.clone().unwrap();
+            assert!(backup.scheduler_running());
+            let stopped = Instant::now();
+            stop(server)?;
+            assert!(!backup.scheduler_running());
+            assert!(stopped.elapsed() < crate::server::SHUTDOWN_WAIT);
+        }
+        Ok(())
+    }
+
+    /// Start an ingestion in `server` that waits for the confirmation of its estimate. It
+    /// stops before any request to its model provider.
+    pub(crate) fn pending_ingestion(server: &Server) -> Result<Arc<ingest::Task>> {
+        let pair = json!([{"provider": "gateway", "model": "m"}]);
+        for (method, path, body) in [
+            (
+                Method::PUT,
+                "/api/v1/server/settings/models",
+                json!({"providers": {"gateway": {
+                    "kind": "openai", "endpoint": "https://models.example/v1",
+                    "allowedModels": ["m"],
+                }}, "roles": {"extract": pair}}),
+            ),
+            (
+                Method::PUT,
+                "/api/v1/datasets/main/settings/assistant",
+                json!({"enabled": true, "ingest": true, "send": "documents"}),
+            ),
+            (
+                Method::PATCH,
+                "/api/v1/datasets/main/settings/ingest",
+                json!({"confirmTokens": 1}),
+            ),
+        ] {
+            ok(server, method, path, body)?;
+        }
+        // the extraction needs a class and a predicate in the dataset
+        let st = server.state.upgrade().unwrap();
+        st.catalog.get("main").unwrap().load_str(
+            "<urn:ann> a <urn:Person> ; <urn:leads> <urn:payments> . <urn:payments> a <urn:Team> .",
+            sparkles::io::RdfFormat::Turtle,
+        )?;
+        let ingestions = "/api/v1/datasets/main/ai/ingestions";
+        let document = json!({"text": "Ann leads the payments team.", "format": "text/plain"});
+        let task = ok(server, Method::POST, ingestions, document)?;
+        let id = task["id"].as_str().unwrap();
+        let task = ok(
+            server,
+            Method::GET,
+            &format!("{ingestions}/{id}?wait=30"),
+            Value::Null,
+        )?;
+        anyhow::ensure!(task["status"] == "awaiting-confirmation", "{task}");
+        Ok(ingest::runtime(&st).get(id).unwrap())
     }
 }

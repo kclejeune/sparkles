@@ -17,12 +17,13 @@
 //! reports `conversion-timeout`, and the thread keeps its worker slot until it ends.
 
 use super::PdfRuntime;
-use super::convert::{Converted, Options, PageReason, Refusal};
+use super::convert::{Converted, NoResult, Options, PageReason, Refusal, cancelled, receive};
 use super::isolate::{self, Job, Reply};
 use crate::mcp::memory::ingest::normalize;
 use pdf_inspector::{PdfError, PdfOptions, ProcessMode};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
 /// The reason of a page that comes out empty without a reason of its own.
@@ -30,7 +31,10 @@ const SCANNED: &str = "scanned";
 
 /// Convert a PDF under `o`'s deadline on a worker thread.
 pub fn convert(bytes: &[u8], o: &Options) -> Result<Converted, Refusal> {
-    let Some(slot) = PdfRuntime::acquire(&o.pdf, o.deadline) else {
+    let Some(slot) = PdfRuntime::acquire(&o.pdf, o.deadline, &o.cancel) else {
+        if o.cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
         return Err(Refusal::new(
             "conversion-timeout",
             504,
@@ -79,17 +83,15 @@ pub fn convert(bytes: &[u8], o: &Options) -> Result<Converted, Refusal> {
             "no thread could be started for the conversion",
         ));
     }
-    let left = o
-        .deadline
-        .saturating_duration_since(std::time::Instant::now());
-    match rx.recv_timeout(left) {
+    match receive(&rx, o.deadline, &o.cancel) {
         Ok(Ok(r)) => r,
         Ok(Err(_)) => Err(Refusal::new(
             "conversion-failed",
             422,
             "the PDF could not be read: the converter stopped on it",
         )),
-        Err(_) => Err(Refusal::new(
+        Err(NoResult::Cancelled) => Err(cancelled()),
+        Err(NoResult::Timeout | NoResult::Gone) => Err(Refusal::new(
             "conversion-timeout",
             504,
             "the PDF's conversion did not end before the deadline",

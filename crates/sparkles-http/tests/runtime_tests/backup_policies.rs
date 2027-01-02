@@ -43,6 +43,7 @@ use sparkles_backup::{CommitRef, DatasetRef, RepoConfig};
 use sparkles_runtime::backup::policies::*;
 use sparkles_runtime::backup::registry::RepoEntry;
 use sparkles_runtime::backup::scheduler::{self, Scheduler};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 use tower::ServiceExt;
 
@@ -99,13 +100,17 @@ impl Clock for FakeClock {
         *self.now.lock()
     }
 
-    fn sleep(&self, d: Duration) {
+    fn sleep(&self, d: Duration, stop: &Receiver<()>) -> bool {
         let mut p = self.pending.lock();
         *p = Some(d);
         self.cv.notify_all();
         while p.is_some() {
-            self.cv.wait(&mut p);
+            if stop.try_recv() == Err(TryRecvError::Disconnected) {
+                return false;
+            }
+            self.cv.wait_for(&mut p, Duration::from_millis(5));
         }
+        true
     }
 }
 
@@ -1004,6 +1009,28 @@ async fn one_catch_up_run_after_a_restart() {
             .as_deref(),
         Some("2026-09-30T13:00:00.000Z")
     );
+}
+
+// Stopping the scheduler wakes its thread from a sleep of a minute and joins it, and
+// starting it again replaces the thread.
+#[tokio::test]
+async fn a_stopped_scheduler_leaves_no_thread() {
+    let s = setup_with("2026-09-30T12:40:00Z", tempfile::tempdir().unwrap(), false);
+    let b = s.st.backup.as_ref().unwrap();
+    assert!(!b.scheduler_running());
+    let started = std::time::Instant::now();
+    let clock = Arc::new(scheduler::SystemClock);
+    for _ in 0..3 {
+        scheduler::spawn(s.st.clone(), clock.clone());
+        assert!(b.scheduler_running());
+    }
+    // here, in the policies and in the one thread
+    assert_eq!(Arc::strong_count(&clock), 3);
+    b.stop_scheduler();
+    assert!(!b.scheduler_running());
+    assert_eq!(Arc::strong_count(&clock), 2);
+    b.stop_scheduler();
+    assert!(started.elapsed() < scheduler::STARTUP_DELAY / 2);
 }
 
 // Missed runs with `catchUp: "none"`: the missed 12:00 is recorded skipped; the next run is 13:00

@@ -27,7 +27,6 @@ use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// The most a request body may hold: the input ceiling and room for the fields.
@@ -336,7 +335,7 @@ async fn start(
     let task = Arc::new(Task::new(&ds, &p.id(), input));
     crate::ingest::runtime(&st)
         .add(task.clone())
-        .map_err(|m| err_code(StatusCode::TOO_MANY_REQUESTS, "too-many-tasks", m))?;
+        .map_err(|m| not_admitted(&st, m))?;
     spawn(
         st.clone(),
         p,
@@ -357,6 +356,14 @@ async fn start(
         Json(task.json()),
     )
         .into_response())
+}
+
+/// The answer to a task that [`Runtime::add`](super::Runtime::add) refused with `m`.
+pub(super) fn not_admitted(st: &AppState, m: String) -> crate::http::ApiError {
+    if st.phase() == crate::obs::Phase::Draining {
+        return err(StatusCode::SERVICE_UNAVAILABLE, m);
+    }
+    err_code(StatusCode::TOO_MANY_REQUESTS, "too-many-tasks", m)
 }
 
 pub fn urlencode(s: &str) -> String {
@@ -618,8 +625,7 @@ async fn cancel(
     let t = visible(&st, &p, &ds, &id)?;
     let active = t.state.lock().status.active();
     if active {
-        t.cancel.store(true, Ordering::Relaxed);
-        t.wake();
+        t.stop();
         return Ok((StatusCode::ACCEPTED, Json(t.json())).into_response());
     }
     crate::ingest::runtime(&st).remove(&t.id);
