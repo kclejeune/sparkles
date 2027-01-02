@@ -20,6 +20,7 @@
     "active": true,
     "targets": "all",
     "category": "DeveloperTool",
+    "macOS": { "minimumSystemVersion": "11.0" },
     "publisher": "Sparkles contributors",
     "homepage": "https://sparkles.kclj.io/",
     "longDescription": "Open local RDF datasets, run SPARQL queries, and edit ontologies in the Sparkles workbench.",

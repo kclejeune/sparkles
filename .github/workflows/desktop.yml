@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       use_namespace_runners:
-        description: Use configured Linux runners
+        description: Use configured Linux and macOS runners
         type: boolean
         default: false
       github-hosted:
@@ -25,6 +25,7 @@ on:
       - 'desktop/**'
       - '.github/workflows/desktop.yml'
       - 'scripts/ci-rust-volume.sh'
+      - 'scripts/ci-macos-volume.sh'
 
 concurrency:
   group: desktop-${{ github.ref }}-${{ (github.ref_type == 'tag' || github.event_name == 'release' || github.event_name == 'workflow_dispatch') && github.run_id || 'latest' }}
@@ -40,10 +41,12 @@ jobs:
   # as v0.1.0-rc.1) produce Sparkles_0.1.0-rc.1_aarch64.dmg while Windows keeps
   # its MSI-compatible numeric version for release candidates.
   bundle-macos:
-    runs-on: macos-latest
+    runs-on: ${{ !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_MACOS || 'macos-15' }}
     timeout-minutes: 150
     env:
       CARGO_BUILD_JOBS: '2'
+      # Tauri sets this from bundle.macOS.minimumSystemVersion. Other steps need the same.
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
       MBX_TARGET_VIEWS: '0'
       MBX_BUILD_SCRIPT_EXECUTION: '0'
       MISE_DISABLE_TOOLS: mr-boxington
@@ -51,6 +54,9 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+      - name: Configure Namespace macOS cache
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_MACOS, 'namespace-profile-')
+        run: scripts/ci-macos-volume.sh desktop
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with:
           target: wasm32-unknown-unknown
@@ -60,10 +66,12 @@ jobs:
         with:
           install_args: node pnpm github:wasm-bindgen/wasm-bindgen@0.2.130
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        id: boxington
         with:
           backend: local
           version: 2.5.1
           cache-links: false
+          empty-volume-fallback: false
       - run: pnpm -C ui install --frozen-lockfile
       - run: pnpm -C desktop install --frozen-lockfile
       - run: node --test desktop/tests/initialize.test.mjs desktop/tests/initialize.property.test.mjs desktop/tests/updater.test.mjs
@@ -117,6 +125,12 @@ jobs:
             desktop/src-tauri/target/release/bundle/macos/*.app.zip
             desktop/src-tauri/target/release/bundle/macos/*.app.tar.gz
             desktop/src-tauri/target/release/bundle/dmg/*.dmg
+      - name: Collect the Namespace mbx cache
+        if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
+        env:
+          MBX_GC_MAX_SIZE: 4GiB
+          MBX_GC_MAX_TOTAL_SIZE: 6GiB
+        run: mbx gc
 
   bundle:
     strategy:

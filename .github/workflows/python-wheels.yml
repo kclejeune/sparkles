@@ -10,6 +10,7 @@ on:
     paths: &paths
       - '.github/workflows/release-tag.yml'
       - 'scripts/ci-rust-volume.sh'
+      - 'scripts/ci-macos-volume.sh'
       - ".github/actions/binding-tools/**"
       - "scripts/package_publish.py"
       - "scripts/server_publish.py"
@@ -66,7 +67,7 @@ on:
   workflow_dispatch:
     inputs:
       use_namespace_runners:
-        description: Use configured Linux runners
+        description: Use configured Linux and macOS runners
         type: boolean
         default: false
       github-hosted:
@@ -241,7 +242,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [macos-15, windows-2025, windows-11-arm]
-    runs-on: ${{ matrix.runner == 'windows-2025' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_WINDOWS || 'windows-2025') || matrix.runner }}
+    runs-on: ${{ matrix.runner == 'windows-2025' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_WINDOWS || 'windows-2025') || matrix.runner == 'macos-15' && (!inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_MACOS || 'macos-15') || matrix.runner }}
     defaults:
       run:
         shell: bash
@@ -252,9 +253,13 @@ jobs:
       - if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Configure Namespace macOS cache
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_MACOS, 'namespace-profile-')
+        run: scripts/ci-macos-volume.sh python
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
         with: {cache: false, rustflags: ''}
       - uses: ./.github/actions/binding-tools
+        id: boxington
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.14'
@@ -267,6 +272,12 @@ jobs:
           name: wheels-${{ matrix.runner }}
           path: dist/*.whl
           if-no-files-found: error
+      - name: Collect the Namespace mbx cache
+        if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
+        env:
+          MBX_GC_MAX_SIZE: 4GiB
+          MBX_GC_MAX_TOTAL_SIZE: 6GiB
+        run: mbx gc
 
   sdist:
     timeout-minutes: 150

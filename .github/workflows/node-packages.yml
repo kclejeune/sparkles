@@ -9,6 +9,7 @@ on:
     paths: &paths
       - '.github/workflows/release-tag.yml'
       - 'scripts/ci-rust-volume.sh'
+      - 'scripts/ci-macos-volume.sh'
       - '.github/actions/linux-release/**'
       - ".github/actions/binding-tools/**"
       - "scripts/package_publish.py"
@@ -87,7 +88,7 @@ on:
   workflow_dispatch:
     inputs:
       use_namespace_runners:
-        description: Use configured Linux runners
+        description: Use configured Linux and macOS runners
         type: boolean
         default: false
       github-hosted:
@@ -134,9 +135,10 @@ jobs:
           - platform: ${{ github.ref_type != 'tag' && (github.event_name == 'push' || github.event_name == 'pull_request') && 'darwin-arm64' || 'none' }}
           - platform: ${{ github.ref_type != 'tag' && (github.event_name == 'push' || github.event_name == 'pull_request') && 'win32-x64-msvc' || 'none' }}
           - platform: ${{ github.ref_type != 'tag' && (github.event_name == 'push' || github.event_name == 'pull_request') && 'win32-arm64-msvc' || 'none' }}
-    runs-on: ${{ matrix.platform == 'win32-x64-msvc' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_WINDOWS || 'windows-2025') || matrix.platform == 'win32-arm64-msvc' && 'windows-11-arm' || matrix.platform == 'darwin-arm64' && 'macos-15' || matrix.platform == 'linux-arm64' && (!inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm') || !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.platform == 'win32-x64-msvc' && (!inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_WINDOWS || 'windows-2025') || matrix.platform == 'win32-arm64-msvc' && 'windows-11-arm' || matrix.platform == 'darwin-arm64' && (!inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_MACOS || 'macos-15') || matrix.platform == 'linux-arm64' && (!inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_ARM_LARGE || 'ubuntu-24.04-arm') || !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     defaults:
       run:
         shell: bash
@@ -158,12 +160,15 @@ jobs:
       - &github-checkout
         if: steps.namespace.outputs.mirror != 'true'
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Configure Namespace macOS cache
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_MACOS, 'namespace-profile-')
+        run: scripts/ci-macos-volume.sh node
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
         with: {version: '10.34.5'}
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '24'
-          cache: ${{ steps.namespace.outputs.volume != 'true' && 'pnpm' || '' }}
+          cache: ${{ steps.namespace.outputs.volume != 'true' && env.SPARKLES_NVME == '' && 'pnpm' || '' }}
           cache-dependency-path: js/pnpm-lock.yaml
       - uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         if: steps.namespace.outputs.volume == 'true'
@@ -200,6 +205,7 @@ jobs:
       # local mode: no remote cache, and no link cache, which would add the addon and the
       # server to the saved store
       - uses: ./.github/actions/binding-tools
+        id: boxington
       - run: pnpm --dir js install --frozen-lockfile
       - name: Select the host target for the addon and its Rust tests
         run: echo "NODE_TARGET=$(rustc --print host-tuple)" >> "$GITHUB_ENV"
@@ -282,6 +288,12 @@ jobs:
           # matches the unqualified engine tarball when its version contains -rc.
           path: ${{ matrix.platform == 'linux-x64' && 'packed/sparkles-db-*.tgz' || format('packed/sparkles-db-engine-{0}-*.tgz', matrix.platform) }}
           if-no-files-found: error
+      - name: Collect the Namespace mbx cache
+        if: ${{ !cancelled() && runner.os == 'macOS' && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
+        env:
+          MBX_GC_MAX_SIZE: 4GiB
+          MBX_GC_MAX_TOTAL_SIZE: 6GiB
+        run: mbx gc
   # The standalone default-feature server has a different feature graph from the
   # workspace's nextest binary. Reuse only an exact match from this job on main.
   client-server:

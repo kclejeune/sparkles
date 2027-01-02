@@ -327,9 +327,12 @@ class RunnerPolicy(unittest.TestCase):
                     self.assertIn("format('{0}/.cache', github.workspace) || runner.temp }}/apache-jena-", step)
                     self.assertEqual(text.count("JENA_HOME: *jena-home"), 2)
             if mode == "gradle":
-                self.assertIn("cache-disabled: ${{ steps.namespace.outputs.volume == 'true' }}", text)
+                self.assertIn("cache-disabled: ${{ steps.namespace.outputs.volume == 'true' || env.SPARKLES_NVME != '' }}", text)
             if mode == "pnpm":
-                self.assertEqual(text.count("cache: ${{ steps.namespace.outputs.volume != 'true' && 'pnpm' || '' }}"), 2)
+                # The addon job also builds on macOS, whose volume sets SPARKLES_NVME before this step.
+                for guard in ("", " && env.SPARKLES_NVME == ''"):
+                    self.assertEqual(text.count(
+                        f"cache: ${{{{ steps.namespace.outputs.volume != 'true'{guard} && 'pnpm' || '' }}}}"), 1)
             if mode is None:
                 self.assertIn("steps.namespace.outputs.volume != 'true'", text.split("id: jena\n")[1].split("with:")[0])
 
@@ -717,6 +720,88 @@ class RunnerPolicy(unittest.TestCase):
             self.assertNotIn("MBX_GC_MAX_SIZE", calls.read_text())
             self.assertIn('mbx gc --max-size "${MBX_GC_MAX_SIZE:-512MiB}"',
                           (ROOT / "scripts/ci-node-musl.sh").read_text())
+
+    def run_macos_volume(self, root, scope="server", volume=None, mount=None, **extra):
+        """Run the macOS script where df reports that VOLUME lives on MOUNT."""
+        tools = root / "tools"
+        tools.mkdir(exist_ok=True)
+        volume = root / "My Cache" if volume is None else volume
+        for name, command in (
+                ("df", f"""if [[ $1 == -P ]]; then
+                  printf 'Filesystem 512-blocks Used Available Capacity  Mounted on\\n'
+                  printf '/dev/disk5s1 1000 120 880 12%%    %s\\n' '{mount or volume}'
+                fi"""),
+                ("sudo", '[[ $1 == install ]] || exit 1; exec "$@"'),
+                ("rustup", 'echo "pinned ${0##*/}"'), ("cargo", "echo Homebrew cargo")):
+            (tools / name).write_text("#!/bin/bash\n" + command + "\n")
+            (tools / name).chmod(0o755)
+        for path in ("env", "path"):
+            (root / path).write_text("")
+        env = dict(os.environ, NSC_CACHE_PATH=str(volume), PATH=f"{tools}:{os.environ['PATH']}",
+                   GITHUB_ENV=str(root / "env"), GITHUB_PATH=str(root / "path"), RUNNER_TEMP=str(root)) | extra
+        result = subprocess.run(["bash", ROOT / "scripts/ci-macos-volume.sh", scope], cwd=root, env=env,
+                                capture_output=True, text=True, timeout=10)
+        values = dict(line.split("=", 1) for line in (root / "env").read_text().splitlines())
+        return values, (root / "path").read_text().splitlines(), result
+
+    def test_macos_volume_holds_each_tool_cache_of_one_job(self):
+        for scope in ("server", "desktop", "python", "node", "jvm"):
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                (root / "My Cache").mkdir()
+                values, path, result = self.run_macos_volume(root, scope)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                base = root / "My Cache" / f"sparkles-macos-v1-{scope}"
+                self.assertEqual(values, {
+                    "SPARKLES_NVME": str(base), "CARGO_HOME": f"{base}/cargo", "RUSTUP_HOME": f"{base}/rustup",
+                    "MBX_CACHE_DIR": f"{base}/mbx", "npm_config_store_dir": f"{base}/pnpm",
+                    "GRADLE_USER_HOME": f"{base}/gradle", "PIP_CACHE_DIR": f"{base}/pip",
+                    "UV_CACHE_DIR": f"{base}/uv"})
+                for value in values.values():
+                    self.assertTrue(Path(value).is_dir(), value)
+                self.assertEqual(path, [f"{root}/rustup-commands", f"{base}/cargo/bin"])
+                # A warm volume keeps its contents.
+                (base / "mbx/object").write_text("warm")
+                self.assertEqual(self.run_macos_volume(root, scope)[0], values)
+                self.assertEqual((base / "mbx/object").read_text(), "warm")
+
+    def test_macos_build_falls_back_without_a_mounted_volume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            plain = root / "My Cache"
+            plain.mkdir()
+            for label, options in (("system disk", {"mount": "/"}),
+                                   ("missing", {"volume": root / "missing"}),
+                                   ("root", {"volume": "/"}),
+                                   ("relative", {"volume": "My Cache"}),
+                                   ("unset", {"NSC_CACHE_PATH": ""})):
+                with self.subTest(case=label):
+                    values, path, result = self.run_macos_volume(root, **options)
+                    self.assertEqual((result.returncode, values, path), (0, {}, [f"{root}/rustup-commands"]),
+                                     result.stderr)
+                    # Homebrew's cargo comes later on the path than rustup's.
+                    search = f"{path[0]}:{root}/tools:{os.environ['PATH']}"
+                    for tool in ("cargo", "rustc", "rustdoc"):
+                        self.assertEqual(subprocess.run(["bash", "-c", tool], env=os.environ | {"PATH": search},
+                                                        capture_output=True, text=True).stdout, f"pinned {tool}\n")
+                    self.assertIn("::notice::No Namespace Cache Volume mounted", result.stdout)
+                    self.assertEqual(list(plain.iterdir()), [])
+
+    def test_macos_volume_skips_redirected_caches_and_unknown_scopes(self):
+        for link in ("", "cargo", "cargo/bin", "mbx"):
+            with self.subTest(link=link), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                victim = root / "victim"
+                victim.mkdir()
+                path = root / "My Cache/sparkles-macos-v1-server" / link
+                path.parent.mkdir(parents=True)
+                path.symlink_to(victim)
+                values, _, result = self.run_macos_volume(root)
+                self.assertEqual((result.returncode, values), (0, {}), result.stderr)
+                self.assertIn("::warning::Skipping symlinked cache", result.stdout)
+                self.assertEqual(list(victim.iterdir()), [])
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(self.run_macos_volume(Path(directory), "other")[2].returncode, 2)
 
     def test_container_scopes_keep_their_own_tools(self):
         for scope in ("server-musl", "node-musl", "python-manylinux", "python-musllinux"):

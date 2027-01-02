@@ -533,7 +533,7 @@ class HomebrewTapTests(unittest.TestCase):
         cask_block = desktop.split("\n  publish-cask:\n", 1)[1].split("\n  publish-desktop-assets:\n", 1)[0]
         assets_block = desktop.split("\n  publish-desktop-assets:\n", 1)[1]
 
-        self.assertIn("runs-on: macos-latest", macos_block)
+        self.assertIn("vars.SPARKLES_RUNNER_MACOS || 'macos-15' }}", macos_block)
         self.assertIn('--config "{\\"version\\":\\"$version\\"}"', macos_block)
         self.assertIn("Sparkles_${version}_aarch64.dmg", macos_block)
         self.assertIn("os: [ubuntu-24.04, windows-latest]", other_bundle_block)

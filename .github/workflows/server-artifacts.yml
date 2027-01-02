@@ -24,6 +24,7 @@ on:
     # sparkles-openapi's spec_parity test checks it in ci.yml.
     paths: &paths
       - 'scripts/ci-rust-volume.sh'
+      - 'scripts/ci-macos-volume.sh'
       - '.github/actions/linux-release/**'
       - '.github/workflows/server-artifacts.yml'
       - '.github/workflows/release*.yml'
@@ -53,7 +54,7 @@ on:
   workflow_dispatch:
     inputs:
       use_namespace_runners:
-        description: Use configured Linux runners and remote Docker builders
+        description: Use configured Linux and macOS runners and remote Docker builders
         type: boolean
         default: false
       github-hosted:
@@ -391,7 +392,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {target: aarch64-apple-darwin, runner: macos-15}
+          - target: aarch64-apple-darwin
+            runner: &macos-runner ${{ !inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && vars.SPARKLES_RUNNER_MACOS || 'macos-15' }}
           - target: x86_64-pc-windows-msvc
             runner: &windows-runner ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_WINDOWS || 'windows-2025' }}
     runs-on: ${{ matrix.runner }}
@@ -404,7 +406,8 @@ jobs:
       PYTHONUTF8: '1'
       TARGET: ${{ matrix.target }}
       BUILDER: ${{ matrix.runner }}
-      # Pack, smoke-test and collect against the same expected builder label.
+      # Pack, smoke-test and collect against the same expected builder labels.
+      SPARKLES_MACOS_BUILDER: *macos-runner
       SPARKLES_WINDOWS_BUILDER: *windows-runner
     defaults:
       run:
@@ -431,6 +434,9 @@ jobs:
         env:
           UI_DIGEST: ${{ needs.production-ui.outputs.digest }}
         run: python scripts/server-artifact.py ui --verify "$UI_DIGEST"
+      - name: Configure Namespace macOS cache
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted' && startsWith(vars.SPARKLES_RUNNER_MACOS, 'namespace-profile-')
+        run: scripts/ci-macos-volume.sh server
       - *builder-rust
       - *builder-boxington
       - name: Package and exercise the installed native archive
@@ -456,6 +462,12 @@ jobs:
           name: server-candidate-${{ matrix.target }}
           path: .artifacts/dist/*
           if-no-files-found: error
+      - name: Collect the Namespace mbx cache
+        if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
+        env:
+          MBX_GC_MAX_SIZE: 4GiB
+          MBX_GC_MAX_TOTAL_SIZE: 6GiB
+        run: mbx gc
 
   windows-validation:
     runs-on: *windows-runner
@@ -494,6 +506,7 @@ jobs:
         with: {pattern: 'server-candidate-*', path: .artifacts/candidates}
       - run: python3 scripts/server_preflight.py collect .artifacts/candidates .artifacts/dist
         env:
+          SPARKLES_MACOS_BUILDER: *macos-runner
           SPARKLES_WINDOWS_BUILDER: *windows-runner
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

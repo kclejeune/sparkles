@@ -1310,13 +1310,15 @@ arm64 runner for the optional `other-platforms` CI job.
 On release tags, both variables also select the runners for the Linux server
 candidates, desktop bundles and binding builds, including the Node client's
 test server. The smaller JVM and Python packaging jobs use `SPARKLES_RUNNER`
-in the same way. Published releases follow the same rule.
+in the same way. `SPARKLES_RUNNER_MACOS` selects the Apple Silicon runner for
+the macOS server candidate, desktop bundle, Python wheel, Node addon and JVM
+native library. Published releases follow the same rule.
 
 Pull requests, pushes to `main` and scheduled runs of these workflows use
-`ubuntu-24.04` and `ubuntu-24.04-arm`. A manual run does too, unless
+`ubuntu-24.04`, `ubuntu-24.04-arm` and `macos-15`. A manual run does too, unless
 **use_namespace_runners** selects the configured runners. The **github-hosted**
 input takes precedence over every other setting. A manual run of `release.yml`
-sets it for the server candidates, which then build on GitHub's Linux and
+sets it for the server candidates, which then build on GitHub's Linux, macOS and
 Windows runners.
 
 The server's production UI always builds on `ubuntu-24.04`. Jobs that collect,
@@ -1346,14 +1348,16 @@ The following steps configure
    and set `SPARKLES_RUNNER_ARM_LARGE` to the ARM64 profile name when ARM64
    Namespace runners are enabled. Each profile supplies both the machine size
    and the volume. Leave `SPARKLES_RUNNER` unset to keep the smaller binding
-   jobs on GitHub.
+   jobs on GitHub. [macOS release builds](#macos-release-builds) describes the
+   profile for `SPARKLES_RUNNER_MACOS`.
 5. Dispatch **CI** on `main` and check that **Configure Namespace Rust cache**
    reports a mounted volume. Check that `nscloud-checkout-action` ran.
    A second run can reuse the mirror, toolchain and nextest.
    Check **github-hosted** on a manual run to exercise the fallback.
 
-Removing `SPARKLES_RUNNER_LARGE` restores `ubuntu-24.04`, and removing
-`SPARKLES_RUNNER_ARM_LARGE` restores `ubuntu-24.04-arm`. Fork pull requests
+Removing `SPARKLES_RUNNER_LARGE` restores `ubuntu-24.04`, removing
+`SPARKLES_RUNNER_ARM_LARGE` restores `ubuntu-24.04-arm`, and removing
+`SPARKLES_RUNNER_MACOS` restores `macos-15`. Fork pull requests
 use GitHub runners even after approval. Merge groups run the Linux Rust CI jobs
 on GitHub because their events omit the head repositories of individual pull
 requests.
@@ -1367,7 +1371,7 @@ release tags use the configured label too. The archive's attested build record
 names that label, and the installed release check reads it from there, so
 changing the variable later does not affect published releases. Windows ARM64
 stays on `windows-11-arm`. Changes, Checks, the optional feature matrix, macOS
-builds, CI result, cache pruning, collection and publishing all use GitHub runners.
+tests, CI result, cache pruning, collection and publishing all use GitHub runners.
 
 The builders use [Namespace checkout](https://namespace.so/docs/actions/nscloud-checkout-action)
 only when the profile provides a Git mirror directory. Otherwise they use
@@ -1394,9 +1398,36 @@ The macOS server archive and Desktop builds each use two Cargo jobs to limit
 concurrent compiler memory use. The Windows server archive keeps one job for
 the build with PDB debug information.
 
+### macOS release builds
+
+The Namespace profile for `SPARKLES_RUNNER_MACOS` needs an ARM64 macOS image, a
+cache volume and cache updates from `main` and `v*`. Namespace matches release
+tags against the same list as branches. The variable holds the profile's name
+after the prefix `namespace-profile-`.
+
+After checkout, `scripts/ci-macos-volume.sh` puts rustup's commands ahead of the
+image's Homebrew Rust, which ignores `rust-toolchain.toml`. It then takes the
+mount path from `NSC_CACHE_PATH`, which defaults to `/Volumes/cache`. It checks
+that the path is a mounted volume and gives each build its own
+`sparkles-macos-v1-*` directory there. The directory holds Cargo downloads, Rustup
+toolchains, Boxington objects, the pnpm store and the Gradle, pip and uv caches.
+Each build sets the tools' own variables to these paths and limits its Boxington
+store to 4 GiB. When no volume is mounted the build starts cold. On `macos-15`,
+the Node, JVM and pnpm steps use GitHub's cache as before.
+
+Every macOS build sets `MACOSX_DEPLOYMENT_TARGET` to 11.0, so a runner with a newer
+SDK still produces binaries for macOS 11 and later. Tauri replaces that variable
+with `bundle.macOS.minimumSystemVersion` from its configuration, which holds the
+same version.
+
+The server archive's attested build record names the macOS runner label, as it does
+for Windows. The installed release check verifies the attestation, reads the label
+from the archive and then runs the archive on `macos-15`. Changing
+`SPARKLES_RUNNER_MACOS` later does not affect published releases.
+
 ### Caches
 
-The profile mounts its volume at `/cache`. When `NSC_CACHE_PATH` names a mounted
+A Linux profile mounts its volume at `/cache`. When `NSC_CACHE_PATH` names a mounted
 volume, [Namespace's cache action](https://namespace.so/docs/actions/nscloud-cache-action)
 stores the versioned Apache Jena distribution, Gradle caches, pnpm store and
 host pip cache there. Without a volume the jobs keep their usual GitHub cache

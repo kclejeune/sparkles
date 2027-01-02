@@ -1,6 +1,7 @@
 """Release workflow contracts."""
 import git_isolation  # noqa: F401
 import fnmatch
+import json
 import os
 from pathlib import Path
 import re
@@ -224,7 +225,7 @@ class ReleaseWorkflows(unittest.TestCase):
 
     def test_two_macos_jobs_only(self):
         native = job((WORKFLOWS / "server-artifacts.yml").read_text(), "desktop")
-        self.assertIn("target: aarch64-apple-darwin, runner: macos-15", native)
+        self.assertIn("target: aarch64-apple-darwin\n            runner: &macos-runner ", native)
         self.assertIn("CARGO_BUILD_JOBS: ${{ matrix.target == 'aarch64-apple-darwin' && '2' || '1' }}", native)
         self.assertIn("CARGO_BUILD_JOBS: '2'", job((WORKFLOWS / "desktop.yml").read_text(), "bundle-macos"))
 
@@ -233,9 +234,11 @@ class ReleaseWorkflows(unittest.TestCase):
 # context and only the inputs that its own `workflow_call` declares.
 TAG_PUSH = {"github.event_name": "push", "github.ref_type": "tag", "github.ref": "refs/tags/" + TAG}
 RUNNERS = {"vars.SPARKLES_RUNNER_LARGE": "namespace-profile-x64", "vars.SPARKLES_RUNNER_ARM_LARGE": "namespace-profile-arm",
-           "vars.SPARKLES_RUNNER": "namespace-profile-small", "vars.SPARKLES_RUNNER_WINDOWS": "windows-large"}
-LARGE, ARM, SMALL, WINDOWS = RUNNERS.values()
+           "vars.SPARKLES_RUNNER": "namespace-profile-small", "vars.SPARKLES_RUNNER_WINDOWS": "windows-large",
+           "vars.SPARKLES_RUNNER_MACOS": "namespace-profile-mac"}
+LARGE, ARM, SMALL, WINDOWS, MACOS = RUNNERS.values()
 X64_HOSTED, ARM_HOSTED, WINDOWS_HOSTED = "ubuntu-24.04", "ubuntu-24.04-arm", "windows-2025"
+MACOS_HOSTED = "macos-15"
 # workflow, job, matrix values, configured runner, hosted default, cache scope
 BUILDS = [
     ("server-artifacts", "build", {}, LARGE, X64_HOSTED, "server-gnu"),
@@ -256,6 +259,14 @@ BUILDS = [
     # These two run Gradle on finished libraries and compile no Rust.
     ("jvm-bindings", "jars", {}, SMALL, X64_HOSTED, None),
     ("jvm-bindings", "compatibility", {}, SMALL, X64_HOSTED, None),
+]
+# workflow, job, matrix values, cache scope
+MACOS_BUILDS = [
+    ("server-artifacts", "desktop", {"target": "aarch64-apple-darwin"}, "server"),
+    ("desktop", "bundle-macos", {}, "desktop"),
+    ("python-wheels", "desktop", {"runner": "macos-15"}, "python"),
+    ("node-packages", "native", {"platform": "darwin-arm64"}, "node"),
+    ("jvm-bindings", "natives", {"platform": "macos-aarch64"}, "jvm"),
 ]
 
 
@@ -336,6 +347,77 @@ class ReleaseRunners(unittest.TestCase):
                 self.assertEqual(render(runner, TAG_PUSH | matrix), WINDOWS_HOSTED)
                 self.assertEqual(render(runner, RUNNERS | TAG_PUSH | matrix | {"inputs.github-hosted": True}),
                                  WINDOWS_HOSTED)
+
+    def macos_builds(self):
+        for name, build, matrix, scope in MACOS_BUILDS:
+            workflow = (WORKFLOWS / f"{name}.yml").read_text()
+            block = job(workflow, build)
+            runner = setting(workflow, block, "runs-on")
+            if name == "server-artifacts":
+                self.assertEqual(runner, "${{ matrix.runner }}")
+                runner = re.search(r"target: aarch64-apple-darwin\n +runner: &macos-runner (.*)$", block, re.M)[1]
+            yield name, workflow, block, runner, {f"matrix.{key}": value for key, value in matrix.items()}, scope
+
+    def test_macos_builds_select_the_configured_runner(self):
+        for name, _, _, runner, matrix, _ in self.macos_builds():
+            for label, context, namespace in self.scenarios():
+                with self.subTest(workflow=name, event=label):
+                    self.assertEqual(render(runner, context | matrix), MACOS if namespace else MACOS_HOSTED)
+            # The other runner variables do not move macOS builds.
+            others = {key: value for key, value in RUNNERS.items() if value != MACOS}
+            self.assertEqual(render(runner, others | TAG_PUSH | matrix), MACOS_HOSTED)
+        # These jobs also build on runners that the macOS variable must not reach.
+        for name, build, matrix, expected in (
+                ("python-wheels", "desktop", {"matrix.runner": "windows-11-arm"}, "windows-11-arm"),
+                ("node-packages", "native", {"matrix.platform": "win32-arm64-msvc"}, "windows-11-arm"),
+                ("jvm-bindings", "natives", {"matrix.platform": "windows-aarch64"}, "windows-11-arm")):
+            workflow = (WORKFLOWS / f"{name}.yml").read_text()
+            runner = setting(workflow, job(workflow, build), "runs-on")
+            self.assertEqual(render(runner, RUNNERS | TAG_PUSH | matrix), expected)
+
+    def test_macos_builds_attach_their_cache_volume(self):
+        for name, workflow, block, _, _, scope in self.macos_builds():
+            with self.subTest(workflow=name):
+                self.assertIn("      - 'scripts/ci-macos-volume.sh'\n", workflow)
+                steps = block.split("\n      - ")
+                index, = [i for i, step in enumerate(steps) if "scripts/ci-macos-volume.sh " in step]
+                self.assertIn(f"run: scripts/ci-macos-volume.sh {scope}", steps[index])
+                self.assertIn("if: runner.os == 'macOS' && runner.environment == 'self-hosted' && "
+                              "startsWith(vars.SPARKLES_RUNNER_MACOS, 'namespace-profile-')\n", steps[index])
+                # The script comes from the checkout, and each later tool reads its settings.
+                self.assertTrue(any("checkout" in step for step in steps[:index]))
+                for step in steps[1:index]:
+                    self.assertNotRegex(step, r"setup-rust|boxington|binding-tools|setup-gradle|pnpm|setup-node")
+                gc, = [step for step in steps if "name: Collect the Namespace mbx cache" in step]
+                self.assertIn("env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success'", gc)
+                self.assertIn("MBX_GC_MAX_SIZE: 4GiB\n          MBX_GC_MAX_TOTAL_SIZE: 6GiB\n        run: mbx gc", gc)
+                self.assertRegex(block, r"(?:id: boxington|\*builder-boxington)")
+                # GitHub's caches serve only the hosted runner.
+                for step in steps:
+                    if re.search(r"uses: (Swatinem/rust-cache|actions/cache/(restore|save))@", step):
+                        self.assertIn("runner.environment == 'github-hosted'", step)
+        node = job((WORKFLOWS / "node-packages.yml").read_text(), "native")
+        self.assertIn("steps.namespace.outputs.volume != 'true' && env.SPARKLES_NVME == '' && 'pnpm'", node)
+        self.assertIn("cache-disabled: ${{ steps.namespace.outputs.volume == 'true' || env.SPARKLES_NVME != '' }}",
+                      job((WORKFLOWS / "jvm-bindings.yml").read_text(), "natives"))
+
+    def test_macos_builds_keep_the_deployment_target(self):
+        for name, _, block, _, _, _ in self.macos_builds():
+            with self.subTest(workflow=name):
+                settings = block.split("\n    env:\n", 1)[1].split("\n    steps:", 1)[0]
+                self.assertRegex(settings, r"(?m)^      MACOSX_DEPLOYMENT_TARGET: ['\"]11\.0['\"]$")
+                self.assertEqual(block.count("MACOSX_DEPLOYMENT_TARGET:"), 1)
+        # Tauri's build command replaces the variable with this setting, which defaults to 10.13.
+        tauri = json.loads((ROOT / "desktop/src-tauri/tauri.conf.json").read_text())
+        self.assertEqual(tauri["bundle"]["macOS"]["minimumSystemVersion"], "11.0")
+
+    def test_server_jobs_expect_the_macos_runner_that_they_select(self):
+        workflow = (WORKFLOWS / "server-artifacts.yml").read_text()
+        for name in ("desktop", "collect"):
+            expected = setting(workflow, job(workflow, name), "SPARKLES_MACOS_BUILDER")
+            for label, context, namespace in self.scenarios():
+                with self.subTest(job=name, event=label):
+                    self.assertEqual(render(expected, context), MACOS if namespace else MACOS_HOSTED)
 
     def test_release_builds_attach_their_cache_volume(self):
         scopes = (ROOT / "scripts/ci-rust-volume.sh").read_text().split('case "$scope" in', 1)[1].split("esac", 1)[0]
