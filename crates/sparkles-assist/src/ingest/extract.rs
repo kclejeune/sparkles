@@ -464,7 +464,7 @@ pub fn extract(
                 &prompt,
                 &schema,
                 r.ctx.deadline,
-                Default::default(),
+                r.call_options(),
             ) {
                 Ok(ans) => {
                     r.usage.steps.push(ans.record);
@@ -479,6 +479,9 @@ pub fn extract(
                             return Err(Failed::new("budget-exceeded", message));
                         }
                         StepError::Deadline => return Err(Failed::new("timeout", message)),
+                        StepError::Cancelled => {
+                            return Err(Failed::new("cancelled", "the ingestion was cancelled"));
+                        }
                         _ => {}
                     }
                     let signal = if code == "invalid-output" {

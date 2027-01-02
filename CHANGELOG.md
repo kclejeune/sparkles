@@ -7,7 +7,7 @@
 - Local Desktop workspaces include Ask, agent memory, GraphRAG, document ingestion, Cypher, backups, the EPSG registry, dictionary text analyzers and mappings that read SQLite and Parquet. Earlier builds reported Ask as built without the `mcp` feature.
 - Desktop loads the model providers, secrets and backup repositories saved in a workspace and runs its schedules while it is open. Saving them makes **Reset Config** and **Wipe Data** unavailable for that workspace.
 - Each open Desktop workspace uses only its own model providers and keys for embeddings. The library sets this with `Catalog::set_embedding_environment`, and a branch uses the embedding environment of its dataset.
-- Draining a server or closing a Desktop workspace cancels ingestion and memory maintenance tasks, including those that wait for a confirmation or a PDF or Office conversion.
+- Draining a server or closing a Desktop workspace cancels ingestion and memory maintenance tasks, including those that wait for a confirmation, a document URL, a model provider or a PDF or Office conversion.
 - The Homebrew cask removes the quarantine attribute from the installed app and declares its minimum macOS release in the form that Homebrew now expects.
 
 ## [0.1.1-rc.2] - 2027-01-01

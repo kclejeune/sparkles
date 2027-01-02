@@ -11,7 +11,7 @@ use super::{PdfRuntime, Status, Task};
 use crate::auth::{Level, Principal};
 use crate::mcp::errors::ToolError;
 use crate::mcp::{Call, McpServer};
-use crate::models::{Models, Pair, StepRecord};
+use crate::models::{CallOptions, Models, Pair, StepRecord};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -257,6 +257,24 @@ impl Run<'_, '_> {
             return Err(Failed::new("timeout", "the ingestion's deadline passed"));
         }
         Ok(())
+    }
+
+    /// The options of a model call of this run. Its cancel interrupts the call, also while
+    /// the provider has not answered. What the provider reports for an interrupted call
+    /// still counts against the daily budgets of the dataset and the caller.
+    pub fn call_options(&self) -> CallOptions<'_> {
+        // the request's thread can outlive the run, so it must not hold the server's state
+        let asks = self.ctx.server.state.asks.clone();
+        let (dataset, principal) = (self.dataset.clone(), self.ctx.principal.id());
+        CallOptions {
+            cancel: Some(&self.ctx.cancel),
+            on_abandoned: Some(Arc::new(move |_, tokens, _| {
+                if tokens > 0 {
+                    asks.add_tokens(&dataset, &principal, tokens);
+                }
+            })),
+            ..Default::default()
+        }
     }
 
     /// Call `name` as the caller, on `branch` when given.

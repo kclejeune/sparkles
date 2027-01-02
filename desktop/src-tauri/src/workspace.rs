@@ -840,17 +840,25 @@ mod tests {
         Ok(release)
     }
 
-    /// An ingestion waits up to a day for the confirmation of its estimate. Closing the
-    /// last window and quitting both end it.
+    /// An ingestion waits up to a day for the confirmation of its estimate, and for minutes
+    /// for a model provider that does not answer. Closing the last window and quitting both
+    /// end it.
     #[test]
-    fn a_pending_confirmation_holds_up_neither_close_nor_quit() -> Result<()> {
+    fn a_waiting_ingestion_holds_up_neither_close_nor_quit() -> Result<()> {
+        use crate::embedded::tests::{pending_ingestion, stalled_ingestion};
         use sparkles_assist::ingest::Status;
-        for quit in [false, true] {
+        for (quit, stalled) in [(false, false), (true, false), (false, true), (true, true)] {
             let root = tempfile::tempdir()?;
             let path = root.path().canonicalize()?;
             let mut work = Workspaces::new(path.join("recent.json"))?;
             let (label, _, _) = work.open(&path, Router::new(), Router::new())?;
-            let task = crate::embedded::tests::pending_ingestion(&work.servers[&path])?;
+            let server = &work.servers[&path];
+            let (task, _connection) = if stalled {
+                let (task, connection) = stalled_ingestion(server)?;
+                (task, Some(connection))
+            } else {
+                (pending_ingestion(server)?, None)
+            };
             if quit {
                 work.begin_shutdown()
                     .wait(|| panic!("the ingestion holds up the quit"))?;

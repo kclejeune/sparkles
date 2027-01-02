@@ -19,7 +19,7 @@
 //! `/api/v1/datasets/{ds}/ai/ingestions/{task}` read and cancel these tasks.
 
 use super::pipeline::{Ctx, Failed, Run, Usage, expand_iri, merge_if, numbered_branch};
-use super::{Status, Task};
+use super::{NotAdmitted, Status, Task};
 use crate::assist::{ConsolidationMode, memory_settings};
 use crate::auth::{Level, Principal};
 use crate::http::{AdminBody, ApiResult, err_code};
@@ -702,9 +702,9 @@ pub fn start(
     job: Job,
     deadline: Duration,
     request_id: String,
-) -> Result<Arc<Task>, String> {
+) -> Result<Arc<Task>, NotAdmitted> {
     let task = Arc::new(Task::new(job.dataset(), &p.id(), job.input()));
-    crate::ingest::runtime(st).add(task.clone())?;
+    crate::ingest::runtime(st).add(st, task.clone())?;
     let st2 = st.clone();
     let t = task.clone();
     let span = tracing::Span::current();
@@ -996,7 +996,7 @@ async fn post_consolidate(
         deadline(b.deadline_seconds)?,
         super::http::request_id(&headers),
     )
-    .map_err(|m| super::http::not_admitted(&st, m))?;
+    .map_err(super::http::not_admitted)?;
     Ok(accepted(&d.name, &task))
 }
 
@@ -1040,7 +1040,7 @@ async fn post_retention(
         deadline(b.deadline_seconds)?,
         super::http::request_id(&headers),
     )
-    .map_err(|m| super::http::not_admitted(&st, m))?;
+    .map_err(super::http::not_admitted)?;
     Ok(accepted(&d.name, &task))
 }
 

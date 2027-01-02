@@ -712,14 +712,34 @@ pub(crate) mod tests {
     /// Start an ingestion in `server` that waits for the confirmation of its estimate. It
     /// stops before any request to its model provider.
     pub(crate) fn pending_ingestion(server: &Server) -> Result<Arc<ingest::Task>> {
+        pending_ingestion_at(server, "https://models.example/v1")
+    }
+
+    /// Start an ingestion in `server` whose model provider has received a request and does
+    /// not answer it while the returned connection is open.
+    pub(crate) fn stalled_ingestion(
+        server: &Server,
+    ) -> Result<(Arc<ingest::Task>, std::net::TcpStream)> {
+        let provider = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let task = pending_ingestion_at(server, &format!("http://{}", provider.local_addr()?))?;
+        let confirm = format!("/api/v1/datasets/main/ai/ingestions/{}/confirm", task.id);
+        ok(server, Method::POST, &confirm, Value::Null)?;
+        let (sent, connection) = mpsc::channel();
+        thread::spawn(move || sent.send(provider.accept()));
+        let (mut connection, _) = connection.recv_timeout(Duration::from_secs(30))??;
+        // the request has started to arrive
+        std::io::Read::read_exact(&mut connection, &mut [0; 4])?;
+        Ok((task, connection))
+    }
+
+    fn pending_ingestion_at(server: &Server, endpoint: &str) -> Result<Arc<ingest::Task>> {
         let pair = json!([{"provider": "gateway", "model": "m"}]);
         for (method, path, body) in [
             (
                 Method::PUT,
                 "/api/v1/server/settings/models",
                 json!({"providers": {"gateway": {
-                    "kind": "openai", "endpoint": "https://models.example/v1",
-                    "allowedModels": ["m"],
+                    "kind": "openai", "endpoint": endpoint, "allowedModels": ["m"],
                 }}, "roles": {"extract": pair}}),
             ),
             (
@@ -735,8 +755,18 @@ pub(crate) mod tests {
         ] {
             ok(server, method, path, body)?;
         }
-        // the extraction needs a class and a predicate in the dataset
         let st = server.state.upgrade().unwrap();
+        // the saved configuration, with providers on loopback allowed
+        let config = st.models().unwrap().config.clone();
+        st.set_models(Some(Arc::new(sparkles_runtime::models::Models::new(
+            config,
+            Default::default(),
+            OutboundPolicy {
+                allow_private: true,
+                ..Default::default()
+            },
+        ))));
+        // the extraction needs a class and a predicate in the dataset
         st.catalog.get("main").unwrap().load_str(
             "<urn:ann> a <urn:Person> ; <urn:leads> <urn:payments> . <urn:payments> a <urn:Team> .",
             sparkles::io::RdfFormat::Turtle,

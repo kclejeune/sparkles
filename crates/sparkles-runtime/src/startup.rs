@@ -164,8 +164,7 @@ impl StopFlag {
 /// requests have drained ([`Startup::stop_and_join`]).
 pub fn begin_shutdown(st: &AppState, stop: &StopFlag) {
     stop.0.store(true, Ordering::SeqCst);
-    st.set_phase(crate::obs::Phase::Draining);
-    st.stop_tasks();
+    st.begin_drain();
     st.resources.stop.store(true, Ordering::Relaxed);
     // the built-in worker's runs record a transient failure while requests drain
     st.builtin_stops.stop_all();

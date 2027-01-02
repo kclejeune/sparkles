@@ -560,6 +560,29 @@ fn app_state_builder_injects_mcp_hooks_per_instance() {
     assert!(deferred.mcp_hooks().on_dataset_delete.is_none());
 }
 
+/// What the drain hook stops is refused before the server reports that it drains, so that
+/// nothing is admitted in between.
+#[cfg(test)]
+#[test]
+fn the_drain_hook_runs_before_the_server_reports_that_it_drains() {
+    use crate::obs::Phase;
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<Phase>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let hooks = McpHooks {
+        on_drain: Some(|st| SEEN.with_borrow_mut(|s| s.push(st.phase()))),
+        ..Default::default()
+    };
+    let st = AppStateBuilder::standalone(StoreOptions::default(), Duration::from_secs(30))
+        .with_mcp_hooks(hooks)
+        .build_standalone();
+    let before = st.phase();
+    assert_ne!(before, Phase::Draining);
+    crate::startup::begin_shutdown(&st, &crate::startup::StopFlag::unset());
+    assert_eq!(SEEN.take(), [before]);
+    assert_eq!(st.phase(), Phase::Draining);
+}
+
 /// The failures of backup tasks name the task in the message and in the log, and keep the
 /// id of a damaged blob.
 #[cfg(all(test, feature = "backup"))]

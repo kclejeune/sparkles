@@ -214,8 +214,7 @@ impl Managed {
         }
         let failed = st.clone();
         let opening = startup::try_spawn(st.clone(), pending, options, then, move |e| {
-            failed.set_phase(Phase::Draining);
-            failed.stop_tasks();
+            failed.begin_drain();
             fatal(e);
         })
         .inspect_err(|_| st.workers.counts.lock().started = false)?;

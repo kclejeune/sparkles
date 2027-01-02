@@ -121,7 +121,7 @@ async fn a_drain_ends_pending_tasks_and_refuses_new_ones() {
         "local",
         json!({ "kind": "retention" }),
     ));
-    super::runtime(&st).add(running.clone()).unwrap();
+    super::runtime(&st).add(&st, running.clone()).unwrap();
 
     begin_shutdown(&st, &StopFlag::unset());
     assert!(running.cancel.load(std::sync::atomic::Ordering::Relaxed));
@@ -135,13 +135,204 @@ async fn a_drain_ends_pending_tasks_and_refuses_new_ones() {
     });
     let p = crate::auth::Principal::local();
     let refused = maintain::start(&st, p, job, Duration::from_secs(60), String::new());
-    assert_eq!(refused.unwrap_err(), "server draining");
+    assert_eq!(refused.unwrap_err(), super::NotAdmitted::Draining);
     // the task's thread has let go of the state
     drop(app);
-    let end = std::time::Instant::now() + Duration::from_secs(10);
-    while Arc::strong_count(&st) > 1 {
+    released(&st, Duration::from_secs(10)).await;
+}
+
+/// Wait at most `wait` until `st` has no other holder, such as the thread of a task.
+async fn released(st: &Arc<AppState>, wait: Duration) {
+    let end = std::time::Instant::now() + wait;
+    while Arc::strong_count(st) > 1 {
         assert!(std::time::Instant::now() < end, "a task holds the state");
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// An endpoint that has received a request and does not answer it delays no drain: the
+/// fetch of a document, the extraction from a text and the mapping of a table all end at
+/// once. What the provider reports later still counts against the budgets.
+#[tokio::test]
+async fn a_drain_interrupts_a_stalled_fetch_or_model_call() {
+    use sparkles_runtime::startup::{StopFlag, begin_shutdown};
+    use std::sync::mpsc;
+    let cases = ["fetch", "text", "table"];
+    for case in cases {
+        let (entered, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (answer, answers) = mpsc::channel::<()>();
+        let answers = parking_lot::Mutex::new(answers);
+        let m = MockModel::start(move |_, _| {
+            let _ = entered.send(());
+            let _ = answers.lock().recv_timeout(Duration::from_secs(60));
+            (200, mock::openai("{}"))
+        });
+        let (st, app) = app(Some([&m.url(), &m.url()]));
+        enable(&app).await;
+        let body = match case {
+            "fetch" => json!({ "url": format!("{}/notes", m.url()), "extract": false }),
+            "text" => json!({ "text": NOTES, "format": "text/markdown" }),
+            _ => json!({ "text": "id,team\n1,a\n", "format": "text/csv" }),
+        };
+        let (s, v) = send(
+            &app,
+            req("POST", "/api/v1/datasets/org/ai/ingestions", body),
+        )
+        .await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{case}: {v}");
+        let task = super::runtime(&st).get(v["id"].as_str().unwrap()).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), requests.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{case}: no request: {}", task.json()));
+
+        begin_shutdown(&st, &StopFlag::unset());
+        drop(app);
+        // well before the providers' request timeout of 5 seconds
+        released(&st, Duration::from_secs(2)).await;
+        let v = task.json();
+        assert_eq!(v["status"], "cancelled", "{case}: {v}");
+        assert_eq!(v["error"]["code"], "cancelled", "{case}: {v}");
+        assert!(requests.try_recv().is_err(), "{case}: another request");
+
+        let asks = st.asks.clone();
+        drop(st);
+        answer.send(()).unwrap();
+        if case != "fetch" {
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while asks.tokens_today("org", Some(&task.owner)) != 15 {
+                assert!(std::time::Instant::now() < end, "{case}: no late usage");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+}
+
+/// A server refuses a task with `503` from the moment that it reports that it drains, and
+/// also when its ingestion has stopped just before that.
+#[tokio::test]
+async fn a_draining_server_admits_no_task() {
+    let retention = req(
+        "POST",
+        "/api/v1/datasets/org/memory/retention",
+        json!({ "after": "365d", "dryRun": true }),
+    );
+    let ingestion = || {
+        let body = json!({ "text": NOTES, "format": "text/markdown", "extract": false });
+        req("POST", "/api/v1/datasets/org/ai/ingestions", body)
+    };
+    let (st, app_) = app(None);
+    st.set_phase(crate::obs::Phase::Draining);
+    for r in [ingestion(), retention] {
+        let (s, v) = send(&app_, r).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    }
+    assert!(super::runtime(&st).list("org").is_empty());
+
+    let (st, app_) = app(None);
+    super::runtime(&st).stop();
+    assert_ne!(st.phase(), crate::obs::Phase::Draining);
+    let (s, v) = send(&app_, ingestion()).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert!(super::runtime(&st).list("org").is_empty());
+}
+
+/// Submissions that race the start of a drain get `202` only before it, and `503` from
+/// then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn submissions_that_race_a_drain_are_refused_once_it_starts() {
+    use sparkles_runtime::startup::{StopFlag, begin_shutdown};
+    for _ in 0..10 {
+        let (st, app) = app(None);
+        let (first, mut admitted) = tokio::sync::mpsc::unbounded_channel();
+        let clients: Vec<_> = (0..8)
+            .map(|_| {
+                let (st, app, first) = (st.clone(), app.clone(), first.clone());
+                tokio::spawn(async move {
+                    let mut refused = 0;
+                    while refused < 5 {
+                        let draining = st.phase() == crate::obs::Phase::Draining;
+                        let body =
+                            json!({ "text": "Note.", "format": "text/plain", "extract": false });
+                        let uri = "/api/v1/datasets/org/ai/ingestions";
+                        let (s, v) = send(&app, req("POST", uri, body)).await;
+                        if s == StatusCode::SERVICE_UNAVAILABLE {
+                            refused += 1;
+                            continue;
+                        }
+                        assert!(!draining && refused == 0, "{s} while draining: {v}");
+                        // 32 tasks may run at once
+                        assert!(
+                            s == StatusCode::ACCEPTED || s == StatusCode::TOO_MANY_REQUESTS,
+                            "{s}: {v}"
+                        );
+                        let _ = first.send(());
+                    }
+                })
+            })
+            .collect();
+        admitted.recv().await.unwrap();
+        begin_shutdown(&st, &StopFlag::unset());
+        for c in clients {
+            tokio::time::timeout(Duration::from_secs(60), c)
+                .await
+                .expect("a client never saw the drain")
+                .unwrap();
+        }
+    }
+}
+
+/// A confirmation that arrives after a task was asked to stop, or while it is, leaves the
+/// task cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmation_never_revives_a_cancelled_task() {
+    use super::Status;
+    let (st, app) = app(None);
+    let waiting = || {
+        let task = Arc::new(super::Task::new("org", "local", json!({})));
+        super::runtime(&st).add(&st, task.clone()).unwrap();
+        task.set(Status::AwaitingConfirmation, 0.2, None);
+        task
+    };
+    let confirm = |task: &super::Task| {
+        let uri = format!("/api/v1/datasets/org/ai/ingestions/{}/confirm", task.id);
+        req("POST", &uri, Value::Null)
+    };
+    let cancelled = || Err(json!({ "code": "cancelled", "message": "cancelled" }));
+
+    // asked to stop, before and after its thread has ended it
+    let task = waiting();
+    task.stop();
+    for ended in [false, true] {
+        if ended {
+            task.finish(cancelled(), json!({}));
+        }
+        let (s, v) = send(&app, confirm(&task)).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["code"], "not-waiting", "{v}");
+        let s = task.state.lock();
+        assert_ne!(s.status, Status::Extracting);
+        assert!(!s.confirmed);
+    }
+    assert_eq!(task.state.lock().status, Status::Cancelled);
+    assert!(!task.wait_confirmation(Duration::ZERO));
+
+    for _ in 0..500 {
+        let task = waiting();
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let (t, go) = (task.clone(), start.clone());
+        let drain = std::thread::spawn(move || {
+            go.wait();
+            t.stop();
+            t.finish(
+                Err(json!({ "code": "cancelled", "message": "cancelled" })),
+                json!({}),
+            );
+        });
+        start.wait();
+        let (s, v) = send(&app, confirm(&task)).await;
+        assert!(s == StatusCode::OK || s == StatusCode::CONFLICT, "{s} {v}");
+        drain.join().unwrap();
+        assert_eq!(task.state.lock().status, Status::Cancelled, "{s}");
     }
 }
 

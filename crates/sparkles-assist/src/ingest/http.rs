@@ -15,7 +15,7 @@
 //! the dataset: what the caller may not write fails in the task.
 
 use super::pipeline::{self, Ctx, Mode, Request};
-use super::{Status, Task};
+use super::{NotAdmitted, Status, Task};
 use crate::auth::{Level, Principal};
 use crate::http::{ApiResult, err, err_body, err_code};
 use crate::state::AppState;
@@ -26,7 +26,9 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sparkles::outbound::{DocumentFailure, RequestBudget, fetch_document_until};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 /// The most a request body may hold: the input ceiling and room for the fields.
@@ -334,8 +336,8 @@ async fn start(
     };
     let task = Arc::new(Task::new(&ds, &p.id(), input));
     crate::ingest::runtime(&st)
-        .add(task.clone())
-        .map_err(|m| not_admitted(&st, m))?;
+        .add(&st, task.clone())
+        .map_err(not_admitted)?;
     spawn(
         st.clone(),
         p,
@@ -358,12 +360,13 @@ async fn start(
         .into_response())
 }
 
-/// The answer to a task that [`Runtime::add`](super::Runtime::add) refused with `m`.
-pub(super) fn not_admitted(st: &AppState, m: String) -> crate::http::ApiError {
-    if st.phase() == crate::obs::Phase::Draining {
-        return err(StatusCode::SERVICE_UNAVAILABLE, m);
+/// The answer to a task that [`Runtime::add`](super::Runtime::add) refused.
+pub(super) fn not_admitted(why: NotAdmitted) -> crate::http::ApiError {
+    let m = why.to_string();
+    match why {
+        NotAdmitted::Draining => err(StatusCode::SERVICE_UNAVAILABLE, m),
+        NotAdmitted::Busy(_) => err_code(StatusCode::TOO_MANY_REQUESTS, "too-many-tasks", m),
     }
-    err_code(StatusCode::TOO_MANY_REQUESTS, "too-many-tasks", m)
 }
 
 pub fn urlencode(s: &str) -> String {
@@ -393,28 +396,33 @@ fn spawn(
                 Some("fetching the document".into()),
             );
             let url = req.url.clone().unwrap_or_default();
-            let budget = sparkles::outbound::RequestBudget::new(&st.outbound);
-            match sparkles::outbound::fetch_bytes(
+            let budget = RequestBudget::new(&st.outbound);
+            let cancel = t.cancel.clone();
+            match fetch_document_until(
                 &st.outbound,
                 &budget,
                 &url,
                 "text/html, application/pdf, text/markdown, text/plain;q=0.9, text/csv;q=0.8, */*;q=0.1",
+                Some(deadline),
+                Some(Arc::new(move || {
+                    cancel.load(Ordering::Relaxed).then_some(true)
+                })),
             ) {
-                Ok((bytes, ct)) => {
-                    req.bytes = bytes;
-                    if req.media_type.is_none() && !ct.is_empty() {
-                        req.media_type = Some(ct);
+                Ok(doc) => {
+                    req.bytes = doc.bytes;
+                    if req.media_type.is_none() && !doc.content_type.is_empty() {
+                        req.media_type = Some(doc.content_type);
                     }
                 }
                 Err(e) => {
-                    let code = match &e {
-                        sparkles::error::Error::NotPermitted(_) => "fetch-refused",
-                        _ => "fetch-failed",
-                    };
-                    let message = if code == "fetch-refused" {
-                        "the server's outbound policy refused the document URL"
-                    } else {
-                        "the server could not fetch the document"
+                    let (code, message) = match e {
+                        DocumentFailure::Cancelled => ("cancelled", "the ingestion was cancelled"),
+                        DocumentFailure::Deadline => ("timeout", "the ingestion's deadline passed"),
+                        DocumentFailure::Refused(_) => (
+                            "fetch-refused",
+                            "the server's outbound policy refused the document URL",
+                        ),
+                        _ => ("fetch-failed", "the server could not fetch the document"),
                     };
                     t.finish(Err(json!({ "code": code, "message": message })), json!({}));
                     return;
@@ -523,20 +531,13 @@ async fn confirm(
     Extension(p): Extension<Principal>,
 ) -> ApiResult<Response> {
     let t = visible(&st, &p, &ds, &id)?;
-    let status = t.state.lock().status;
-    if status != Status::AwaitingConfirmation {
-        return Err(err_code(
+    t.accept_estimate().map_err(|status| {
+        err_code(
             StatusCode::CONFLICT,
             "not-waiting",
             format!("the task is {}, not awaiting confirmation", status.as_str()),
-        ));
-    }
-    t.update(|s| {
-        s.confirmed = true;
-        s.status = Status::Extracting;
-        s.message = None;
-    });
-    t.wake();
+        )
+    })?;
     Ok(Json(t.json()).into_response())
 }
 

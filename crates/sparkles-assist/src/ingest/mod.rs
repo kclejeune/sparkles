@@ -464,16 +464,37 @@ impl Task {
         let until = Instant::now() + wait;
         let mut s = self.state.lock();
         loop {
-            if s.confirmed {
-                return true;
-            }
             if self.cancel.load(Ordering::Relaxed) {
                 return false;
+            }
+            if s.confirmed {
+                return true;
             }
             if self.cv.wait_until(&mut s, until).timed_out() {
                 return s.confirmed;
             }
         }
+    }
+
+    /// Confirm the estimate, so that the task goes on to extract. `Err` has the status of
+    /// a task that does not wait for its confirmation, which is [`Status::Cancelled`] once
+    /// the task was asked to stop. The check and the change share one hold of the state's
+    /// lock, as [`stop`](Self::stop) and [`finish`](Self::finish) do, so a confirmation
+    /// never revives a cancelled task.
+    pub fn accept_estimate(&self) -> Result<(), Status> {
+        let mut s = self.state.lock();
+        if s.status != Status::AwaitingConfirmation {
+            return Err(s.status);
+        }
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(Status::Cancelled);
+        }
+        s.confirmed = true;
+        s.status = Status::Extracting;
+        s.message = None;
+        s.updated = now_rfc3339();
+        self.cv.notify_all();
+        Ok(())
     }
 
     /// Wait until the task has ended or waits for its caller, at most `wait`. A task
@@ -491,17 +512,13 @@ impl Task {
         }
     }
 
-    /// Wake a waiting task after a confirmation or a cancel. It takes the state's lock, so
-    /// that a task that has just read the cancel flag is already waiting when it is woken.
-    pub fn wake(&self) {
-        let _state = self.state.lock();
-        self.cv.notify_all();
-    }
-
-    /// Ask the task to stop, and wake it if it waits for its confirmation.
+    /// Ask the task to stop, and wake it if it waits for its confirmation. It takes the
+    /// state's lock, so that a task that has just read the cancel flag is already waiting
+    /// when it is woken, and no confirmation is accepted after the cancel.
     pub fn stop(&self) {
+        let _state = self.state.lock();
         self.cancel.store(true, Ordering::Relaxed);
-        self.wake();
+        self.cv.notify_all();
     }
 
     pub fn json(&self) -> Value {
@@ -532,6 +549,27 @@ impl Task {
             j["error"] = e.clone();
         }
         j
+    }
+}
+
+/// Why [`Runtime::add`] refused a task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotAdmitted {
+    /// the server drains
+    Draining,
+    /// this many tasks run, which is [`MAX_ACTIVE`] or more
+    Busy(usize),
+}
+
+impl std::fmt::Display for NotAdmitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotAdmitted::Draining => f.write_str("server draining"),
+            NotAdmitted::Busy(active) => write!(
+                f,
+                "{active} ingestions are running; try again when one has ended"
+            ),
+        }
     }
 }
 
@@ -595,8 +633,8 @@ impl Runtime {
     }
 
     /// Stop every ingestion and maintenance task, and refuse new ones. A server calls it
-    /// when it starts to drain. Without it a task that waits for its confirmation would
-    /// hold the datasets open for up to [`CONFIRM_WAIT`].
+    /// just before it reports that it drains. Without it a task that waits for its
+    /// confirmation would hold the datasets open for up to [`CONFIRM_WAIT`].
     pub fn stop(&self) {
         let tasks = self.tasks.lock();
         self.stopped.store(true, Ordering::Relaxed);
@@ -609,11 +647,11 @@ impl Runtime {
     }
 
     /// Add a task, dropping finished ones past their time or past [`MAX_TASKS`]:
-    /// `Err` when [`MAX_ACTIVE`] tasks run already or the server drains.
-    pub fn add(&self, task: Arc<Task>) -> Result<(), String> {
+    /// `Err` when [`MAX_ACTIVE`] tasks run already or the server `st` drains.
+    pub fn add(&self, st: &crate::state::AppState, task: Arc<Task>) -> Result<(), NotAdmitted> {
         let mut tasks = self.tasks.lock();
-        if self.stopped.load(Ordering::Relaxed) {
-            return Err("server draining".into());
+        if self.stopped.load(Ordering::Relaxed) || st.phase() == crate::obs::Phase::Draining {
+            return Err(NotAdmitted::Draining);
         }
         tasks.retain(|_, t| {
             let s = t.state.lock();
@@ -624,9 +662,7 @@ impl Runtime {
             .filter(|t| t.state.lock().status.active())
             .count();
         if active >= MAX_ACTIVE {
-            return Err(format!(
-                "{active} ingestions are running; try again when one has ended"
-            ));
+            return Err(NotAdmitted::Busy(active));
         }
         while tasks.len() >= MAX_TASKS {
             let oldest = tasks

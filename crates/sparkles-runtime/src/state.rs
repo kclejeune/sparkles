@@ -3061,6 +3061,18 @@ impl AppState {
         }
     }
 
+    /// Start to drain: refuse and cancel the work of [`McpHooks::on_drain`], report
+    /// [`Phase::Draining`](crate::obs::Phase::Draining), and stop the tasks. The hook runs
+    /// before the phase changes, so nothing it stops is admitted once the server reports
+    /// that it drains.
+    pub(crate) fn begin_drain(&self) {
+        if let Some(f) = self.mcp_hooks().on_drain {
+            f(self);
+        }
+        self.set_phase(crate::obs::Phase::Draining);
+        self.stop_tasks();
+    }
+
     pub(crate) fn stop_tasks(&self) {
         let pending = {
             let mut q = self.task_queue.inner.lock();
@@ -3079,9 +3091,6 @@ impl AppState {
         for (id, _, work) in pending {
             drop(work);
             finish(&self.tasks, &id, Err(sparkles::Error::Cancelled.into()));
-        }
-        if let Some(f) = self.mcp_hooks().on_drain {
-            f(self);
         }
     }
 

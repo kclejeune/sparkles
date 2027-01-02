@@ -16,7 +16,7 @@
 use super::convert::Format;
 use super::extract::Vocabulary;
 use super::pipeline::{Failed, Request, Run};
-use crate::models::{OutputSchema, Role, StepError};
+use crate::models::{OutputSchema, Prompt, Role, StepError};
 use crate::state::Dataset;
 use serde_json::{Value, json};
 use sparkles::tabular::{self, Mapping, Options};
@@ -325,7 +325,7 @@ fn draft_table(
         let sample = sample_lines(bytes, SAMPLE_ROWS + 1);
         let (redacted, _) = redaction.text(r, &sample)?;
         redactions = redacted.counts();
-        let user = prompt(&vocab, &redacted.text, tsv);
+        let input = Prompt::plain(SYSTEM, &prompt(&vocab, &redacted.text, tsv));
         let out_schema = OutputSchema {
             name: "TableMapping",
             schema: schema(&vocab),
@@ -338,13 +338,13 @@ fn draft_table(
         let mut answer = None;
         for (i, pair) in pairs.iter().enumerate() {
             r.check()?;
-            match models.call(
+            match models.call_prompt(
                 Some(Role::Extract),
                 pair,
-                SYSTEM,
-                &user,
+                &input,
                 &out_schema,
                 ctx.deadline,
+                r.call_options(),
             ) {
                 Ok(a) => {
                     r.usage.steps.push(a.record);
@@ -361,6 +361,9 @@ fn draft_table(
                             return Err(Failed::new("budget-exceeded", message));
                         }
                         StepError::Deadline => return Err(Failed::new("timeout", message)),
+                        StepError::Cancelled => {
+                            return Err(Failed::new("cancelled", "the ingestion was cancelled"));
+                        }
                         StepError::InvalidOutput(_) => {
                             notes.push(format!("the model's mapping was not valid ({message}): the draft is the default mapping"));
                             break;
