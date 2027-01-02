@@ -35,15 +35,16 @@ report_usage() {
 # refresh their scope under the lock before using it.
 # The seven-day window exceeds the longest of these jobs (three hours).
 prune_inactive() {
-  local dir parent recent
+  local dir parent recent used
   for dir in "$prefix"-{jvm,node,node-musl,client-server,desktop,python-manylinux,python-musllinux,sdist,server-gnu,server-musl}; do
     [[ -d $dir && ! -L $dir ]] || continue
     recent=$(find "$dir" -xdev -newermt '7 days ago' -print -quit) || continue
     [[ -z $recent ]] || continue
+    used=$(stat -c %Y -- "$dir")
 
     # Containers leave root-owned files. Remove only known disposable
-    # directories. Boxington alone collects mbx, including in wheel and
-    # image-specific release caches that may still hold target leases.
+    # directories and keep mbx, including in wheel and image-specific release
+    # caches. ci-volume-budget.sh removes whole caches when the volume fills up.
     echo "Pruning inactive Rust caches under $dir"
     for parent in "$dir"/release-* "$dir/wheel" "$dir"; do
       [[ -d $parent && ! -L $parent ]] || continue
@@ -52,6 +53,8 @@ prune_inactive() {
         echo "::warning::Could not prune all Rust caches under $parent"
       "${privileged[@]}" rmdir --ignore-fail-on-non-empty -- "$parent" || true
     done
+    # The budget orders the builds by this time.
+    [[ ! -d $dir ]] || "${privileged[@]}" touch -d "@$used" -- "$dir"
   done
 }
 
@@ -136,12 +139,12 @@ if [[ $scope == ci ]]; then
   echo "SPARKLES_CI_VOLUME_JOB=$job" >> "$GITHUB_ENV"
   prune_inactive
 fi
+limits=$("${BASH_SOURCE[0]%/*}/ci-volume-budget.sh" limits "$root")
 # Boxington also collects during a build. Replace the workflow's limits, which size
 # the stores for GitHub's cache.
 {
   echo "SPARKLES_NVME=$root"
-  echo "MBX_GC_MAX_SIZE=35GiB"
-  echo "MBX_GC_MAX_TOTAL_SIZE=40GiB"
+  echo "$limits"
 } >> "$GITHUB_ENV"
 exec 9<&-
 report_usage

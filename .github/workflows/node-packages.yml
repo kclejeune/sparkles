@@ -10,6 +10,7 @@ on:
       - '.github/workflows/release-tag.yml'
       - 'scripts/ci-rust-volume.sh'
       - 'scripts/ci-macos-volume.sh'
+      - 'scripts/ci-volume-budget.sh'
       - '.github/actions/linux-release/**'
       - ".github/actions/binding-tools/**"
       - "scripts/package_publish.py"
@@ -291,10 +292,7 @@ jobs:
           if-no-files-found: error
       - name: Collect the Namespace mbx cache
         if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
-        env:
-          MBX_GC_MAX_SIZE: 35GiB
-          MBX_GC_MAX_TOTAL_SIZE: 40GiB
-        run: mbx gc
+        run: scripts/ci-volume-budget.sh collect
   # The standalone default-feature server has a different feature graph from the
   # workspace's nextest binary. Reuse only an exact match from this job on main.
   client-server:
@@ -399,10 +397,7 @@ jobs:
           key: ${{ steps.server.outputs.cache-primary-key }}
       - name: Collect the Namespace mbx cache
         if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
-        env:
-          MBX_GC_MAX_SIZE: 35GiB
-          MBX_GC_MAX_TOTAL_SIZE: 40GiB
-        run: mbx gc
+        run: scripts/ci-volume-budget.sh collect
   musl:
     timeout-minutes: 150
     # tags and manual runs only

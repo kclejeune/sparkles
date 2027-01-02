@@ -12,6 +12,7 @@ on:
       - '.github/workflows/release-tag.yml'
       - 'scripts/ci-rust-volume.sh'
       - 'scripts/ci-macos-volume.sh'
+      - 'scripts/ci-volume-budget.sh'
       - '.github/actions/linux-release/**'
       - ".github/actions/binding-tools/**"
       - "scripts/package_publish.py"
@@ -249,10 +250,7 @@ jobs:
           if-no-files-found: error
       - name: Collect the Namespace mbx cache
         if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
-        env:
-          MBX_GC_MAX_SIZE: 35GiB
-          MBX_GC_MAX_TOTAL_SIZE: 40GiB
-        run: mbx gc
+        run: scripts/ci-volume-budget.sh collect
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: matrix.platform == 'linux-x86_64' && (github.event_name != 'push' || github.ref_type == 'tag')

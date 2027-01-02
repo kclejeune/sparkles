@@ -740,10 +740,11 @@ class ReleasePreflight(unittest.TestCase):
         script = textwrap.dedent(step.split("run: |\n", 1)[1])
         tools = self.work / "bin"
         tools.mkdir()
-        # A refused attestation must stop the step before it reads the archive.
+        # A refused attestation must stop the step before it reads the archive. REFUSED
+        # matches the subjects whose attestation gh rejects.
         for name, body in (("python", f'echo "$*" >> python-calls\nexec "{sys.executable}" "$@"'),
                            ("git", f"echo {self.commit}"),
-                           ("gh", '[[ $1 == release || $ATTESTED == true ]]')):
+                           ("gh", '[[ $1 == release ]] && exit\necho "$3" >> gh-calls\n[[ $3 != $REFUSED ]]')):
             (tools / name).write_text(f"#!/usr/bin/env bash\n{body}\n")
             (tools / name).chmod(0o755)
         for system, target, label in (("Windows", artifact.WINDOWS, "windows-2025"),
@@ -764,16 +765,22 @@ class ReleasePreflight(unittest.TestCase):
                     shutil.copy(ROOT / "scripts" / name, run / "scripts")
                 env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "RUNNER_OS": system,
                        "RUNTIME": "native", "TARGET": target, "VERSION": self.version,
-                       "GITHUB_REPOSITORY": "example/sparkles", "ATTESTED": "true"}
+                       "GITHUB_REPOSITORY": "example/sparkles", "REFUSED": ""}
                 # The runner label at verification time may differ from the one that built the archive.
                 env.pop("SPARKLES_WINDOWS_BUILDER", None)
                 env.pop("SPARKLES_MACOS_BUILDER", None)
                 smoke_log = run / ".artifacts/smoke/receipt.json"
-                refused = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=run, text=True,
-                                         capture_output=True, env={**env, "ATTESTED": "false"})
-                self.assertNotEqual(refused.returncode, 0)
-                self.assertFalse((run / "python-calls").exists())
-                self.assertFalse(smoke_log.exists())
+                archive = f"sparkles-{self.version}-{target}.{'zip' if system == 'Windows' else 'tar.gz'}"
+                self.assertTrue((run / archive).is_file())
+                # The checksums can pass while the archive's own attestation is refused.
+                for refuse, subjects in (("*", ["SHA256SUMS"]), (archive, ["SHA256SUMS", archive])):
+                    refused = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=run, text=True,
+                                             capture_output=True, env={**env, "REFUSED": refuse})
+                    self.assertNotEqual(refused.returncode, 0)
+                    self.assertEqual((run / "gh-calls").read_text().splitlines(), subjects)
+                    (run / "gh-calls").unlink()
+                    self.assertFalse((run / "python-calls").exists())
+                    self.assertFalse(smoke_log.exists())
                 result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=run, text=True,
                                         capture_output=True, env=env)
                 self.assertNotIn("wrong builder identity", result.stderr)
@@ -1404,11 +1411,12 @@ for arg in sys.argv:
                         else:
                             self.assertIn(runtime, calls[0])
             # GNU bindings build from an archive in /build, outside the host checkout.
+            limits = {"MBX_GC_MAX_SIZE": "21GiB", "MBX_GC_MAX_TOTAL_SIZE": "24GiB"}
             for kind in ("jvm", "node"):
                 shutil.rmtree(Path(temp) / f".artifacts/{kind}-x86_64-unknown-linux-gnu")
                 cache = f"{temp}/sparkles-{kind}/release-{kind}-gnu"
                 result = subprocess.run(["bash", scripts / "ci-linux-artifact.sh", kind, "gnu"],
-                                        env=env | {"ARCH": "x86_64", "SPARKLES_NVME": temp,
+                                        env=env | {"ARCH": "x86_64", "SPARKLES_NVME": temp, **limits,
                                                    "SPARKLES_RELEASE_CACHE": cache},
                                         capture_output=True, check=True, text=True, timeout=10)
                 build = json.loads(result.stdout)
@@ -1418,11 +1426,12 @@ for arg in sys.argv:
             # The large musl builder uses the volume but the smoke image must stay clean.
             shutil.rmtree(Path(temp) / ".artifacts/server-x86_64-unknown-linux-musl")
             result = subprocess.run(["bash", scripts / "ci-linux-artifact.sh", "server", "musl"],
-                                    env=env | {"ARCH": "x86_64", "SPARKLES_NVME": temp},
+                                    env=env | {"ARCH": "x86_64", "SPARKLES_NVME": temp, **limits},
                                     capture_output=True, check=True, text=True, timeout=10)
             build, smoke = [json.loads(line) for line in result.stdout.splitlines()]
             for arg in ("30g", "34g", "MBX_CACHE_DIR=/cache/mbx", "RUSTUP_HOME=/cache/rustup",
-                        "CARGO_HOME=/cache/cargo", f"{temp}:/cache"):
+                        "CARGO_HOME=/cache/cargo", f"{temp}:/cache", "MBX_GC_MAX_SIZE=21GiB",
+                        "MBX_GC_MAX_TOTAL_SIZE=24GiB"):
                 self.assertIn(arg, build)
                 self.assertNotIn(arg, smoke)
             # Resolve the upload path against the archives the script actually wrote.
@@ -1478,7 +1487,8 @@ for arg in sys.argv:
                 ("symlinked-target", "jvm", str(nvme), str(target_link_cache)),
                 ("dangling-target", "node", str(nvme), str(dangling_target_cache)),
             )
-            base_env = dict(os.environ, PATH=str(scripts) + os.pathsep + os.environ["PATH"])
+            base_env = dict(os.environ, PATH=str(scripts) + os.pathsep + os.environ["PATH"],
+                            MBX_GC_MAX_SIZE="21GiB", MBX_GC_MAX_TOTAL_SIZE="24GiB")
             for label, kind, nvme_val, cache_val in cases:
                 with self.subTest(case=label):
                     calls.write_text("")

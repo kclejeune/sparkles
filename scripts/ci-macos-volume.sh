@@ -45,6 +45,9 @@ for path in "$root" "$root"/{cargo,cargo/bin,rustup,mbx,pnpm,gradle,pip,uv}; do
   fi
 done
 sudo install -d -o "$(id -u)" -g "$(id -g)" "$root"
+# The budget script removes the caches of the builds that ran longest ago.
+touch "$root"
+limits=$("${BASH_SOURCE[0]%/*}/ci-volume-budget.sh" limits "$root")
 mkdir -p "$root"/{cargo/bin,rustup,mbx,pnpm,gradle,pip,uv}
 
 echo "Namespace macOS cache volume usage"
@@ -55,8 +58,7 @@ df -h "$volume"
 # the stores for GitHub's cache.
 {
   echo "SPARKLES_NVME=$root"
-  echo "MBX_GC_MAX_SIZE=35GiB"
-  echo "MBX_GC_MAX_TOTAL_SIZE=40GiB"
+  echo "$limits"
   echo "CARGO_HOME=$root/cargo"
   echo "RUSTUP_HOME=$root/rustup"
   echo "MBX_CACHE_DIR=$root/mbx"

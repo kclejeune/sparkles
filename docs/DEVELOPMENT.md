@@ -1336,17 +1336,20 @@ The following steps configure
    [Runner Profiles](https://cloud.namespace.so/workspace/actions/profiles),
    create a profile named `sparkles-ci` for Ubuntu 24.04 on AMD64 with
    16 vCPUs and 32 GB of memory, and optionally a matching Ubuntu 24.04 ARM64
-   profile for `SPARKLES_RUNNER_ARM_LARGE`.
-3. Enable a 100 GB NVMe [Cache Volume](https://namespace.so/docs/solutions/github-actions/caching)
-   on each profile. Keep the default repository isolation. In **Show Advanced features**,
+   profile named `sparkles-ci-arm` for `SPARKLES_RUNNER_ARM_LARGE`.
+3. Enable an NVMe [Cache Volume](https://namespace.so/docs/solutions/github-actions/caching)
+   on each profile. The deployed AMD64 profile `sparkles-ci` has a 100 GB volume, and
+   the ARM64 profile `sparkles-ci-arm` has a 60 GB volume.
+   [Volume budget](#volume-budget) describes how the builds stay below these sizes.
+   Keep the default repository isolation. In **Show Advanced features**,
    restrict cache updates to `main`. Other branches can read a warm volume and
    change their local copy without saving those changes. In the profile's
    caching settings, enable [Git repository checkouts](https://namespace.so/docs/solutions/github-actions/caching/git-checkouts)
    to attach the repository's Git mirror.
 4. In GitHub **Settings**, open **Secrets and variables**, **Actions**, then
    **Variables**. Set `SPARKLES_RUNNER_LARGE` to `namespace-profile-sparkles-ci`
-   and set `SPARKLES_RUNNER_ARM_LARGE` to the ARM64 profile name when ARM64
-   Namespace runners are enabled. Each profile supplies both the machine size
+   and set `SPARKLES_RUNNER_ARM_LARGE` to `namespace-profile-sparkles-ci-arm` when
+   ARM64 Namespace runners are enabled. Each profile supplies both the machine size
    and the volume. Leave `SPARKLES_RUNNER` unset to keep the smaller binding
    jobs on GitHub. [macOS release builds](#macos-release-builds) describes the
    profile for `SPARKLES_RUNNER_MACOS`.
@@ -1402,8 +1405,8 @@ server archive keeps one job for the build with PDB debug information.
 
 The Namespace profile for `SPARKLES_RUNNER_MACOS` needs an ARM64 macOS image, a
 cache volume and cache updates from `main` and `v*`. Namespace matches release
-tags against the same list as branches. The variable holds the profile's name
-after the prefix `namespace-profile-`.
+tags against the same list as branches. The deployed profile `sparkles-ci-macos`
+has a 60 GB volume. Set the variable to `namespace-profile-sparkles-ci-macos`.
 
 After checkout, `scripts/ci-macos-volume.sh` puts rustup's commands ahead of the
 image's Homebrew Rust, which ignores `rust-toolchain.toml`. It then takes the
@@ -1412,7 +1415,7 @@ that the path is a mounted volume and gives each build its own
 `sparkles-macos-v1-*` directory there. The directory holds Cargo downloads, Rustup
 toolchains, Boxington objects, the pnpm store and the Gradle, pip and uv caches.
 Each build sets the tools' own variables to these paths and limits its Boxington
-objects to 35 GiB and the whole Boxington directory to 40 GiB. When no volume is
+directory to its share of the [volume budget](#volume-budget). When no volume is
 mounted the build starts cold. On `macos-15`, the Node, JVM and pnpm steps use
 GitHub's cache as before.
 
@@ -1461,19 +1464,12 @@ space only when the volume is offline and no older job can still use it.
 Linux Rust CI reports volume usage before and after the build. At setup it removes
 plain build outputs, downloads and toolchains from other Rust jobs whose caches
 have been idle for seven days. Each job refreshes its cache directory before use.
-Only Boxington collects its own stores and leased targets.
 
 The last CI job using the volume drops debug incremental data if the plain target
 exceeds 24 GiB. If the target still exceeds that limit, CI clears its contents.
 CI also clears the Cargo registry and Git caches individually when either exceeds
 4 GiB. These limits govern what CI retains between runs. Builds can use more space
 while they run.
-
-Every build on a volume limits its Boxington objects to 35 GiB and the whole Boxington
-directory to 40 GiB. The volume scripts export these limits, because Boxington also
-collects during a build and would otherwise apply the smaller limits that fit GitHub's
-cache. The limits apply to each build's directory and not to the volume. Together the
-directories can outgrow the volume, so check the reported usage when builds start cold.
 
 All jobs on one profile share its volume. Each job starts from a private copy of
 the last saved volume, and the last job to finish replaces that volume for
@@ -1540,6 +1536,35 @@ record before temporary build outputs are collected.
 Gradle and pnpm retain their existing caches. Hermetic Nix builds retain their
 Crane dependency artifacts and Nix binary caches. The dev profile keeps line tables for
 workspace crates and disables dependency debug information.
+
+#### Volume budget
+
+Boxington limits one store at a time, and a volume holds a store for each build.
+`scripts/ci-volume-budget.sh` therefore keeps the total at or below 80% of the volume's
+capacity. It measures everything on the volume and gives the current build's Boxington
+directory what the other files leave, up to 40 GiB. Seven eighths of that may hold
+objects. A build that has less than 12 GiB of targets, toolchains and downloads
+also gets room for the difference.
+
+When less than 16 GiB would remain for the store, the script removes the entire cache
+directories of other builds, starting with the build that ran longest ago. Each job
+has a private copy of the volume, so no running job can lose its files. Release caches
+of an earlier builder image go first. If that is not enough, the build starts without
+its own old targets, toolchains and downloads. Directories outside `sparkles-v2-*` and
+`sparkles-macos-v1-*` count towards the total and are never removed, so an older
+generation can leave a small store. The job log names every directory that was removed
+and warns when the total stays above the budget.
+
+The volume scripts set the limits before the build, because Boxington also collects
+during a build and would otherwise apply the smaller limits that fit GitHub's cache.
+The **Collect the Namespace mbx cache** step measures the volume again after the build
+and collects to the new limits. Container builders collect their own stores, and the
+release action then checks the total.
+
+The script uses 100 GB as the capacity on Linux AMD64 and 60 GB on Linux ARM64 and
+macOS, or the size of the file system when that is smaller. Update these values in the
+script when a profile's volume changes. `CI_VOLUME_CAPACITY_BYTES` replaces them for a
+test.
 
 ## Releases
 

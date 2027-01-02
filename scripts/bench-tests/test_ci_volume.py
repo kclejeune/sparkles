@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -25,6 +26,7 @@ NAMESPACE_ARCH_GUARD = (
     "(runner.arch == 'ARM64' && startsWith(vars.SPARKLES_RUNNER_ARM_LARGE, 'namespace-profile-')))"
 )
 HOSTED = "runner.environment == 'github-hosted'"
+GIB = 1 << 30
 
 
 class HostedChecks(unittest.TestCase):
@@ -169,7 +171,9 @@ class RunnerPolicy(unittest.TestCase):
                     if "scripts/ci-rust-volume.sh ci-cleanup" in step:
                         self.assertEqual(name, "ci")
                         self.assertIn("!cancelled() && env.SPARKLES_CI_VOLUME_JOB != ''", step)
-                        self.assertLess(block.index("run: mbx gc"), block.index("run: scripts/ci-rust-volume.sh ci-cleanup"))
+                        # The store gets what the trimmed target and downloads leave.
+                        self.assertLess(block.index("run: scripts/ci-rust-volume.sh ci-cleanup"),
+                                        block.index("run: scripts/ci-volume-budget.sh collect"))
                     elif "scripts/ci-rust-volume.sh " in step:
                         if ((name == "server-artifacts" and "scripts/ci-rust-volume.sh server-musl" in step)
                                 or (name == "python-wheels" and "scripts/ci-rust-volume.sh python-" in step)
@@ -200,9 +204,7 @@ class RunnerPolicy(unittest.TestCase):
         self.assertIn("name: Collect the Namespace mbx cache", other_platforms)
         self.assertIn("if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}",
                       other_platforms)
-        self.assertIn("MBX_GC_MAX_SIZE: 35GiB", other_platforms)
-        self.assertIn("MBX_GC_MAX_TOTAL_SIZE: 40GiB", other_platforms)
-        self.assertIn("run: mbx gc", other_platforms)
+        self.assertIn("run: scripts/ci-volume-budget.sh collect", other_platforms)
         self.assertIn("name: Remove swap\n        if: ${{ always() && env.CI_SWAP != '' }}\n        run: *remove-swap",
                       other_platforms)
         desktop = (WORKFLOWS / "desktop.yml").read_text()
@@ -214,9 +216,7 @@ class RunnerPolicy(unittest.TestCase):
         self.assertIn("name: Collect the Namespace mbx cache", desktop_bundle)
         self.assertIn("if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}",
                       desktop_bundle)
-        self.assertIn("MBX_GC_MAX_SIZE: 35GiB", desktop_bundle)
-        self.assertIn("MBX_GC_MAX_TOTAL_SIZE: 40GiB", desktop_bundle)
-        self.assertIn("run: mbx gc", desktop_bundle)
+        self.assertIn("run: scripts/ci-volume-budget.sh collect", desktop_bundle)
         self.assertIn("os: [ubuntu-24.04, windows-latest]", desktop_bundle)
         self.assertIn("name: sparkles-desktop-${{ matrix.os }}", desktop_bundle)
         self.assertIn("rm -rf desktop/src-tauri/target/release/bundle", desktop_bundle)
@@ -236,7 +236,8 @@ class RunnerPolicy(unittest.TestCase):
         for block in (server_build, desktop_bundle):
             gc = block.split("name: Collect the Namespace mbx cache\n", 1)[1]
             self.assertIn("env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success'", gc)
-            self.assertIn("MBX_GC_MAX_SIZE: 35GiB\n          MBX_GC_MAX_TOTAL_SIZE: 40GiB\n        run: mbx gc\n", gc)
+            gc = re.split(r"\n\n|\n      - ", gc, maxsplit=1)[0]
+            self.assertTrue(gc.endswith("run: scripts/ci-volume-budget.sh collect"), gc)
 
     def test_boxington_never_sees_the_default_job_count(self):
         # Boxington 2.5.1 neither opens a session nor fills its store when the variable is
@@ -361,7 +362,7 @@ class RunnerPolicy(unittest.TestCase):
         sudo = """case "$1" in
           install) mkdir -p "${!#}" ;;
           mount) echo "$*" >> calls ;;
-          rm|rmdir) exec "$@" ;;
+          rm|rmdir|du|touch) exec "$@" ;;
           *) exit 1 ;;
         esac"""
         # Exercise both sides of the real size checks without allocating GiBs.
@@ -370,6 +371,8 @@ class RunnerPolicy(unittest.TestCase):
         [[ -f $size ]] || size=$path/debug/incremental/size-gib
         if [[ $2 == -BG && -f $size ]]; then
           printf '%sG\\t%s\\n' "$(< "$size")" "$path"
+        elif [[ $1 == -skx ]]; then
+          exec "$REAL_DU" --apparent-size "$@"
         else
           exec "$REAL_DU" "$@"
         fi'''
@@ -381,7 +384,7 @@ class RunnerPolicy(unittest.TestCase):
         for path in ("env", "path", "calls"):
             (root / path).write_text("")
         env = dict(os.environ, NSC_CACHE_PATH=str(root), SPARKLES_CI_TEST_VOLUME=str(root),
-                   PATH=f"{root}:{os.environ['PATH']}",
+                   PATH=f"{root}:{os.environ['PATH']}", CI_VOLUME_CAPACITY_BYTES=str(100 * 10**9),
                    REAL_DU=shutil.which("du"), GITHUB_ENV=str(root / "env"), GITHUB_PATH=str(root / "path"))
         result = subprocess.run(["bash", ROOT / "scripts/ci-rust-volume.sh", scope], cwd=root, env=env | extra,
                                 check=True, capture_output=True, text=True, timeout=10)
@@ -601,7 +604,7 @@ class RunnerPolicy(unittest.TestCase):
                 sudo = """case "$1" in
                   install) mkdir -p "${!#}" ;;
                   mount) echo "$*" >> calls ;;
-                  rm|rmdir) exec "$@" ;;
+                  rm|rmdir|du|touch) exec "$@" ;;
                   *) exit 1 ;;
                 esac"""
                 for tool_name, cmd in (("mountpoint", "exit 0"), ("sudo", sudo)):
@@ -611,7 +614,7 @@ class RunnerPolicy(unittest.TestCase):
                 for path in ("env", "path", "calls"):
                     (root / path).write_text("")
                 env = dict(os.environ, NSC_CACHE_PATH=str(root), SPARKLES_CI_TEST_VOLUME=str(root),
-                           PATH=f"{root}:{os.environ['PATH']}",
+                           PATH=f"{root}:{os.environ['PATH']}", CI_VOLUME_CAPACITY_BYTES=str(100 * 10**9),
                            GITHUB_ENV=str(root / "env"), GITHUB_PATH=str(root / "path"))
                 result = subprocess.run(["bash", ROOT / "scripts/ci-rust-volume.sh", "desktop"],
                                         cwd=root, env=env, capture_output=True, text=True, timeout=10)
@@ -629,7 +632,7 @@ class RunnerPolicy(unittest.TestCase):
         digest = re.search(r"image=node:24-alpine@sha256:([0-9a-f]{64})", action).group(1)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            nvme = root / "nvme"
+            nvme = root / "sparkles-v2-node-musl"
             nvme.mkdir()
             outside = root / "outside"
             outside.mkdir()
@@ -641,17 +644,23 @@ class RunnerPolicy(unittest.TestCase):
             docker = bin_dir / "docker"
             docker.write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\n')
             docker.chmod(0o755)
+            (bin_dir / "sudo").write_text('#!/bin/sh\nexec "$@"\n')
+            (bin_dir / "sudo").chmod(0o755)
             output = root / "output"
             base_env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", RUNNER_TEMP=str(root / "tmp"),
-                            KIND="node", ABI="musl", TOOLCHAIN="tc1", GITHUB_OUTPUT=str(output))
+                            KIND="node", ABI="musl", TOOLCHAIN="tc1", GITHUB_OUTPUT=str(output),
+                            CI_VOLUME_CAPACITY_BYTES=str(100 * 10**9))
             cache_dir = nvme / f"release-node-musl-{digest}-tc1"
 
             # Valid canonical volume creates the release directory.
             output.write_text("")
-            subprocess.run(["bash", "-euo", "pipefail", "-c", step1],
+            subprocess.run(["bash", "-euo", "pipefail", "-c", step1], cwd=ROOT,
                            env=base_env | {"SPARKLES_NVME": str(nvme)}, check=True, timeout=10)
             self.assertTrue(cache_dir.is_dir())
-            self.assertIn(f"directory={cache_dir}", output.read_text().splitlines())
+            self.assertEqual(output.read_text().splitlines()[-3:],
+                             ["MBX_GC_MAX_SIZE=35GiB", "MBX_GC_MAX_TOTAL_SIZE=40GiB", f"directory={cache_dir}"])
+            for name in ("MBX_GC_MAX_SIZE", "MBX_GC_MAX_TOTAL_SIZE"):
+                self.assertIn(f"        {name}: ${{{{ steps.builder.outputs.{name} || env.{name} }}}}\n", action)
 
             # Step 1 rejects symlinked NVME, slash injection, symlinked directory, and dangling symlink.
             cache_dir.rmdir()
@@ -703,14 +712,15 @@ class RunnerPolicy(unittest.TestCase):
             cache_dir.unlink()
             cache_dir.mkdir()
             calls.write_text("")
-            subprocess.run(["bash", "-euo", "pipefail", "-c", step3],
+            subprocess.run(["bash", "-euo", "pipefail", "-c", step3], cwd=ROOT,
                            env=base_env | {"IMAGE": f"node@sha256:{digest}",
                                            "SPARKLES_NVME": str(nvme),
+                                           "MBX_GC_MAX_SIZE": "21GiB", "MBX_GC_MAX_TOTAL_SIZE": "24GiB",
                                            "SPARKLES_RELEASE_CACHE": str(cache_dir)},
                            check=True, timeout=10)
             self.assertIn(f"-v {cache_dir}:/cache", calls.read_text())
             # The volume keeps a larger store than a GitHub cache entry.
-            self.assertIn("-e MBX_GC_MAX_SIZE=35GiB -e MBX_GC_MAX_TOTAL_SIZE=40GiB", calls.read_text())
+            self.assertIn("-e MBX_GC_MAX_SIZE=21GiB -e MBX_GC_MAX_TOTAL_SIZE=24GiB", calls.read_text())
             calls.write_text("")
             subprocess.run(["bash", "-euo", "pipefail", "-c", step3],
                            env=base_env | {"IMAGE": f"node@sha256:{digest}", "SPARKLES_NVME": "",
@@ -731,13 +741,15 @@ class RunnerPolicy(unittest.TestCase):
                   printf 'Filesystem 512-blocks Used Available Capacity  Mounted on\\n'
                   printf '/dev/disk5s1 1000 120 880 12%%    %s\\n' '{mount or volume}'
                 fi"""),
-                ("sudo", '[[ $1 == install ]] || exit 1; exec "$@"'),
+                ("sudo", '[[ $1 == install || $1 == rm || $1 == du ]] || exit 1; exec "$@"'),
+                ("du", '[[ $1 != -skx ]] || set -- --apparent-size "$@"; exec "$REAL_DU" "$@"'),
                 ("rustup", 'echo "pinned ${0##*/}"'), ("cargo", "echo Homebrew cargo")):
             (tools / name).write_text("#!/bin/bash\n" + command + "\n")
             (tools / name).chmod(0o755)
         for path in ("env", "path"):
             (root / path).write_text("")
         env = dict(os.environ, NSC_CACHE_PATH=str(volume), PATH=f"{tools}:{os.environ['PATH']}",
+                   REAL_DU=shutil.which("du"), CI_VOLUME_CAPACITY_BYTES=str(60 * 10**9),
                    GITHUB_ENV=str(root / "env"), GITHUB_PATH=str(root / "path"), RUNNER_TEMP=str(root)) | extra
         result = subprocess.run(["bash", ROOT / "scripts/ci-macos-volume.sh", scope], cwd=root, env=env,
                                 capture_output=True, text=True, timeout=10)
@@ -756,7 +768,7 @@ class RunnerPolicy(unittest.TestCase):
                     "SPARKLES_NVME": str(base), "CARGO_HOME": f"{base}/cargo", "RUSTUP_HOME": f"{base}/rustup",
                     "MBX_CACHE_DIR": f"{base}/mbx", "npm_config_store_dir": f"{base}/pnpm",
                     "GRADLE_USER_HOME": f"{base}/gradle", "PIP_CACHE_DIR": f"{base}/pip",
-                    "UV_CACHE_DIR": f"{base}/uv", "MBX_GC_MAX_SIZE": "35GiB", "MBX_GC_MAX_TOTAL_SIZE": "40GiB"})
+                    "UV_CACHE_DIR": f"{base}/uv", "MBX_GC_MAX_SIZE": "28GiB", "MBX_GC_MAX_TOTAL_SIZE": "32GiB"})
                 for name, value in values.items():
                     if not name.startswith("MBX_GC_"):
                         self.assertTrue(Path(value).is_dir(), value)
@@ -803,6 +815,220 @@ class RunnerPolicy(unittest.TestCase):
                 self.assertEqual(list(victim.iterdir()), [])
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(self.run_macos_volume(Path(directory), "other")[2].returncode, 2)
+
+    @staticmethod
+    def allocate(path, gib):
+        """Make PATH look GIB large. The simulated du reads the length of sparse files."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "wb") as file:
+            file.truncate(int(gib * GIB))
+
+    @staticmethod
+    def used(volume):
+        return sum(path.stat().st_size for path in volume.rglob("*") if path.is_file() and not path.is_symlink())
+
+    def budget(self, tools, *args, **env):
+        """Run the budget script with a Boxington that drops objects above its total limit."""
+        mbx = tools / "mbx"
+        mbx.write_text(f"""#!{sys.executable}
+import os, pathlib, re, sys
+assert sys.argv[1:] == ["gc"], sys.argv
+left = int(re.fullmatch(r"(\\d+)GiB", os.environ["MBX_GC_MAX_TOTAL_SIZE"])[1]) << 30
+for path in sorted(pathlib.Path(os.environ["MBX_CACHE_DIR"]).rglob("object-*")):
+    left -= path.stat().st_size
+    if left < 0:
+        path.unlink()
+""")
+        mbx.chmod(0o755)
+        return subprocess.run(["bash", ROOT / "scripts/ci-volume-budget.sh", *map(str, args)], timeout=30,
+                              env=dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}",
+                                       REAL_DU=shutil.which("du")) | env,
+                              capture_output=True, text=True)
+
+    @staticmethod
+    def limits(text):
+        sizes = dict(re.findall(r"^(MBX_GC_MAX_\w+)=(\d+)GiB$", text, re.M))
+        return int(sizes["MBX_GC_MAX_SIZE"]), int(sizes["MBX_GC_MAX_TOTAL_SIZE"])
+
+    def build(self, store, total, name):
+        """Fill STORE to TOTAL GiB, as a build with many new objects does before its collection."""
+        shutil.rmtree(store, ignore_errors=True)
+        for index in range(total):
+            self.allocate(store / f"object-{name}-{index}", 1)
+
+    def successive_builds(self, volume, tools, setup, prefix, scopes, capacity, rounds=2):
+        """Run each scope's setup, build and collection in turn on one volume."""
+        for turn in range(rounds):
+            for scope in scopes:
+                with self.subTest(turn=turn, scope=scope, capacity=capacity):
+                    values = setup(scope)
+                    root = volume / f"{prefix}{scope}"
+                    env = values | {"CI_VOLUME_CAPACITY_BYTES": str(capacity)}
+                    plain = (("target/build", 5), ("cargo/registry/crates", 1.5), ("rustup/toolchain", 1.5))
+                    if scope.endswith("-musl"):
+                        # The release action gives the container a cache named after its image.
+                        release = root / f"release-{scope}-image-{turn}"
+                        release.mkdir()
+                        result = self.budget(tools, "limits", root, release, **env)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        store, total = release / "mbx", self.limits(result.stdout)[1]
+                        self.build(store, total, turn)
+                        for name, gib in (*plain, (f"{release.name}/cargo/registry", 2)):
+                            self.allocate(root / name, gib)
+                        result = self.budget(tools, "trim", root, release, **env)
+                    else:
+                        store, total = Path(values["MBX_CACHE_DIR"]), self.limits(
+                            "\n".join(f"{key}={value}" for key, value in values.items()))[1]
+                        self.build(store, total, turn)
+                        for name, gib in plain:
+                            self.allocate(root / name, gib)
+                        result = self.budget(tools, "collect", **env)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertNotIn("::warning::", result.stderr)
+                    self.assertLessEqual(self.used(volume), capacity * 0.8)
+                    # A build still has a useful store, and its own caches survive.
+                    self.assertGreaterEqual(total, 16)
+                    self.assertGreaterEqual(self.used(store), 12 * GIB)
+                    self.assertTrue((root / "rustup/toolchain").exists())
+
+    def test_successive_builds_never_fill_a_populated_linux_volume(self):
+        scopes = ("ci", "server-gnu", "server-musl", "desktop", "python-manylinux", "python-musllinux",
+                  "sdist", "node", "node-musl", "client-server", "jvm")
+        for size in (60, 100):
+            with tempfile.TemporaryDirectory() as directory:
+                volume = Path(directory)
+                # Each store is within the old 40 GiB limit, and together they nearly fill the volume.
+                for scope in ("jvm", "node"):
+                    self.allocate(volume / f"sparkles-v2-{scope}/mbx/object-old", size * 0.4)
+                # The cache action keeps its own directories, which nothing here may remove.
+                self.allocate(volume / "pnpm/store", 4)
+                self.assertGreater(self.used(volume), size * 10**9 * 0.8)
+                self.successive_builds(
+                    volume, volume, lambda scope: self.run_volume(
+                        volume, scope, CI_VOLUME_CAPACITY_BYTES=str(size * 10**9))[0],
+                    "sparkles-v2-", scopes, size * 10**9)
+                self.assertTrue((volume / "pnpm/store").exists())
+
+    def test_successive_builds_never_fill_a_populated_macos_volume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            volume = root / "My Cache"
+            for scope in ("server", "python"):
+                self.allocate(volume / f"sparkles-macos-v1-{scope}/mbx/object-old", 24)
+            self.allocate(volume / "sparkles-macos-v1-jvm/gradle/caches", 4)
+
+            def setup(scope):
+                values, _, result = self.run_macos_volume(root, scope)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return values
+            self.successive_builds(volume, root / "tools", setup, "sparkles-macos-v1-",
+                                   ("desktop", "server", "jvm", "node", "python"), 60 * 10**9)
+
+    def test_budget_removes_the_oldest_builds_first_and_only_as_many_as_needed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            volume = Path(directory)
+            for age, scope in enumerate(("node", "desktop", "jvm", "sdist")):
+                self.allocate(volume / f"sparkles-v2-{scope}/mbx/object", 18)
+                os.utime(volume / f"sparkles-v2-{scope}", (1000 - age, 1000 - age))
+            outside = volume / "other"
+            self.allocate(outside / "keep", 1)
+            (volume / "sparkles-v2-client-server").symlink_to(outside)
+            values, _, _ = self.run_volume(volume, "ci")
+            # 80 GB hold 74 GiB. Two stores, the other file and the 12 GiB for a first build leave 25 GiB.
+            self.assertEqual({path.name for path in volume.glob("sparkles-v2-*")},
+                             {f"sparkles-v2-{scope}" for scope in ("ci", "node", "desktop", "client-server")})
+            self.assertTrue((outside / "keep").exists())
+            self.assertEqual((values["MBX_GC_MAX_SIZE"], values["MBX_GC_MAX_TOTAL_SIZE"]), ("21GiB", "25GiB"))
+
+    def test_idle_pruning_keeps_the_order_of_the_builds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            volume = Path(directory)
+            for scope, days in (("jvm", 20), ("node", 10)):
+                for name in ("target/debug", "mbx/object"):
+                    self.allocate(volume / f"sparkles-v2-{scope}/{name}", 0.1)
+                self.age_tree(volume / f"sparkles-v2-{scope}", days)
+            before = {path: path.stat().st_mtime for path in volume.glob("sparkles-v2-*")}
+            self.run_volume(volume, "ci")
+            for path, modified in before.items():
+                self.assertFalse((path / "target").exists())
+                self.assertAlmostEqual(path.stat().st_mtime, modified, delta=1)
+
+    def test_collection_counts_what_the_build_added(self):
+        with tempfile.TemporaryDirectory() as directory:
+            volume = Path(directory)
+            values, _, _ = self.run_volume(volume, "ci", CI_VOLUME_CAPACITY_BYTES=str(60 * 10**9))
+            # The build adds more than the 12 GiB that the first limits leave for it.
+            self.assertEqual(values["MBX_GC_MAX_TOTAL_SIZE"], "32GiB")
+            store = Path(values["MBX_CACHE_DIR"])
+            self.build(store, 32, "new")
+            self.allocate(volume / "sparkles-v2-ci/target/debug/build", 24)
+            result = self.budget(volume, "collect", **values, CI_VOLUME_CAPACITY_BYTES=str(60 * 10**9))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.limits(result.stdout), (17, 20))
+            self.assertEqual(self.used(store), 20 * GIB)
+            self.assertTrue((volume / "sparkles-v2-ci/target/debug/build").exists())
+            self.assertLess(self.used(volume), 48 * 10**9)
+
+    def test_release_cache_replaces_the_one_of_an_earlier_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            volume = Path(directory)
+            root = volume / "sparkles-v2-server-musl"
+            for name in ("release-old", "release-new"):
+                self.allocate(root / name / "mbx/object", 30)
+            self.allocate(volume / "sparkles-v2-jvm/mbx/object", 30)
+            (volume / "sudo").write_text('#!/bin/sh\nexec "$@"\n')
+            (volume / "sudo").chmod(0o755)
+            (volume / "du").write_text('#!/bin/sh\nexec "$REAL_DU" --apparent-size "$@"\n')
+            (volume / "du").chmod(0o755)
+            result = self.budget(volume, "limits", root, root / "release-new", CI_VOLUME_CAPACITY_BYTES=str(100 * 10**9))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((root / "release-old").exists())
+            self.assertTrue((volume / "sparkles-v2-jvm/mbx/object").exists())
+            self.assertEqual(self.limits(result.stdout), (28, 32))
+            for args in (("limits", volume), ("limits", volume / "sparkles-v2-none"), ("trim", root, volume),
+                         ("limits", root, root / "release-none")):
+                result = self.budget(volume, *args)
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertIn("::error::Refusing", result.stderr)
+
+    def test_full_volume_clears_a_builds_own_plain_caches_before_it_starts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            volume = Path(directory)
+            root = volume / "sparkles-v2-node"
+            self.allocate(root / "target/release/old", 50)
+            self.allocate(root / "mbx/object", 10)
+            # An older generation stays, and the store gets only what it leaves.
+            self.allocate(volume / "sparkles-node/target/old", 50)
+            values, _, _ = self.run_volume(volume, "node")
+            self.assertFalse((root / "target/release/old").exists())
+            self.assertTrue((root / "mbx/object").exists())
+            self.assertTrue((volume / "sparkles-node/target/old").exists())
+            self.assertEqual((values["MBX_GC_MAX_SIZE"], values["MBX_GC_MAX_TOTAL_SIZE"]), ("10GiB", "12GiB"))
+
+    def test_capacity_follows_the_profile_or_a_smaller_file_system(self):
+        with tempfile.TemporaryDirectory() as directory:
+            volume = Path(directory)
+            root = volume / "sparkles-v2-ci"
+            root.mkdir()
+            self.allocate(root / "target/build", 8)
+            self.allocate(volume / "other", 8)
+            for name, body in (("sudo", 'exec "$@"'), ("du", 'exec "$REAL_DU" --apparent-size "$@"'),
+                               ("uname", 'if [ "$1" = -s ]; then echo "$SYSTEM"; else echo "$MACHINE"; fi'),
+                               ("df", 'printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n'
+                                      '/dev/x %s 1 1 1%% /My Cache 5%%\\n" "$BLOCKS"')):
+                (volume / name).write_text(f"#!/bin/sh\n{body}\n")
+                (volume / name).chmod(0o755)
+            # 80 GB and 48 GB hold 74 GiB and 44 GiB. The files use 16 GiB, and 4 GiB stay free for the build.
+            for system, machine, blocks, total in (("Linux", "x86_64", 10**9, 40), ("Linux", "aarch64", 10**9, 24),
+                                                   ("Darwin", "arm64", 10**9, 24),
+                                                   ("Linux", "x86_64", 48 * 2**20, 18)):
+                with self.subTest(system=system, machine=machine, blocks=blocks):
+                    result = self.budget(volume, "limits", root, CI_VOLUME_CAPACITY_BYTES="", SYSTEM=system,
+                                         MACHINE=machine, BLOCKS=str(blocks))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.limits(result.stdout)[1], total)
+            for value in ("0", "60GB", "-1"):
+                self.assertEqual(self.budget(volume, "limits", root, CI_VOLUME_CAPACITY_BYTES=value).returncode, 2)
 
     def test_container_scopes_keep_their_own_tools(self):
         for scope in ("server-musl", "node-musl", "python-manylinux", "python-musllinux"):

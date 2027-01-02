@@ -11,6 +11,7 @@ on:
       - '.github/workflows/release-tag.yml'
       - 'scripts/ci-rust-volume.sh'
       - 'scripts/ci-macos-volume.sh'
+      - 'scripts/ci-volume-budget.sh'
       - ".github/actions/binding-tools/**"
       - "scripts/package_publish.py"
       - "scripts/server_publish.py"
@@ -179,7 +180,7 @@ jobs:
           # The container's Boxington builds in local mode, without the link cache. The
           # volume is mounted at its host path, so both sides use the same directories.
           docker-options: >-
-            ${{ env.SPARKLES_NVME && format('--volume /cache:/cache -e RUSTUP_HOME={0}/wheel/container-rustup -e MBX_GC_MAX_SIZE=35GiB -e MBX_GC_MAX_TOTAL_SIZE=40GiB', env.SPARKLES_NVME) || '' }}
+            ${{ env.SPARKLES_NVME && format('--volume /cache:/cache -e RUSTUP_HOME={0}/wheel/container-rustup -e MBX_GC_MAX_SIZE={1} -e MBX_GC_MAX_TOTAL_SIZE={2}', env.SPARKLES_NVME, env.MBX_GC_MAX_SIZE, env.MBX_GC_MAX_TOTAL_SIZE) || '' }}
             -e MBX_CACHE_LINKS=0
             -e GITHUB_ACTIONS -e GITHUB_EVENT_NAME -e GITHUB_REF -e GITHUB_REF_TYPE -e GITHUB_REF_PROTECTED
             -e MBX_CACHE_DIR=${{ env.MBX_CACHE_DIR }}
@@ -209,10 +210,7 @@ jobs:
           done
       - name: Collect the Namespace mbx cache
         if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
-        env:
-          MBX_GC_MAX_SIZE: 35GiB
-          MBX_GC_MAX_TOTAL_SIZE: 40GiB
-        run: mbx gc
+        run: scripts/ci-volume-budget.sh collect
       - name: Collect the mbx store to its size limit
         if: ${{ env.SPARKLES_NVME == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |
@@ -286,10 +284,7 @@ jobs:
           if-no-files-found: error
       - name: Collect the Namespace mbx cache
         if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
-        env:
-          MBX_GC_MAX_SIZE: 35GiB
-          MBX_GC_MAX_TOTAL_SIZE: 40GiB
-        run: mbx gc
+        run: scripts/ci-volume-budget.sh collect
 
   sdist:
     timeout-minutes: 150
@@ -344,10 +339,7 @@ jobs:
         run: scripts/py-wheel-test.sh dist/*.tar.gz python3.14
       - name: Collect the Namespace mbx cache
         if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
-        env:
-          MBX_GC_MAX_SIZE: 35GiB
-          MBX_GC_MAX_TOTAL_SIZE: 40GiB
-        run: mbx gc
+        run: scripts/ci-volume-budget.sh collect
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wheels-sdist

@@ -48,6 +48,10 @@ runs:
           echo "::error::Refusing redirected release cache $directory" >&2
           exit 1
         fi
+        if [[ -n ${SPARKLES_NVME:-} ]]; then
+          limits=$(scripts/ci-volume-budget.sh limits "$SPARKLES_NVME" "$directory")
+          echo "$limits" >> "$GITHUB_OUTPUT"
+        fi
         echo "directory=$directory" >> "$GITHUB_OUTPUT"
     # Only main seeds these entries. Tag builds can reuse main's cache.
     - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -69,6 +73,9 @@ runs:
         ABI: ${{ inputs.abi }}
         IMAGE: ${{ steps.builder.outputs.image }}
         SPARKLES_RELEASE_CACHE: ${{ steps.builder.outputs.directory }}
+        # The step above prints these only for a volume.
+        MBX_GC_MAX_SIZE: ${{ steps.builder.outputs.MBX_GC_MAX_SIZE || env.MBX_GC_MAX_SIZE }}
+        MBX_GC_MAX_TOTAL_SIZE: ${{ steps.builder.outputs.MBX_GC_MAX_TOTAL_SIZE || env.MBX_GC_MAX_TOTAL_SIZE }}
       run: |
         if [[ "$KIND-$ABI" == node-musl ]]; then
           store=()
@@ -83,7 +90,7 @@ runs:
               exit 1
             fi
             # The volume has room for the objects that a GitHub cache entry cannot hold.
-            store=(-e MBX_GC_MAX_SIZE=35GiB -e MBX_GC_MAX_TOTAL_SIZE=40GiB)
+            store=(-e MBX_GC_MAX_SIZE="${MBX_GC_MAX_SIZE:?}" -e MBX_GC_MAX_TOTAL_SIZE="${MBX_GC_MAX_TOTAL_SIZE:?}")
           fi
           docker run --rm -e CI=true -e NODE_PROFILE -e MBX_CACHE_LINKS=0 \
             -e GITHUB_ACTIONS -e GITHUB_EVENT_NAME -e GITHUB_REF -e GITHUB_REF_TYPE -e GITHUB_REF_PROTECTED \
@@ -92,6 +99,10 @@ runs:
             sh -ec 'apk add --no-cache bash; exec bash scripts/ci-node-musl.sh'
         else
           scripts/ci-linux-artifact.sh "$KIND" "$ABI"
+        fi
+        # The container collected its own store, but its targets and downloads grew.
+        if [[ -n ${SPARKLES_NVME:-} ]]; then
+          scripts/ci-volume-budget.sh trim "$SPARKLES_NVME" "$SPARKLES_RELEASE_CACHE"
         fi
     - if: always() && runner.environment == 'github-hosted' && steps.builder.outcome == 'success'
       shell: bash

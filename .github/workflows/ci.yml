@@ -473,17 +473,13 @@ jobs:
               } >> "$GITHUB_STEP_SUMMARY"
             fi
           done
-      # The mounted volume persists across refs and failed builds. Leave room
-      # for the separately mounted target, Cargo and the toolchain.
-      - name: Collect the Namespace mbx cache
-        if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
-        env:
-          MBX_GC_MAX_SIZE: 35GiB
-          MBX_GC_MAX_TOTAL_SIZE: 40GiB
-        run: mbx gc
+      # Trim the target and downloads first, because the store gets what they leave.
       - name: Trim the Namespace Cargo cache
         if: ${{ !cancelled() && env.SPARKLES_CI_VOLUME_JOB != '' }}
         run: scripts/ci-rust-volume.sh ci-cleanup
+      - name: Collect the Namespace mbx cache
+        if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
+        run: scripts/ci-volume-budget.sh collect
       - name: Collect the mbx store to its size limit
         if: env.SPARKLES_NVME == '' && github.ref == 'refs/heads/main'
         run: mbx gc
@@ -636,15 +632,12 @@ jobs:
         run: |
           if [ "$RUNNER_OS" = macOS ]; then ulimit -c 0; fi
           mbx test --locked --workspace --doc
-      - name: Collect the Namespace mbx cache
-        if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
-        env:
-          MBX_GC_MAX_SIZE: 35GiB
-          MBX_GC_MAX_TOTAL_SIZE: 40GiB
-        run: mbx gc
       - name: Trim the Namespace Cargo cache
         if: ${{ !cancelled() && env.SPARKLES_CI_VOLUME_JOB != '' }}
         run: scripts/ci-rust-volume.sh ci-cleanup
+      - name: Collect the Namespace mbx cache
+        if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
+        run: scripts/ci-volume-budget.sh collect
       - name: Remove swap
         if: ${{ always() && env.CI_SWAP != '' }}
         run: *remove-swap

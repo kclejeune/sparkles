@@ -26,6 +26,7 @@ on:
       - '.github/workflows/desktop.yml'
       - 'scripts/ci-rust-volume.sh'
       - 'scripts/ci-macos-volume.sh'
+      - 'scripts/ci-volume-budget.sh'
 
 concurrency:
   group: desktop-${{ github.ref }}-${{ (github.ref_type == 'tag' || github.event_name == 'release' || github.event_name == 'workflow_dispatch') && github.run_id || 'latest' }}
@@ -128,10 +129,7 @@ jobs:
             desktop/src-tauri/target/release/bundle/dmg/*.dmg
       - name: Collect the Namespace mbx cache
         if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
-        env:
-          MBX_GC_MAX_SIZE: 35GiB
-          MBX_GC_MAX_TOTAL_SIZE: 40GiB
-        run: mbx gc
+        run: scripts/ci-volume-budget.sh collect
 
   bundle:
     strategy:
@@ -219,10 +217,7 @@ jobs:
         run: mbx test --locked --release --features tauri/custom-protocol
       - name: Collect the Namespace mbx cache
         if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
-        env:
-          MBX_GC_MAX_SIZE: 35GiB
-          MBX_GC_MAX_TOTAL_SIZE: 40GiB
-        run: mbx gc
+        run: scripts/ci-volume-budget.sh collect
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sparkles-desktop-${{ matrix.os }}

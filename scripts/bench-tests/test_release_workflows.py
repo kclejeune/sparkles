@@ -254,8 +254,8 @@ BUILDS = [
     ("jvm-bindings", "jars", {}, SMALL, X64_HOSTED, None),
     ("jvm-bindings", "compatibility", {}, SMALL, X64_HOSTED, None),
 ]
-# The limits of a store on a Namespace volume.
-VOLUME_GC = "MBX_GC_MAX_SIZE: 35GiB\n          MBX_GC_MAX_TOTAL_SIZE: 40GiB\n        run: mbx gc"
+# The script limits a store on a Namespace volume to what the other caches leave.
+VOLUME_GC = "        run: scripts/ci-volume-budget.sh collect"
 # workflow, job, matrix values, cache scope
 MACOS_BUILDS = [
     ("server-artifacts", "desktop", {"target": "aarch64-apple-darwin"}, "server"),
@@ -374,7 +374,7 @@ class ReleaseRunners(unittest.TestCase):
     def test_macos_builds_attach_their_cache_volume(self):
         for name, workflow, block, _, _, scope in self.macos_builds():
             with self.subTest(workflow=name):
-                self.assertIn("      - 'scripts/ci-macos-volume.sh'\n", workflow)
+                self.assertIn("      - 'scripts/ci-macos-volume.sh'\n      - 'scripts/ci-volume-budget.sh'\n", workflow)
                 steps = block.split("\n      - ")
                 index, = [i for i, step in enumerate(steps) if "scripts/ci-macos-volume.sh " in step]
                 self.assertIn(f"run: scripts/ci-macos-volume.sh {scope}", steps[index])
@@ -451,8 +451,8 @@ class ReleaseRunners(unittest.TestCase):
                     self.assertRegex(scopes, rf"[ |]{name_}[ |)]")
 
     def test_volume_stores_keep_their_objects(self):
-        # Every build that compiles on the runner collects its store on the volume to the same
-        # limits. The container builders collect their own stores.
+        # Every build that compiles on the runner collects its store to the volume's free part.
+        # The container builders collect their own stores.
         for name, build, matrix, _, _, scope in BUILDS:
             if scope in (None, "server-musl", "node-musl"):
                 continue
@@ -463,17 +463,21 @@ class ReleaseRunners(unittest.TestCase):
                 self.assertIn("if: ${{ !cancelled() && env.SPARKLES_NVME != '' && "
                               "steps.boxington.outcome == 'success' }}\n", gc)
                 self.assertIn(VOLUME_GC, gc)
+                # A limit on the step would replace the script's.
+                self.assertNotIn("MBX_GC_MAX", gc)
                 self.assertRegex(block, r"(?:id: boxington|\*builder-boxington)")
         for name in ("server-artifacts", *NAMES):
             text = (WORKFLOWS / f"{name}.yml").read_text()
             self.assertEqual(text.count("name: Collect the Namespace mbx cache"), text.count(VOLUME_GC), name)
-            self.assertNotRegex(text, r"MBX_GC_MAX_(?:TOTAL_)?SIZE: [46]GiB", name)
+            self.assertNotRegex(text, r"MBX_GC_MAX_(?:TOTAL_)?SIZE[:=] ?(?:[46]|35|40)GiB", name)
         # Collection during a build reads the same limits, which replace the workflow's own.
         for script in ("ci-rust-volume.sh", "ci-macos-volume.sh"):
             text = (ROOT / "scripts" / script).read_text()
-            self.assertIn('  echo "MBX_GC_MAX_SIZE=35GiB"\n  echo "MBX_GC_MAX_TOTAL_SIZE=40GiB"\n', text, script)
+            self.assertIn('ci-volume-budget.sh" limits "$root")\n', text, script)
+            self.assertIn('  echo "$limits"\n', text, script)
         for path in ("scripts/ci-linux-artifact.sh", ".github/actions/linux-release/action.yml"):
-            self.assertIn("(-e MBX_GC_MAX_SIZE=35GiB -e MBX_GC_MAX_TOTAL_SIZE=40GiB", (ROOT / path).read_text(), path)
+            self.assertIn('(-e MBX_GC_MAX_SIZE="${MBX_GC_MAX_SIZE:?}" '
+                          '-e MBX_GC_MAX_TOTAL_SIZE="${MBX_GC_MAX_TOTAL_SIZE:?}")', (ROOT / path).read_text(), path)
 
     def test_hosted_binding_stores_fit_githubs_cache(self):
         for name, build in (("python-wheels", "linux"), ("node-packages", "native"), ("jvm-bindings", "natives")):
@@ -506,11 +510,12 @@ class ReleaseRunners(unittest.TestCase):
             return re.sub(r"\$\{\{(.*?)\}\}", value, text)
 
         root = "/cache/sparkles-v2-python-manylinux"
-        volume = {"SPARKLES_NVME": root, "MBX_CACHE_DIR": f"{root}/wheel/mbx", "CARGO_HOME": f"{root}/wheel/cargo"}
+        volume = {"SPARKLES_NVME": root, "MBX_CACHE_DIR": f"{root}/wheel/mbx", "CARGO_HOME": f"{root}/wheel/cargo",
+                  "MBX_GC_MAX_SIZE": "21GiB", "MBX_GC_MAX_TOTAL_SIZE": "24GiB"}
         hosted = {"MBX_CACHE_DIR": "/work/.cache/mbx", "CARGO_HOME": "/work/.cache/cargo"}
         on_volume = evaluate(options, volume).split()
         for pair in (["--volume", "/cache:/cache"], ["-e", f"RUSTUP_HOME={root}/wheel/container-rustup"],
-                     ["-e", "MBX_GC_MAX_SIZE=35GiB"], ["-e", "MBX_GC_MAX_TOTAL_SIZE=40GiB"],
+                     ["-e", "MBX_GC_MAX_SIZE=21GiB"], ["-e", "MBX_GC_MAX_TOTAL_SIZE=24GiB"],
                      ["-e", f"MBX_CACHE_DIR={root}/wheel/mbx"]):
             self.assertIn(pair, [on_volume[i:i + 2] for i in range(len(on_volume))])
         on_hosted = evaluate(options, hosted).split()

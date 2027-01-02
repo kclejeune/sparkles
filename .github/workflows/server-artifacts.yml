@@ -25,6 +25,7 @@ on:
     paths: &paths
       - 'scripts/ci-rust-volume.sh'
       - 'scripts/ci-macos-volume.sh'
+      - 'scripts/ci-volume-budget.sh'
       - '.github/actions/linux-release/**'
       - '.github/workflows/server-artifacts.yml'
       - '.github/workflows/release*.yml'
@@ -243,10 +244,7 @@ jobs:
           if-no-files-found: error
       - name: Collect the Namespace mbx cache
         if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
-        env:
-          MBX_GC_MAX_SIZE: 35GiB
-          MBX_GC_MAX_TOTAL_SIZE: 40GiB
-        run: mbx gc
+        run: scripts/ci-volume-budget.sh collect
 
   # Give each installed check and image build a single producer to wait for. The jobs that
   # wait for a skipped producer are skipped with it, and collect needs every target.
@@ -464,10 +462,7 @@ jobs:
           if-no-files-found: error
       - name: Collect the Namespace mbx cache
         if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
-        env:
-          MBX_GC_MAX_SIZE: 35GiB
-          MBX_GC_MAX_TOTAL_SIZE: 40GiB
-        run: mbx gc
+        run: scripts/ci-volume-budget.sh collect
 
   windows-validation:
     runs-on: *windows-runner
