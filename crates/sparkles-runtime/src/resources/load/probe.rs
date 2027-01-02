@@ -236,8 +236,8 @@ pub(in crate::resources) fn read_document(
     runtime()?.block_on(until_cancelled(read, &opts))?
 }
 
-/// The memory for the registry documents of one request, which are held together until
-/// each of them has been read.
+/// The memory for the registry documents of one request, over all its reads. A document
+/// that is dropped gives its credit back to the meter and does not make room for another.
 pub(super) struct Room<'a> {
     meter: &'a Meter,
     left: Cell<usize>,

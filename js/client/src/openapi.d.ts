@@ -4870,7 +4870,7 @@ export interface paths {
         put?: never;
         /**
          * Preview harvested catalog entries
-         * @description Supply kind and document, or the name of a registry. The preview filters sorted candidates before paging and leaves Qleverfile inputs unchanged. A registry with a search service of its own orders and pages its answers itself. A disabled registry is `409 registry-disabled`, and an offline server answers only for the bundled registry `core`, which needs no network, and refuses the others with `409 outbound-disabled`. Files that an entry names twice count once, and an entry with more than the 256 files that one version takes lists none of them and states their number in `omittedFiles`. Needs a read-write catalog grant.
+         * @description Supply kind and document, or the name of a registry. The preview filters sorted candidates before paging and leaves Qleverfile inputs unchanged. A registry with a search service of its own orders and pages its answers itself. A disabled registry is `409 registry-disabled`, and an offline server answers only for the bundled registry `core`, which needs no network, and refuses the others with `409 outbound-disabled`. Files that an entry names twice count once. An entry of a registry with more than the 256 files that one version takes has empty `distributions` and states their number in `omittedFiles`, while a supplied document with such an entry is refused with `400 catalog-limit`. Needs a read-write catalog grant.
          */
         post: operations["harvestCatalogSources"];
         delete?: never;

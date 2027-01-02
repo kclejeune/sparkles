@@ -11,10 +11,11 @@ use sparkles::outbound::{OutboundPolicy, SourceClient};
 pub(in crate::resources) const MAX_PROBES: usize = 64;
 /// The time that one size probe may take for all its URLs.
 const PROBE_TIME: Duration = Duration::from_secs(15);
-/// The requests of one probe, or of one page of a registry, at once.
+/// The requests of one probe, or of one read of a registry, at once.
 const PARALLEL: usize = 8;
-/// The bytes of all documents of one page of a registry, which are held until the page is
-/// complete. One document takes at most [`MAX_FILE_BYTES`](crate::resources::MAX_FILE_BYTES).
+/// The bytes of all documents that one preview of a registry reads, such as its list and the
+/// details of the entries on the page. One document takes at most
+/// [`MAX_FILE_BYTES`](crate::resources::MAX_FILE_BYTES).
 pub(in crate::resources) const PAGE_BYTES: usize = 64 << 20;
 
 /// What a `HEAD` request says of a file.
@@ -278,18 +279,36 @@ fn first_look(
     ))
 }
 
-/// Reads the documents of one registry, whose address an administrator configured.
+/// Reads the documents of one registry, whose address an administrator configured, for one
+/// preview.
 pub(in crate::resources) struct RegistryReader<'a> {
-    pub st: &'a AppState,
-    pub endpoint: &'a str,
-    /// Whether the service takes its key as `apikey token=KEY`.
-    pub api_key: bool,
-    /// The bytes that the documents of one page may take together.
-    pub page_bytes: usize,
-    pub opts: &'a WriteOptions,
+    st: &'a AppState,
+    endpoint: &'a str,
+    api_key: bool,
+    /// What the documents of the preview may still take, over all its reads.
+    room: probe::Room<'a>,
+    opts: &'a WriteOptions,
 }
 
-impl RegistryReader<'_> {
+impl<'a> RegistryReader<'a> {
+    /// A reader whose documents may take `page_bytes` together, however many reads ask for
+    /// them. `api_key` says that the service takes its key as `apikey token=KEY`.
+    pub(in crate::resources) fn new(
+        st: &'a AppState,
+        endpoint: &'a str,
+        api_key: bool,
+        page_bytes: usize,
+        opts: &'a WriteOptions,
+    ) -> Self {
+        Self {
+            st,
+            endpoint,
+            api_key,
+            room: probe::Room::new(st.admission.decoded_meter(), page_bytes),
+            opts,
+        }
+    }
+
     /// The operator's credential for the registry, which is bound to its endpoint.
     fn credential(&self) -> ApiResult<Option<String>> {
         if self.st.data_dir.as_os_str().is_empty() {
@@ -314,7 +333,7 @@ impl RegistryReader<'_> {
         let origin = |url: &str| url::Url::parse(url).ok().map(|u| u.origin());
         let own = origin(self.endpoint);
         let policy = &transfer_policy(self.st);
-        let room = &probe::Room::new(self.st.admission.decoded_meter(), self.page_bytes);
+        let room = &self.room;
         let open = |url: String| {
             // a registry's answer can name another host, which gets no credential
             let credential = credential.clone().filter(|_| origin(&url) == own);

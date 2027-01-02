@@ -1,5 +1,6 @@
 use super::*;
-use crate::resources::harvest::adapters::{Document, Read as _};
+use crate::resources::harvest::adapters::{Document, Read as _, Window, browse};
+use crate::resources::harvest::{Adapter, Registry};
 use crate::resources::{Distribution, VersionInput, task};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -11,21 +12,32 @@ fn state(dir: &Path) -> Arc<AppState> {
 
 /// A registry whose document at `/N` has N bytes. Any other path is an HTTP 404.
 async fn registry() -> String {
+    serve(|_, path| Some("x".repeat(path.parse().ok()?))).await
+}
+
+/// A registry that answers a path, without its first `/`, with the document that `answer`
+/// makes of the registry's address and the path, or else with an HTTP 404.
+async fn serve(answer: impl Fn(&str, &str) -> Option<String> + Clone + Send + 'static) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let base = url.clone();
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
+            let (answer, base) = (answer.clone(), base.clone());
             tokio::spawn(async move {
                 let mut head = Vec::new();
                 while !head.ends_with(b"\r\n\r\n") {
                     head.push(socket.read_u8().await.unwrap());
                 }
                 let head = String::from_utf8(head).unwrap();
-                let size = head.split(['/', ' ']).nth(2).and_then(|n| n.parse().ok());
-                let (status, size) = size.map_or(("404 Not Found", 0), |n| ("200 OK", n));
+                let path = head.split(' ').nth(1).unwrap().trim_start_matches('/');
+                let (status, body) = match answer(&base, path) {
+                    Some(body) => ("200 OK", body),
+                    None => ("404 Not Found", String::new()),
+                };
                 let answer = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n{}",
-                    "x".repeat(size)
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
                 );
                 // a refused page closes its connections early
                 let _ = socket.write_all(answer.as_bytes()).await;
@@ -45,14 +57,8 @@ async fn page(
     let (st, url) = (st.clone(), url.to_owned());
     let urls: Vec<_> = paths.iter().map(|p| format!("{url}/{p}")).collect();
     tokio::task::spawn_blocking(move || {
-        let reader = RegistryReader {
-            st: &st,
-            endpoint: &url,
-            api_key: false,
-            page_bytes,
-            opts: &WriteOptions::default(),
-        };
-        reader.read(&urls)
+        let opts = WriteOptions::default();
+        RegistryReader::new(&st, &url, false, page_bytes, &opts).read(&urls)
     })
     .await
     .unwrap()
@@ -110,6 +116,76 @@ async fn a_page_of_documents_keeps_its_credit_and_has_a_budget() {
     drop(held);
     assert!(page(&st, &url, &["1500", "1500"], 4000).await.is_ok());
     assert_eq!(meter.used(), 0);
+}
+
+/// The list of a registry and the details of its entries are separate reads of one preview,
+/// and they share its budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_and_its_details_share_the_budget_of_a_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = state(dir.path());
+    // every document has 1500 bytes
+    let url = serve(|base, path| {
+        let document = match path {
+            "vocabulary/list" => r#"[{"prefix": "a"}, {"prefix": "b"}]"#.to_owned(),
+            "ontologies?display=acronym,name" => {
+                r#"[{"acronym": "a"}, {"acronym": "b"}]"#.to_owned()
+            }
+            "files" => serde_json::json!([
+                {"type": "file", "name": "Qleverfile.a", "download_url": format!("{base}/file/a")},
+                {"type": "file", "name": "Qleverfile.b", "download_url": format!("{base}/file/b")},
+            ])
+            .to_string(),
+            path if path.starts_with("file/") => "[data]\nDESCRIPTION = read".to_owned(),
+            path if path.starts_with("vocabulary/info?") => {
+                r#"{"descriptions": [{"value": "read", "lang": "en"}]}"#.to_owned()
+            }
+            path if path.contains("/latest_submission?") => r#"{"description": "read"}"#.to_owned(),
+            _ => return None,
+        };
+        Some(format!("{document:<1500}"))
+    })
+    .await;
+    let preview = |kind, path: &str, page_bytes| {
+        let (st, endpoint) = (st.clone(), format!("{url}{path}"));
+        tokio::task::spawn_blocking(move || {
+            let registry = Registry {
+                kind: Some(kind),
+                endpoint: Some(endpoint.clone()),
+                ..Default::default()
+            };
+            let window = Window {
+                query: "",
+                offset: 0,
+                limit: None,
+            };
+            let opts = WriteOptions::default();
+            let reader = RegistryReader::new(&st, &endpoint, false, page_bytes, &opts);
+            browse(&registry, window, &reader).map(|p| serde_json::to_value(p).unwrap())
+        })
+    };
+    for (kind, path) in [
+        (Adapter::Lov, ""),
+        (Adapter::Ontoportal, ""),
+        (Adapter::Qleverfiles, "/files"),
+    ] {
+        let whole = preview(kind, path, 4500).await.unwrap();
+        let whole = whole.map_err(|e| e.1).unwrap();
+        for entry in [0, 1] {
+            assert_eq!(
+                whole["candidates"][entry]["description"], "read",
+                "{kind:?}"
+            );
+        }
+        // the list fits, and so do the details without it
+        let refused = preview(kind, path, 4499).await.unwrap();
+        let expected = (
+            StatusCode::BAD_GATEWAY,
+            "registry-answer-too-large".to_owned(),
+        );
+        assert_eq!(code(refused), expected, "{kind:?}");
+        assert_eq!(st.admission.decoded_meter().used(), 0);
+    }
 }
 
 fn unpinned_version(st: &AppState) -> Pin {

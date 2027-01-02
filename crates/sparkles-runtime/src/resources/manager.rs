@@ -301,13 +301,14 @@ impl Harvest {
                         format!("the registry {name} is disabled on this server"),
                     ));
                 }
-                let reader = load::RegistryReader {
+                let opts = WriteOptions::default();
+                let reader = load::RegistryReader::new(
                     st,
-                    endpoint: registry.endpoint.as_deref().unwrap_or_default(),
-                    api_key: registry.kind == Some(Adapter::Ontoportal),
-                    page_bytes: load::PAGE_BYTES,
-                    opts: &WriteOptions::default(),
-                };
+                    registry.endpoint.as_deref().unwrap_or_default(),
+                    registry.kind == Some(Adapter::Ontoportal),
+                    load::PAGE_BYTES,
+                    &opts,
+                );
                 let window = adapters::Window {
                     query: self.query.as_deref().unwrap_or_default(),
                     offset: self.offset.unwrap_or_default(),

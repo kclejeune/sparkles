@@ -9358,14 +9358,16 @@ order their records themselves, so a page of theirs can hold fewer candidates th
 A candidate may carry a `description`, a `homepage`, a `license` and, in `checksums`, sums
 of other algorithms that the registry publishes. Only a SHA-256 digest pins a file.
 
-A file that an entry names more than once counts once. An entry with more than the 256 files
-that one version takes has no `distributions` and states their number in `omittedFiles`, so
-that a part of it is not registered as if it were the whole.
+A file that an entry names more than once counts once. An entry of a registry with more than
+the 256 files that one version takes has empty `distributions` and states their number in
+`omittedFiles`, so that a part of it is not registered as if it were the whole. A supplied
+`document` with such an entry is refused with `400 catalog-limit`.
 
-The documents that one page needs are held together, and they take at most 64 MiB or the
-server's allowance for decoded bodies, whichever is less. A larger page is
-`502 registry-answer-too-large`, which a smaller `limit` avoids. When other requests use the
-allowance, the preview is `503 source-staging-busy`.
+All the documents that one preview reads, such as the list of a registry and the details of
+the entries on the page, take at most 64 MiB together or the server's allowance for decoded
+bodies, whichever is less. A larger preview is `502 registry-answer-too-large`, and a smaller
+`limit` makes it read fewer details. When other requests use the allowance, the preview is
+`503 source-staging-busy`.
 
 A preview of a disabled registry is `409 registry-disabled`. An
 [offline server](#kill-switches) previews `core` and answers `409 outbound-disabled` for every
@@ -20503,7 +20505,7 @@ request, redirect and name lookup of every feature.
 | Setting | Flag | Effect when it is set |
 |---|---|---|
 | `outbound.disabled: true` | `--offline` | Refuses every outbound request, including those to loopback addresses. |
-| `models.enabled: false` | `--disable-ai` | Turns off Ask, extraction, community summaries and computed embeddings, and refuses every request to a model provider. |
+| `models.enabled: false` | `--disable-ai` | Turns off Ask, extraction, community summaries and provider-backed embeddings, and refuses every request to a model provider. |
 
 ```http
 PATCH /api/v1/server/settings/outbound
@@ -20527,7 +20529,7 @@ Both say `outbound network access is disabled (offline mode)`. Sign-in through a
 identity provider fails once its cached keys are not enough, so an offline server needs local
 users or tokens.
 
-While that switch is off, `GET /api/v1/server/models` still lists the providers with
+While `models.enabled` is `false`, `GET /api/v1/server/models` still lists the providers with
 `enabled: false`, and a test of a provider is `409 ai-disabled`. Embedding models that run in the
 server process need no request and keep working.
 
