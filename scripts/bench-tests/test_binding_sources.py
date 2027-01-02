@@ -11,6 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 BINDINGS = {"sparkles-py": "py", "sparkles-ffi": "ffi", "sparkles-node": "node-addon"}
+# The desktop application is also its own workspace over the same crates.
+PROFILED = {**{b: f"crates/{b}" for b in BINDINGS}, "sparkles-desktop": "desktop/src-tauri"}
 NARROW = {
     "py:lint": "py", "py:test": "py", "jvm:lint": "ffi", "jvm:rust-test": "ffi", "jvm:test": "ffi",
     "node:lint": "node-addon", "node:test:engine": "node-addon",
@@ -36,7 +38,7 @@ class BindingSources(unittest.TestCase):
         cls.mise = tomllib.loads((ROOT / "mise.toml").read_text())
         cls.groups = cls.mise["task_config"]["input_groups"]
         packages = {}
-        for m in [metadata()] + [metadata("--manifest-path", f"crates/{b}/Cargo.toml") for b in BINDINGS]:
+        for m in [metadata()] + [metadata("--manifest-path", f"{d}/Cargo.toml") for d in PROFILED.values()]:
             for p in m["packages"]:
                 rel = os.path.relpath(os.path.dirname(p["manifest_path"]), ROOT)
                 packages[p["name"]] = (rel, [(d["name"], d.get("kind")) for d in p["dependencies"] if d.get("path")])
@@ -82,15 +84,18 @@ class BindingSources(unittest.TestCase):
             if (ROOT / rel / "build.rs").exists():
                 self.assertIn(f"{rel}/build.rs", group, binding)
 
-    def test_binding_profiles_match_local_workspace_dependencies(self):
+    def test_separate_workspace_profiles_match_the_root(self):
         root = tomllib.loads((ROOT / "Cargo.toml").read_text())["profile"]
-        for binding in BINDINGS:
-            directory = ROOT / "crates" / binding
+        for binding, path in PROFILED.items():
+            directory = ROOT / path
             profiles = tomllib.loads((directory / "Cargo.toml").read_text())["profile"]
             lock = tomllib.loads((directory / "Cargo.lock").read_text())
             # The lock omits optional path dependencies the binding never enables.
             local = self.closure(binding) & {p["name"] for p in lock["package"] if "source" not in p}
             self.assertEqual(profiles["test"]["debug"], root["test"]["debug"])
+            self.assertEqual(profiles["dev"]["package"]["*"], root["dev"]["package"]["*"], binding)
+            for key in ["opt-level", "debug", "debug-assertions", "overflow-checks"]:
+                self.assertEqual(profiles["dev"][key], root["dev"][key], binding)
             for name in sorted(local):
                 with self.subTest(binding=binding, package=name):
                     # Named overrides take precedence over the wildcard, even in tests.

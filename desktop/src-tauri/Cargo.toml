@@ -52,8 +52,88 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
 xattr = "1"
 
+# The same dev and test settings as the root workspace, so debug builds reuse its compiled
+# third-party dependencies and run the engine crates at the same optimization level.
 [profile.dev]
-debug = 0
+opt-level = 0
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
+
+# Cargo treats the root workspace's crates as external dependencies here. Override
+# both wildcard settings so they compile with the root workspace's dev profile.
+[profile.dev.package]
+"*" = { opt-level = 2, debug = false }
+sparkles = { opt-level = 0, debug = "line-tables-only" }
+sparkles-assist = { opt-level = 0, debug = "line-tables-only" }
+sparkles-backup = { opt-level = 0, debug = "line-tables-only" }
+sparkles-budget = { opt-level = 0, debug = "line-tables-only" }
+sparkles-client = { opt-level = 0, debug = "line-tables-only" }
+sparkles-core = { opt-level = 1, debug = "line-tables-only" }
+sparkles-cypher = { opt-level = 0, debug = "line-tables-only" }
+sparkles-evidence = { opt-level = 0, debug = "line-tables-only" }
+sparkles-fmt = { opt-level = 1, debug = "line-tables-only" }
+sparkles-geometry = { opt-level = 1, debug = "line-tables-only" }
+sparkles-graph = { opt-level = 1, debug = "line-tables-only" }
+sparkles-graphql = { opt-level = 0, debug = "line-tables-only" }
+sparkles-http = { opt-level = 0, debug = "line-tables-only" }
+sparkles-incremental = { opt-level = 1, debug = "line-tables-only" }
+sparkles-io = { opt-level = 0, debug = "line-tables-only" }
+sparkles-lsp = { opt-level = 0, debug = "line-tables-only" }
+sparkles-mapping = { opt-level = 0, debug = "line-tables-only" }
+sparkles-mcp = { opt-level = 0, debug = "line-tables-only" }
+sparkles-memory-import = { opt-level = 0, debug = "line-tables-only" }
+sparkles-modelstore = { opt-level = 0, debug = "line-tables-only" }
+sparkles-office = { opt-level = 0, debug = "line-tables-only" }
+sparkles-ontology = { opt-level = 1, debug = "line-tables-only" }
+sparkles-openapi = { opt-level = 0, debug = "line-tables-only" }
+sparkles-owl = { opt-level = 1, debug = "line-tables-only" }
+sparkles-reasoner = { opt-level = 1, debug = "line-tables-only" }
+sparkles-runtime = { opt-level = 0, debug = "line-tables-only" }
+sparkles-schema = { opt-level = 0, debug = "line-tables-only" }
+sparkles-shacl = { opt-level = 1, debug = "line-tables-only" }
+sparkles-shaclc = { opt-level = 0, debug = "line-tables-only" }
+sparkles-shex = { opt-level = 1, debug = "line-tables-only" }
+sparkles-text = { opt-level = 1, debug = "line-tables-only" }
+sparkles-tls = { opt-level = 0, debug = "line-tables-only" }
+
+[profile.test]
+debug = false
+
+# Package settings inherited from dev take precedence over profile.test.debug.
+[profile.test.package]
+sparkles = { debug = false }
+sparkles-assist = { debug = false }
+sparkles-backup = { debug = false }
+sparkles-budget = { debug = false }
+sparkles-client = { debug = false }
+sparkles-core = { debug = false }
+sparkles-cypher = { debug = false }
+sparkles-evidence = { debug = false }
+sparkles-fmt = { debug = false }
+sparkles-geometry = { debug = false }
+sparkles-graph = { debug = false }
+sparkles-graphql = { debug = false }
+sparkles-http = { debug = false }
+sparkles-incremental = { debug = false }
+sparkles-io = { debug = false }
+sparkles-lsp = { debug = false }
+sparkles-mapping = { debug = false }
+sparkles-mcp = { debug = false }
+sparkles-memory-import = { debug = false }
+sparkles-modelstore = { debug = false }
+sparkles-office = { debug = false }
+sparkles-ontology = { debug = false }
+sparkles-openapi = { debug = false }
+sparkles-owl = { debug = false }
+sparkles-reasoner = { debug = false }
+sparkles-runtime = { debug = false }
+sparkles-schema = { debug = false }
+sparkles-shacl = { debug = false }
+sparkles-shaclc = { debug = false }
+sparkles-shex = { debug = false }
+sparkles-text = { debug = false }
+sparkles-tls = { debug = false }
 
 [patch.crates-io]
 spargebra = { path = "../../vendor/spargebra" }
