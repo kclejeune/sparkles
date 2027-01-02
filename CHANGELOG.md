@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [0.1.1-rc.3] - 2027-01-02
+
 ### Workbench and Desktop
 
 - Local Desktop workspaces include Ask, agent memory, GraphRAG, document ingestion, Cypher, backups, the EPSG registry, dictionary text analyzers and mappings that read SQLite and Parquet. Earlier builds reported Ask as built without the `mcp` feature.
@@ -9,6 +11,16 @@
 - Each open Desktop workspace uses only its own model providers and keys for embeddings. The library sets this with `Catalog::set_embedding_environment`, and a branch uses the embedding environment of its dataset.
 - Draining a server or closing a Desktop workspace cancels ingestion and memory maintenance tasks, including those that wait for a confirmation, a document URL, a model provider or a PDF or Office conversion.
 - The Homebrew cask removes the quarantine attribute from the installed app and declares its minimum macOS release in the form that Homebrew now expects.
+
+### Format
+
+The store and catalog formats are unchanged from `0.1.1-rc.2`. Sparkles writes `models.json` in format 2 when it contains the `enabled` switch. Older builds refuse that format so they cannot silently ignore the switch.
+
+### Compatibility
+
+The server accepts `--offline` to block outbound requests and `--disable-ai` to disable features that call a model provider. The registry browser and `sparkles dataset catalog pin` can fetch files that lack a published checksum and record their digests. Subsequent loads verify those digests.
+
+As in `0.1.1-rc.2`, the Node.js type annotation for `Dataset.queries.run` imports `QueryOptions` from `@sparkles-db/common`. The earlier change from `@sparkles-rdf/common` did not affect runtime behavior.
 
 ## [0.1.1-rc.2] - 2027-01-01
 
