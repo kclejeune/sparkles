@@ -11,6 +11,7 @@ use super::registry::{Adapter, Registry};
 use super::{Candidate, Checksum, Kind, Preview, distribution, is_digest, rows, string};
 use crate::http::ApiResult;
 use crate::resources::{Distribution, invalid};
+use crate::server_memory::transfer::Charged;
 use serde_json::{Map, Value};
 use sparkles::io::RdfSyntax;
 use std::path::Path;
@@ -30,9 +31,13 @@ const RDF_TYPES: [&str; 5] = [
     "text/rdf+n3",
 ];
 
-/// Reads documents of a registry, one answer for each URL.
+/// A document of a registry, which counts toward the server's memory while it is held.
+pub(in crate::resources) type Document = Charged<String>;
+
+/// Reads documents of a registry, one answer for each URL. An error of the whole read,
+/// such as documents that do not fit in memory together, leaves no answer.
 pub(in crate::resources) trait Read {
-    fn read(&self, urls: &[String]) -> Vec<ApiResult<String>>;
+    fn read(&self, urls: &[String]) -> ApiResult<Vec<ApiResult<Document>>>;
 }
 
 /// The part of a registry that a request asks for.
@@ -85,8 +90,7 @@ pub(in crate::resources) fn browse(
         Adapter::HuggingFace => hugging_face(read, base, window)?,
     };
     for c in &mut candidates {
-        c.distributions.truncate(crate::resources::MAX_LIST);
-        super::order(&mut c.distributions);
+        c.limit_files();
     }
     Ok(Preview {
         candidates,
@@ -103,12 +107,17 @@ fn filtered(candidates: Vec<Candidate>, window: Window<'_>) -> Vec<Candidate> {
     preview.candidates
 }
 
-fn one(read: &dyn Read, url: String) -> ApiResult<Value> {
-    let text = read
-        .read(&[url])
+fn one(read: &dyn Read, url: String) -> ApiResult<Charged<Value>> {
+    let document = read
+        .read(&[url])?
         .pop()
         .ok_or_else(|| invalid("the registry returned no document"))??;
-    parsed(&text)
+    json(document)
+}
+
+/// The JSON of a document. It keeps the document's credit, and the text is dropped.
+fn json(document: Document) -> ApiResult<Charged<Value>> {
+    document.try_map(|text| parsed(&text))
 }
 
 fn parsed(text: &str) -> ApiResult<Value> {
@@ -117,17 +126,18 @@ fn parsed(text: &str) -> ApiResult<Value> {
 }
 
 fn document(read: &dyn Read, url: &str, kind: Kind) -> ApiResult<Vec<Candidate>> {
-    let mut all = super::json(kind, &one(read, url.to_owned())?)?;
+    let value = one(read, url.to_owned())?;
+    let mut all = super::json(kind, &value)?;
     all.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(all)
 }
 
 /// The answers for the entries of a page. One entry that cannot be read keeps its place
 /// in the page without files, and a registry that answers none of them fails.
-fn details(read: &dyn Read, urls: &[String]) -> ApiResult<Vec<Option<String>>> {
+fn details(read: &dyn Read, urls: &[String]) -> ApiResult<Vec<Option<Document>>> {
     let mut first = None;
-    let all: Vec<Option<String>> = read
-        .read(urls)
+    let all: Vec<Option<Document>> = read
+        .read(urls)?
         .into_iter()
         .map(|answer| {
             answer
@@ -280,6 +290,7 @@ fn entry(id: String, title: Option<String>) -> Candidate {
         homepage: None,
         license: None,
         distributions: Vec::new(),
+        omitted_files: None,
         checksums: Vec::new(),
     }
 }
@@ -323,7 +334,7 @@ fn lov(read: &dyn Read, base: &str, window: Window<'_>) -> ApiResult<Vec<Candida
         .map(|c| format!("{base}/vocabulary/info?vocab={}", encoded(&c.id)))
         .collect();
     for (c, answer) in page.iter_mut().zip(details(read, &urls)?) {
-        let Some(info) = answer.and_then(|t| parsed(&t).ok()) else {
+        let Some(info) = answer.and_then(|d| json(d).ok()) else {
             continue;
         };
         c.description = english(&info["descriptions"])
@@ -432,7 +443,7 @@ fn qleverfiles(read: &dyn Read, base: &str) -> ApiResult<Vec<Candidate>> {
         .map(|((name, url), text)| {
             let mut c = entry(name.clone(), None);
             c.homepage = Some(url);
-            let settings = text.as_deref().map(data_settings).unwrap_or_default();
+            let settings = text.as_ref().map(|t| data_settings(t)).unwrap_or_default();
             c.description = settings
                 .get("DESCRIPTION")
                 .and_then(Value::as_str)
@@ -705,7 +716,7 @@ fn ontoportal(read: &dyn Read, base: &str, window: Window<'_>) -> ApiResult<Vec<
         })
         .collect();
     for (c, answer) in page.iter_mut().zip(details(read, &urls)?) {
-        let Some(latest) = answer.and_then(|t| parsed(&t).ok()) else {
+        let Some(latest) = answer.and_then(|d| json(d).ok()) else {
             continue;
         };
         c.version = text(&latest["version"])
@@ -741,8 +752,8 @@ fn hugging_face(read: &dyn Read, base: &str, window: Window<'_>) -> ApiResult<Ve
         })
         .into();
     let mut hits: Vec<(u64, Candidate)> = Vec::new();
-    for list in read.read(&lists) {
-        for row in rows(&parsed(&list?)?, "a Hugging Face data set list")? {
+    for list in read.read(&lists)? {
+        for row in rows(&*json(list?)?, "a Hugging Face data set list")? {
             let Some(id) = string(row, "id") else {
                 continue;
             };
@@ -763,7 +774,7 @@ fn hugging_face(read: &dyn Read, base: &str, window: Window<'_>) -> ApiResult<Ve
         .map(|c| format!("{base}/api/datasets/{}?blobs=true", path(&c.id)))
         .collect();
     for (c, answer) in page.iter_mut().zip(details(read, &urls)?) {
-        let Some(info) = answer.and_then(|t| parsed(&t).ok()) else {
+        let Some(info) = answer.and_then(|d| json(d).ok()) else {
             continue;
         };
         let Some(revision) = string(&info, "sha") else {

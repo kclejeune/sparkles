@@ -33,6 +33,11 @@ impl Meter {
         Ok(credit)
     }
 
+    /// The most bytes that all credits can hold together.
+    pub(crate) fn limit(&self) -> u64 {
+        self.limit
+    }
+
     pub fn charge(&self, chunk: Bytes) -> io::Result<Bytes> {
         Ok(self.reserve(chunk.len())?.attach(chunk))
     }
@@ -60,7 +65,7 @@ impl Meter {
         }
     }
 
-    fn used(&self) -> u64 {
+    pub(crate) fn used(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
     }
 }
@@ -135,6 +140,46 @@ impl Credit {
 impl Drop for Credit {
     fn drop(&mut self) {
         self.meter.release(self.bytes);
+    }
+}
+
+/// A value that holds the credit of the bytes it was read from for as long as it lives.
+pub(crate) struct Charged<T> {
+    value: T,
+    credit: Option<Credit>,
+}
+
+impl<T> Charged<T> {
+    pub(crate) fn new(value: T, credit: Credit) -> Self {
+        Self {
+            value,
+            credit: Some(credit),
+        }
+    }
+
+    /// Replace the value with what `f` makes of it, which takes over the credit.
+    pub(crate) fn try_map<U, E>(self, f: impl FnOnce(T) -> Result<U, E>) -> Result<Charged<U>, E> {
+        Ok(Charged {
+            value: f(self.value)?,
+            credit: self.credit,
+        })
+    }
+}
+
+/// A value that no request read, such as a bundled document, has no credit.
+impl<T> From<T> for Charged<T> {
+    fn from(value: T) -> Self {
+        Self {
+            value,
+            credit: None,
+        }
+    }
+}
+
+impl<T> std::ops::Deref for Charged<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
     }
 }
 

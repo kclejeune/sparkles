@@ -23,6 +23,8 @@ const DEFAULT = 'https://lov.example/api';
 let writable = true;
 let locked: string[] = [];
 let runtime: JsonObject = {};
+/** What the server answers about runtime settings that it cannot read, or null. */
+let invalid: string | null = null;
 let writes: { method: string; url: string; etag: string | null; body: unknown }[] = [];
 let app: ReturnType<typeof mount> | undefined;
 
@@ -38,6 +40,7 @@ function kind(url: string) {
       : {
           registries: {
             core: { kind: 'bundled', title: 'Core vocabularies' },
+            ...mine,
             lov: { kind: 'lov', title: 'LOV', endpoint: DEFAULT, ...mine.lov },
           },
         },
@@ -47,15 +50,38 @@ function kind(url: string) {
     locked,
     overridden: [],
     overrides: [],
-    status: { valid: true },
+    status: outbound && invalid ? { valid: false, error: invalid } : { valid: true },
     etag: '"e1"',
   };
+}
+
+const isObject = (v: unknown): v is JsonObject => typeof v === 'object' && v !== null;
+
+/** `patch` over `base`, as the server merges it. */
+function merged(base: JsonObject, patch: JsonObject): JsonObject {
+  const out = { ...base };
+  for (const [k, v] of Object.entries(patch)) {
+    const old = out[k];
+    out[k] = isObject(v) ? merged(isObject(old) ? old : {}, v) : v;
+  }
+  return out;
+}
+
+/** The layer after a reset of `field`, or of everything. */
+function without(base: JsonObject, field: string | null): JsonObject {
+  if (!field) return {};
+  const [head, ...rest] = field.split('.');
+  const { [head]: old, ...others } = base;
+  if (!rest.length || !isObject(old)) return others;
+  const left = without(old, rest.join('.'));
+  return Object.keys(left).length ? { ...others, [head]: left } : others;
 }
 
 beforeEach(() => {
   writable = true;
   locked = [];
   runtime = {};
+  invalid = null;
   writes = [];
   vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
     const method = init.method ?? 'GET';
@@ -66,8 +92,11 @@ beforeEach(() => {
         etag: new Headers(init.headers).get('If-Match'),
         body: init.body ? JSON.parse(String(init.body)) : undefined,
       });
-    if (method === 'PATCH') runtime = JSON.parse(String(init.body));
-    if (method === 'DELETE') runtime = {};
+    if (method === 'PATCH') runtime = merged(runtime, JSON.parse(String(init.body)));
+    if (method === 'DELETE') {
+      runtime = without(runtime, new URL(url, 'http://localhost').searchParams.get('field'));
+      invalid = null;
+    }
     const body = url.includes('/settings/')
       ? kind(url)
       : {
@@ -176,4 +205,127 @@ it('is read-only on a server that refuses the change', async () => {
   await open(RegistriesSettings, '[data-testid="registries-read-only"]');
   expect(one<HTMLInputElement>('[aria-label="Browse LOV"]').disabled).toBe(true);
   expect(one<HTMLButtonElement>('[aria-label="Change the endpoint of LOV"]').disabled).toBe(true);
+});
+
+it('says that the server is offline while its network settings are not valid', async () => {
+  runtime = { disabled: false, proxy: 'x' };
+  invalid = 'unknown field `proxy`';
+  app = mount(OutboundSettings, { target: document.body });
+  await settled(() => one('[data-testid="network-invalid"] button'));
+  const section = one('[data-testid="network-section"]');
+  // the switch says online, and the server enforces offline
+  expect(one('.badge').textContent).toBe('offline');
+  const warning = one('[data-testid="network-invalid"]');
+  expect(warning.getAttribute('role')).toBe('alert');
+  expect(warning.textContent).toContain('unknown field `proxy`');
+  const box = one<HTMLInputElement>('#offline-mode');
+  expect([box.checked, box.disabled]).toEqual([true, true]);
+
+  one('[data-testid="network-invalid"] button').click();
+  await settled(() => expect(section.querySelector('[data-testid="network-invalid"]')).toBeNull());
+  expect(writes).toEqual([
+    {
+      method: 'DELETE',
+      url: '/api/v1/server/settings/outbound',
+      etag: '"e1"',
+      body: undefined,
+    },
+  ]);
+  expect(one('.badge').textContent).toBe('online');
+  await settled(() => {
+    const now = one<HTMLInputElement>('#offline-mode');
+    expect([now.checked, now.disabled]).toEqual([false, false]);
+  });
+});
+
+it('offers no repair of invalid network settings to a reader', async () => {
+  writable = false;
+  runtime = { disabled: 'no' };
+  invalid = 'invalid type: string "no", expected a boolean';
+  app = mount(OutboundSettings, { target: document.body });
+  await settled(() => one('[data-testid="network-invalid"]'));
+  expect(one('.badge').textContent).toBe('offline');
+  expect(document.querySelector('[data-testid="network-invalid"] button')).toBeNull();
+});
+
+const byText = (text: string) =>
+  [...document.querySelectorAll<HTMLButtonElement>('button')].find(
+    (b) => b.textContent?.trim() === text,
+  );
+function fill(label: string, value: string) {
+  const field = [...document.querySelectorAll('label')].find((l) =>
+    l.textContent?.trim().startsWith(label),
+  );
+  const input = field?.querySelector('input');
+  if (!input) throw new Error(`no field ${label}`);
+  input.value = value;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+it('adds, edits and removes a registry that only the runtime settings have', async () => {
+  await open(RegistriesSettings, '[aria-label="Browse LOV"]');
+  byText('Add registry')!.click();
+  flushSync();
+  fill('Name', 'mine');
+  fill('Endpoint', 'https://portal.example');
+  flushSync();
+  one('form button[type="submit"]').click();
+  const row = '[data-registry="mine"]';
+  await settled(() => one(row));
+  expect(writes[0]).toMatchObject({
+    method: 'PATCH',
+    body: { registries: { mine: { kind: 'ontoportal', endpoint: 'https://portal.example' } } },
+  });
+  // no address remains without this one, so a reset would leave an entry that is not valid
+  const resets = () =>
+    [...document.querySelectorAll(`${row} .endpoint button`)].filter((b) =>
+      /reset|default|config/i.test(b.textContent ?? ''),
+    );
+  expect(resets()).toEqual([]);
+
+  await settled(() =>
+    expect(one<HTMLButtonElement>('[aria-label="Change the endpoint of mine"]').disabled).toBe(
+      false,
+    ),
+  );
+  one('[aria-label="Change the endpoint of mine"]').click();
+  flushSync();
+  const input = one<HTMLInputElement>('[aria-label="Endpoint of mine"]');
+  input.value = 'https://other.example';
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  flushSync();
+  one(`${row} button[type="submit"]`).click();
+  await settled(() => expect(one(row).textContent).toContain('https://other.example'));
+  expect(writes[1]).toMatchObject({
+    method: 'PATCH',
+    body: { registries: { mine: { endpoint: 'https://other.example' } } },
+  });
+  expect(resets()).toEqual([]);
+
+  await settled(() =>
+    expect(one<HTMLButtonElement>('[aria-label="Remove registry mine"]').disabled).toBe(false),
+  );
+  one('[aria-label="Remove registry mine"]').click();
+  flushSync();
+  one('dialog[open] .btn.danger').click();
+  await settled(() => expect(document.querySelector(row)).toBeNull());
+  expect(writes[2]).toMatchObject({
+    method: 'DELETE',
+    url: '/api/v1/server/settings/registries?field=registries.mine',
+  });
+});
+
+it('offers no new registry while the configuration locks the whole map', async () => {
+  locked = ['registries'];
+  await open(RegistriesSettings, '[data-testid="registries-locked"]');
+  // the policy is known by then, so nothing but the lock holds the button
+  await settled(() => expect(one('[data-registry="lov"]').textContent).toMatch(/locked/i));
+  await new Promise((done) => setTimeout(done, 20));
+  flushSync();
+  const add = byText('Add registry')!;
+  expect(document.querySelector('[data-testid="registries-read-only"]')).toBeNull();
+  expect(add.disabled).toBe(true);
+  expect(add.title).toContain('locks');
+  expect(one<HTMLButtonElement>('[aria-label="Change the endpoint of LOV"]').disabled).toBe(true);
+  expect(one<HTMLInputElement>('[aria-label="Browse LOV"]').disabled).toBe(true);
 });

@@ -280,33 +280,55 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
         } => "The saved prefixes of transfers.",
         *"partialsLimitBytes": int(),
     }};
-    put_obj! { put, "SourceTask", "A source operation that runs as a task.", "source-tasks" => {
-        *"id": string(),
-        *"kind": string_enum(&["source-load", "source-check", "source-fetch", "source-mirror", "source-pin"]),
-        *"dataset": string() => "Empty for an operation without a target dataset.",
-        *"state": string_enum(&["queued", "running", "done", "failed", "cancelled"]),
-        *"startedAt": date_time(),
-        "finishedAt": date_time(),
-        "message": string(),
-        "progress": num() => "The fraction done, from 0 to 1.",
-        "phase": string_enum(&["connecting", "transferring", "verifying", "installing", "publishing"]) => "What a running task does now.",
-        *"cancellable": boolean(),
-        "detail": obj_schema! {
-            *"progress": closed_schema! {
-                *"phase": string(),
-                *"resource": string(),
-                *"version": string(),
-                *"source": int() => "The position of the file among `sources`, from 1.",
-                *"sources": int(),
-                *"receivedBytes": int() => "The verified prefix and the bytes received since.",
-                *"totalBytes": or_null(int()) => "Null while the size is unknown.",
-                *"resumedFrom": or_null(int()) => "The length of the saved prefix that the transfer continues.",
-                *"reused": boolean() => "Whether the source store already held the file.",
+    // Clients match on the kinds of `SourceTask`, so a new kind of task gets a schema of its
+    // own instead of another value there.
+    let source_task = |kind: J, result: J| {
+        obj_schema! {
+            *"id": string(),
+            *"kind": kind,
+            *"dataset": string() => "Empty for an operation without a target dataset.",
+            *"state": string_enum(&["queued", "running", "done", "failed", "cancelled"]),
+            *"startedAt": date_time(),
+            "finishedAt": date_time(),
+            "message": string(),
+            "progress": num() => "The fraction done, from 0 to 1.",
+            "phase": string_enum(&["connecting", "transferring", "verifying", "installing", "publishing"]) => "What a running task does now.",
+            *"cancellable": boolean(),
+            "detail": obj_schema! {
+                *"progress": closed_schema! {
+                    *"phase": string(),
+                    *"resource": string(),
+                    *"version": string(),
+                    *"source": int() => "The position of the file among `sources`, from 1.",
+                    *"sources": int(),
+                    *"receivedBytes": int() => "The verified prefix and the bytes received since.",
+                    *"totalBytes": or_null(int()) => "Null while the size is unknown.",
+                    *"resumedFrom": or_null(int()) => "The length of the saved prefix that the transfer continues.",
+                    *"reused": boolean() => "Whether the source store already held the file.",
+                },
+                "result": result => "The body that the request without `async` answers.",
+                "error": open_schema! {} => "The error body of a failed operation, with its HTTP `status`.",
             },
-            "result": open_schema! {} => "The body that the request without `async` answers.",
-            "error": open_schema! {} => "The error body of a failed operation, with its HTTP `status`.",
-        },
-    }};
+        }
+    };
+    let kinds = string_enum(&[
+        "source-load",
+        "source-check",
+        "source-fetch",
+        "source-mirror",
+    ]);
+    put(
+        "SourceTask",
+        source_task(kinds, open_schema! {})
+            .doc("A source operation that runs as a task.", "source-tasks"),
+    );
+    put(
+        "SourcePinTask",
+        source_task(string_enum(&["source-pin"]), sref("SourcePin")).doc(
+            "A fetch that pins the files of a version and runs as a task.",
+            "source-tasks",
+        ),
+    );
     let watch = || {
         closed_schema! {
             *"url": string() => "The file, or the registry document that names it.",
@@ -369,6 +391,16 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
             *"url": string(),
             *"sha256": digest(),
             *"byteSize": int(),
+        }),
+    }};
+    put_closed! { put, "SourcePin", "The files that a request fetched and pinned.", "trust-on-first-use" => {
+        *"resource": string(),
+        *"version": string(),
+        *"files": array(closed_schema! {
+            *"url": string(),
+            "mediaType": string() => "The media type that the version declares.",
+            *"byteSize": int(),
+            *"sha256": digest() => "The digest that the server computed.",
         }),
     }};
     put_closed! { put, "SourceMirrorInput", "Where a mirror goes.", "source-mirrors" => {
@@ -492,6 +524,7 @@ fn manager_schemas(put: &mut dyn FnMut(&str, J)) {
                 "byteSize": int(),
                 "sha256": digest(),
             }),
+            "omittedFiles": int() => "How many files the entry has when they are more than the 256 that one version takes. `distributions` is empty then, so that a part of the entry is not taken for all of it.",
             "checksums": array(closed_schema! {
                 *"url": string(),
                 *"algorithm": string(),

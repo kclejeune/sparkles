@@ -596,7 +596,8 @@ pub struct Routing {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ModelsConfig {
-    /// `false` turns every AI feature off and refuses the requests to the providers
+    /// `false` turns off every AI feature that calls a provider and refuses the requests
+    /// to the providers; embedding models that run in the server process keep working
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(default)]

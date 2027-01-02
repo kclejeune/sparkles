@@ -14,7 +14,10 @@
   let writable = $state(false);
   let busy = $state(false);
 
-  const offline = $derived(kind?.effective.disabled === true);
+  // Settings that the server cannot read keep it offline, whatever the switch says.
+  const invalid = $derived(kind?.status.valid === false);
+  const offline = $derived(invalid || kind?.effective.disabled === true);
+  const repairable = $derived(writable && !!kind && Object.keys(kind.runtime).length > 0);
   const info = $derived(kind && fieldInfo(kind, 'disabled'));
 
   async function load() {
@@ -77,12 +80,29 @@
         <button type="button" class="btn sm" onclick={() => void load()}>Retry</button>
       </div>
     {:else if kind && info}
+      {#if invalid}
+        <div class="error-box" role="alert" data-testid="network-invalid">
+          <strong>The network settings are not valid, so the server stays offline.</strong>
+          {kind.status.error ?? 'The server could not read them.'}
+          {#if repairable}
+            <button
+              type="button"
+              class="btn sm"
+              disabled={busy}
+              onclick={() =>
+                void write('The network settings follow the server configuration again', (etag) =>
+                  resetKind(OUTBOUND_URL, null, etag),
+                )}>Reset the network settings</button
+            >
+          {/if}
+        </div>
+      {/if}
       <SettingRow
         id="offline-mode"
         label="Offline mode"
         help="Refuses every outbound request: SERVICE, LOAD, owl:imports, registries, source downloads, notifications, change feeds, remote backups and model providers. Files and the bundled vocabularies keep working."
         {info}
-        canEdit={writable}
+        canEdit={writable && !invalid}
         {busy}
         onreset={() =>
           void write('The offline mode follows the server configuration again', (etag) =>
@@ -93,7 +113,7 @@
           id="offline-mode"
           type="checkbox"
           checked={offline}
-          disabled={!writable || busy || info.locked}
+          disabled={!writable || busy || info.locked || invalid}
           onchange={(e) => toggle(e.currentTarget)}
         />
       </SettingRow>

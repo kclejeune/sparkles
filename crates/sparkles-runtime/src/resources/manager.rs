@@ -305,6 +305,7 @@ impl Harvest {
                     st,
                     endpoint: registry.endpoint.as_deref().unwrap_or_default(),
                     api_key: registry.kind == Some(Adapter::Ontoportal),
+                    page_bytes: load::PAGE_BYTES,
                     opts: &WriteOptions::default(),
                 };
                 let window = adapters::Window {

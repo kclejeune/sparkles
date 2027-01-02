@@ -3,7 +3,9 @@
 use super::transfer::{self, Stop};
 use super::*;
 use crate::http::ApiError;
+use crate::server_memory::transfer::Charged;
 use sparkles::outbound::Download;
+use std::cell::Cell;
 
 /// The longest validator that is kept.
 const MAX_VALIDATOR: usize = 1 << 10;
@@ -146,6 +148,9 @@ pub(in crate::resources) fn probe(
 ) -> Result<Seen, Failed> {
     let policy = transfer_policy(st);
     let (location, token, _) = opened(st, data_dir(st)?, &policy, url, limited)?;
+    if matches!(location, Location::Http) {
+        online(st)?;
+    }
     let (deadline, opts) = until(opts, CHECK_TIME.min(st.outbound.timeout))?;
     let scoped = |e: Failed| Failed {
         error: scoped_failure(url, e.error),
@@ -205,12 +210,13 @@ pub(in crate::resources) fn read_document(
     known: Option<&Validators>,
     limit: usize,
     opts: &WriteOptions,
-) -> Result<Option<(Validators, String)>, Failed> {
+) -> Result<Option<(Validators, Charged<String>)>, Failed> {
     let policy = transfer_policy(st);
     let (location, token, _) = opened(st, data_dir(st)?, &policy, url, false)?;
     if location.scoped() {
         return Err(forbidden("a registry document needs an HTTP or HTTPS URL").into());
     }
+    online(st)?;
     let (deadline, opts) = until(opts, CHECK_TIME.min(st.outbound.timeout))?;
     let client = policy
         .source_client(url, deadline, token.as_deref())
@@ -218,35 +224,75 @@ pub(in crate::resources) fn read_document(
     let (etag, modified) = known.map_or((None, None), |k| {
         (k.etag.as_deref(), k.last_modified.as_deref())
     });
-    let meter = st.admission.decoded_meter();
+    let room = Room::new(st.admission.decoded_meter(), limit);
     let read = async {
         let mut response = client.check(etag, modified).await.map_err(download_error)?;
         let Seen::Changed(now) = answered(&response, known)? else {
             return Ok(None);
         };
-        let text = body_text(&mut response, limit, meter).await?;
+        let text = body_text(&mut response, limit, &room).await??;
         Ok::<_, Failed>(Some((now, text)))
     };
     runtime()?.block_on(until_cancelled(read, &opts))?
 }
 
-/// The body of a registry document as text, of at most `limit` bytes.
+/// The memory for the registry documents of one request, which are held together until
+/// each of them has been read.
+pub(super) struct Room<'a> {
+    meter: &'a Meter,
+    left: Cell<usize>,
+}
+
+impl<'a> Room<'a> {
+    /// Room for `bytes`, or for the whole of `meter` when that is less.
+    pub(super) fn new(meter: &'a Meter, bytes: usize) -> Self {
+        let most = usize::try_from(meter.limit()).unwrap_or(usize::MAX);
+        Self {
+            meter,
+            left: Cell::new(bytes.min(most)),
+        }
+    }
+
+    fn take(&self, credit: &mut Credit, bytes: usize) -> ApiResult<()> {
+        let left = self.left.get().checked_sub(bytes).ok_or_else(|| {
+            err_code(
+                StatusCode::BAD_GATEWAY,
+                "registry-answer-too-large",
+                "the registry's answers take more memory together than one request may use; ask for fewer entries with a smaller limit",
+            )
+        })?;
+        credit.grow(bytes).map_err(|_| staging_busy())?;
+        self.left.set(left);
+        Ok(())
+    }
+}
+
+/// The body of a registry document as text, of at most `limit` bytes. The outer error is
+/// that the server has no memory for it, and the inner one is a fault of this document.
 pub(super) async fn body_text(
     response: &mut Download,
     limit: usize,
-    meter: &Meter,
-) -> ApiResult<String> {
-    let mut credit = meter.reserve(0).map_err(|_| staging_busy())?;
+    room: &Room<'_>,
+) -> ApiResult<ApiResult<Charged<String>>> {
+    let mut credit = room.meter.reserve(0).map_err(|_| staging_busy())?;
     let mut bytes = Vec::new();
-    while let Some(frame) = response.chunk().await.map_err(download_error)? {
+    loop {
+        let frame = match response.chunk().await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(e) => return Ok(Err(download_error(e))),
+        };
         let frame = frame.as_ref();
         if frame.len() > limit - bytes.len() {
-            return Err(fetch_error("the registry document is too large"));
+            return Ok(Err(fetch_error("the registry document is too large")));
         }
-        credit.grow(frame.len()).map_err(|_| staging_busy())?;
+        room.take(&mut credit, frame.len())?;
         bytes.extend_from_slice(frame);
     }
-    String::from_utf8(bytes).map_err(|_| fetch_error("the registry document is not UTF-8"))
+    bytes.shrink_to_fit();
+    Ok(String::from_utf8(bytes)
+        .map(|text| Charged::new(text, credit))
+        .map_err(|_| fetch_error("the registry document is not UTF-8")))
 }
 
 /// Read the file that `now` names into the store and learn its digest. At most `budget`

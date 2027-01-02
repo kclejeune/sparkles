@@ -959,7 +959,7 @@ grandfather baseline can retain existing violations.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--offline` | off | Refuse every outbound request, including those to loopback addresses (see [Offline mode](#offline-mode)). |
-| `--disable-ai` | off | Turn off every AI feature and refuse requests to model providers, whatever the model configuration says. |
+| `--disable-ai` | off | Turn off every AI feature that calls a model provider, whatever the model configuration says. Embedding models that run in the server process keep working. |
 | `--no-service` | | Refuse `SERVICE` for everyone. |
 | `--outbound-allow-private` | off | Let `SERVICE` and `LOAD <http…>` reach loopback, private, shared (CGNAT) and unique-local addresses (see [Outbound requests](#outbound-requests-service-and-load)). |
 | `--outbound-block-private` | | Refuse those addresses on the local `query` and `update`, which allow them by default. `serve` and `mcp` refuse them already, so their help leaves the flag out. |
@@ -4304,7 +4304,7 @@ and the setting `outbound: {disabled: true}` of the configuration lock the switc
 
 `--disable-ai` is the narrower switch. It turns off Ask, document extraction, community
 summaries and embeddings from a provider, and leaves all other outbound requests to the rest
-of the policy. The runtime setting is `models.enabled`, in the **Models** section.
+of the policy. Embedding models that run in the server process keep working. The runtime setting is `models.enabled`, in the **Models** section.
 
 ### Local models without external access
 

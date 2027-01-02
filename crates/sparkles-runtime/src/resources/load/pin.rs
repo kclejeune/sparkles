@@ -4,6 +4,7 @@
 use super::*;
 use crate::resources::Distribution;
 use crate::resources::task::Progress;
+use crate::server_memory::transfer::Charged;
 use sparkles::outbound::{OutboundPolicy, SourceClient};
 
 /// The URLs that one size probe asks for.
@@ -12,6 +13,9 @@ pub(in crate::resources) const MAX_PROBES: usize = 64;
 const PROBE_TIME: Duration = Duration::from_secs(15);
 /// The requests of one probe, or of one page of a registry, at once.
 const PARALLEL: usize = 8;
+/// The bytes of all documents of one page of a registry, which are held until the page is
+/// complete. One document takes at most [`MAX_FILE_BYTES`](crate::resources::MAX_FILE_BYTES).
+pub(in crate::resources) const PAGE_BYTES: usize = 64 << 20;
 
 /// What a `HEAD` request says of a file.
 struct Headers {
@@ -209,15 +213,34 @@ pub(in crate::resources) fn fetch_and_pin(
         });
     }
     progress.phase(Phase::Publishing);
-    opts.check()?;
-    if !st.access_current(p) {
-        return Err(sparkles::Error::NotPermitted(
-            "the caller's authorization changed during the download".into(),
-        )
-        .into());
-    }
+    let allowed = || -> ApiResult<()> {
+        opts.check()?;
+        if !st.access_current(p) {
+            return Err(sparkles::Error::NotPermitted(
+                "the caller's authorization changed during the download".into(),
+            )
+            .into());
+        }
+        Ok(())
+    };
+    allowed()?;
     if !found.is_empty() {
-        st.resources.acting(view).pin(pin, &found, &p.id())?;
+        // Another write can hold the catalog for a while. The last checks and the end of
+        // cancellation come after that wait, right before the write.
+        let mut refused = None;
+        let publish = || {
+            allowed()
+                .and_then(|()| Ok(progress.begin_publication()?))
+                .map_err(|e| {
+                    refused = Some(e);
+                    super::super::invalid("the pin was not published")
+                })
+        };
+        let pinned = st.resources.acting(view).pin(pin, &found, &p.id(), publish);
+        if let Some(e) = refused {
+            return Err(e);
+        }
+        pinned?;
     }
     Ok(found)
 }
@@ -261,6 +284,8 @@ pub(in crate::resources) struct RegistryReader<'a> {
     pub endpoint: &'a str,
     /// Whether the service takes its key as `apikey token=KEY`.
     pub api_key: bool,
+    /// The bytes that the documents of one page may take together.
+    pub page_bytes: usize,
     pub opts: &'a WriteOptions,
 }
 
@@ -280,8 +305,8 @@ impl RegistryReader<'_> {
         Ok(token.map(|t| format!("{prefix}{t}")))
     }
 
-    fn read_all(&self, urls: &[String]) -> ApiResult<Vec<ApiResult<String>>> {
-        use futures_util::StreamExt;
+    fn read_all(&self, urls: &[String]) -> ApiResult<Vec<ApiResult<Charged<String>>>> {
+        use futures_util::{StreamExt, TryStreamExt};
         online(self.st)?;
         let time = probe::CHECK_TIME.min(self.st.outbound.timeout);
         let (deadline, opts) = probe::until(self.opts, time)?;
@@ -289,8 +314,8 @@ impl RegistryReader<'_> {
         let origin = |url: &str| url::Url::parse(url).ok().map(|u| u.origin());
         let own = origin(self.endpoint);
         let policy = &transfer_policy(self.st);
-        let meter = &self.st.admission.decoded_meter();
-        let one = |url: String| {
+        let room = &probe::Room::new(self.st.admission.decoded_meter(), self.page_bytes);
+        let open = |url: String| {
             // a registry's answer can name another host, which gets no credential
             let credential = credential.clone().filter(|_| origin(&url) == own);
             async move {
@@ -300,7 +325,7 @@ impl RegistryReader<'_> {
                     .accepting(
                         "application/json, application/ld+json, application/sparql-results+json, */*;q=0.5",
                     );
-                let mut response = client.get(0).await.map_err(download_error)?;
+                let response = client.get(0).await.map_err(download_error)?;
                 match response.status() {
                     StatusCode::OK => {}
                     StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
@@ -323,22 +348,34 @@ impl RegistryReader<'_> {
                     status => return Err(transfer::status_error(status)),
                 }
                 transfer::check_encoding(response.encoded())?;
-                probe::body_text(&mut response, super::super::MAX_FILE_BYTES, meter).await
+                Ok(response)
             }
         };
+        let one = |url: String| {
+            let response = open(url);
+            async move {
+                match response.await {
+                    Ok(mut response) => {
+                        probe::body_text(&mut response, super::super::MAX_FILE_BYTES, room).await
+                    }
+                    Err(e) => Ok(Err(e)),
+                }
+            }
+        };
+        // a page that does not fit ends at once, and its documents give their credit back
         let all = futures_util::stream::iter(urls.iter().cloned().map(one))
             .buffered(PARALLEL)
-            .collect::<Vec<_>>();
-        Ok(probe::runtime()?.block_on(until_cancelled(all, &opts))?)
+            .try_collect::<Vec<_>>();
+        probe::runtime()?.block_on(until_cancelled(all, &opts))?
     }
 }
 
 impl crate::resources::harvest::adapters::Read for RegistryReader<'_> {
-    fn read(&self, urls: &[String]) -> Vec<ApiResult<String>> {
+    fn read(&self, urls: &[String]) -> ApiResult<Vec<ApiResult<Charged<String>>>> {
         if urls.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        self.read_all(urls).unwrap_or_else(|e| vec![Err(e)])
+        self.read_all(urls)
     }
 }
 

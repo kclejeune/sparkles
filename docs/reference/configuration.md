@@ -60,7 +60,7 @@ untrusted callers.
 | `--max-query-body-mb`, `--max-update-body-mb`, `--max-admin-body-mb`, `--max-upload-mb` | `16`, `256`, `16`, `4096` | `restart` | HTTP body limits in MiB (`/api/v1/auth/*` 64 KiB; `--max-decompressed-mb 65536`). |
 | `--min-free-disk-mb N`, `--max-mem-dataset-mb N`, `--max-dataset-mb N` | `1024`, 25% RAM (`64..=4096`), `0` | `restart` | Free-disk reserve, in-memory dataset cap, and default persistent dataset quota (`507`). |
 | `--max-tasks N`, `--max-clones N`, `--backup-max-tasks N` | CPU-scaled (`2..=8`), `1..=4`, `1..=4` | `restart` | Background maintenance, dataset clone, and backup concurrency caps. |
-| `--offline`, `--disable-ai` | off, off | `restart` | Refuse every outbound request, or only AI features and their providers. Both lock the matching [runtime switch](../API.md#kill-switches). |
+| `--offline`, `--disable-ai` | off, off | `restart` | Refuse every outbound request, or only the AI features that call a provider. Both lock the matching [runtime switch](../API.md#kill-switches). |
 | `--outbound-timeout S`, `--outbound-max-mb N`, `--no-service`, `--outbound-allow HOST` | `60`, `32`, off, none | `restart` | Outbound `SERVICE` and `LOAD` policy (`--outbound-allow-private` permits private IPs; aggregate `128` MiB). |
 
 HTTP ingress and response queues track queued requests, decoder output, body buffers, and

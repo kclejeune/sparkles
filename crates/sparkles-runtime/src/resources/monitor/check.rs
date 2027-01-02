@@ -251,8 +251,8 @@ fn refused(detail: impl Into<String>) -> Failed {
 }
 
 /// The entry of a registry document with the greatest version.
-fn entry(watch: &Watch, kind: harvest::Kind, document: String) -> ApiResult<harvest::Candidate> {
-    let preview = harvest::preview(harvest::Request { kind, document })?;
+fn entry(watch: &Watch, kind: harvest::Kind, document: &str) -> ApiResult<harvest::Candidate> {
+    let preview = harvest::read(kind, document)?;
     let found = preview
         .candidates
         .into_iter()
@@ -314,7 +314,7 @@ fn upstream(
                     (None, Some(known)) => known.clone(),
                     (None, None) => return Err(refused("unexpected answer without a body")),
                     (Some((validators, text)), _) => {
-                        let found = entry(&watch, kind, text)?;
+                        let found = entry(&watch, kind, &text)?;
                         Document {
                             url: watch.url.clone(),
                             validators,

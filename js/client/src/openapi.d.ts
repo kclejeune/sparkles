@@ -4761,7 +4761,7 @@ export interface paths {
         put?: never;
         /**
          * Fetch a version's files into the source store
-         * @description Reads and verifies every distribution of a pinned version without a load, so that a later load needs no request to the origin. Needs a read-write catalog grant for the resource and accepted terms.
+         * @description Reads and verifies every distribution of a pinned version without a load, so that a later load needs no request to the origin. An offline server verifies files that the store holds and refuses to fetch others with `409 outbound-disabled`. Needs a read-write catalog grant for the resource and accepted terms.
          */
         post: operations["fetchResourceVersion"];
         delete?: never;
@@ -4810,7 +4810,7 @@ export interface paths {
         put?: never;
         /**
          * Fetch a version's unpinned files and pin their checksums
-         * @description Reads each distribution that has no SHA-256 digest into the source store and records the digest and size that the server computed on the version. Later loads verify the files against these pins. A digest that exists is never replaced, and a version whose files are all pinned answers with an empty list. Every hop must use HTTPS (`502 source-insecure`), except for a loopback address and a resource of `serve --source-insecure-promotion`. Loads and schedules never pin a file themselves. Needs a read-write catalog grant for the resource and accepted terms.
+         * @description Reads each distribution that has no SHA-256 digest into the source store and records the digest and size that the server computed on the version. Later loads verify the files against these pins. A digest that exists is never replaced, and a version whose files are all pinned answers with an empty list. Every hop must use HTTPS (`502 source-insecure`), except for a loopback address and a resource of `serve --source-insecure-promotion`. Loads and schedules never pin a file themselves. An offline server refuses the request with `409 outbound-disabled`. Needs a read-write catalog grant for the resource and accepted terms.
          */
         post: operations["pinResourceVersion"];
         delete?: never;
@@ -4870,7 +4870,7 @@ export interface paths {
         put?: never;
         /**
          * Preview harvested catalog entries
-         * @description Supply kind and document, or the name of a registry. The preview filters sorted candidates before paging and leaves Qleverfile inputs unchanged. A registry with a search service of its own orders and pages its answers itself. A disabled registry is `409 registry-disabled`. The bundled registry `core` needs no network. Needs a read-write catalog grant.
+         * @description Supply kind and document, or the name of a registry. The preview filters sorted candidates before paging and leaves Qleverfile inputs unchanged. A registry with a search service of its own orders and pages its answers itself. A disabled registry is `409 registry-disabled`, and an offline server answers only for the bundled registry `core`, which needs no network, and refuses the others with `409 outbound-disabled`. Files that an entry names twice count once, and an entry with more than the 256 files that one version takes lists none of them and states their number in `omittedFiles`. Needs a read-write catalog grant.
          */
         post: operations["harvestCatalogSources"];
         delete?: never;
@@ -4900,7 +4900,7 @@ export interface paths {
         put?: never;
         /**
          * Ask origins for file sizes
-         * @description Asks the origin of each HTTP or HTTPS URL for the size of the file with a `HEAD` request under the outbound policy. The requests carry no operator credential, and nothing is stored. A size that the origin does not state is left out. Needs a read-write catalog grant.
+         * @description Asks the origin of each HTTP or HTTPS URL for the size of the file with a `HEAD` request under the outbound policy. The requests carry no operator credential, and nothing is stored. A size that the origin does not state is left out. An offline server refuses the request with `409 outbound-disabled`. Needs a read-write catalog grant.
          */
         post: operations["probeCatalogSources"];
         delete?: never;
@@ -13111,7 +13111,7 @@ export interface components {
         ModelsSettings: {
             /**
              * AI features
-             * @description Whether the server calls models. Turned off, it refuses every request that needs a model and keeps the configuration.
+             * @description Whether the server calls model providers. Turned off, it refuses every request that needs a provider and keeps the configuration. Embedding models that run in the server process keep working.
              * @default true
              */
             enabled: boolean;
@@ -16511,6 +16511,8 @@ export interface components {
                 /** @description The licence as the registry names it. */
                 license?: string;
                 namespace: string | null;
+                /** @description How many files the entry has when they are more than the 256 that one version takes. `distributions` is empty then, so that a part of the entry is not taken for all of it. */
+                omittedFiles?: number;
                 title: string;
                 version: string | null;
             }[];
@@ -16640,6 +16642,66 @@ export interface components {
             dataset: string;
             /** @description The absolute IRI of the graph. */
             graph: string;
+        };
+        /** @description The files that a request fetched and pinned. */
+        SourcePin: {
+            files: {
+                byteSize: number;
+                /** @description The media type that the version declares. */
+                mediaType?: string;
+                /** @description The digest that the server computed. */
+                sha256: string;
+                url: string;
+            }[];
+            resource: string;
+            version: string;
+        };
+        /** @description A fetch that pins the files of a version and runs as a task. */
+        SourcePinTask: {
+            cancellable: boolean;
+            /** @description Empty for an operation without a target dataset. */
+            dataset: string;
+            detail?: {
+                /** @description The error body of a failed operation, with its HTTP `status`. */
+                error?: {
+                    [key: string]: unknown;
+                };
+                progress: {
+                    phase: string;
+                    /** @description The verified prefix and the bytes received since. */
+                    receivedBytes: number;
+                    resource: string;
+                    /** @description The length of the saved prefix that the transfer continues. */
+                    resumedFrom: number | null;
+                    /** @description Whether the source store already held the file. */
+                    reused: boolean;
+                    /** @description The position of the file among `sources`, from 1. */
+                    source: number;
+                    sources: number;
+                    /** @description Null while the size is unknown. */
+                    totalBytes: number | null;
+                    version: string;
+                };
+                /** @description The body that the request without `async` answers. */
+                result?: components["schemas"]["SourcePin"];
+            };
+            /** Format: date-time */
+            finishedAt?: string;
+            id: string;
+            /** @enum {string} */
+            kind: "source-pin";
+            message?: string;
+            /**
+             * @description What a running task does now.
+             * @enum {string}
+             */
+            phase?: "connecting" | "transferring" | "verifying" | "installing" | "publishing";
+            /** @description The fraction done, from 0 to 1. */
+            progress?: number;
+            /** Format: date-time */
+            startedAt: string;
+            /** @enum {string} */
+            state: "queued" | "running" | "done" | "failed" | "cancelled";
         };
         /** @description What the origins state about the files. */
         SourceProbe: {
@@ -16867,7 +16929,7 @@ export interface components {
             finishedAt?: string;
             id: string;
             /** @enum {string} */
-            kind: "source-load" | "source-check" | "source-fetch" | "source-mirror" | "source-pin";
+            kind: "source-load" | "source-check" | "source-fetch" | "source-mirror";
             message?: string;
             /**
              * @description What a running task does now.
@@ -38536,7 +38598,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SourceFetch"];
+                    "application/json": components["schemas"]["SourcePin"];
                 };
             };
             /** @description The task, for async=true. Follow it at `/api/v1/server/tasks/{id}`. */
@@ -38545,7 +38607,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SourceTask"];
+                    "application/json": components["schemas"]["SourcePinTask"];
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -38727,6 +38789,7 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
             503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };

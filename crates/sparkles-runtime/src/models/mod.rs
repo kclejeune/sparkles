@@ -68,8 +68,9 @@ pub struct ModelArgs {
     /// NAME=file:PATH (repeatable)
     #[arg(long, value_name = "NAME=SOURCE")]
     pub model_secret: Vec<String>,
-    /// Turn every AI feature off and refuse the requests to AI providers, whatever the
-    /// model configuration and the runtime settings say
+    /// Turn off every AI feature that calls a provider, whatever the model configuration
+    /// and the runtime settings say. Embedding models that run in the server process keep
+    /// working
     #[arg(long)]
     pub disable_ai: bool,
 }

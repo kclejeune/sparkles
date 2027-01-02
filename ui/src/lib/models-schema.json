@@ -828,7 +828,7 @@
     "properties": {
       "enabled": {
         "default": true,
-        "description": "Whether the server calls models. Turned off, it refuses every request that needs a model and keeps the configuration.",
+        "description": "Whether the server calls model providers. Turned off, it refuses every request that needs a provider and keeps the configuration. Embedding models that run in the server process keep working.",
         "title": "AI features",
         "type": "boolean"
       },

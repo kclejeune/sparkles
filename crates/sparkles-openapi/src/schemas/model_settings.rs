@@ -308,7 +308,7 @@ pub(super) fn put_all(put: &mut dyn FnMut(&str, J)) {
     let settings = ordered(
         &["enabled", "providers", "roles", "routing"],
         props! {
-            "enabled": titled(boolean(), "AI features", "Whether the server calls models. Turned off, it refuses every request that needs a model and keeps the configuration.").default_val(true),
+            "enabled": titled(boolean(), "AI features", "Whether the server calls model providers. Turned off, it refuses every request that needs a provider and keeps the configuration. Embedding models that run in the server process keep working.").default_val(true),
             "providers": map_of(sref("ModelProviderSettings"))
                 .title("Providers")
                 .desc("Providers by name. Names can contain only letters, digits and the characters _ - .")

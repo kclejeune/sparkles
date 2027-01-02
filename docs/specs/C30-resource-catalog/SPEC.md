@@ -876,12 +876,23 @@ registry does not pin.
   digests, and never their data. A build adds entries only with digests that two separate
   downloads confirmed. An address that carries a commit or a date is preferred, because a
   publisher can change a file in place, and a load then refuses the changed file.
+* A candidate lists all files of its entry or none. An entry with more distinct files than a
+  version takes reports only their number, because a shortened list would load as if it were
+  the whole entry.
+* The documents of one page keep their memory credit until they have been read, and share one
+  budget. A page that does not fit is refused as a whole and never answered with entries that
+  lack their files.
 * Only a SHA-256 digest becomes a pin. Other sums that a registry publishes are shown for
   information.
 * A pin on first use is always a request of a person with a read-write grant. Recipes,
   bundles and schedules refuse a file without a digest. The request adds a digest where none
   was and never replaces one, so the rule that a version does not change gets this single
   exception. Every hop must use TLS, since nothing else vouches for the bytes.
+* A pin closes its cancellation under the catalog lock, right before the write. A cancelled
+  pin therefore changes nothing, also when it waited for another write of the catalog.
+* The offline switch refuses requests and not files. The URL, credential and grant checks of a
+  load come first, then the lookup in the source store, and the switch is read only for a
+  file that has to be transferred.
 * The credential of a registry belongs to its exact endpoint and is never sent to another
   origin that an answer names.
 

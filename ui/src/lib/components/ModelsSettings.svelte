@@ -474,7 +474,7 @@
         <SettingRow
           id="ai-features"
           label="AI features"
-          help="Turned off, the server calls no model and keeps this configuration. To use only local models, leave it on and allow just the loopback network for outbound requests."
+          help="Turned off, the server calls no model provider and keeps this configuration. Embedding models that run in the server process keep working. To use only local models, leave it on and allow just the loopback network for outbound requests."
           info={aiInfo}
           canEdit={writable}
           {busy}

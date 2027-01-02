@@ -90,6 +90,8 @@ export type RegistryRow = {
   enabled: boolean;
   enabledInfo: FieldInfo;
   endpointInfo: FieldInfo;
+  /** Whether a declared or built-in endpoint remains once the runtime value is gone. */
+  endpointResettable: boolean;
   /** A registry that only the runtime layer has can be removed. */
   removable: boolean;
 };
@@ -110,6 +112,7 @@ export function registryRows(
       const entry = known.get(name);
       const builtin = entry?.builtin ?? false;
       const info = fieldInfo(k, registryPath(name));
+      const endpointInfo = fieldInfo(k, registryPath(name, 'endpoint'));
       return {
         name,
         title: typeof r.title === 'string' ? r.title : name,
@@ -119,7 +122,8 @@ export function registryRows(
         defaultEndpoint: entry?.defaultEndpoint,
         enabled: r.enabled !== false,
         enabledInfo: fieldInfo(k, registryPath(name, 'enabled')),
-        endpointInfo: fieldInfo(k, registryPath(name, 'endpoint')),
+        endpointInfo,
+        endpointResettable: entry?.defaultEndpoint !== undefined || endpointInfo.hasDeclared,
         removable:
           listed !== null && !builtin && !info.hasDeclared && !info.locked && !info.partlyLocked,
       };

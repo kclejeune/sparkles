@@ -1334,10 +1334,18 @@ impl Acting<'_> {
 
     /// Record the digests and sizes of files that had none, which is the one change that a
     /// version takes. It applies only while the version still lists these files without a
-    /// digest, so a digest is never replaced.
-    pub(crate) fn pin(&self, pin: &Pin, found: &[Distribution], by: &str) -> Result<Resource> {
+    /// digest, so a digest is never replaced. `prepare` runs right before the write, once
+    /// the catalog is locked and the change is valid, and its error leaves the catalog as
+    /// it was.
+    pub(crate) fn pin(
+        &self,
+        pin: &Pin,
+        found: &[Distribution],
+        by: &str,
+        prepare: impl FnOnce() -> Result<()>,
+    ) -> Result<Resource> {
         self.view.changes(&pin.resource)?;
-        self.update(|c| {
+        let record = |c: &mut CatalogFile| {
             let r = find_mut(c, &pin.resource)?;
             let v = r
                 .versions
@@ -1376,7 +1384,8 @@ impl Acting<'_> {
             }
             r.modified = Stamp::now(by);
             Ok(r.clone())
-        })
+        };
+        self.update_after(record, prepare)
     }
 
     /// Add a version to a resource.

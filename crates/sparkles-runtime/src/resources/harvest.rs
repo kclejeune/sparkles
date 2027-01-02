@@ -55,6 +55,10 @@ pub struct Candidate {
     #[serde(skip_serializing_if = "Option::is_none")]
     license: Option<String>,
     pub(super) distributions: Vec<Distribution>,
+    /// how many files the entry has when they are more than one version takes, and then
+    /// none of them is listed
+    #[serde(skip_serializing_if = "Option::is_none")]
+    omitted_files: Option<usize>,
     /// what the registry records of files without a SHA-256 digest
     #[serde(skip_serializing_if = "Vec::is_empty")]
     checksums: Vec<Checksum>,
@@ -74,6 +78,20 @@ pub struct QleverInput {
     files: Vec<String>,
     rdf_format: String,
     graph: Option<String>,
+}
+
+impl Candidate {
+    /// Put the files in order and count each of them once. A version takes at most
+    /// [`MAX_LIST`](super::MAX_LIST) files, and a part of a longer list would load as if it
+    /// were the whole entry, so such an entry only says how many files it has.
+    fn limit_files(&mut self) {
+        order(&mut self.distributions);
+        if self.distributions.len() > super::MAX_LIST {
+            self.omitted_files = Some(self.distributions.len());
+            self.distributions = Vec::new();
+            self.checksums = Vec::new();
+        }
+    }
 }
 
 impl Preview {
@@ -155,6 +173,7 @@ fn make_candidate(
         homepage: None,
         license: None,
         distributions: urls.into_iter().map(distribution).collect(),
+        omitted_files: None,
         checksums: Vec::new(),
     }
 }
@@ -245,6 +264,7 @@ fn json(kind: Kind, value: &Value) -> Result<Vec<Candidate>> {
                     homepage: None,
                     license: None,
                     distributions,
+                    omitted_files: None,
                     checksums: Vec::new(),
                 })
                 .collect())
@@ -336,6 +356,7 @@ fn dcat(document: &str) -> Result<Vec<Candidate>> {
                 homepage: None,
                 license: None,
                 distributions: files,
+                omitted_files: None,
                 checksums: Vec::new(),
             })
         })
@@ -414,21 +435,25 @@ fn qleverfile(document: &str) -> Result<Vec<QleverInput>> {
 }
 
 pub fn preview(request: Request) -> Result<Preview> {
-    if request.document.len() > super::MAX_FILE_BYTES {
+    read(request.kind, &request.document)
+}
+
+/// The preview of `document`, which the caller keeps.
+pub(super) fn read(kind: Kind, document: &str) -> Result<Preview> {
+    if document.len() > super::MAX_FILE_BYTES {
         return Err(super::Error::Limit(
             "the harvest document exceeds 16 MiB".into(),
         ));
     }
     let mut inputs = Vec::new();
-    let mut candidates = match request.kind {
+    let mut candidates = match kind {
         Kind::Qleverfile => {
-            inputs = qleverfile(&request.document)?;
+            inputs = qleverfile(document)?;
             Vec::new()
         }
-        Kind::Dcat => dcat(&request.document)?,
+        Kind::Dcat => dcat(document)?,
         kind => {
-            let value =
-                serde_json::from_str(&request.document).map_err(|e| invalid(e.to_string()))?;
+            let value = serde_json::from_str(document).map_err(|e| invalid(e.to_string()))?;
             json(kind, &value)?
         }
     };
@@ -439,8 +464,9 @@ pub fn preview(request: Request) -> Result<Preview> {
     }
     candidates.sort_by(|a, b| (&a.id, &a.version).cmp(&(&b.id, &b.version)));
     for item in &mut candidates {
-        super::list("distributions", &item.distributions)?;
+        // rows that name one file twice are one file
         order(&mut item.distributions);
+        super::list("distributions", &item.distributions)?;
     }
     Ok(Preview { candidates, inputs })
 }

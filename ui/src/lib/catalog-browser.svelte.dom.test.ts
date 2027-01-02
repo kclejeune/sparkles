@@ -159,6 +159,16 @@ class CatalogBrowserServer extends SimServer {
     );
   }
 
+  /** End the newest pin task as a download that failed, which leaves the version as it is. */
+  failPin(error: string) {
+    const t = this.tasks.find((x) => x.kind === 'source-pin')!;
+    this.tasks = this.tasks.map((x) =>
+      x.id === t.id
+        ? { ...x, state: 'failed', message: error, detail: { ...x.detail!, error: { error } } }
+        : x,
+    );
+  }
+
   protected answer(r: Request): Response {
     const { path, url, body, method } = r;
     const headers = new Headers(this.currentHeaders);
@@ -2245,6 +2255,111 @@ test('an unpinned candidate shows no size, and its size and checksum are fetched
     expect(server.writes.at(-1)?.path).toBe(
       '/api/v1/server/catalog/resources/group-wine/versions/2.0/fetch',
     );
+  } finally {
+    await close();
+  }
+});
+
+test('fetch and pin says that it registers at once, and a failed download can be pinned again', async () => {
+  const url = 'https://portal.example/files/wine.owl';
+  const close = await mountSources('http://localhost/ui/sources?view=registries', (s) => {
+    s.harvestCandidates = [
+      makeCandidate(1, { id: 'wine', title: 'Wine', version: '2.0', distributions: [{ url }] }),
+      makeCandidate(2, { id: 'beer', title: 'Beer' }),
+    ];
+  });
+  try {
+    const form = document.querySelector<HTMLFormElement>(
+      'form[aria-label="Search external registry"]',
+    )!;
+    submitForm(form);
+    await settle(server);
+    const open = (n: number) => {
+      [...document.querySelectorAll<HTMLButtonElement>('.candidate button')]
+        .filter((b) => b.textContent?.includes('Fetch…'))
+        [n].click();
+      flushSync();
+      return document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    };
+    const text = (el: Element) => (el.textContent ?? '').replace(/\s+/g, ' ');
+
+    // an entry with checksums keeps the promise of a preview before any change
+    let dlg = open(1);
+    expect(text(dlg)).toContain('before any resource is registered or loaded');
+    button('Cancel', dlg).click();
+    await settle(server);
+
+    dlg = open(0);
+    expect(text(dlg)).not.toContain('before any resource is registered or loaded');
+    expect(text(dlg)).toContain('registers the version immediately');
+    expect(text(dlg)).toContain('the version stays registered without a checksum');
+
+    button('Fetch & pin checksum', dlg).click();
+    await settle(server);
+    expect(server.catalogResources.some((r) => r.id === 'wine')).toBe(true);
+    server.failPin('the origin answered HTTP 503');
+    await vi.advanceTimersByTimeAsync(2_000);
+    await settle(server);
+
+    // the version is in the catalog, without a checksum, and the dialog says so
+    const failure = dlg.querySelector('[data-testid="pin-failure"]')!;
+    expect(failure.getAttribute('role')).toBe('alert');
+    expect(text(failure)).toContain('the origin answered HTTP 503');
+    expect(text(failure)).toContain(
+      'wine version 2.0 is registered in the catalog without a checksum',
+    );
+    expect(button('Preview plan', dlg).disabled).toBe(true);
+    const files = server.catalogResources.find((r) => r.id === 'wine')!.versions[0].distributions!;
+    expect(files[0].sha256).toBeUndefined();
+
+    // a second attempt pins the registered version and registers nothing
+    button('Fetch & pin checksum', dlg).click();
+    await settle(server);
+    const writes = server.writes.filter((w) => w.path.startsWith('/api/v1/server/catalog/res'));
+    expect(writes.map((w) => w.path)).toEqual([
+      '/api/v1/server/catalog/resources',
+      '/api/v1/server/catalog/resources/wine/versions/2.0/pin',
+      '/api/v1/server/catalog/resources/wine/versions/2.0/pin',
+    ]);
+    expect(dlg.querySelector('[data-testid="pin-failure"]')).toBeNull();
+    server.finishPin(digest('c'));
+    await vi.advanceTimersByTimeAsync(2_000);
+    await settle(server);
+    expect(button('Preview plan', dlg).disabled).toBe(false);
+  } finally {
+    await close();
+  }
+});
+
+test('a registry entry with more files than a version takes cannot be fetched or installed', async () => {
+  const files = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({
+      url: `https://portal.example/part-${i}.nt`,
+      sha256: digest('a'),
+    }));
+  const close = await mountSources('http://localhost/ui/sources?view=registries', (s) => {
+    s.harvestCandidates = [
+      makeCandidate(1, { id: 'whole', title: 'Whole', distributions: files(256) }),
+      makeCandidate(2, { id: 'large', title: 'Large', distributions: [], omittedFiles: 257 }),
+    ];
+  });
+  try {
+    submitForm(
+      document.querySelector<HTMLFormElement>('form[aria-label="Search external registry"]')!,
+    );
+    await settle(server);
+    const [whole, large] = [...document.querySelectorAll<HTMLElement>('.candidate')];
+    const actions = (row: HTMLElement) => [
+      ...row.querySelectorAll<HTMLButtonElement>('.candidate-actions button'),
+    ];
+    expect(whole.textContent).toContain('256 distributions');
+    expect(actions(whole).map((b) => b.disabled)).toEqual([false, false]);
+
+    expect(large.querySelector('[data-testid="too-many-files"]')!.textContent).toContain(
+      'lists 257 files, more than the 256',
+    );
+    expect(actions(large).map((b) => b.disabled)).toEqual([true, true]);
+    for (const b of actions(large)) expect(b.title).toContain('257 files');
   } finally {
     await close();
   }

@@ -49,6 +49,8 @@ sparkles catalog harvest obo-foundry --query gene --url http://localhost:3030
 
 Loads accept only files with a pinned SHA-256 digest. The Databus and the Hugging Face Hub publish digests, and most ontology registries do not. A person can [pin such a file on first use](../API.md#trust-on-first-use), and scheduled or automated loads never do.
 
+An [offline server](../USAGE.md#offline-mode) keeps loading the files that its source store holds. It refuses a file that the store lacks.
+
 ## Tabular and RML mappings
 
 Import tabular files and structured documents without writing custom ETL scripts. Sparkles supports CSV and TSV (default keys, W3C CSVW metadata, and Tarql) alongside R2RML, RML-Core, and YARRRML mappings over CSV, JSON, Parquet, and SQLite inputs.

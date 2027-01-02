@@ -24889,7 +24889,7 @@
         "properties": {
           "enabled": {
             "default": true,
-            "description": "Whether the server calls models. Turned off, it refuses every request that needs a model and keeps the configuration.",
+            "description": "Whether the server calls model providers. Turned off, it refuses every request that needs a provider and keeps the configuration. Embedding models that run in the server process keep working.",
             "title": "AI features",
             "type": "boolean"
           },
@@ -36199,6 +36199,10 @@
                     }
                   ]
                 },
+                "omittedFiles": {
+                  "description": "How many files the entry has when they are more than the 256 that one version takes. `distributions` is empty then, so that a part of the entry is not taken for all of it.",
+                  "type": "integer"
+                },
                 "title": {
                   "type": "string"
                 },
@@ -36707,6 +36711,206 @@
         "required": [
           "dataset",
           "graph"
+        ],
+        "type": "object"
+      },
+      "SourcePin": {
+        "additionalProperties": false,
+        "description": "The files that a request fetched and pinned.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#trust-on-first-use"
+        },
+        "properties": {
+          "files": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "byteSize": {
+                  "type": "integer"
+                },
+                "mediaType": {
+                  "description": "The media type that the version declares.",
+                  "type": "string"
+                },
+                "sha256": {
+                  "description": "The digest that the server computed.",
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "url",
+                "byteSize",
+                "sha256"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "resource": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "resource",
+          "version",
+          "files"
+        ],
+        "type": "object"
+      },
+      "SourcePinTask": {
+        "description": "A fetch that pins the files of a version and runs as a task.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-tasks"
+        },
+        "properties": {
+          "cancellable": {
+            "type": "boolean"
+          },
+          "dataset": {
+            "description": "Empty for an operation without a target dataset.",
+            "type": "string"
+          },
+          "detail": {
+            "properties": {
+              "error": {
+                "additionalProperties": true,
+                "description": "The error body of a failed operation, with its HTTP `status`.",
+                "properties": {},
+                "type": "object"
+              },
+              "progress": {
+                "additionalProperties": false,
+                "properties": {
+                  "phase": {
+                    "type": "string"
+                  },
+                  "receivedBytes": {
+                    "description": "The verified prefix and the bytes received since.",
+                    "type": "integer"
+                  },
+                  "resource": {
+                    "type": "string"
+                  },
+                  "resumedFrom": {
+                    "description": "The length of the saved prefix that the transfer continues.",
+                    "oneOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "reused": {
+                    "description": "Whether the source store already held the file.",
+                    "type": "boolean"
+                  },
+                  "source": {
+                    "description": "The position of the file among `sources`, from 1.",
+                    "type": "integer"
+                  },
+                  "sources": {
+                    "type": "integer"
+                  },
+                  "totalBytes": {
+                    "description": "Null while the size is unknown.",
+                    "oneOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "version": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "phase",
+                  "resource",
+                  "version",
+                  "source",
+                  "sources",
+                  "receivedBytes",
+                  "totalBytes",
+                  "resumedFrom",
+                  "reused"
+                ],
+                "type": "object"
+              },
+              "result": {
+                "$ref": "#/components/schemas/SourcePin",
+                "description": "The body that the request without `async` answers."
+              }
+            },
+            "required": [
+              "progress"
+            ],
+            "type": "object"
+          },
+          "finishedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "source-pin"
+            ],
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "phase": {
+            "description": "What a running task does now.",
+            "enum": [
+              "connecting",
+              "transferring",
+              "verifying",
+              "installing",
+              "publishing"
+            ],
+            "type": "string"
+          },
+          "progress": {
+            "description": "The fraction done, from 0 to 1.",
+            "type": "number"
+          },
+          "startedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "running",
+              "done",
+              "failed",
+              "cancelled"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "dataset",
+          "state",
+          "startedAt",
+          "cancellable"
         ],
         "type": "object"
       },
@@ -37537,8 +37741,7 @@
               "source-load",
               "source-check",
               "source-fetch",
-              "source-mirror",
-              "source-pin"
+              "source-mirror"
             ],
             "type": "string"
           },
@@ -94425,7 +94628,7 @@
     },
     "/api/v1/server/catalog/resources/{id}/versions/{version}/fetch": {
       "post": {
-        "description": "Reads and verifies every distribution of a pinned version without a load, so that a later load needs no request to the origin. Needs a read-write catalog grant for the resource and accepted terms.",
+        "description": "Reads and verifies every distribution of a pinned version without a load, so that a later load needs no request to the origin. An offline server verifies files that the store holds and refuses to fetch others with `409 outbound-disabled`. Needs a read-write catalog grant for the resource and accepted terms.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-checks"
         },
@@ -94822,7 +95025,7 @@
     },
     "/api/v1/server/catalog/resources/{id}/versions/{version}/pin": {
       "post": {
-        "description": "Reads each distribution that has no SHA-256 digest into the source store and records the digest and size that the server computed on the version. Later loads verify the files against these pins. A digest that exists is never replaced, and a version whose files are all pinned answers with an empty list. Every hop must use HTTPS (`502 source-insecure`), except for a loopback address and a resource of `serve --source-insecure-promotion`. Loads and schedules never pin a file themselves. Needs a read-write catalog grant for the resource and accepted terms.",
+        "description": "Reads each distribution that has no SHA-256 digest into the source store and records the digest and size that the server computed on the version. Later loads verify the files against these pins. A digest that exists is never replaced, and a version whose files are all pinned answers with an empty list. Every hop must use HTTPS (`502 source-insecure`), except for a loopback address and a resource of `serve --source-insecure-promotion`. Loads and schedules never pin a file themselves. An offline server refuses the request with `409 outbound-disabled`. Needs a read-write catalog grant for the resource and accepted terms.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#trust-on-first-use"
         },
@@ -94848,7 +95051,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SourceFetch"
+                  "$ref": "#/components/schemas/SourcePin"
                 }
               }
             },
@@ -94858,7 +95061,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SourceTask"
+                  "$ref": "#/components/schemas/SourcePinTask"
                 }
               }
             },
@@ -95162,7 +95365,7 @@
     },
     "/api/v1/server/catalog/sources/harvest": {
       "post": {
-        "description": "Supply kind and document, or the name of a registry. The preview filters sorted candidates before paging and leaves Qleverfile inputs unchanged. A registry with a search service of its own orders and pages its answers itself. A disabled registry is `409 registry-disabled`. The bundled registry `core` needs no network. Needs a read-write catalog grant.",
+        "description": "Supply kind and document, or the name of a registry. The preview filters sorted candidates before paging and leaves Qleverfile inputs unchanged. A registry with a search service of its own orders and pages its answers itself. A disabled registry is `409 registry-disabled`, and an offline server answers only for the bundled registry `core`, which needs no network, and refuses the others with `409 outbound-disabled`. Files that an entry names twice count once, and an entry with more than the 256 files that one version takes lists none of them and states their number in `omittedFiles`. Needs a read-write catalog grant.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#source-registries"
         },
@@ -95339,7 +95542,7 @@
     },
     "/api/v1/server/catalog/sources/probe": {
       "post": {
-        "description": "Asks the origin of each HTTP or HTTPS URL for the size of the file with a `HEAD` request under the outbound policy. The requests carry no operator credential, and nothing is stored. A size that the origin does not state is left out. Needs a read-write catalog grant.",
+        "description": "Asks the origin of each HTTP or HTTPS URL for the size of the file with a `HEAD` request under the outbound policy. The requests carry no operator credential, and nothing is stored. A size that the origin does not state is left out. An offline server refuses the request with `409 outbound-disabled`. Needs a read-write catalog grant.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#trust-on-first-use"
         },
@@ -95380,6 +95583,9 @@
           },
           "408": {
             "$ref": "#/components/responses/Timeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"

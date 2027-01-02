@@ -48,7 +48,7 @@ The **Sources** catalog at `/ui/sources` manages versioned external vocabularies
 
 The **External registries** tab browses the built-in and configured [source registries](../API.md#source-registries), including a pack of W3C and core vocabularies that needs no network. Each candidate can be registered, fetched or installed into a dataset.
 
-For a candidate without a published checksum, **Fetch & pin checksum** asks the server to download the file once, record its SHA-256 digest and size, and verify every later load against them. **Check size** asks the origin how large a file is before the download. [Trust on first use](../API.md#trust-on-first-use) describes the limits.
+For a candidate without a published checksum, **Fetch & pin checksum** asks the server to download the file once, record its SHA-256 digest and size, and verify every later load against them. It registers the version immediately, and a download that fails or is cancelled leaves the version registered without a checksum until it is pinned. **Check size** asks the origin how large a file is before the download. [Trust on first use](../API.md#trust-on-first-use) describes the limits.
 
 Each dataset's **Sources** tab records commit-level provenance manifests. Its **Withdraw a source** dialog classifies dependent facts, inferences, and stored queries as **Lost**, **Survives via other support**, or **Unknown or capped** before removal.
 
@@ -78,7 +78,7 @@ for a writable workspace that Desktop created. Reset Config clears local
 preferences and history. Wipe Data replaces every dataset with one empty
 persistent `main`. Both actions require confirmation in Desktop.
 
-The **Network** panel holds the offline switch, and the **Models** panel starts with the switch for all AI features. The **Registries** panel turns source registries on or off, points one at a mirror, resets it to its public address and adds new ones. A field that the server's configuration or a command-line flag locks is shown with a lock and without a control. The [kill switches](../API.md#kill-switches) describe what each switch refuses.
+The **Network** panel holds the offline switch, and the **Models** panel starts with the switch for the AI features that call a provider. The **Registries** panel turns source registries on or off, points one at a mirror, resets it to its public address and adds new ones. A field that the server's configuration or a command-line flag locks is shown with a lock and without a control. The [kill switches](../API.md#kill-switches) describe what each switch refuses.
 
 The **Models** panel configures provider allowlists, token budgets, timeouts, structured output, and pricing with inline validation. Model fields of official providers offer a bundled offline catalog, and **Fill unset fields** copies limits without changing set or locked values. The **Notifications** panel wires webhook, ntfy, and email channels to server or dataset events and tracks delivery history.
 

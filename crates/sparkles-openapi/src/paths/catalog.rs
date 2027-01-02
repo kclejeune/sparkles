@@ -6,8 +6,12 @@ use crate::{Op, Paths, op, sref};
 
 /// An operation that `async=true` runs as a task.
 fn background(o: Op) -> Op {
+    background_as(o, "SourceTask")
+}
+
+fn background_as(o: Op, task: &str) -> Op {
     o.q_bool("async", "Run as a task that reports its progress and accepts cancellation. The timeout starts with the task.")
-        .accepted("The task, for async=true. Follow it at `/api/v1/server/tasks/{id}`.", "SourceTask")
+        .accepted("The task, for async=true. Follow it at `/api/v1/server/tasks/{id}`.", task)
 }
 
 /// Source load and vocabulary management from spec C30.
@@ -44,18 +48,18 @@ fn source_manager(p: &mut Paths) {
             .errors(&[404, 503]);
 
         POST "/$/sources/harvest" => "harvestCatalogSources", "Preview harvested catalog entries"
-            .doc("Supply kind and document, or the name of a registry. The preview filters sorted candidates before paging and leaves Qleverfile inputs unchanged. A registry with a search service of its own orders and pages its answers itself. A disabled registry is `409 registry-disabled`. The bundled registry `core` needs no network. Needs a read-write catalog grant.")
+            .doc("Supply kind and document, or the name of a registry. The preview filters sorted candidates before paging and leaves Qleverfile inputs unchanged. A registry with a search service of its own orders and pages its answers itself. A disabled registry is `409 registry-disabled`, and an offline server answers only for the bundled registry `core`, which needs no network, and refuses the others with `409 outbound-disabled`. Files that an entry names twice count once, and an entry with more than the 256 files that one version takes lists none of them and states their number in `omittedFiles`. Needs a read-write catalog grant.")
             .see("source-registries")
             .json_req("SourceHarvestRequest")
             .ok("Harvest preview.", "SourceHarvestPreview")
             .errors(&[400, 403, 404, 408, 409, 413, 502, 503]);
 
         POST "/api/v1/server/catalog/sources/probe" => "probeCatalogSources", "Ask origins for file sizes"
-            .doc("Asks the origin of each HTTP or HTTPS URL for the size of the file with a `HEAD` request under the outbound policy. The requests carry no operator credential, and nothing is stored. A size that the origin does not state is left out. Needs a read-write catalog grant.")
+            .doc("Asks the origin of each HTTP or HTTPS URL for the size of the file with a `HEAD` request under the outbound policy. The requests carry no operator credential, and nothing is stored. A size that the origin does not state is left out. An offline server refuses the request with `409 outbound-disabled`. Needs a read-write catalog grant.")
             .see("trust-on-first-use")
             .json_req("SourceProbeRequest")
             .ok("The sizes, in the order of the URLs.", "SourceProbe")
-            .errors(&[400, 403, 404, 408, 503]);
+            .errors(&[400, 403, 404, 408, 409, 503]);
 
         POST "/$/sources/{ds}/load" => "loadCatalogSources", "Replace graphs from pinned sources"
             .doc("Verifies downloads and atomically replaces the recipe's named graphs on main. Needs a read-write catalog grant for each source, Query access and Upload access to every target graph.")
@@ -252,18 +256,18 @@ pub(super) fn resources(p: &mut Paths) {
             .errors(&[400, 403, 404, 503]);
 
         POST "/$/resources/{id}/versions/{version}/fetch" => "fetchResourceVersion", "Fetch a version's files into the source store"
-            .doc("Reads and verifies every distribution of a pinned version without a load, so that a later load needs no request to the origin. Needs a read-write catalog grant for the resource and accepted terms.")
+            .doc("Reads and verifies every distribution of a pinned version without a load, so that a later load needs no request to the origin. An offline server verifies files that the store holds and refuses to fetch others with `409 outbound-disabled`. Needs a read-write catalog grant for the resource and accepted terms.")
             .see("source-checks")
             .ok("The verified files.", "SourceFetch")
             .errors(&[400, 403, 404, 408, 409, 502, 503, 507])
             .pipe(background);
 
         POST "/api/v1/server/catalog/resources/{id}/versions/{version}/pin" => "pinResourceVersion", "Fetch a version's unpinned files and pin their checksums"
-            .doc("Reads each distribution that has no SHA-256 digest into the source store and records the digest and size that the server computed on the version. Later loads verify the files against these pins. A digest that exists is never replaced, and a version whose files are all pinned answers with an empty list. Every hop must use HTTPS (`502 source-insecure`), except for a loopback address and a resource of `serve --source-insecure-promotion`. Loads and schedules never pin a file themselves. Needs a read-write catalog grant for the resource and accepted terms.")
+            .doc("Reads each distribution that has no SHA-256 digest into the source store and records the digest and size that the server computed on the version. Later loads verify the files against these pins. A digest that exists is never replaced, and a version whose files are all pinned answers with an empty list. Every hop must use HTTPS (`502 source-insecure`), except for a loopback address and a resource of `serve --source-insecure-promotion`. Loads and schedules never pin a file themselves. An offline server refuses the request with `409 outbound-disabled`. Needs a read-write catalog grant for the resource and accepted terms.")
             .see("trust-on-first-use")
-            .ok("The files that the request pinned.", "SourceFetch")
+            .ok("The files that the request pinned.", "SourcePin")
             .errors(&[400, 403, 404, 408, 409, 502, 503, 507])
-            .pipe(background);
+            .pipe(|o| background_as(o, "SourcePinTask"));
 
         POST "/$/resources/{id}/versions/{version}/mirror" => "mirrorResourceVersion", "Promote a version to a mirror"
             .doc("Replaces the graph of a mirror dataset with the version in one commit, as a durable job of the dataset. The first promotion makes an empty graph the mirror, and only promotions write it afterwards. A dataset mirrors one resource in one graph (`409 mirror-exists`, `409 mirror-graph-in-use`). Promoting the files that the mirror holds commits nothing. A newer request ends an unfinished one (`409 mirror-superseded`). Needs a read-write catalog grant for the resource, accepted terms and `admin` on the whole dataset, for a caller that the server can resolve after the request.")

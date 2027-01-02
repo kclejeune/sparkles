@@ -18,7 +18,7 @@
     type RegistryRow,
   } from '$lib/registries-settings';
   import { kindWritable, runKindWrite } from '$lib/server-settings';
-  import { patchKind, readKind, resetKind, type SettingsKind } from '$lib/settings';
+  import { fieldInfo, patchKind, readKind, resetKind, type SettingsKind } from '$lib/settings';
   import { listRegistries, type SourceRegistries } from '$lib/sources-api';
   import ConfirmDangerModal from './ConfirmDangerModal.svelte';
   import FieldSource from './FieldSource.svelte';
@@ -44,6 +44,8 @@
 
   const writable = $derived(policy === true);
   const rows = $derived(registryRows(kind, listed));
+  /** The configuration can lock the whole map, and then no registry can be added. */
+  const mapLocked = $derived(!!kind && fieldInfo(kind, 'registries').locked);
   const placeholder = $derived(ADAPTERS.find((a) => a.kind === add.kind)?.placeholder);
 
   function emptyForm() {
@@ -165,7 +167,8 @@
     <span class="spacer"></span>
     <button
       class="btn sm"
-      disabled={busy || !kind || !writable}
+      disabled={busy || !kind || !writable || mapLocked}
+      title={mapLocked ? 'The server configuration locks the registries' : undefined}
       onclick={() => (addOpen = !addOpen)}><Icon name="plus" size={13} /> Add registry</button
     >
     <button
@@ -190,6 +193,12 @@
           : 'This server does not accept changes to the registries, so they are shown read-only.'}
       </p>
     {/if}
+    {#if mapLocked}
+      <p class="faint intro" data-testid="registries-locked">
+        <Icon name="lock" size={12} />
+        The server configuration locks the registries, so none can be added, changed or removed here.
+      </p>
+    {/if}
     {#if error}
       <div class="error-box" role="alert">
         <strong>Could not load the registries.</strong>
@@ -197,7 +206,7 @@
         <button type="button" class="btn sm" onclick={() => void load()}>Retry</button>
       </div>
     {/if}
-    {#if addOpen && writable}
+    {#if addOpen && writable && !mapLocked}
       <SettingsAddForm
         label="Add a registry"
         {busy}
@@ -283,7 +292,7 @@
                     <FieldSource
                       info={r.endpointInfo}
                       label="the endpoint of {r.title}"
-                      canEdit={writable}
+                      canEdit={writable && r.endpointResettable}
                       {busy}
                       onreset={() => void resetField(r, 'endpoint')}
                     />

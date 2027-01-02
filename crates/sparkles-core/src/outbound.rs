@@ -1069,6 +1069,12 @@ impl OutboundPolicy {
 
     fn check_parsed(&self, u: &Url) -> Result<(), Failure> {
         self.check_enabled()?;
+        self.check_destination(u)
+    }
+
+    /// The checks of a URL that need no request and hold whether or not the server is
+    /// offline.
+    fn check_destination(&self, u: &Url) -> Result<(), Failure> {
         if !matches!(u.scheme(), "http" | "https") {
             return Err(Failure::Failed(format!(
                 "unsupported scheme '{}' (only http and https)",
@@ -1649,11 +1655,14 @@ impl OutboundPolicy {
         self.source_client(url, deadline, bearer)?.get(offset).await
     }
 
-    /// Static destination and credential checks also apply to local cache hits.
+    /// Static destination and credential checks, which also apply to local cache hits. An
+    /// offline server passes them, as a cached file needs no request. The client of a
+    /// transfer checks the switch.
     pub fn check_source_url(&self, url: &str, authenticated: bool) -> crate::Result<Url> {
-        let u = self
-            .check_url(url)
-            .map_err(|f| crate::Error::Invalid(f.to_string()))?;
+        let refused = |f: Failure| crate::Error::Invalid(f.to_string());
+        let u =
+            Url::parse(url).map_err(|e| refused(Failure::Failed(format!("invalid URL: {e}"))))?;
+        self.check_destination(&u).map_err(refused)?;
         if authenticated
             && (self.tls.insecure_skip_verify
                 || (u.scheme() != "https"
@@ -1687,6 +1696,8 @@ impl OutboundPolicy {
         deadline: Instant,
         credential: Option<&str>,
     ) -> crate::Result<SourceClient> {
+        self.check_enabled()
+            .map_err(|f| crate::Error::Invalid(f.to_string()))?;
         let checked = self.check_source_url(url, credential.is_some())?;
         let authorization = credential
             .map(|c| {
@@ -3163,6 +3174,47 @@ mod tests {
         for p in [&general, &ai, &clone] {
             assert_eq!(refusals(p), none);
         }
+    }
+
+    /// A cached file needs no request, so the offline mode leaves it to the client of a
+    /// transfer. Every other check of the URL holds for cached files too.
+    #[test]
+    fn a_source_url_is_checked_while_offline_and_its_client_is_refused() {
+        let p = policy(&[]);
+        p.switches.set_offline(true);
+        let text = |e: crate::Error| e.to_string();
+        for (url, credential) in [
+            ("https://public.test/a.nt", true),
+            ("http://public.test/a.nt", false),
+        ] {
+            assert!(p.check_source_url(url, credential).is_ok(), "{url}");
+            let refused = p.source_client(url, Instant::now() + Duration::from_secs(5), None);
+            let refused = text(refused.err().unwrap());
+            assert!(refused.contains(OFFLINE), "{refused}");
+        }
+        for (url, credential) in [
+            ("not a url", false),
+            ("ftp://public.test/a.nt", false),
+            ("http://169.254.169.254/a.nt", false),
+            ("http://public.test/a.nt", true),
+        ] {
+            let refused = text(p.check_source_url(url, credential).unwrap_err());
+            assert!(!refused.contains(OFFLINE), "{url}: {refused}");
+        }
+        let listed = OutboundPolicy {
+            allow: vec!["files.test".parse().unwrap()],
+            ..p
+        };
+        assert!(
+            listed
+                .check_source_url("https://files.test/", false)
+                .is_ok()
+        );
+        assert!(
+            listed
+                .check_source_url("https://other.test/", false)
+                .is_err()
+        );
     }
 
     /// Local models without external access: the allowlist of the documented recipe.

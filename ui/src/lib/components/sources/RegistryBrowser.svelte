@@ -19,6 +19,7 @@
     candidateTotalBytes,
     distributionFormatLabel,
     sourceError,
+    tooManyFilesText,
   } from '$lib/sources';
   import {
     harvestCatalogRegistry,
@@ -366,7 +367,8 @@
       <div class="panel-body stack">
         <p class="muted">
           Choose a registry and run a search to preview fetchable ontologies and datasets. Previews
-          never register resources or write to datasets until you review and confirm a dry-run plan.
+          never register resources or write to datasets. Fetch and Install do so once you confirm a
+          dry-run plan, and Fetch &amp; pin registers an entry without checksums at once.
         </p>
       </div>
     {:else if candidates.length === 0}
@@ -387,7 +389,9 @@
           {@const license = meta.license ?? registered?.license}
           {@const description = meta.description ?? registered?.description}
           {@const totals = candidateTotalBytes(c)}
-          {@const hasFiles = c.distributions.length > 0}
+          {@const tooMany = c.omittedFiles ? tooManyFilesText(c.omittedFiles) : null}
+          {@const hasFiles = c.distributions.length > 0 && !tooMany}
+          {@const noFiles = tooMany ?? 'No downloadable distributions listed'}
           {@const fetchable = hasFiles && canWriteCatalog}
           {@const installable = hasFiles && canWriteCatalog && canWriteAnyDataset}
           <li class="candidate">
@@ -438,6 +442,8 @@
                     <span class="faint small">+{c.distributions.length - 3} more</span>
                   {/if}
                 </div>
+              {:else if tooMany}
+                <p class="small muted" data-testid="too-many-files">{tooMany}</p>
               {:else}
                 <p class="small faint">No downloadable distributions listed.</p>
               {/if}
@@ -449,7 +455,7 @@
                 class="btn sm"
                 disabled={!fetchable}
                 title={!hasFiles
-                  ? 'No downloadable distributions listed'
+                  ? noFiles
                   : !canWriteCatalog
                     ? 'Requires a read-write catalog grant'
                     : 'Preview and fetch into source store'}
@@ -462,7 +468,7 @@
                 class="btn sm"
                 disabled={!installable}
                 title={!hasFiles
-                  ? 'No downloadable distributions listed'
+                  ? noFiles
                   : !canWriteAnyDataset
                     ? 'Requires write access to a dataset'
                     : 'Preview and install into a dataset'}

@@ -27,6 +27,8 @@ Follow the [Quick start](get-started/quick-start.md) for a first run, or read
 | [Columnar storage and bulk loading](features/storage-and-loading.md) | Seven compressed quad indexes, group-commit WAL, online compaction, quotas, CSVW, R2RML/RML/YARRRML, and RDF 1.2. |
 | [Commits, snapshots, and time travel](features/versions-and-branches.md) | Gap-free commits, read receipts, point-in-time queries, snapshot pins, change feeds, and diffs. |
 | [Zero-copy branches, gates, and Git](features/versions-and-branches.md) | Isolated branches, three-way merges, gate suites, RDF Patch, `.spkx` archives, and Git sync. |
+| [Source registries](API.md#source-registries) | Built-in and configured registries of ontologies and datasets can be browsed, read from a mirror or disabled. The bundled vocabularies need no network. |
+| [Pinning on first use](API.md#trust-on-first-use) | The server can download a file without a published checksum once, on request, and record its SHA-256 digest. Every later load is verified against it. |
 | [Storage engine internals](reference/architecture/storage-engine.md) | 64-bit tagged term IDs, Formats 5–7, S3 tiering, and cold-read prefetching. |
 
 ## Querying, search, and graphs
@@ -69,6 +71,7 @@ Follow the [Quick start](get-started/quick-start.md) for a first run, or read
 | [Desktop updates](../desktop/README.md#updates) | Opt-in checks verify signed releases before installation. Package manager installations show the upgrade command. |
 | [Workbench launch](USAGE.md#workbench-launch) | Desktop and the CLI share [saved logins](USAGE.md#saved-logins) and recognize [running local owners](USAGE.md#running-local-owners). |
 | [Server configuration](USAGE.md#deployment-limits) | JSONC/YAML files define [named CLI instances](USAGE.md#named-instances) and [published workbenches](deploy/configure.md#published-workbenches). Each hostname authenticates its own browser session. The CLI and [Desktop](../desktop/README.md#storage-layout) share native and XDG configuration discovery. |
+| [Offline mode](USAGE.md#offline-mode) | One switch refuses every outbound request, and stored source files keep loading. [Another](API.md#kill-switches) turns off the AI features that call a provider but not in-process embedding models. |
 | [Packaging and deployment](deploy/choose-a-deployment.md) | Single binary, Debian/OCR Docker images, Compose, Helm chart, NixOS, and Home Manager. |
 | [Security, TLS, and access control](deploy/access-control.md) | Pinned settings, [online sealing key rotation](USAGE.md#rotating-the-sealing-key-online), hybrid TLS 1.3, mTLS/PKCS#11, OIDC, tokens, and grants. |
 | [Backups, replication, and monitoring](deploy/backup-and-replication.md) | Encrypted local/S3 backups, async `main` replicas, readiness probes, Prometheus, OpenTelemetry, and webhooks. |

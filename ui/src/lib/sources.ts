@@ -3,7 +3,7 @@
 // check and a refusal.
 
 import { ApiError, errorMessage, type Task } from './api';
-import { fmtBytes, fmtCount, fmtDuration } from './format';
+import { fmtBytes, fmtCount, fmtDuration, fmtInt } from './format';
 import type {
   HarvestCandidate,
   HarvestDistribution,
@@ -242,6 +242,10 @@ export function distributionFormatLabel(d: Pick<HarvestDistribution, 'url' | 'me
   const label = FORMAT_EXTS[ext];
   return label ? `${label}${compressed}` : compressed ? compressed.trim() : 'Unknown format';
 }
+
+/** Why an entry with more files than one version takes cannot be registered. */
+export const tooManyFilesText = (files: number): string =>
+  `This registry entry lists ${fmtInt(files)} files, more than the 256 that one version takes, so it cannot be fetched or installed here. Register the files you need as versions of your own.`;
 
 /** Sum known byte sizes across a harvest candidate's distributions. */
 export function candidateTotalBytes(c: Pick<HarvestCandidate, 'distributions'>): {
@@ -723,6 +727,8 @@ const REFUSALS: Record<string, string> = {
   'mirror-superseded': 'A newer promotion replaced this one.',
   'outbound-disabled': 'The server is offline and makes no outbound requests.',
   'profile-managed-graph': 'The graph is a mirror, and only a promotion writes it.',
+  'registry-answer-too-large':
+    'The answers of the registry are too large together. Show fewer entries per page.',
   'registry-busy': 'The registry limits how often it can be read.',
   'registry-credential-required': 'The registry needs a key, which the server operator configures.',
   'registry-disabled': 'The registry is turned off in the server settings.',

@@ -9358,7 +9358,18 @@ order their records themselves, so a page of theirs can hold fewer candidates th
 A candidate may carry a `description`, a `homepage`, a `license` and, in `checksums`, sums
 of other algorithms that the registry publishes. Only a SHA-256 digest pins a file.
 
-A preview of a disabled registry is `409 registry-disabled`. An upstream refusal is
+A file that an entry names more than once counts once. An entry with more than the 256 files
+that one version takes has no `distributions` and states their number in `omittedFiles`, so
+that a part of it is not registered as if it were the whole.
+
+The documents that one page needs are held together, and they take at most 64 MiB or the
+server's allowance for decoded bodies, whichever is less. A larger page is
+`502 registry-answer-too-large`, which a smaller `limit` avoids. When other requests use the
+allowance, the preview is `503 source-staging-busy`.
+
+A preview of a disabled registry is `409 registry-disabled`. An
+[offline server](#kill-switches) previews `core` and answers `409 outbound-disabled` for every
+other registry. An upstream refusal is
 `502 registry-credential-required`, and a rate limit of the registry is `502 registry-busy`.
 
 The server-wide settings kind [`registries`](#server-settings) changes the registries. An
@@ -9396,9 +9407,11 @@ it found.
 `POST /api/v1/server/catalog/resources/{id}/versions/{version}/pin` downloads each file of the
 version that has no digest into the source store, computes its SHA-256 digest and size, and
 records both on the version. Every later load is verified against them. The request needs a
-read-write grant for the resource and accepted terms, and the answer lists the `files` that it
-pinned. A digest that exists is never replaced, so a version whose files are all pinned
-answers with an empty list and makes no request.
+read-write grant for the resource and accepted terms. The answer lists the `files` that it
+pinned with their `url`, `byteSize`, `sha256` and declared `mediaType`. A digest that exists is
+never replaced, so a version whose files are all pinned answers with an empty list and makes no
+request. A cancellation is accepted until the digests are written to the catalog, and a
+cancelled pin leaves the version as it was.
 
 The digest says what the origin served on that day. It does not prove who published the file,
 so the request has these limits.
@@ -9414,6 +9427,7 @@ so the request has these limits.
 `POST /api/v1/server/catalog/sources/probe` takes `{"urls": [...]}` with 1 to 64 HTTP or HTTPS
 URLs and answers the `byteSize` that each origin states for a `HEAD` request, or the `error` of
 that URL. The probe takes at most 15 seconds, sends no operator credential and stores nothing.
+An offline server refuses a pin and a probe with `409 outbound-disabled`.
 
 #### Source tasks
 
@@ -20378,7 +20392,7 @@ The server-wide settings kinds are `models`, `notifications`, `connections`, `ou
 
 | Kind | Holds | Declared by | Runtime layer |
 |---|---|---|---|
-| `models` | The model configuration and the switch for AI features. | `--model-config` | `models.json` |
+| `models` | The model configuration and the switch for AI features that call a provider. | `--model-config` | `models.json` |
 | `notifications` | The [notification](#notifications) channels and routes. | `server.notifications` of the settings file | `notifications.json` |
 | `connections` | The database connections of mappings. | `server.connections` | `connections.json` |
 | `outbound` | The [offline switch](#kill-switches). | `server.outbound`, or `outbound` of the root configuration | `outbound.json` |
@@ -20506,13 +20520,14 @@ change is `409 locked-by-config`. A switch that neither mentions follows its run
 Offline mode covers `SERVICE`, `LOAD` over HTTP, `owl:imports`, the source registries and
 downloads, notifications, replication, change feeds to a remote sink, remote backups, Git
 synchronization, the identity provider, telemetry exporters and model providers. Queries,
-updates, `file:` sources, stored source files and the bundled vocabularies keep working. A
+updates, `file:` sources and the bundled vocabularies keep working. A fetch or a load of pinned
+files reads those that the source store holds, and only a file that it lacks is refused. A
 refused `SERVICE` or `LOAD` is a `403`, and a refused source request is `409 outbound-disabled`.
 Both say `outbound network access is disabled (offline mode)`. Sign-in through an external
 identity provider fails once its cached keys are not enough, so an offline server needs local
 users or tokens.
 
-While AI features are off, `GET /api/v1/server/models` still lists the providers with
+While that switch is off, `GET /api/v1/server/models` still lists the providers with
 `enabled: false`, and a test of a provider is `409 ai-disabled`. Embedding models that run in the
 server process need no request and keep working.
 

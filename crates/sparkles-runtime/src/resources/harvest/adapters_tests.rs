@@ -20,20 +20,21 @@ impl Fake {
 }
 
 impl Read for Fake {
-    fn read(&self, urls: &[String]) -> Vec<ApiResult<String>> {
+    fn read(&self, urls: &[String]) -> ApiResult<Vec<ApiResult<Document>>> {
         self.asked.lock().extend_from_slice(urls);
-        urls.iter()
+        Ok(urls
+            .iter()
             .map(|url| {
                 self.answers
                     .iter()
                     .filter(|(start, _)| url.starts_with(start.as_str()))
                     .max_by_key(|(start, _)| start.len())
-                    .map(|(_, answer)| answer.clone())
+                    .map(|(_, answer)| answer.clone().into())
                     .ok_or_else(|| {
                         err_code(StatusCode::BAD_GATEWAY, "source-fetch-failed", "HTTP 404")
                     })
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -304,7 +305,7 @@ fn zenodo_pages_follow_the_offset() {
     };
     struct Pages<F>(F, Mutex<Vec<String>>);
     impl<F: Fn(&BTreeMap<String, String>) -> String> Read for Pages<F> {
-        fn read(&self, urls: &[String]) -> Vec<ApiResult<String>> {
+        fn read(&self, urls: &[String]) -> ApiResult<Vec<ApiResult<Document>>> {
             self.1.lock().extend_from_slice(urls);
             let parse = |u: &String| {
                 url::Url::parse(u)
@@ -313,7 +314,10 @@ fn zenodo_pages_follow_the_offset() {
                     .into_owned()
                     .collect()
             };
-            urls.iter().map(|u| Ok((self.0)(&parse(u)))).collect()
+            Ok(urls
+                .iter()
+                .map(|u| Ok((self.0)(&parse(u)).into()))
+                .collect())
         }
     }
     let pages = Pages(
@@ -508,4 +512,98 @@ fn descriptions_are_plain_and_short() {
     assert_eq!(description(" <br/> "), None);
     let long = description(&"é".repeat(700)).unwrap();
     assert_eq!(long.chars().count(), MAX_DESCRIPTION + 1);
+}
+
+/// A Databus answer with one row for each number of `files`, all of one version.
+fn databus_rows(files: impl IntoIterator<Item = usize>) -> Value {
+    let version = "https://databus.example/group/set/1.0";
+    let rows: Vec<_> = files
+        .into_iter()
+        .map(|n| {
+            json!({
+                "version": {"value": version},
+                "file": {"value": format!("{version}/part-{n:03}.nt")},
+                "sha256": {"value": DIGEST}, "bytes": {"value": "7"},
+            })
+        })
+        .collect();
+    json!({ "results": { "bindings": rows } })
+}
+
+#[test]
+fn an_entry_lists_all_of_its_files_or_none() {
+    let found = |rows: Value| {
+        let fake = Fake::default().on("https://r.example/base?query=", rows);
+        candidates(Adapter::Databus, ALL, &fake)[0].take()
+    };
+    let files = |c: &Value| c["distributions"].as_array().unwrap().len();
+
+    let whole = found(databus_rows(0..256));
+    assert_eq!(files(&whole), 256);
+    assert!(whole.get("omittedFiles").is_none());
+
+    // a part of the files would load as if it were the whole entry
+    let large = found(databus_rows(0..257));
+    assert_eq!(files(&large), 0);
+    assert_eq!(large["omittedFiles"], 257);
+
+    // one file can take several rows, such as one for each licence
+    let repeated = found(databus_rows((0..300).map(|n| n % 200)));
+    assert_eq!(files(&repeated), 200);
+    assert!(repeated.get("omittedFiles").is_none());
+    assert_eq!(
+        repeated["distributions"][199]["url"],
+        "https://databus.example/group/set/1.0/part-199.nt"
+    );
+}
+
+#[test]
+fn an_entry_without_its_files_has_no_checksums_either() {
+    let files: Vec<_> = (0..257)
+        .map(|n| json!({"key": format!("{n}.ttl"), "size": 1, "checksum": "md5:00"}))
+        .collect();
+    let fake = Fake::default().on(
+        "https://r.example/base/api/records?q=",
+        json!({"hits": {"hits": [{"id": 1, "metadata": {"title": "t"}, "files": files}]}}),
+    );
+    let found = candidates(Adapter::Zenodo, ALL, &fake);
+    assert_eq!(found[0]["omittedFiles"], 257);
+    assert!(found[0].get("checksums").is_none());
+}
+
+#[test]
+fn a_supplied_document_counts_each_file_once() {
+    let preview = |files: &mut dyn Iterator<Item = usize>| {
+        super::super::preview(super::super::Request {
+            kind: Kind::Databus,
+            document: databus_rows(files).to_string(),
+        })
+    };
+    let found = preview(&mut (0..300).map(|n| n % 256)).unwrap();
+    assert_eq!(found.candidates[0].distributions.len(), 256);
+    assert!(preview(&mut (0..257)).is_err());
+}
+
+/// Refuses a page of several documents, as a server without the memory for them does.
+struct Full(Fake);
+
+impl Read for Full {
+    fn read(&self, urls: &[String]) -> ApiResult<Vec<ApiResult<Document>>> {
+        if urls.len() > 1 {
+            return Err(err_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "source-staging-busy",
+                "busy",
+            ));
+        }
+        self.0.read(urls)
+    }
+}
+
+#[test]
+fn a_page_that_does_not_fit_is_an_error_and_not_entries_without_files() {
+    let list = json!([{"acronym": "A", "name": "First"}, {"acronym": "B", "name": "Second"}]);
+    let fake = Fake::default().on("https://r.example/base/ontologies?display=", list);
+    let refused = browse(&registry(Adapter::Ontoportal), ALL, &Full(fake));
+    assert_eq!(refused.err().unwrap().1["code"], "source-staging-busy");
 }

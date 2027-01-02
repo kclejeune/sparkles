@@ -2,7 +2,9 @@
   // Dry-run preview and execution for fetching or installing a harvested external registry
   // candidate. No catalog or dataset mutation happens until the user confirms the dry-run plan,
   // except for "Fetch & pin checksum": a file without a checksum has nothing to be verified
-  // against, so the user may have the server download it once and record its digest first.
+  // against, so the user may have the server download it once and record its digest first. That
+  // registers the version at once, and it stays registered without a checksum when the download
+  // does not succeed.
   import { onMount, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { app } from '$lib/app.svelte';
@@ -34,6 +36,7 @@
     sizeUnknown,
     sourceError,
     taskOutcome,
+    tooManyFilesText,
     transferText,
     versionDraft,
     versionInput,
@@ -146,6 +149,8 @@
         ? `Resource ${id} has kind dataset and cannot be installed as a recipe input. Switch to Fetch instead.`
         : 'Dataset-kind resources cannot be installed as recipe inputs. Choose Source or Vocabulary, or switch to Fetch.';
     }
+    if (candidate.omittedFiles && registrationStep !== 'reuse-version')
+      return tooManyFilesText(candidate.omittedFiles);
     if (!effectiveDistributions.length) {
       return registrationStep === 'reuse-version'
         ? `Registered version ${version} of ${id} lists no downloadable distributions.`
@@ -946,8 +951,14 @@
     <form id="harvest-action-form" class="stack" inert={busy} onsubmit={runDryRun}>
       <p class="muted small">
         {#if registry}From <strong>{registry}</strong>.
-        {/if}Review the catalog metadata and run a dry-run preview before any resource is registered
-        or loaded.
+        {/if}{#if missingDigests && registrationStep !== 'reuse-version'}
+          Review the catalog metadata. A dry-run preview registers and loads nothing, but this entry
+          has no checksum, and <strong>Fetch &amp; pin checksum</strong> registers the version immediately,
+          before its files are downloaded.
+        {:else}
+          Review the catalog metadata and run a dry-run preview before any resource is registered or
+          loaded.
+        {/if}
       </p>
 
       <fieldset class="mode-group">
@@ -1187,10 +1198,13 @@
       <span>{formProblem}</span>
       {#if missingDigests && !registrationProblem}
         <p class="small muted">
-          Fetch &amp; pin downloads the file over HTTPS{registrationStep === 'reuse-version'
-            ? ''
-            : ', registers this version'} and records the SHA-256 digest that the server computes. Every
-          later load is verified against it. It does not prove that this first copy is the publisher's.
+          {#if registrationStep !== 'reuse-version'}
+            Fetch &amp; pin registers this version immediately, without a dry-run preview. If the
+            download fails or is cancelled, the version stays registered without a checksum and
+            cannot be loaded until its files are pinned.
+          {/if}
+          The server downloads the files over HTTPS and records the SHA-256 digests that it computes.
+          Every later load is verified against them. They do not prove that this first copy is the publisher's.
         </p>
         <button
           type="button"
@@ -1224,7 +1238,15 @@
       {/if}
     </div>
   {/if}
-  {#if pinFailure}<div class="error-box" role="alert">{pinFailure}</div>{/if}
+  {#if pinFailure}
+    <div class="error-box" role="alert" data-testid="pin-failure">
+      {pinFailure}
+      {#if existingVersion}
+        <span class="mono">{id}</span> version <span class="mono">{version}</span> is registered in the
+        catalog without a checksum. Fetch &amp; pin again, or remove the version on its page.
+      {/if}
+    </div>
+  {/if}
   {#if error}<div class="error-box" role="alert">{error}</div>{/if}
 
   {#snippet actions()}

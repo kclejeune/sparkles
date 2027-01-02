@@ -642,6 +642,8 @@ mod cache;
 mod location;
 mod partial;
 mod pin;
+#[cfg(test)]
+mod pin_tests;
 mod probe;
 #[cfg(test)]
 mod store_tests;
@@ -650,7 +652,7 @@ pub(super) use cache::{Stored, Totals};
 pub(super) use location::Location;
 pub use location::SourceConfig;
 pub(super) use partial::{Held, Transfers};
-pub(super) use pin::{MAX_PROBES, RegistryReader, fetch_and_pin, sizes, unpinned};
+pub(super) use pin::{MAX_PROBES, PAGE_BYTES, RegistryReader, fetch_and_pin, sizes, unpinned};
 pub(super) use probe::{
     Failed, Seen, Validators, fetch, fetch_new, fetchable, host, probe, read_document,
 };
