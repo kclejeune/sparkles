@@ -143,24 +143,24 @@ Cargo unifies features over the selected packages, so the selection decides whic
 builds of `mise run test` and the batch gate:
 
 ```sh
-mbx test --workspace --test w3c                        # one integration test target
-mbx nextest run --workspace --test w3c -E 'test(name)' # some of its tests
+mbx test --workspace --test w3c                             # one integration test target
+mbx nextest run --workspace --test w3c -E 'test(sparql11)'  # some of its tests
 ```
 
-- **Workspace selection:** these commands compile only the units that the named target
-  needs, and each unit matches the full workspace test build.
-- **Package selection:** `-p <crate>` resolves features for that crate alone, which usually
-  compiles a second `sparkles-core` and part of its dependencies. It suits unit tests, such
-  as `mbx test -p sparkles-core --all-features --lib`, since `--workspace --lib` compiles the
-  unit tests of every crate.
-- **`--all-features`:** with `-p`, this flag enables the features of the named crate and not
-  those that the server enables in its dependencies. `-p sparkles-core` needs it for the
-  tests behind `text`, `geo` and the other optional features. Leave it out with
-  `--workspace`, where it changes third-party features below `sparkles-core` and stops the
-  build from matching the gate's.
-- **Separate workspaces:** the binding crates and `desktop/src-tauri` repeat the root's dev
-  and test profiles so that they reuse its third-party builds. They compile their own
-  `sparkles-core` when they enable other features.
+- Workspace selection compiles only the units that the named target needs, and each unit
+  matches the full workspace test build.
+- Package selection with `-p <crate>` resolves features for that crate alone, which usually
+  compiles a second `sparkles-core` and part of its dependencies. That form suits unit
+  tests, such as `mbx test -p sparkles-core --all-features --lib`, since `--workspace --lib`
+  compiles the unit tests of every crate.
+- Adding `--all-features` with `-p` enables the features of the named crate and not those
+  that the server enables in its dependencies. A `-p sparkles-core` run needs it for the
+  tests behind `text`, `geo` and the other optional features, while `--workspace` should
+  omit it because it changes third-party features below `sparkles-core` and stops the build
+  from matching the gate's.
+- Separate workspaces, including the binding crates and `desktop/src-tauri`, repeat the
+  root's dev and test profiles so that they reuse its third-party builds. They compile their
+  own `sparkles-core` when they enable other features, and
   `scripts/bench-tests/test_binding_sources.py` checks the profiles.
 
 The compiler of the `sparkles-core` test harness alone peaks at about 8.6 GiB, so parallel
@@ -174,9 +174,11 @@ flock ~/lanes/.heavy.lock systemd-run --user --scope \
   env CARGO_BUILD_JOBS=4 mbx test --workspace --test w3c
 ```
 
-The batch gate, `scripts/remote-ci.sh` and `scripts/test-partitioned.sh` take the same lock
-on the hosts where they build. Run them without the outer `flock`, since a nested
-acquisition waits for itself.
+The batch gate and `scripts/remote-ci.sh` take the same lock on the hosts where they build,
+so run them without an outer `flock`, since a nested acquisition waits for itself.
+`scripts/test-partitioned.sh` takes the lock only on remote shares and runs its local build
+unlocked, so wrap a local run in `flock ~/lanes/.heavy.lock` when sharing a host with other
+builds.
 
 Boxington collects managed targets and then shared cache objects whenever free disk falls
 below `gc.min_free_size`, even when the cache is far below its size budget. Every worktree
