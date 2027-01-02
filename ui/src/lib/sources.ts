@@ -18,6 +18,8 @@ import type {
   SourceBinding,
   SourceImportLock,
   SourceRecipe,
+  SourceRegistries,
+  SourceRegistry,
   SourceSchedule,
   SourceScheduleInput,
   SourceTask,
@@ -61,11 +63,6 @@ export const findVersion = (r: Resource, version: string): ResourceVersion | und
 export const mayCreate = (scopes: readonly string[], id: string): boolean =>
   scopes.some((s) => (s.endsWith('*') ? id.startsWith(s.slice(0, -1)) : s === id));
 
-/** The registry name the server always accepts even when no custom registries are configured. */
-export const BUILTIN_REGISTRY = 'obo-foundry';
-
-export type RegistryOption = { name: string; configured: boolean };
-
 /**
  * Whether the caller holds at least one read-write catalog grant (the prerequisite for
  * `POST /api/v1/server/catalog/sources/harvest`).
@@ -79,22 +76,16 @@ export const canHarvestCatalog = (
   resources.some((r) => r.access.actions.length > 0);
 
 /**
- * External registries the user may browse: every configured registry returned by the server
- * plus the built-in `obo-foundry` registry when it is not already configured.
+ * The registries to choose from: the enabled ones in the server's order, and only those that
+ * need no network while the server is offline.
  */
-export function registryOptions(configured: readonly string[] = []): RegistryOption[] {
-  const seen = new Set<string>();
-  const out: RegistryOption[] = [];
-  for (const raw of configured) {
-    const name = raw.trim();
-    if (!name || seen.has(name)) continue;
-    seen.add(name);
-    out.push({ name, configured: true });
-  }
-  out.sort((a, b) => a.name.localeCompare(b.name));
-  if (!seen.has(BUILTIN_REGISTRY)) out.push({ name: BUILTIN_REGISTRY, configured: false });
-  return out;
-}
+export const browsableRegistries = (r: SourceRegistries | null): SourceRegistry[] =>
+  (r?.registries ?? []).filter((x) => x.enabled && (x.offline || !r?.offline));
+
+/** The distributions whose size an origin can be asked for. */
+export const sizeUnknown = (
+  files: readonly { url: string; byteSize?: number | null }[],
+): string[] => files.filter((f) => f.byteSize == null && /^https?:/i.test(f.url)).map((f) => f.url);
 
 /** Distinct registry names and ID prefixes for filtering the catalog. */
 export function catalogRegistrySuggestions(
@@ -285,18 +276,38 @@ export function candidateDefaultGraph(c: HarvestCandidate): string {
   return '';
 }
 
+const slug = (s: string): string =>
+  s
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^[^A-Za-z0-9]+|[-._]+$/g, '')
+    .slice(0, 64);
+
+/**
+ * The resource ID to suggest for a candidate. A registry can name its entries by an address, a
+ * DOI or `owner/name`, which a resource ID cannot hold.
+ */
+export function candidateResourceId(c: Pick<HarvestCandidate, 'id' | 'version'>): string {
+  if (RESOURCE_ID.test(c.id)) return c.id;
+  let id = c.id.replace(/^https?:\/\/[^/]+\//i, '');
+  if (c.version && id.endsWith(`/${c.version}`)) id = id.slice(0, -c.version.length - 1);
+  return slug(id);
+}
+
+/** The version to suggest for a candidate, in the characters a version can have. */
+export function candidateVersion(c: Pick<HarvestCandidate, 'version'>): string {
+  if (!c.version) return 'latest';
+  if (VERSION_ID.test(c.version)) return c.version;
+  return slug(c.version) || 'latest';
+}
+
 /** Optional metadata fields that extended registry responses may carry on a candidate. */
 export function candidateOptionalMeta(c: HarvestCandidate): {
   license?: string;
   description?: string;
 } {
-  const raw = c as HarvestCandidate & { license?: unknown; description?: unknown };
   return {
-    license: typeof raw.license === 'string' && raw.license.trim() ? raw.license.trim() : undefined,
-    description:
-      typeof raw.description === 'string' && raw.description.trim()
-        ? raw.description.trim()
-        : undefined,
+    license: c.license?.trim() || undefined,
+    description: c.description?.trim() || undefined,
   };
 }
 
@@ -602,6 +613,7 @@ const TASK_LABELS: Record<string, string> = {
   'source-check': 'Update check',
   'source-fetch': 'Fetch',
   'source-mirror': 'Mirror promotion',
+  'source-pin': 'Fetch and pin',
 };
 export const sourceTaskLabel = (t: Pick<Task, 'kind'>): string => TASK_LABELS[t.kind] ?? t.kind;
 
@@ -709,7 +721,11 @@ const REFUSALS: Record<string, string> = {
   'mirror-exists': 'The dataset already mirrors another resource or graph.',
   'mirror-graph-in-use': 'The graph holds other data. Choose an empty graph.',
   'mirror-superseded': 'A newer promotion replaced this one.',
+  'outbound-disabled': 'The server is offline and makes no outbound requests.',
   'profile-managed-graph': 'The graph is a mirror, and only a promotion writes it.',
+  'registry-busy': 'The registry limits how often it can be read.',
+  'registry-credential-required': 'The registry needs a key, which the server operator configures.',
+  'registry-disabled': 'The registry is turned off in the server settings.',
   'resource-exists': 'A resource with this ID already exists.',
   'resource-in-use': 'Another resource or graph still references it.',
   'source-check-budget': 'The source used up its daily transfer limit for checks.',
@@ -717,9 +733,12 @@ const REFUSALS: Record<string, string> = {
   'source-check-superseded': 'The source or its schedule changed during the check.',
   'source-credential-required':
     'The origin needs a credential, which the server operator configures.',
+  'source-insecure':
+    'A file without a checksum is accepted only over HTTPS, because there is nothing to compare it with.',
   'source-plan-changed': 'The source changed while the operation ran. Review it and try again.',
   'source-quota': 'The source store is full. A server administrator can raise its limit.',
   'source-retry-later': 'The origin asked the server to wait before the next check.',
+  'source-size-mismatch': 'The file does not have the size that the version declares.',
   'version-exists': 'The resource already has this version.',
   'version-retired': 'The version is retired and cannot be loaded, fetched or promoted.',
 };
@@ -772,6 +791,10 @@ export function taskOutcome(t: SourceTask): string | null {
       : `Published in commit ${result.commit}.`;
   if (t.kind === 'source-fetch' && Array.isArray(result.files))
     return `The source store holds ${fmtCount(result.files.length, 'file')}.`;
+  if (t.kind === 'source-pin' && Array.isArray(result.files))
+    return result.files.length
+      ? `Pinned ${fmtCount(result.files.length, 'checksum')}. Later loads are verified against ${result.files.length === 1 ? 'it' : 'them'}.`
+      : 'Every file already had a checksum.';
   const receipt = result.receipt as { commit?: { seq?: number } } | undefined;
   return receipt?.commit?.seq != null ? `Loaded in commit ${receipt.commit.seq}.` : 'Done.';
 }

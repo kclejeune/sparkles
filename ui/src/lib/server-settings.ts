@@ -1,6 +1,7 @@
 // Shared helpers for server-wide layered settings sections (Models and Notifications):
 // write-only secret field adapters and optimistic-ETag writes with explicit caller-owned
 // mutations and reloaders.
+import { cachedServerInfo } from './api';
 import { toasts } from './app.svelte';
 import { secretState, type SecretInfo } from './models-settings';
 import {
@@ -49,6 +50,20 @@ export function buildSecretFields(
       }
     },
   };
+}
+
+/**
+ * Whether the server accepts changes of a server-wide kind, which `--lock-config`, a
+ * configuration file and read-only mode refuse. Null when the server could not be asked. With
+ * `fresh` it is asked again, whatever answer is cached.
+ */
+export async function kindWritable(kind: string, fresh = false): Promise<boolean | null> {
+  try {
+    const { capabilities } = await (fresh ? cachedServerInfo(0) : cachedServerInfo());
+    return capabilities?.config?.serverSettings[kind]?.methods.PATCH?.writable === true;
+  } catch {
+    return null;
+  }
 }
 
 /**

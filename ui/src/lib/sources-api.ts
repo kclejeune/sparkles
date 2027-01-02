@@ -41,6 +41,9 @@ export type HarvestPreview = Schemas['SourceHarvestPreview'];
 export type HarvestCandidate = HarvestPreview['candidates'][number];
 export type HarvestDistribution = HarvestCandidate['distributions'][number];
 export type LicenseReport = Schemas['LicenseReport'];
+export type SourceRegistry = Schemas['SourceRegistry'];
+export type SourceRegistries = Schemas['SourceRegistries'];
+export type SourceProbe = Schemas['SourceProbe'];
 /** A task of a source operation, whose `detail` has the position of the transfer. */
 export type SourceTask = Task & { detail?: Schemas['SourceTask']['detail'] };
 
@@ -127,7 +130,7 @@ export function searchCatalogResources(
   );
 }
 
-/** Lists visible catalog sources and, when `registries` is true, configured external registry names. */
+/** Lists visible catalog sources and, when `registries` is true, the names of the enabled registries. */
 export function listCatalogSources(params: CatalogSourcesParams = {}, init?: SourceOptions) {
   const qs = params.registries ? '?registries=true' : '';
   return json<ResourceList>(`/api/v1/server/catalog/sources${qs}`, options(init));
@@ -189,6 +192,12 @@ export const checkSource = (id: string, beforeSend?: BeforeSend) =>
   json<SourceTask>(`${resource(id)}/check?async=true`, send(beforeSend, 'POST'));
 export const fetchVersion = (id: string, version: string, beforeSend?: BeforeSend) =>
   json<SourceTask>(`${versionOf(id, version)}/fetch?async=true`, send(beforeSend, 'POST'));
+/**
+ * Download the files of a version that have no checksum, and record the checksums and sizes
+ * that the server computed. Later loads are verified against them.
+ */
+export const pinVersion = (id: string, version: string, beforeSend?: BeforeSend) =>
+  json<SourceTask>(`${versionOf(id, version)}/pin?async=true`, send(beforeSend, 'POST'));
 export const promoteVersion = (
   id: string,
   version: string,
@@ -252,7 +261,15 @@ export const harvest = (
   );
 };
 
-/** Preview fetchable candidates from a configured external registry or the built-in `obo-foundry`. */
+/** The built-in and configured registries. Only an administrator sees their endpoints. */
+export const listRegistries = (init?: SourceOptions) =>
+  json<SourceRegistries>('/api/v1/server/catalog/registries', options(init));
+
+/** Ask the origins of `urls` for the sizes of the files. Nothing is stored. */
+export const probeSizes = (urls: string[], beforeSend?: BeforeSend) =>
+  json<SourceProbe>('/api/v1/server/catalog/sources/probe', send(beforeSend, 'POST', { urls }));
+
+/** Preview fetchable candidates from a registry. */
 export function harvestCatalogRegistry(
   req: HarvestRegistryRequest,
   beforeSend?: BeforeSend,

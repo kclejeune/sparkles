@@ -876,10 +876,14 @@ test('sources-registries', async ({ page, colorScheme }) => {
     timeout: 30_000,
   });
   await page.getByRole('tab', { name: 'External registries' }).click();
-  await expect(page.getByRole('button', { name: 'Search registry' })).toBeVisible();
+  await page
+    .getByRole('search', { name: 'Search external registry' })
+    .getByRole('combobox')
+    .first()
+    .selectOption('obo-foundry');
   await page.getByRole('button', { name: 'Search registry' }).click();
   await expect(
-    page.getByRole('heading', { name: /Preview results from obo-foundry/ }),
+    page.getByRole('heading', { name: /Preview results from OBO Foundry/ }),
   ).toBeVisible();
   await expect(page.getByText('Human Phenotype Ontology')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Install…' }).first()).toBeEnabled();

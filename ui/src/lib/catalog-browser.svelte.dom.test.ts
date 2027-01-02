@@ -10,7 +10,13 @@ import { button, choose, reply, settle, signIn, SimServer, type, type Request } 
 import { sourceCatalog } from './source-catalog.svelte';
 import { forgetSourceTasks, retryOf, watchSourceCatalog } from './source-tasks.svelte';
 import { isValidSha256, normalizeRdfFormat } from './sources';
-import type { HarvestCandidate, Resource, SourceRecipe, SourceTask } from './sources-api';
+import type {
+  HarvestCandidate,
+  Resource,
+  SourceRecipe,
+  SourceRegistry,
+  SourceTask,
+} from './sources-api';
 import { digest, list, readOnly, resource, sourceTask, usage } from './sources-fixture';
 
 const view = $state({ url: new URL('http://localhost/ui/sources') });
@@ -56,7 +62,9 @@ function makeCandidate(
 
 class CatalogBrowserServer extends SimServer {
   writable = true;
-  configuredRegistries = ['s3-mirror', 'obo-foundry'];
+  enabledRegistries = ['obo-foundry', 's3-mirror'];
+  offline = false;
+  probeRequests: string[][] = [];
   catalogResources: Resource[] = [
     resource('obo-go', {
       title: 'Gene Ontology',
@@ -125,6 +133,32 @@ class CatalogBrowserServer extends SimServer {
     return this.fetch(path, init);
   }
 
+  /** End the pin task as the server does, with a digest and a size on every file. */
+  finishPin(sha256: string) {
+    const t = this.tasks.find((x) => x.kind === 'source-pin')!;
+    const { resource: id, version } = t.detail!.progress!;
+    this.catalogResources = this.catalogResources.map((r) =>
+      r.id !== id
+        ? r
+        : {
+            ...r,
+            versions: r.versions.map((v) =>
+              v.version !== version
+                ? v
+                : {
+                    ...v,
+                    distributions: v.distributions?.map((d) => ({ ...d, sha256, byteSize: 4096 })),
+                  },
+            ),
+          },
+    );
+    this.tasks = this.tasks.map((x) =>
+      x.id === t.id
+        ? { ...x, state: 'done', detail: { ...x.detail!, result: { files: [{ url: 'x' }] } } }
+        : x,
+    );
+  }
+
   protected answer(r: Request): Response {
     const { path, url, body, method } = r;
     const headers = new Headers(this.currentHeaders);
@@ -171,16 +205,24 @@ class CatalogBrowserServer extends SimServer {
         return reply(list(resources, scopes));
       }
 
-      if (path === '/api/v1/server/catalog/sources') {
+      if (path === '/api/v1/server/catalog/registries') {
         if (this.registriesStatus !== 200)
           return reply({ error: 'cannot list registries' }, this.registriesStatus);
-        const sources = resources.filter((item) => item.kind === 'source');
-        return reply({
-          ...list(sources, scopes),
-          ...(url.searchParams.get('registries') === 'true'
-            ? { registries: this.configuredRegistries }
-            : {}),
+        const entry = (name: string, over: Partial<SourceRegistry>): SourceRegistry => ({
+          name,
+          title: `Title of ${name}`,
+          kind: 'obo-foundry',
+          enabled: true,
+          builtin: true,
+          offline: false,
+          ...over,
         });
+        const registries = [
+          entry('core', { kind: 'bundled', offline: true, enabled: this.offline }),
+          ...this.enabledRegistries.map((name) => entry(name, {})),
+          entry('turned-off', { enabled: false }),
+        ];
+        return reply({ registries, offline: this.offline });
       }
 
       if (/^\/api\/v1\/server\/catalog\/resources\/[^/]+$/.test(path)) {
@@ -264,6 +306,24 @@ class CatalogBrowserServer extends SimServer {
       const offset = req.offset ?? 0;
       matched = matched.slice(offset, req.limit === undefined ? undefined : offset + req.limit);
       return reply({ candidates: matched, inputs: [] });
+    }
+
+    if (path === '/api/v1/server/catalog/sources/probe') {
+      const { urls } = body as { urls: string[] };
+      this.probeRequests.push(urls);
+      return reply({ files: urls.map((u) => ({ url: u, byteSize: 5 * 1024 * 1024 })) });
+    }
+
+    if (path.endsWith('/pin')) {
+      const [, , , , , , resourceId, , ver] = path.split('/');
+      const task = sourceTask({
+        id: `pin-${this.writes.length}`,
+        kind: 'source-pin',
+        dataset: '',
+        progress: { resource: resourceId, version: ver, receivedBytes: 512, totalBytes: 1024 },
+      });
+      this.tasks = [task, ...this.tasks];
+      return reply(task, 202);
     }
 
     if (path === '/api/v1/server/catalog/resources') {
@@ -621,19 +681,19 @@ test('catalog search shows empty and error states with working Retry', async () 
   }
 });
 
-test('one configured registry is counted in the singular', async () => {
+test('one registry is counted in the singular', async () => {
   const close = await mountSources('http://localhost/ui/sources?view=registries', (s) => {
-    s.configuredRegistries = ['obo-foundry'];
+    s.enabledRegistries = ['obo-foundry'];
   });
   try {
-    expect(document.body.textContent).toContain('1 configured registry');
-    expect(document.body.textContent).not.toContain('configured registries');
+    expect(document.body.textContent).toContain('1 registry');
+    expect(document.body.textContent).not.toContain('1 registries');
   } finally {
     await close();
   }
 });
 
-test('external registry browser loads configured registries, previews candidates, paginates and handles errors', async () => {
+test('external registry browser loads the enabled registries, previews candidates, paginates and handles errors', async () => {
   const close = await mountSources('http://localhost/ui/sources?view=registries');
   try {
     const form = document.querySelector<HTMLFormElement>(
@@ -642,9 +702,10 @@ test('external registry browser loads configured registries, previews candidates
     const select = form.querySelector<HTMLSelectElement>('select')!;
     const optionValues = [...select.options].map((o) => o.value);
     expect(optionValues).toEqual(['obo-foundry', 's3-mirror']);
-    // First configured registry (sorted) is selected
+    // the server's first registry is selected, and a disabled one is not offered
     expect(select.value).toBe('obo-foundry');
-    expect(document.body.textContent).toContain('2 configured registries');
+    expect(document.body.textContent).toContain('2 registries');
+    expect(select.options[0].textContent).toBe('Title of obo-foundry');
 
     // Search returns page 1 of 25 candidates (limit=21, displays 20)
     submitForm(form);
@@ -2101,6 +2162,89 @@ test('install into a newly created dataset rejects an already-advanced head on b
     expect(dlg.textContent).toContain('revision 1');
     expect(dlg.textContent).toContain('Run a fresh preview before retrying');
     expect(button('Preview plan', dlg)).toBeTruthy();
+  } finally {
+    await close();
+  }
+});
+
+test('an offline server offers the bundled vocabularies only', async () => {
+  const close = await mountSources('http://localhost/ui/sources?view=registries', (s) => {
+    s.offline = true;
+  });
+  try {
+    const select = document.querySelector<HTMLSelectElement>(
+      'form[aria-label="Search external registry"] select',
+    )!;
+    expect([...select.options].map((o) => o.value)).toEqual(['core']);
+    expect(document.querySelector('.panel-head .badge.warn')?.textContent).toBe('offline');
+  } finally {
+    await close();
+  }
+});
+
+test('an unpinned candidate shows no size, and its size and checksum are fetched on request only', async () => {
+  const url = 'https://portal.example/files/wine.owl';
+  const close = await mountSources('http://localhost/ui/sources?view=registries', (s) => {
+    s.harvestCandidates = [
+      makeCandidate(1, {
+        id: 'https://portal.example/group/wine/2.0',
+        title: 'Wine',
+        version: '2.0',
+        distributions: [{ url }],
+      }),
+    ];
+  });
+  try {
+    const form = document.querySelector<HTMLFormElement>(
+      'form[aria-label="Search external registry"]',
+    )!;
+    submitForm(form);
+    await settle(server);
+    expect(document.body.textContent).toContain('Wine');
+    expect(document.body.textContent?.toLowerCase()).not.toContain('size unknown');
+
+    button('Fetch…').click();
+    await settle(server);
+    const dlg = document.querySelector<HTMLDialogElement>('dialog[open]')!;
+    // nothing was asked of the origin for opening the dialog
+    expect(server.probeRequests).toEqual([]);
+    expect(server.writes.filter((w) => w.path.endsWith('/pin'))).toEqual([]);
+    expect(dlg.querySelector<HTMLInputElement>('input.mono')!.value).toBe('group-wine');
+    expect(button('Preview plan', dlg).disabled).toBe(true);
+
+    button('Check size', dlg).click();
+    await settle(server);
+    expect(server.probeRequests).toEqual([[url]]);
+    expect(dlg.textContent).toContain('about 5');
+
+    button('Fetch & pin checksum', dlg).click();
+    await settle(server);
+    const writes = server.writes.filter((w) => w.path.startsWith('/api/v1/server/catalog/res'));
+    expect(writes.map((w) => w.path)).toEqual([
+      '/api/v1/server/catalog/resources',
+      '/api/v1/server/catalog/resources/group-wine/versions/2.0/pin',
+    ]);
+    // the version is registered without the size that the origin claimed
+    expect(writes[0].body).toMatchObject({
+      id: 'group-wine',
+      versions: [{ version: '2.0', distributions: [{ url }] }],
+    });
+    expect(JSON.stringify(writes[0].body)).not.toContain('byteSize');
+    expect(dlg.textContent).toContain('Downloading to compute the checksum.');
+    expect(button('Preview plan', dlg).disabled).toBe(true);
+
+    server.finishPin(digest('c'));
+    await vi.advanceTimersByTimeAsync(2_000);
+    await settle(server);
+    expect(dlg.textContent).not.toContain('Fetch & pin checksum');
+    button('Preview plan', dlg).click();
+    await settle(server);
+    expect(dlg.querySelector('[data-testid="harvest-dry-run"]')).not.toBeNull();
+    button('Start fetch', dlg).click();
+    await settle(server);
+    expect(server.writes.at(-1)?.path).toBe(
+      '/api/v1/server/catalog/resources/group-wine/versions/2.0/fetch',
+    );
   } finally {
     await close();
   }

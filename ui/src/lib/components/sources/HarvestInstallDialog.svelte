@@ -1,7 +1,9 @@
 <script lang="ts">
   // Dry-run preview and execution for fetching or installing a harvested external registry
-  // candidate. No catalog or dataset mutation happens until the user confirms the dry-run plan.
-  import { untrack } from 'svelte';
+  // candidate. No catalog or dataset mutation happens until the user confirms the dry-run plan,
+  // except for "Fetch & pin checksum": a file without a checksum has nothing to be verified
+  // against, so the user may have the server download it once and record its digest first.
+  import { onMount, untrack } from 'svelte';
   import * as api from '$lib/api';
   import { app } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
@@ -16,6 +18,8 @@
     candidateDefaultGraph,
     candidateDefaultKind,
     candidateOptionalMeta,
+    candidateResourceId,
+    candidateVersion,
     distributionFormatLabel,
     distributionsPinned,
     findVersion,
@@ -27,7 +31,10 @@
     RESOURCE_ID,
     resourceCreate,
     resourceDraft,
+    sizeUnknown,
     sourceError,
+    taskOutcome,
+    transferText,
     versionDraft,
     versionInput,
     versionProblem,
@@ -38,7 +45,9 @@
     createResource,
     fetchVersion,
     loadRecipe,
+    pinVersion,
     planLoad,
+    probeSizes,
     readResource,
     sourceUnauthorized,
     type HarvestCandidate,
@@ -48,6 +57,7 @@
     type SourceRecipe,
     type SourceTask,
   } from '$lib/sources-api';
+  import { taskActive, taskFeed } from '$lib/tasks.svelte';
   import Modal from '$components/Modal.svelte';
 
   let {
@@ -68,8 +78,8 @@
 
   const lease = sourceLeases();
   const initialMeta = untrack(() => candidateOptionalMeta(candidate));
-  const initialId = untrack(() => candidate.id);
-  const initialVersion = untrack(() => candidate.version ?? 'latest');
+  const initialId = untrack(() => candidateResourceId(candidate));
+  const initialVersion = untrack(() => candidateVersion(candidate));
 
   let actionMode = $state<'fetch' | 'install'>(untrack(() => mode));
   let id = $state(initialId);
@@ -110,7 +120,8 @@
     effectiveDistributions.length > 0 && !distributionsPinned(effectiveDistributions),
   );
 
-  const formProblem = $derived.by(() => {
+  /** What keeps the resource and the version from being registered or reused. */
+  const registrationProblem = $derived.by(() => {
     if (!id.trim()) return 'Enter a resource ID.';
     if (!RESOURCE_ID.test(id))
       return 'An ID has 1 to 64 letters, digits, dots, hyphens or underscores and starts with a letter or digit.';
@@ -144,10 +155,15 @@
       const vProblem = versionProblem(builtVersion, sourceCatalog.admin);
       if (vProblem) return vProblem;
     }
+    return null;
+  });
+
+  const formProblem = $derived.by(() => {
+    if (registrationProblem) return registrationProblem;
     if (missingDigests) {
       return registrationStep === 'reuse-version'
-        ? `Registered version ${version} of ${id} is missing verified SHA-256 digests and cannot be ${actionMode === 'fetch' ? 'fetched' : 'installed'}. Register a version with verified SHA-256 checksums first.`
-        : 'Unpinned registry candidates lack verified SHA-256 checksums and cannot be fetched or installed directly. Register this resource with verified SHA-256 checksums first.';
+        ? `Registered version ${version} of ${id} is missing verified SHA-256 digests and cannot be ${actionMode === 'fetch' ? 'fetched' : 'installed'}. Fetch and pin the checksum, or register a version with verified SHA-256 checksums first.`
+        : 'The registry gives no SHA-256 checksum for this entry, so it cannot be fetched or installed directly. Fetch and pin the checksum, or register the resource with a checksum from the publisher.';
     }
     if (actionMode === 'install') {
       const gProblem = graphProblem(targetGraph);
@@ -163,6 +179,119 @@
     }
     return null;
   });
+
+  // --- trust on first use ----------------------------------------------------------------
+
+  /** The pin that this dialog started, until its files have a checksum. */
+  let pinStarted = $state.raw<SourceTask | null>(null);
+  const pinTask = $derived(
+    pinStarted &&
+      ((taskFeed.tasks.find(
+        (t) => t.id === pinStarted?.id && t.startedAt === pinStarted?.startedAt,
+      ) as SourceTask | undefined) ??
+        pinStarted),
+  );
+  const pinning = $derived(pinTask !== null && taskActive(pinTask));
+  const pinFailure = $derived(
+    pinTask && (pinTask.state === 'failed' || pinTask.state === 'cancelled') && missingDigests
+      ? taskOutcome(pinTask)
+      : null,
+  );
+  // the end of the task refreshes the catalog, which then shows the pinned version
+  onMount(() => taskFeed.subscribe(() => {}));
+
+  /**
+   * Register the version without checksums if the catalog does not have it, and ask the
+   * server to download its files and record what it found.
+   */
+  async function fetchAndPin() {
+    if (busy || pinning || registrationProblem || !missingDigests) return;
+    const resourceId = id.trim();
+    const versionId = version.trim();
+    const step = registrationStep;
+    const may = () => {
+      const current = sourceCatalog.find(resourceId);
+      const currentVer = current ? findVersion(current, versionId) : undefined;
+      if (!current) return mayCreate(scopes, resourceId);
+      return currentVer
+        ? allowsVersion(current, currentVer, 'fetch')
+        : allows(current, 'add-version');
+    };
+    const access = lease(may);
+    if (!access) {
+      error = 'Check your access before fetching this resource.';
+      return;
+    }
+    busy = true;
+    error = null;
+    let registered = false;
+    try {
+      const draft = $state.snapshot(builtVersion);
+      if (step === 'create-resource') {
+        await createResource(
+          resourceCreate(
+            resourceId,
+            kind,
+            resourceDraft({
+              title: title.trim(),
+              license: license.trim() || undefined,
+              description: description.trim() || undefined,
+            }),
+            draft,
+          ),
+          access.beforeSend,
+        );
+        registered = true;
+      } else if (step === 'add-version') {
+        await addVersion(resourceId, versionInput(draft), access.beforeSend);
+        registered = true;
+      }
+      if (registered) {
+        await sourceCatalog.changed();
+        if (!access.stands()) return;
+      }
+      const task = await startSourceTask(
+        [resourceId],
+        'fetch',
+        (send) => pinVersion(resourceId, versionId, send),
+        undefined,
+        access.beforeSend,
+      );
+      if (!access.stands()) return;
+      pinStarted = task;
+      onstarted?.(task);
+    } catch (e) {
+      if (!access.stands()) return;
+      sourceCatalog.noteFailure(e);
+      error = registered
+        ? `Registered ${resourceId} ${versionId} without a checksum, but the download did not start: ${sourceError(e)}`
+        : sourceError(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  // --- sizes -----------------------------------------------------------------------------
+
+  /** What the origins said about the files that the registry gives no size for. */
+  let probed = $state.raw<Record<string, { byteSize?: number; error?: string }>>({});
+  let probing = $state(false);
+  const unsized = $derived(sizeUnknown(effectiveDistributions).filter((url) => !probed[url]));
+
+  async function checkSizes() {
+    const access = lease(() => scopes.length > 0 || allows(existing, 'fetch'));
+    if (!access || probing) return;
+    probing = true;
+    try {
+      const { files } = await probeSizes([...new Set(unsized)].slice(0, 64), access.beforeSend);
+      if (!access.stands()) return;
+      probed = { ...probed, ...Object.fromEntries(files.map((f) => [f.url, f])) };
+    } catch (e) {
+      if (access.stands()) error = sourceError(e);
+    } finally {
+      probing = false;
+    }
+  }
 
   type PlannedFile = {
     source: { resource: string; version: string };
@@ -816,7 +945,7 @@
   {#if !previewData}
     <form id="harvest-action-form" class="stack" inert={busy} onsubmit={runDryRun}>
       <p class="muted small">
-        {#if registry}From external registry <strong class="mono">{registry}</strong>.
+        {#if registry}From <strong>{registry}</strong>.
         {/if}Review the catalog metadata and run a dry-run preview before any resource is registered
         or loaded.
       </p>
@@ -950,9 +1079,17 @@
               <span class="mono wrap">{d.url}</span>
               <div class="row-inline">
                 <span class="badge">{distributionFormatLabel(d)}</span>
-                <span class="faint small"
-                  >{d.byteSize != null ? fmtBytes(d.byteSize) : 'Size unknown'}</span
-                >
+                {#if d.byteSize != null}
+                  <span class="faint small">{fmtBytes(d.byteSize)}</span>
+                {:else if probed[d.url]?.byteSize != null}
+                  <span class="faint small" title="The size that the origin states"
+                    >about {fmtBytes(probed[d.url].byteSize ?? 0)}</span
+                  >
+                {:else if probed[d.url]}
+                  <span class="faint small" title={probed[d.url].error}
+                    >{probed[d.url].error ? 'size check failed' : 'the origin states no size'}</span
+                  >
+                {/if}
                 {#if !isValidSha256(d.sha256)}
                   <span class="badge warn">no SHA-256</span>
                 {/if}
@@ -960,6 +1097,11 @@
             </li>
           {/each}
         </ul>
+        {#if unsized.length}
+          <button type="button" class="btn sm" disabled={probing} onclick={() => void checkSizes()}>
+            {probing ? 'Asking the origin…' : 'Check size'}
+          </button>
+        {/if}
       </div>
     </form>
   {:else}
@@ -1020,7 +1162,7 @@
             <div class="row-inline small muted">
               <span class="mono wrap">{f.url}</span>
               <span class="badge">{f.format}</span>
-              <span>{f.byteSize != null ? fmtBytes(f.byteSize) : 'Size unknown'}</span>
+              {#if f.byteSize != null}<span>{fmtBytes(f.byteSize)}</span>{/if}
             </div>
           </li>
         {/each}
@@ -1035,9 +1177,31 @@
     </div>
   {/if}
 
-  {#if !previewData && formProblem}
+  {#if !previewData && pinning && pinTask}
+    <p class="small muted" role="status">
+      <span class="spinner" aria-hidden="true"></span>
+      Downloading to compute the checksum. {transferText(pinTask) ?? ''}
+    </p>
+  {:else if !previewData && formProblem}
     <div id="harvest-form-problem" class="validation-box" role="alert">
       <span>{formProblem}</span>
+      {#if missingDigests && !registrationProblem}
+        <p class="small muted">
+          Fetch &amp; pin downloads the file over HTTPS{registrationStep === 'reuse-version'
+            ? ''
+            : ', registers this version'} and records the SHA-256 digest that the server computes. Every
+          later load is verified against it. It does not prove that this first copy is the publisher's.
+        </p>
+        <button
+          type="button"
+          class="btn sm primary"
+          onclick={() => void fetchAndPin()}
+          disabled={busy}
+        >
+          {#if busy}<span class="spinner" aria-hidden="true"></span>{/if}
+          Fetch &amp; pin checksum
+        </button>
+      {/if}
       {#if missingDigests && onregister && (existing ? allows(existing, 'add-version') : scopes.length > 0)}
         <button
           type="button"
@@ -1060,6 +1224,7 @@
       {/if}
     </div>
   {/if}
+  {#if pinFailure}<div class="error-box" role="alert">{pinFailure}</div>{/if}
   {#if error}<div class="error-box" role="alert">{error}</div>{/if}
 
   {#snippet actions()}
@@ -1096,7 +1261,7 @@
         type="submit"
         class="btn primary"
         form="harvest-action-form"
-        disabled={busy || !!formProblem}
+        disabled={busy || pinning || !!formProblem}
         aria-describedby={formProblem ? 'harvest-form-problem' : undefined}
       >
         {#if busy}<span class="spinner"></span>{/if} Preview plan

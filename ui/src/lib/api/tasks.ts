@@ -27,7 +27,8 @@ export type TaskKind =
   | 'source-load'
   | 'source-check'
   | 'source-fetch'
-  | 'source-mirror';
+  | 'source-mirror'
+  | 'source-pin';
 /** `queued`: waiting for a task slot; `cancelled`: stopped by `POST /api/v1/server/tasks/{id}/cancel`. */
 export type TaskState = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 export type Task = {

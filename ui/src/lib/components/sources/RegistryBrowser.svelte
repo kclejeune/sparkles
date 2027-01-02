@@ -1,8 +1,9 @@
 <script lang="ts">
-  // Browse configured external registries (and the built-in OBO Foundry registry), preview
-  // matching fetchable resources without mutating the catalog, and trigger dry-run Fetch or
-  // Install into a dataset with live transfer progress.
+  // Browse the built-in and configured registries, preview matching fetchable resources without
+  // mutating the catalog, and trigger dry-run Fetch or Install into a dataset with live transfer
+  // progress.
   import { onMount, untrack } from 'svelte';
+  import { resolve } from '$app/paths';
   import { app } from '$lib/app.svelte';
   import { auth } from '$lib/auth.svelte';
   import { fmtBytes, fmtCount, fmtInt } from '$lib/format';
@@ -10,19 +11,20 @@
   import { sourceCatalog } from '$lib/source-catalog.svelte';
   import { sourceLeases } from '$lib/source-leases.svelte';
   import {
-    BUILTIN_REGISTRY,
     allows,
+    browsableRegistries,
     canHarvestCatalog,
     candidateOptionalMeta,
+    candidateResourceId,
     candidateTotalBytes,
     distributionFormatLabel,
-    registryOptions,
     sourceError,
   } from '$lib/sources';
   import {
     harvestCatalogRegistry,
-    listCatalogSources,
+    listRegistries,
     type HarvestCandidate,
+    type SourceRegistries,
     type SourceTask,
   } from '$lib/sources-api';
   import { LatestRun } from '$lib/supersede';
@@ -35,7 +37,7 @@
     onregistries,
     onregister,
   }: {
-    /** Reports configured registry names back to the parent page for catalog filter suggestions. */
+    /** Reports the registry names back to the parent page for catalog filter suggestions. */
     onregistries?: (names: string[]) => void;
     /** Opens the manual registration dialog prefilled from a registry candidate. */
     onregister?: (candidate: HarvestCandidate) => void;
@@ -45,13 +47,13 @@
   const runs = new LatestRun();
   onMount(() => () => runs.abortAll());
 
-  let configuredRegistries = $state.raw<string[]>([]);
+  let listed = $state.raw<SourceRegistries | null>(null);
   let loadingRegistries = $state(false);
   let registriesError = $state<string | null>(null);
-  let registriesLoaded = $state(false);
 
-  const options = $derived(registryOptions(configuredRegistries));
-  let selectedRegistry = $state(BUILTIN_REGISTRY);
+  const options = $derived(browsableRegistries(listed));
+  const titleOf = (name: string) => listed?.registries.find((r) => r.name === name)?.title ?? name;
+  let selectedRegistry = $state('');
   let userPickedRegistry = $state(false);
   let query = $state('');
   let pageSize = $state(20);
@@ -103,22 +105,14 @@
     loadingRegistries = true;
     registriesError = null;
     try {
-      const res = await listCatalogSources(
-        { registries: true },
-        { signal: runs.signal('registries') },
-      );
+      const res = await listRegistries({ signal: runs.signal('registries') });
       if (!owns()) return;
-      const names = res.registries ?? [];
-      configuredRegistries = names;
-      registriesLoaded = true;
-      onregistries?.(names);
-      const nextOptions = registryOptions(names);
+      listed = res;
+      const nextOptions = browsableRegistries(res);
+      onregistries?.(nextOptions.map((r) => r.name));
       const prevRegistry = selectedRegistry;
-      if (!userPickedRegistry && names.length > 0) {
-        selectedRegistry = nextOptions[0].name;
-      } else if (!nextOptions.some((o) => o.name === selectedRegistry)) {
-        selectedRegistry = nextOptions[0]?.name ?? BUILTIN_REGISTRY;
-      }
+      if (!userPickedRegistry || !nextOptions.some((o) => o.name === selectedRegistry))
+        selectedRegistry = nextOptions[0]?.name ?? '';
       if (selectedRegistry !== prevRegistry) {
         runs.abort('harvest');
         searching = false;
@@ -238,12 +232,9 @@
           grant. Your current access lets you browse registered resources in the catalog, but
           harvesting, fetching and installing are disabled.
         </p>
-        {#if registriesLoaded && configuredRegistries.length}
+        {#if options.length}
           <p class="small faint">
-            Configured registries on this server:
-            {#each configuredRegistries as name, i (name)}{i ? ', ' : ''}<span class="mono"
-                >{name}</span
-              >{/each}.
+            Registries on this server: {options.map((r) => r.title).join(', ')}.
           </p>
         {/if}
       </div>
@@ -252,7 +243,7 @@
 
   {#if registriesError}
     <div class="error-box" role="alert">
-      <strong>Could not list configured registries.</strong>
+      <strong>Could not list the registries.</strong>
       {registriesError}
       <button type="button" class="btn sm" onclick={() => void loadRegistries()}>Retry</button>
     </div>
@@ -273,9 +264,7 @@
         onchange={onRegistryChange}
       >
         {#each options as opt (opt.name)}
-          <option value={opt.name}>
-            {opt.name}{opt.configured ? '' : ' (built-in)'}
-          </option>
+          <option value={opt.name}>{opt.title}</option>
         {/each}
       </select>
     </label>
@@ -336,7 +325,7 @@
     <div class="panel-head">
       <h2 id="registry-results-title">
         {#if searched}
-          Preview results from <span class="mono">{lastSearchedRegistry}</span>
+          Preview results from {titleOf(lastSearchedRegistry)}
         {:else}
           External registry preview
         {/if}
@@ -349,12 +338,13 @@
         <span class="faint small" role="status">
           <span class="spinner" aria-hidden="true"></span> Checking registries…
         </span>
-      {:else if configuredRegistries.length}
-        <span class="faint small">
-          {fmtCount(configuredRegistries.length, 'configured registry', 'configured registries')}
-        </span>
-      {:else if registriesLoaded}
-        <span class="faint small">Using built-in OBO Foundry registry</span>
+      {:else if listed?.offline}
+        <span class="badge warn" title="The server makes no outbound requests">offline</span>
+      {:else if listed}
+        <span class="faint small">{fmtCount(options.length, 'registry', 'registries')}</span>
+      {/if}
+      {#if auth.serverAdmin}
+        <a class="small" href={resolve('/admin/server') + '#registries'}>Manage registries</a>
       {/if}
     </div>
 
@@ -364,8 +354,13 @@
       </p>
     {:else if searching && !searched}
       <p class="panel-body faint" role="status">
-        <span class="spinner" aria-hidden="true"></span> Fetching registry metadata from
-        <span class="mono">{selectedRegistry}</span>…
+        <span class="spinner" aria-hidden="true"></span> Reading {titleOf(selectedRegistry)}…
+      </p>
+    {:else if listed && !options.length}
+      <p class="panel-body faint">
+        {listed.offline
+          ? 'The server is offline, and the bundled vocabularies are turned off.'
+          : 'Every registry is turned off.'}
       </p>
     {:else if !searched}
       <div class="panel-body stack">
@@ -379,15 +374,15 @@
         {#if offset > 0}
           No more entries on page {fmtInt(pageNumber)}.
         {:else if lastSearchedQuery}
-          No entries in <span class="mono">{lastSearchedRegistry}</span> match "{lastSearchedQuery}".
+          No entries in {titleOf(lastSearchedRegistry)} match "{lastSearchedQuery}".
         {:else}
-          The registry <span class="mono">{lastSearchedRegistry}</span> returned no previewable entries.
+          {titleOf(lastSearchedRegistry)} returned no previewable entries.
         {/if}
       </p>
     {:else}
       <ul class="candidate-list" aria-label="Registry preview candidates">
         {#each candidates as c, i (`${c.id}-${c.version ?? ''}-${i}`)}
-          {@const registered = sourceCatalog.find(c.id)}
+          {@const registered = sourceCatalog.find(candidateResourceId(c))}
           {@const meta = candidateOptionalMeta(c)}
           {@const license = meta.license ?? registered?.license}
           {@const description = meta.description ?? registered?.description}
@@ -434,9 +429,9 @@
                   {#each c.distributions.slice(0, 3) as d, di (di)}
                     <span class="dist-chip" title={d.url}>
                       <span class="badge">{distributionFormatLabel(d)}</span>
-                      <span class="faint small"
-                        >{d.byteSize != null ? fmtBytes(d.byteSize) : 'size unknown'}</span
-                      >
+                      {#if d.byteSize != null}
+                        <span class="faint small">{fmtBytes(d.byteSize)}</span>
+                      {/if}
                     </span>
                   {/each}
                   {#if c.distributions.length > 3}
@@ -517,7 +512,7 @@
   <HarvestInstallDialog
     candidate={actionDialog.candidate}
     mode={actionDialog.mode}
-    registry={lastSearchedRegistry || selectedRegistry}
+    registry={titleOf(lastSearchedRegistry || selectedRegistry)}
     onclose={() => (actionDialog = null)}
     onstarted={onStarted}
     {onregister}

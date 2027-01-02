@@ -43,7 +43,9 @@
     type ModelsStatus,
     type SecretInfo,
   } from '$lib/models-settings';
+  import { fieldWrite } from '$lib/registries-settings';
   import {
+    fieldInfo,
     getAt,
     parsePath,
     patchKind,
@@ -59,6 +61,7 @@
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
   import RemovedSettingsEntries from './RemovedSettingsEntries.svelte';
+  import SettingRow from './SettingRow.svelte';
   import SettingsAddForm from './SettingsAddForm.svelte';
   import SettingsModelFacts from './SettingsModelFacts.svelte';
   import SettingsModelPicker from './SettingsModelPicker.svelte';
@@ -103,7 +106,12 @@
   const fields = $derived(modelFields(kind));
   // the panel starts again when the providers or their protocols change, since its
   // form has a group of fields for each
-  const fieldsKey = $derived(JSON.stringify([providerKinds(kind), httpsProviders(kind)]));
+  const fieldsKey = $derived(
+    JSON.stringify([providerKinds(kind), httpsProviders(kind), kind?.effective.enabled]),
+  );
+  /** The switch of every feature that calls a model. */
+  const aiOn = $derived(kind?.effective.enabled !== false);
+  const aiInfo = $derived(kind && fieldInfo(kind, 'enabled'));
   const removed = $derived(removedProviders(kind));
 
   /** The checks of the role lists against the providers and their allowed models. */
@@ -271,6 +279,22 @@
     }
   }
 
+  async function toggleAi(box: HTMLInputElement) {
+    if (!kind) return;
+    const on = box.checked;
+    const change = fieldWrite(kind, 'enabled', on, true);
+    await write(
+      on ? 'AI features are on' : 'AI features are off',
+      'Could not change the AI features',
+      (etag) =>
+        'reset' in change
+          ? resetKind(MODELS_URL, change.reset, etag)
+          : patchKind(MODELS_URL, change.patch, etag),
+    );
+    // a refused change leaves the box as the server has it
+    box.checked = aiOn;
+  }
+
   /** Fill the Add form from a preset, or empty it for Custom. */
   function pickPreset(name: string) {
     addPreset = name;
@@ -407,6 +431,7 @@
     <div class="panel-head">
       <h2>Models</h2>
       {#if status}
+        {#if kind && !aiOn}<span class="badge warn">AI off</span>{/if}
         <span class="badge {status.configured ? 'ok' : ''}"
           >{status.configured
             ? `${status.providers.length} provider${status.providers.length === 1 ? '' : 's'}`
@@ -444,6 +469,30 @@
             read-only.
           {/if}
         </p>
+      {/if}
+      {#if aiInfo}
+        <SettingRow
+          id="ai-features"
+          label="AI features"
+          help="Turned off, the server calls no model and keeps this configuration. To use only local models, leave it on and allow just the loopback network for outbound requests."
+          info={aiInfo}
+          canEdit={writable}
+          {busy}
+          onreset={() =>
+            void write(
+              'The AI features follow the server configuration again',
+              'Could not reset the AI features',
+              (etag) => resetKind(MODELS_URL, 'enabled', etag),
+            )}
+        >
+          <input
+            id="ai-features"
+            type="checkbox"
+            checked={aiOn}
+            disabled={!writable || busy || aiInfo.locked}
+            onchange={(e) => void toggleAi(e.currentTarget)}
+          />
+        </SettingRow>
       {/if}
       {#if catalog}
         <p class="faint intro" data-testid="models-catalog">

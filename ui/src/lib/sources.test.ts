@@ -3,12 +3,14 @@ import { ApiError } from './api';
 import {
   allows,
   allowsVersion,
-  BUILTIN_REGISTRY,
+  browsableRegistries,
   canHarvestCatalog,
   candidateDefaultGraph,
   candidateDefaultKind,
   candidateOptionalMeta,
+  candidateResourceId,
   candidateTotalBytes,
+  candidateVersion,
   catalogLicenseSuggestions,
   catalogRegistrySuggestions,
   currentVersion,
@@ -23,13 +25,13 @@ import {
   mayCreate,
   normalizeRdfFormat,
   pinnedBy,
-  registryOptions,
   resourceCreate,
   resourceDraft,
   resourceUpdate,
   resumedText,
   scheduleDraft,
   scheduleInput,
+  sizeUnknown,
   sourceError,
   storageFigures,
   taskOutcome,
@@ -40,6 +42,7 @@ import {
   versionInput,
   versionProblem,
 } from './sources';
+import type { SourceRegistry } from './sources-api';
 import { digest, readOnly, resource, schedule, sourceTask, usage } from './sources-fixture';
 
 const retired = { at: '2026-12-02T00:00:00Z', by: 'user:ana' };
@@ -324,17 +327,49 @@ describe('scoped registry error wording and digest checks', () => {
 });
 
 describe('external registries and catalog search helpers', () => {
-  it('lists configured registries sorted and appends built-in obo-foundry when absent', () => {
-    expect(registryOptions([])).toEqual([{ name: BUILTIN_REGISTRY, configured: false }]);
-    expect(registryOptions(['s3-catalog', 'bioregistry', 's3-catalog', '  '])).toEqual([
-      { name: 'bioregistry', configured: true },
-      { name: 's3-catalog', configured: true },
-      { name: BUILTIN_REGISTRY, configured: false },
-    ]);
-    expect(registryOptions(['obo-foundry', 'alpha'])).toEqual([
-      { name: 'alpha', configured: true },
-      { name: 'obo-foundry', configured: true },
-    ]);
+  it('offers the enabled registries, and only the bundled one while the server is offline', () => {
+    const entry = (name: string, over: Partial<SourceRegistry>): SourceRegistry => ({
+      name,
+      title: name,
+      kind: 'lov',
+      enabled: true,
+      builtin: true,
+      offline: false,
+      ...over,
+    });
+    const registries = [
+      entry('core', { kind: 'bundled', offline: true }),
+      entry('lov', {}),
+      entry('zenodo', { kind: 'zenodo', enabled: false }),
+    ];
+    const names = (offline: boolean) =>
+      browsableRegistries({ registries, offline }).map((r) => r.name);
+    expect(names(false)).toEqual(['core', 'lov']);
+    expect(names(true)).toEqual(['core']);
+    expect(browsableRegistries(null)).toEqual([]);
+  });
+
+  it('suggests an ID and a version that the catalog accepts', () => {
+    const id = (id: string, version: string | null = null) => candidateResourceId({ id, version });
+    expect(id('obo-go')).toBe('obo-go');
+    expect(id('https://databus.dbpedia.org/dbpedia/mappings/geo/2022.12.01', '2022.12.01')).toBe(
+      'dbpedia-mappings-geo',
+    );
+    expect(id('doi:10.7910/DVN/ABC/42')).toBe('doi-10.7910-DVN-ABC-42');
+    expect(id('owner/' + 'n'.repeat(90))).toHaveLength(64);
+    expect(candidateVersion({ version: null })).toBe('latest');
+    expect(candidateVersion({ version: 'v 1.0 (beta)' })).toBe('v-1.0-beta');
+    expect(candidateVersion({ version: '2026-01-02' })).toBe('2026-01-02');
+  });
+
+  it('asks for the size of HTTP files without one', () => {
+    expect(
+      sizeUnknown([
+        { url: 'https://a.example/a.ttl' },
+        { url: 'https://a.example/b.ttl', byteSize: 0 },
+        { url: 's3://bucket/c.ttl' },
+      ]),
+    ).toEqual(['https://a.example/a.ttl']);
   });
 
   it('detects whether the caller can harvest external registries', () => {

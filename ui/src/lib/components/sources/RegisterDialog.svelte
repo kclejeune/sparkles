@@ -7,13 +7,14 @@
   import { sourceCatalog } from '$lib/source-catalog.svelte';
   import {
     allows,
-    BUILTIN_REGISTRY,
+    browsableRegistries,
     candidateDefaultKind,
     candidateOptionalMeta,
+    candidateResourceId,
+    candidateVersion,
     emptyVersion,
     findVersion,
     mayCreate,
-    registryOptions,
     RESOURCE_ID,
     resourceCreate,
     resourceDraft,
@@ -45,7 +46,7 @@
   const initialSeed = untrack(() => initial);
   const initialMeta = initialSeed ? candidateOptionalMeta(initialSeed) : {};
 
-  let id = $state(initialSeed?.id ?? '');
+  let id = $state(initialSeed ? candidateResourceId(initialSeed) : '');
   let kind = $state<api.Resource['kind']>(
     initialSeed ? candidateDefaultKind(initialSeed) : 'source',
   );
@@ -77,10 +78,8 @@
   let harvestSource = $state<'document' | 'registry'>('document');
   let harvestKind = $state<api.HarvestKind>('dcat');
   let document = $state('');
-  let configuredRegistries = $state.raw<string[]>([]);
-  let registriesLoaded = $state(false);
-  const registryChoices = $derived(registryOptions(configuredRegistries));
-  let harvestRegistry = $state(BUILTIN_REGISTRY);
+  let registryChoices = $state.raw<api.SourceRegistry[] | null>(null);
+  let harvestRegistry = $state('');
   let harvestQuery = $state('');
   let candidates = $state.raw<api.HarvestPreview['candidates'] | null>(null);
   let previewing = $state(false);
@@ -106,22 +105,15 @@
   });
 
   async function ensureRegistries() {
-    if (registriesLoaded) return;
+    if (registryChoices) return;
     const owns = runs.claim('registries');
     try {
-      const res = await api.listCatalogSources(
-        { registries: true },
-        { signal: runs.signal('registries') },
-      );
+      const listed = await api.listRegistries({ signal: runs.signal('registries') });
       if (!owns()) return;
-      configuredRegistries = res.registries ?? [];
-      registriesLoaded = true;
-      const choices = registryOptions(configuredRegistries);
-      if (!choices.some((c) => c.name === harvestRegistry)) {
-        harvestRegistry = choices[0]?.name ?? BUILTIN_REGISTRY;
-      }
-    } catch {
-      // Fallback to built-in obo-foundry if listing registries fails.
+      registryChoices = browsableRegistries(listed);
+      harvestRegistry = registryChoices[0]?.name ?? '';
+    } catch (e) {
+      if (owns()) previewError = sourceError(e);
     }
   }
 
@@ -181,9 +173,12 @@
   }
 
   function use(c: api.HarvestPreview['candidates'][number]) {
-    id = c.id;
+    id = candidateResourceId(c);
     draft.title = c.title;
-    version = versionDraft({ version: c.version, distributions: c.distributions });
+    version = versionDraft({
+      version: c.version === null ? null : candidateVersion(c),
+      distributions: c.distributions,
+    });
     withVersion = c.version !== null || c.distributions.length > 0;
   }
 
@@ -258,10 +253,8 @@
             <label class="field"
               >Registry
               <select class="select" bind:value={harvestRegistry} onchange={cancelPreview}>
-                {#each registryChoices as opt (opt.name)}
-                  <option value={opt.name}>
-                    {opt.name}{opt.configured ? '' : ' (built-in)'}
-                  </option>
+                {#each registryChoices ?? [] as opt (opt.name)}
+                  <option value={opt.name}>{opt.title}</option>
                 {/each}
               </select></label
             >

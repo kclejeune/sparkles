@@ -4,6 +4,9 @@ import {
   harvest,
   harvestCatalogRegistry,
   listCatalogSources,
+  listRegistries,
+  pinVersion,
+  probeSizes,
   searchCatalogResources,
 } from './sources-api';
 import { list, resource } from './sources-fixture';
@@ -81,6 +84,20 @@ describe('listCatalogSources', () => {
     await listCatalogSources();
     expect(calls[1].url).toBe('/api/v1/server/catalog/sources');
   });
+});
+
+it('reads the registries, asks for sizes and pins a version as a task', async () => {
+  const calls = stubJson({});
+  await listRegistries();
+  await probeSizes(['https://a.example/a.ttl']);
+  await pinVersion('obo go', '1+2');
+  expect(calls.map((c) => [c.init?.method ?? 'GET', c.url])).toEqual([
+    ['GET', '/api/v1/server/catalog/registries'],
+    ['POST', '/api/v1/server/catalog/sources/probe'],
+    ['POST', '/api/v1/server/catalog/resources/obo%20go/versions/1%2B2/pin?async=true'],
+  ]);
+  expect(calls[1].init?.body).toBe('{"urls":["https://a.example/a.ttl"]}');
+  expect(() => pinVersion('a', '..')).toThrow();
 });
 
 describe('harvestCatalogRegistry and document harvest', () => {

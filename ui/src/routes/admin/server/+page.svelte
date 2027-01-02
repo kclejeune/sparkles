@@ -15,6 +15,8 @@
   import DangerZone from '$components/DangerZone.svelte';
   import ModelsSettings from '$components/ModelsSettings.svelte';
   import NotificationsSettings from '$components/NotificationsSettings.svelte';
+  import OutboundSettings from '$components/OutboundSettings.svelte';
+  import RegistriesSettings from '$components/RegistriesSettings.svelte';
   import RunningQueries from '$components/RunningQueries.svelte';
   import TaskList from '$components/TaskList.svelte';
 
@@ -562,7 +564,9 @@
   <!-- the model configuration and its keys, and the notifications: server administrators
        only, once the caller is known -->
   {#if auth.loaded && auth.hasServer('server-admin')}
+    <OutboundSettings />
     <ModelsSettings />
+    <RegistriesSettings />
     <NotificationsSettings />
   {/if}
 

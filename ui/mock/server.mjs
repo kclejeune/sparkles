@@ -38,6 +38,7 @@ import {
 import { handleDescribe } from './describe.mjs';
 import { PathError, pathSearch } from './paths.mjs';
 import { handleModels } from './models.mjs';
+import { handleNetwork } from './network.mjs';
 import { handleNotifications } from './notifications.mjs';
 import { handleWatches, recordWatchMatches } from './watches.mjs';
 import { handleAsk, isAdmin, ORG_MEMORY, ORG_PREFIXES, orgTrig, whoamiFor } from './memory.mjs';
@@ -2798,6 +2799,8 @@ const server = http.createServer(async (req, res) => {
       return;
     // the model configuration, its keys and its runtime changes (mock/models.mjs)
     if (handleModels(req, res, seg, { send, fail })) return;
+    // the offline switch and the source registries (mock/network.mjs)
+    if (handleNetwork(req, res, seg, { send, fail })) return;
     // outbound notifications: the kind, the status and test sends (mock/notifications.mjs)
     if (handleNotifications(req, res, seg, { send, fail })) return;
     // watches on entities and their matched commits (mock/watches.mjs)
@@ -3076,13 +3079,16 @@ const server = http.createServer(async (req, res) => {
             locked: [],
             datasets: [...datasets.values()].map(info),
             limits: LIMITS,
-            // the mock accepts changes of the model configuration, and the UI edits it only
-            // when the server says so
+            // the mock accepts changes of these kinds, and the UI edits them only when the
+            // server says so
             capabilities: {
               config: {
-                serverSettings: {
-                  models: { methods: { PATCH: { writable: true, reason: null } } },
-                },
+                serverSettings: Object.fromEntries(
+                  ['models', 'outbound', 'registries'].map((kind) => [
+                    kind,
+                    { methods: { PATCH: { writable: true, reason: null } } },
+                  ]),
+                ),
               },
             },
           });

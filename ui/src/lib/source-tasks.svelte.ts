@@ -49,6 +49,7 @@ const ACTIONS: Record<string, SourceAction> = {
   'source-load': 'load',
   'source-check': 'check',
   'source-fetch': 'fetch',
+  'source-pin': 'fetch',
   'source-mirror': 'mirror',
 };
 
@@ -133,6 +134,8 @@ export function retryOf(t: SourceTask): Retry | null {
       ? (check) => startSourceTask(mine.wanted, mine.action, mine.start, mine.watch, check)
       : null;
   const p = t.detail?.progress;
+  // a pin trusts what it downloads, so only the person who asked for it repeats it
+  if (t.kind === 'source-pin') return null;
   const action = ACTIONS[t.kind];
   if (!p || !sourceCatalog.permits([p.resource], action)) return null;
   if (action === 'check')
