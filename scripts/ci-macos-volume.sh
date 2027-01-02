@@ -51,8 +51,12 @@ echo "Namespace macOS cache volume usage"
 du -shx "$volume" || echo "::warning::Incomplete usage summary for $volume"
 df -h "$volume"
 
+# Boxington also collects during a build. Replace the workflow's limits, which size
+# the stores for GitHub's cache.
 {
   echo "SPARKLES_NVME=$root"
+  echo "MBX_GC_MAX_SIZE=35GiB"
+  echo "MBX_GC_MAX_TOTAL_SIZE=40GiB"
   echo "CARGO_HOME=$root/cargo"
   echo "RUSTUP_HOME=$root/rustup"
   echo "MBX_CACHE_DIR=$root/mbx"

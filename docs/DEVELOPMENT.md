@@ -1337,7 +1337,7 @@ The following steps configure
    create a profile named `sparkles-ci` for Ubuntu 24.04 on AMD64 with
    16 vCPUs and 32 GB of memory, and optionally a matching Ubuntu 24.04 ARM64
    profile for `SPARKLES_RUNNER_ARM_LARGE`.
-3. Enable a 50 GB NVMe [Cache Volume](https://namespace.so/docs/solutions/github-actions/caching)
+3. Enable a 100 GB NVMe [Cache Volume](https://namespace.so/docs/solutions/github-actions/caching)
    on each profile. Keep the default repository isolation. In **Show Advanced features**,
    restrict cache updates to `main`. Other branches can read a warm volume and
    change their local copy without saving those changes. In the profile's
@@ -1394,9 +1394,9 @@ The server and desktop jobs turn `CARGO_BUILD_JOBS=default` into the CPU count
 before they build, because Boxington 2.5.1 runs Cargo without its cache when
 the variable holds `default`.
 The job logs its cgroup limits, memory peak and events around the build.
-The macOS server archive and Desktop builds each use two Cargo jobs to limit
-concurrent compiler memory use. The Windows server archive keeps one job for
-the build with PDB debug information.
+The macOS server archive and Desktop builds each use four Cargo jobs on a Namespace
+profile and two on `macos-15` to limit concurrent compiler memory use. The Windows
+server archive keeps one job for the build with PDB debug information.
 
 ### macOS release builds
 
@@ -1412,8 +1412,9 @@ that the path is a mounted volume and gives each build its own
 `sparkles-macos-v1-*` directory there. The directory holds Cargo downloads, Rustup
 toolchains, Boxington objects, the pnpm store and the Gradle, pip and uv caches.
 Each build sets the tools' own variables to these paths and limits its Boxington
-store to 4 GiB. When no volume is mounted the build starts cold. On `macos-15`,
-the Node, JVM and pnpm steps use GitHub's cache as before.
+objects to 35 GiB and the whole Boxington directory to 40 GiB. When no volume is
+mounted the build starts cold. On `macos-15`, the Node, JVM and pnpm steps use
+GitHub's cache as before.
 
 Every macOS build sets `MACOSX_DEPLOYMENT_TARGET` to 11.0, so a runner with a newer
 SDK still produces binaries for macOS 11 and later. Tauri replaces that variable
@@ -1466,7 +1467,13 @@ The last CI job using the volume drops debug incremental data if the plain targe
 exceeds 24 GiB. If the target still exceeds that limit, CI clears its contents.
 CI also clears the Cargo registry and Git caches individually when either exceeds
 4 GiB. These limits govern what CI retains between runs. Builds can use more space
-while they run. The release builders limit each Boxington store to 4 GiB.
+while they run.
+
+Every build on a volume limits its Boxington objects to 35 GiB and the whole Boxington
+directory to 40 GiB. The volume scripts export these limits, because Boxington also
+collects during a build and would otherwise apply the smaller limits that fit GitHub's
+cache. The limits apply to each build's directory and not to the volume. Together the
+directories can outgrow the volume, so check the reported usage when builds start cold.
 
 All jobs on one profile share its volume. Each job starts from a private copy of
 the last saved volume, and the last job to finish replaces that volume for
@@ -1483,7 +1490,9 @@ Container builders pass the volume in with isolated targets per binding, image, 
 toolchain: GNU Node and JVM builders mount `/build/target` and extract source archives
 without commit timestamps so backwards source moves trigger rebuilds, Alpine Node and
 Python wheel builders mount per-platform `target/` directories, and clean runtime
-containers receive only the candidate binary.
+containers receive only the candidate binary. Python wheel builders also mount `/cache`
+itself and keep Cargo downloads, the container's toolchain and Boxington objects under
+`/cache/sparkles-v2-python-*/wheel`.
 
 Namespace runs skip both Rust cache transfers to GitHub. An empty volume
 starts a cold build. GitHub-hosted Rust CI uses `Swatinem/rust-cache` for
@@ -1760,7 +1769,7 @@ cache crate downloads. The ARM musl builder also retains up to 2 GiB of
 Boxington objects under the cache key for its image and toolchain. The
 [Namespace volume](#caches) holds separate GNU and musl toolchains and
 Boxington stores. Windows jobs keep compilation outputs in the checkout
-and limit the temporary Boxington object cache to 512 MiB.
+and limit the temporary Boxington object cache to 2 GiB.
 
 The outer `server:artifact` task activates the same pinned wasm-bindgen CLI as
 `ui:wasm`, so the packer can record its version after the formatter task exits. A

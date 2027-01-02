@@ -86,7 +86,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # The saved mbx stores stay small enough for GitHub's 10 GB repository cache.
+  # The saved mbx stores stay small enough for GitHub's 10 GB repository cache. The
+  # volume scripts raise the limit on a Namespace volume.
   MBX_GC_MAX_SIZE: 2GiB
   MATURIN_VERSION: "1.15.0"
   MANIFEST: crates/sparkles-py/Cargo.toml
@@ -117,6 +118,7 @@ jobs:
           - target: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'aarch64' || 'none' }}
           - libc: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' && 'musllinux' || 'none' }}
     env:
+      # ci-rust-volume.sh moves both directories to a mounted Namespace volume.
       CARGO_HOME: ${{ github.workspace }}/.cache/cargo
       MBX_CACHE_DIR: ${{ github.workspace }}/.cache/mbx
       COMPAT: ${{ matrix.libc == 'manylinux' && '2_28' || 'musllinux_1_2' }}
@@ -139,7 +141,7 @@ jobs:
       - name: Configure Namespace Rust cache
         if: runner.os == 'Linux' && runner.environment == 'self-hosted' && ((runner.arch == 'X64' && startsWith(vars.SPARKLES_RUNNER_LARGE, 'namespace-profile-')) || (runner.arch == 'ARM64' && startsWith(vars.SPARKLES_RUNNER_ARM_LARGE, 'namespace-profile-')))
         run: scripts/ci-rust-volume.sh python-${{ matrix.libc }}
-      # The container builds with its own Boxington into the store under .cache/mbx, which
+      # The container builds with its own Boxington into the store at MBX_CACHE_DIR, which
       # keeps the crates' outputs by the hash of their inputs, so a crate whose sources and
       # dependencies did not change is not compiled again. Main pushes save the store under
       # the commit, and other runs restore the latest.
@@ -160,6 +162,7 @@ jobs:
       # local mode: no remote cache, and no link cache, which would add the wheel's
       # library to the saved store
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        id: boxington
         with:
           backend: local
           version: 2.5.1
@@ -173,19 +176,20 @@ jobs:
           maturin-version: ${{ env.MATURIN_VERSION }}
           target: ${{ matrix.target }}
           manylinux: ${{ env.COMPAT }}
-          # The container's Boxington builds in local mode, without the link cache.
+          # The container's Boxington builds in local mode, without the link cache. The
+          # volume is mounted at its host path, so both sides use the same directories.
           docker-options: >-
-            ${{ env.SPARKLES_NVME && format('-e RUSTUP_HOME={0}/.cache/container-rustup', github.workspace) || '' }}
+            ${{ env.SPARKLES_NVME && format('--volume /cache:/cache -e RUSTUP_HOME={0}/wheel/container-rustup -e MBX_GC_MAX_SIZE=35GiB -e MBX_GC_MAX_TOTAL_SIZE=40GiB', env.SPARKLES_NVME) || '' }}
             -e MBX_CACHE_LINKS=0
             -e GITHUB_ACTIONS -e GITHUB_EVENT_NAME -e GITHUB_REF -e GITHUB_REF_TYPE -e GITHUB_REF_PROTECTED
-            -e MBX_CACHE_DIR=${{ github.workspace }}/.cache/mbx
+            -e MBX_CACHE_DIR=${{ env.MBX_CACHE_DIR }}
             -e MBX_SHIMS_DIR=${{ github.workspace }}/.cache/container-shims
             -e CI=true
             -e SPARKLES_BUILD_COMMIT=${{ github.sha }}
           # Maturin first bootstraps Rust with its default Cargo home. Switch
           # only the build's downloads after that bootstrap has completed.
           before-script-linux: |
-            export CARGO_HOME="$GITHUB_WORKSPACE/.cache/cargo"
+            export CARGO_HOME='${{ env.CARGO_HOME }}'
             # Moving CARGO_HOME hides rust-musl-cross's config.toml. Keep its
             # target linker so the extension cannot pick up the host's glibc.
             if [[ '${{ matrix.libc }}' == musllinux ]]; then
@@ -200,9 +204,17 @@ jobs:
       - name: Restore host ownership of container cache files
         if: always()
         run: |
-          if [ -d .cache ]; then sudo chown -R "$(id -u):$(id -g)" .cache; fi
+          for dir in .cache "${SPARKLES_NVME:+$SPARKLES_NVME/wheel}"; do
+            if [ -d "$dir" ]; then sudo chown -R "$(id -u):$(id -g)" "$dir"; fi
+          done
+      - name: Collect the Namespace mbx cache
+        if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
+        env:
+          MBX_GC_MAX_SIZE: 35GiB
+          MBX_GC_MAX_TOTAL_SIZE: 40GiB
+        run: mbx gc
       - name: Collect the mbx store to its size limit
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        if: ${{ env.SPARKLES_NVME == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |
           mbx gc
           du -sh .cache/mbx
@@ -275,8 +287,8 @@ jobs:
       - name: Collect the Namespace mbx cache
         if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
         env:
-          MBX_GC_MAX_SIZE: 4GiB
-          MBX_GC_MAX_TOTAL_SIZE: 6GiB
+          MBX_GC_MAX_SIZE: 35GiB
+          MBX_GC_MAX_TOTAL_SIZE: 40GiB
         run: mbx gc
 
   sdist:
@@ -302,6 +314,7 @@ jobs:
         with: { cache: false, rustflags: "" }
       # local mode: no remote cache, and no link cache
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        id: boxington
         with:
           backend: local
           version: 2.5.1
@@ -329,6 +342,12 @@ jobs:
           python scripts/py-sdist.py dist
       - name: Build a wheel from the sdist and test it, as `pip install sparkles-db` would
         run: scripts/py-wheel-test.sh dist/*.tar.gz python3.14
+      - name: Collect the Namespace mbx cache
+        if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
+        env:
+          MBX_GC_MAX_SIZE: 35GiB
+          MBX_GC_MAX_TOTAL_SIZE: 40GiB
+        run: mbx gc
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wheels-sdist

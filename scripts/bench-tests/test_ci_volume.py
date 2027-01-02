@@ -214,8 +214,8 @@ class RunnerPolicy(unittest.TestCase):
         self.assertIn("name: Collect the Namespace mbx cache", desktop_bundle)
         self.assertIn("if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}",
                       desktop_bundle)
-        self.assertIn("MBX_GC_MAX_SIZE: 4GiB", desktop_bundle)
-        self.assertIn("MBX_GC_MAX_TOTAL_SIZE: 6GiB", desktop_bundle)
+        self.assertIn("MBX_GC_MAX_SIZE: 35GiB", desktop_bundle)
+        self.assertIn("MBX_GC_MAX_TOTAL_SIZE: 40GiB", desktop_bundle)
         self.assertIn("run: mbx gc", desktop_bundle)
         self.assertIn("os: [ubuntu-24.04, windows-latest]", desktop_bundle)
         self.assertIn("name: sparkles-desktop-${{ matrix.os }}", desktop_bundle)
@@ -236,7 +236,7 @@ class RunnerPolicy(unittest.TestCase):
         for block in (server_build, desktop_bundle):
             gc = block.split("name: Collect the Namespace mbx cache\n", 1)[1]
             self.assertIn("env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success'", gc)
-            self.assertIn("MBX_GC_MAX_SIZE: 4GiB\n          MBX_GC_MAX_TOTAL_SIZE: 6GiB\n        run: mbx gc\n", gc)
+            self.assertIn("MBX_GC_MAX_SIZE: 35GiB\n          MBX_GC_MAX_TOTAL_SIZE: 40GiB\n        run: mbx gc\n", gc)
 
     def test_boxington_never_sees_the_default_job_count(self):
         # Boxington 2.5.1 neither opens a session nor fills its store when the variable is
@@ -710,7 +710,7 @@ class RunnerPolicy(unittest.TestCase):
                            check=True, timeout=10)
             self.assertIn(f"-v {cache_dir}:/cache", calls.read_text())
             # The volume keeps a larger store than a GitHub cache entry.
-            self.assertIn("-e MBX_GC_MAX_SIZE=4GiB", calls.read_text())
+            self.assertIn("-e MBX_GC_MAX_SIZE=35GiB -e MBX_GC_MAX_TOTAL_SIZE=40GiB", calls.read_text())
             calls.write_text("")
             subprocess.run(["bash", "-euo", "pipefail", "-c", step3],
                            env=base_env | {"IMAGE": f"node@sha256:{digest}", "SPARKLES_NVME": "",
@@ -756,9 +756,10 @@ class RunnerPolicy(unittest.TestCase):
                     "SPARKLES_NVME": str(base), "CARGO_HOME": f"{base}/cargo", "RUSTUP_HOME": f"{base}/rustup",
                     "MBX_CACHE_DIR": f"{base}/mbx", "npm_config_store_dir": f"{base}/pnpm",
                     "GRADLE_USER_HOME": f"{base}/gradle", "PIP_CACHE_DIR": f"{base}/pip",
-                    "UV_CACHE_DIR": f"{base}/uv"})
-                for value in values.values():
-                    self.assertTrue(Path(value).is_dir(), value)
+                    "UV_CACHE_DIR": f"{base}/uv", "MBX_GC_MAX_SIZE": "35GiB", "MBX_GC_MAX_TOTAL_SIZE": "40GiB"})
+                for name, value in values.items():
+                    if not name.startswith("MBX_GC_"):
+                        self.assertTrue(Path(value).is_dir(), value)
                 self.assertEqual(path, [f"{root}/rustup-commands", f"{base}/cargo/bin"])
                 # A warm volume keeps its contents.
                 (base / "mbx/object").write_text("warm")
@@ -807,11 +808,16 @@ class RunnerPolicy(unittest.TestCase):
         for scope in ("server-musl", "node-musl", "python-manylinux", "python-musllinux"):
             values, calls = self.setup_volume(scope)
             base = values["SPARKLES_NVME"]
-            self.assertNotIn("CARGO_HOME", values)
+            self.assertEqual((values["MBX_GC_MAX_SIZE"], values["MBX_GC_MAX_TOTAL_SIZE"]), ("35GiB", "40GiB"))
             if scope.startswith("python"):
-                self.assertEqual(calls, [f"mount --bind {base}/wheel .cache", f"mount --bind {base}/target target"])
-                self.assertEqual(values["RUSTUP_HOME"], f"{base}/rustup")
-            elif scope == "node-musl":
+                self.assertEqual(calls, [f"mount --bind {base}/target target"])
+                # The host and the container share the downloads and objects but not the toolchain.
+                self.assertEqual({name: values[name] for name in ("CARGO_HOME", "MBX_CACHE_DIR", "RUSTUP_HOME")},
+                                 {"CARGO_HOME": f"{base}/wheel/cargo", "MBX_CACHE_DIR": f"{base}/wheel/mbx",
+                                  "RUSTUP_HOME": f"{base}/rustup"})
+                continue
+            self.assertNotIn("CARGO_HOME", values)
+            if scope == "node-musl":
                 self.assertEqual(calls, [f"mount --bind {base}/target target"])
             else:
                 self.assertEqual(calls, [])

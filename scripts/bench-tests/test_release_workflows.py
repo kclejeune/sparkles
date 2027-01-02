@@ -223,12 +223,6 @@ class ReleaseWorkflows(unittest.TestCase):
                     with self.subTest(name=name, result=result, **off):
                         self.assertFalse(runs(**off, **{name.replace("-", "_"): result}))
 
-    def test_two_macos_jobs_only(self):
-        native = job((WORKFLOWS / "server-artifacts.yml").read_text(), "desktop")
-        self.assertIn("target: aarch64-apple-darwin\n            runner: &macos-runner ", native)
-        self.assertIn("CARGO_BUILD_JOBS: ${{ matrix.target == 'aarch64-apple-darwin' && '2' || '1' }}", native)
-        self.assertIn("CARGO_BUILD_JOBS: '2'", job((WORKFLOWS / "desktop.yml").read_text(), "bundle-macos"))
-
 
 # A `v*` push through release.yml. A called workflow sees the caller's `github`
 # context and only the inputs that its own `workflow_call` declares.
@@ -260,6 +254,8 @@ BUILDS = [
     ("jvm-bindings", "jars", {}, SMALL, X64_HOSTED, None),
     ("jvm-bindings", "compatibility", {}, SMALL, X64_HOSTED, None),
 ]
+# The limits of a store on a Namespace volume.
+VOLUME_GC = "MBX_GC_MAX_SIZE: 35GiB\n          MBX_GC_MAX_TOTAL_SIZE: 40GiB\n        run: mbx gc"
 # workflow, job, matrix values, cache scope
 MACOS_BUILDS = [
     ("server-artifacts", "desktop", {"target": "aarch64-apple-darwin"}, "server"),
@@ -390,7 +386,7 @@ class ReleaseRunners(unittest.TestCase):
                     self.assertNotRegex(step, r"setup-rust|boxington|binding-tools|setup-gradle|pnpm|setup-node")
                 gc, = [step for step in steps if "name: Collect the Namespace mbx cache" in step]
                 self.assertIn("env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success'", gc)
-                self.assertIn("MBX_GC_MAX_SIZE: 4GiB\n          MBX_GC_MAX_TOTAL_SIZE: 6GiB\n        run: mbx gc", gc)
+                self.assertIn(VOLUME_GC, gc)
                 self.assertRegex(block, r"(?:id: boxington|\*builder-boxington)")
                 # GitHub's caches serve only the hosted runner.
                 for step in steps:
@@ -400,6 +396,22 @@ class ReleaseRunners(unittest.TestCase):
         self.assertIn("steps.namespace.outputs.volume != 'true' && env.SPARKLES_NVME == '' && 'pnpm'", node)
         self.assertIn("cache-disabled: ${{ steps.namespace.outputs.volume == 'true' || env.SPARKLES_NVME != '' }}",
                       job((WORKFLOWS / "jvm-bindings.yml").read_text(), "natives"))
+
+    def test_macos_job_count_follows_the_runner(self):
+        server = (WORKFLOWS / "server-artifacts.yml").read_text()
+        desktop = (WORKFLOWS / "desktop.yml").read_text()
+        native = setting(server, job(server, "desktop"), "CARGO_BUILD_JOBS")
+        bundle = setting(desktop, job(desktop, "bundle-macos"), "CARGO_BUILD_JOBS")
+        apple, windows = ({"matrix.target": target} for target in ("aarch64-apple-darwin", "x86_64-pc-windows-msvc"))
+        for label, context, namespace in self.scenarios():
+            with self.subTest(event=label):
+                expected = "4" if namespace else "2"
+                self.assertEqual(render(native, context | apple), expected)
+                self.assertEqual(render(bundle, context), expected)
+                self.assertEqual(render(native, context | windows), "1")
+        # Only the Namespace profile is known to have the memory for four jobs.
+        other = TAG_PUSH | {"vars.SPARKLES_RUNNER_MACOS": "macos-other"}
+        self.assertEqual((render(native, other | apple), render(bundle, other)), ("2", "2"))
 
     def test_macos_builds_keep_the_deployment_target(self):
         for name, _, block, _, _, _ in self.macos_builds():
@@ -437,6 +449,106 @@ class ReleaseRunners(unittest.TestCase):
                 self.assertIn(f"startsWith({variable}, 'namespace-profile-')", guard)
                 for name_ in re.findall(r"[\w-]+", scope.replace("${{ matrix.libc }}", "manylinux")):
                     self.assertRegex(scopes, rf"[ |]{name_}[ |)]")
+
+    def test_volume_stores_keep_their_objects(self):
+        # Every build that compiles on the runner collects its store on the volume to the same
+        # limits. The container builders collect their own stores.
+        for name, build, matrix, _, _, scope in BUILDS:
+            if scope in (None, "server-musl", "node-musl"):
+                continue
+            with self.subTest(workflow=name, job=build, **matrix):
+                block = job((WORKFLOWS / f"{name}.yml").read_text(), build)
+                steps = block.split("\n      - ")
+                gc, = [step for step in steps if "name: Collect the Namespace mbx cache" in step]
+                self.assertIn("if: ${{ !cancelled() && env.SPARKLES_NVME != '' && "
+                              "steps.boxington.outcome == 'success' }}\n", gc)
+                self.assertIn(VOLUME_GC, gc)
+                self.assertRegex(block, r"(?:id: boxington|\*builder-boxington)")
+        for name in ("server-artifacts", *NAMES):
+            text = (WORKFLOWS / f"{name}.yml").read_text()
+            self.assertEqual(text.count("name: Collect the Namespace mbx cache"), text.count(VOLUME_GC), name)
+            self.assertNotRegex(text, r"MBX_GC_MAX_(?:TOTAL_)?SIZE: [46]GiB", name)
+        # Collection during a build reads the same limits, which replace the workflow's own.
+        for script in ("ci-rust-volume.sh", "ci-macos-volume.sh"):
+            text = (ROOT / "scripts" / script).read_text()
+            self.assertIn('  echo "MBX_GC_MAX_SIZE=35GiB"\n  echo "MBX_GC_MAX_TOTAL_SIZE=40GiB"\n', text, script)
+        for path in ("scripts/ci-linux-artifact.sh", ".github/actions/linux-release/action.yml"):
+            self.assertIn("(-e MBX_GC_MAX_SIZE=35GiB -e MBX_GC_MAX_TOTAL_SIZE=40GiB", (ROOT / path).read_text(), path)
+
+    def test_hosted_binding_stores_fit_githubs_cache(self):
+        for name, build in (("python-wheels", "linux"), ("node-packages", "native"), ("jvm-bindings", "natives")):
+            with self.subTest(workflow=name):
+                workflow = (WORKFLOWS / f"{name}.yml").read_text()
+                self.assertIn("\n  MBX_GC_MAX_SIZE: 2GiB\n", workflow.split("\njobs:\n", 1)[0])
+                steps = job(workflow, build).split("\n      - ")
+                for action in ("restore", "save"):
+                    step, = [step for step in steps if f"uses: actions/cache/{action}@" in step]
+                    self.assertIn("runner.environment == 'github-hosted'", step)
+                    self.assertRegex(step, r"path: [&*]mbx-store")
+                collect, = [step for step in steps if "name: Collect the mbx store to its size limit" in step]
+                self.assertIn("if: ${{ env.SPARKLES_NVME == '' && ", collect)
+                self.assertNotIn("MBX_GC_MAX", collect)
+
+    def test_wheel_container_uses_the_mounted_volume(self):
+        workflow = (WORKFLOWS / "python-wheels.yml").read_text()
+        block = job(workflow, "linux")
+        steps = block.split("\n      - ")
+        build, = [step for step in steps if "name: Build the wheel\n" in step]
+        options = build.split("docker-options: >-\n", 1)[1].split("          # Maturin first", 1)[0]
+        script = build.split("before-script-linux: |\n", 1)[1].split("          args:", 1)[0]
+
+        def evaluate(text, env):
+            """Substitute the env and format expressions, and blank the github ones."""
+            def value(match):
+                code = re.sub(r"\benv\.(\w+)", lambda name: repr(env.get(name[1], "")), match[1])
+                code = re.sub(r"\b(?:github|matrix)\.\w+", "'x'", code).replace("&&", "and").replace("||", "or")
+                return str(eval(code.strip(), {"__builtins__": {}, "format": str.format}))
+            return re.sub(r"\$\{\{(.*?)\}\}", value, text)
+
+        root = "/cache/sparkles-v2-python-manylinux"
+        volume = {"SPARKLES_NVME": root, "MBX_CACHE_DIR": f"{root}/wheel/mbx", "CARGO_HOME": f"{root}/wheel/cargo"}
+        hosted = {"MBX_CACHE_DIR": "/work/.cache/mbx", "CARGO_HOME": "/work/.cache/cargo"}
+        on_volume = evaluate(options, volume).split()
+        for pair in (["--volume", "/cache:/cache"], ["-e", f"RUSTUP_HOME={root}/wheel/container-rustup"],
+                     ["-e", "MBX_GC_MAX_SIZE=35GiB"], ["-e", "MBX_GC_MAX_TOTAL_SIZE=40GiB"],
+                     ["-e", f"MBX_CACHE_DIR={root}/wheel/mbx"]):
+            self.assertIn(pair, [on_volume[i:i + 2] for i in range(len(on_volume))])
+        on_hosted = evaluate(options, hosted).split()
+        self.assertIn("MBX_CACHE_DIR=/work/.cache/mbx", on_hosted)
+        for absent in ("/cache:/cache", "RUSTUP_HOME", "MBX_GC_MAX"):
+            self.assertNotIn(absent, " ".join(on_hosted))
+        # The target is another mount, where hard links to the store would fail.
+        for rendered in (on_volume, on_hosted):
+            self.assertIn("MBX_CACHE_LINKS=0", rendered)
+        for env in (volume, hosted):
+            self.assertIn(f"export CARGO_HOME='{env['CARGO_HOME']}'\n", evaluate(script, env))
+        # The defaults hold until the volume script replaces them.
+        self.assertIn("      CARGO_HOME: ${{ github.workspace }}/.cache/cargo\n"
+                      "      MBX_CACHE_DIR: ${{ github.workspace }}/.cache/mbx\n", block)
+        # The host collects the store only after it owns the container's files.
+        names = [step.split("\n", 1)[0] for step in steps]
+        owner, collect = (names.index(f"name: {name}") for name in
+                          ("Restore host ownership of container cache files", "Collect the Namespace mbx cache"))
+        self.assertLess(names.index("name: Build the wheel"), owner)
+        self.assertLess(owner, collect)
+        restore = textwrap.dedent(steps[owner].split("run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            (base / "sudo").write_text('#!/bin/sh\necho "$@" >> calls\n')
+            (base / "sudo").chmod(0o755)
+            (base / ".cache").mkdir()
+            (base / "nvme/wheel").mkdir(parents=True)
+            for nvme, expected in (("", [".cache"]), (f"{base}/nvme", [".cache", f"{base}/nvme/wheel"])):
+                (base / "calls").write_text("")
+                env = dict(os.environ, PATH=f"{base}:{os.environ['PATH']}", SPARKLES_NVME=nvme)
+                subprocess.run(["bash", "-euc", restore], cwd=base, env=env, check=True)
+                self.assertEqual([line.split()[-1] for line in (base / "calls").read_text().splitlines()], expected)
+
+    def test_windows_server_store_holds_a_release_build(self):
+        workflow = (WORKFLOWS / "server-artifacts.yml").read_text()
+        self.assertEqual(re.findall(r"'MBX_GC_MAX_SIZE=(\w+)' >> \$env:GITHUB_ENV", workflow), ["2GiB"])
+        self.assertIn("- &windows-build\n", job(workflow, "desktop"))
+        self.assertIn("- *windows-build\n", job(workflow, "windows-validation"))
 
     def test_server_container_and_jobs_follow_the_runner(self):
         workflow = (WORKFLOWS / "server-artifacts.yml").read_text()

@@ -116,7 +116,7 @@ fi
 
 # Reject aliases before registering or mounting any part of a multi-mount
 # job. Another scope's cleanup cannot see this job's registration.
-for path in "$root"/{target,desktop-target,wheel,cargo,rustup,mbx,nextest}; do
+for path in "$root"/{target,desktop-target,wheel,wheel/cargo,wheel/container-rustup,wheel/mbx,cargo,rustup,mbx,nextest}; do
   if [[ -L $path ]]; then
     echo "::warning::Skipping symlinked cache $path"
     exit 0
@@ -136,7 +136,13 @@ if [[ $scope == ci ]]; then
   echo "SPARKLES_CI_VOLUME_JOB=$job" >> "$GITHUB_ENV"
   prune_inactive
 fi
-echo "SPARKLES_NVME=$root" >> "$GITHUB_ENV"
+# Boxington also collects during a build. Replace the workflow's limits, which size
+# the stores for GitHub's cache.
+{
+  echo "SPARKLES_NVME=$root"
+  echo "MBX_GC_MAX_SIZE=35GiB"
+  echo "MBX_GC_MAX_TOTAL_SIZE=40GiB"
+} >> "$GITHUB_ENV"
 exec 9<&-
 report_usage
 
@@ -205,10 +211,15 @@ case "$scope" in
     exit 0
     ;;
   python-*)
-    bind_cache wheel .cache
-    # Maturin mounts the checkout and passes --target-dir target explicitly.
+    # Maturin mounts the checkout and passes --target-dir target explicitly. The
+    # workflow mounts the volume in the container for the other directories.
     bind_cache target target
-    echo "RUSTUP_HOME=$root/rustup" >> "$GITHUB_ENV"
+    mkdir -p "$root/wheel"/{cargo,container-rustup,mbx}
+    {
+      echo "CARGO_HOME=$root/wheel/cargo"
+      echo "RUSTUP_HOME=$root/rustup"
+      echo "MBX_CACHE_DIR=$root/wheel/mbx"
+    } >> "$GITHUB_ENV"
     exit 0
     ;;
   ci | jvm | node | client-server | sdist)

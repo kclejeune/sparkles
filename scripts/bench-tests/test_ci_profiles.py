@@ -305,6 +305,8 @@ class BrowserE2E(unittest.TestCase):
     def test_it_restores_the_dependency_cache_of_the_node_client_server(self):
         node = (ROOT / ".github/workflows/node-packages.yml").read_text()
         job = node.split("\n  client-server:\n")[1].split("\n  musl:\n")[0]
+        # The collection step sets its limits after rust-cache and only on a Namespace volume.
+        job = job.split("name: Collect the Namespace mbx cache\n")[0]
 
         def variables(text):
             return dict(re.findall(r"^ +((?:CARGO|MBX)_\w+): (.+)$", text, re.M))

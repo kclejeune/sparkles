@@ -244,8 +244,8 @@ jobs:
       - name: Collect the Namespace mbx cache
         if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
         env:
-          MBX_GC_MAX_SIZE: 4GiB
-          MBX_GC_MAX_TOTAL_SIZE: 6GiB
+          MBX_GC_MAX_SIZE: 35GiB
+          MBX_GC_MAX_TOTAL_SIZE: 40GiB
         run: mbx gc
 
   # Give each installed check and image build a single producer to wait for. The jobs that
@@ -399,8 +399,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 330
     env:
-      # Match the two-job Desktop limit on macOS. Keep Windows PDB builds serial.
-      CARGO_BUILD_JOBS: ${{ matrix.target == 'aarch64-apple-darwin' && '2' || '1' }}
+      # Match the Desktop limits on macOS. Keep Windows PDB builds serial.
+      CARGO_BUILD_JOBS: ${{ matrix.target == 'aarch64-apple-darwin' && (!inputs.github-hosted && (github.event_name == 'release' || (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.use_namespace_runners)) && startsWith(vars.SPARKLES_RUNNER_MACOS, 'namespace-profile-') && '4' || '2') || '1' }}
       CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: packed
       MACOSX_DEPLOYMENT_TARGET: '11.0'
       PYTHONUTF8: '1'
@@ -423,7 +423,7 @@ jobs:
           'MBX_TARGET_VIEWS=0' >> $env:GITHUB_ENV
           'MBX_BUILD_SCRIPT_EXECUTION=0' >> $env:GITHUB_ENV
           "MBX_CACHE_DIR=$env:RUNNER_TEMP\mbx" >> $env:GITHUB_ENV
-          'MBX_GC_MAX_SIZE=512MiB' >> $env:GITHUB_ENV
+          'MBX_GC_MAX_SIZE=2GiB' >> $env:GITHUB_ENV
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with: {persist-credentials: false}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -465,8 +465,8 @@ jobs:
       - name: Collect the Namespace mbx cache
         if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
         env:
-          MBX_GC_MAX_SIZE: 4GiB
-          MBX_GC_MAX_TOTAL_SIZE: 6GiB
+          MBX_GC_MAX_SIZE: 35GiB
+          MBX_GC_MAX_TOTAL_SIZE: 40GiB
         run: mbx gc
 
   windows-validation:

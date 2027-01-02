@@ -714,7 +714,7 @@ class ReleasePreflight(unittest.TestCase):
         desktop, validation = workflow.split("\n  desktop:\n")[1].split("\n  windows-validation:\n")
         self.assertIn("&windows-build", desktop)
         self.assertIn("*windows-build", validation)
-        for setting in ("MBX_TARGET_VIEWS=0", "MBX_GC_MAX_SIZE=512MiB", r"MBX_CACHE_DIR=$env:RUNNER_TEMP\mbx",
+        for setting in ("MBX_TARGET_VIEWS=0", "MBX_GC_MAX_SIZE=2GiB", r"MBX_CACHE_DIR=$env:RUNNER_TEMP\mbx",
                         "CARGO_PROFILE_RELEASE_DEBUG=0", "profile.release.package.sparkles-server.debug=1"):
             self.assertIn(setting, desktop)
         self.assertIn("CARGO_PROFILE_TEST_DEBUG: '0'", validation)

@@ -110,7 +110,8 @@ env:
   # mbx would replace each build script with a launcher whose binary lives in the target's
   # profile directory, which rust-cache's cleanup removes, so build scripts run directly.
   MBX_BUILD_SCRIPT_EXECUTION: "0"
-  # The saved mbx stores stay small enough for GitHub's 10 GB repository cache.
+  # The saved mbx stores stay small enough for GitHub's 10 GB repository cache. The
+  # volume scripts raise the limit on a Namespace volume.
   MBX_GC_MAX_SIZE: 2GiB
   # Pushes to main and pull requests build the bindings in the dev profile, which compiles
   # far faster than the release profile's thin LTO; tags and manual runs build what would
@@ -237,7 +238,7 @@ jobs:
           TEST_PROFILE: ${{ runner.os == 'Linux' && env.NODE_PROFILE == 'release' && 'test' || env.NODE_PROFILE }}
         run: mbx test --locked --manifest-path crates/sparkles-node/Cargo.toml --target-dir target --lib --profile "$TEST_PROFILE" --target "$NODE_TARGET"
       - name: Collect the mbx store to its size limit
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        if: ${{ env.SPARKLES_NVME == '' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         run: |
           mbx gc
           du -sh "$(dirname "$(mbx cache dir)")"
@@ -289,10 +290,10 @@ jobs:
           path: ${{ matrix.platform == 'linux-x64' && 'packed/sparkles-db-*.tgz' || format('packed/sparkles-db-engine-{0}-*.tgz', matrix.platform) }}
           if-no-files-found: error
       - name: Collect the Namespace mbx cache
-        if: ${{ !cancelled() && runner.os == 'macOS' && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
+        if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
         env:
-          MBX_GC_MAX_SIZE: 4GiB
-          MBX_GC_MAX_TOTAL_SIZE: 6GiB
+          MBX_GC_MAX_SIZE: 35GiB
+          MBX_GC_MAX_TOTAL_SIZE: 40GiB
         run: mbx gc
   # The standalone default-feature server has a different feature graph from the
   # workspace's nextest binary. Reuse only an exact match from this job on main.
@@ -360,6 +361,7 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/binding-tools
         if: steps.server.outputs.cache-hit != 'true'
+        id: boxington
       - run: pnpm --dir js install --frozen-lockfile
       - name: Build the remote client
         run: |
@@ -395,6 +397,12 @@ jobs:
         with:
           path: .artifacts/node-client-server/sparkles
           key: ${{ steps.server.outputs.cache-primary-key }}
+      - name: Collect the Namespace mbx cache
+        if: ${{ !cancelled() && env.SPARKLES_NVME != '' && steps.boxington.outcome == 'success' }}
+        env:
+          MBX_GC_MAX_SIZE: 35GiB
+          MBX_GC_MAX_TOTAL_SIZE: 40GiB
+        run: mbx gc
   musl:
     timeout-minutes: 150
     # tags and manual runs only
